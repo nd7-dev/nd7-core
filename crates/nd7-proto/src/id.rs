@@ -214,6 +214,21 @@ define_typed_id!(
     SplitId,
     "split"
 );
+define_typed_id!(
+    /// Immutable permission request identifier (`req:<uuidv7>`).
+    PermissionRequestId,
+    "req"
+);
+define_typed_id!(
+    /// Immutable permission grant identifier (`grant:<uuidv7>`).
+    PermissionGrantId,
+    "grant"
+);
+define_typed_id!(
+    /// Immutable approve-delegate token identifier (`delegate:<uuidv7>`).
+    DelegateId,
+    "delegate"
+);
 
 #[cfg(test)]
 mod tests {
