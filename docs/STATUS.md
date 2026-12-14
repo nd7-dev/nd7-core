@@ -88,7 +88,7 @@ One unmerged remote branch exists: `origin/control-ssh-connections-with-an-allow
 - Currently defines `[ssh] hosts = [...]` as the start of host-allowlist filtering for the ssh-agent proxy. Not yet wired into `ssh_proxy.rs`.
 - `libnd7term` (`https://github.com/nd7-dev/libnd7term`, pinned at `7e4fa6b`): complete non-kitty `libghostty-vt` 1.1.0 parity (972/972 tests, pure safe Rust API).
 - Spike S2 (`crates/nd7-render` + `apps/macos/` local Swift/AppKit terminal MVP): merged to `main`; measured 0.455 ms p50 keystroke-to-present latency on `CAMetalLayer` ([Spike S2 report](spikes/2026-12-14-S2-rendering.md), [ADR-0011](DECISIONS.md)).
-- Next up: Spike S3 (macOS peer identity) and `nd7d` + `nd7-proto` (F1–F4), then wiring `apps/macos/` into `nd7d` (F5) and interactive permission requests via `nd7 mcp` (F6).
+- Next up: `nd7d` + `nd7-proto` on both sockets (F1), blocks under the allow-all profile (F2), the CLI (F3), the S3 enforcement checks, then scoped principals (F4) — see [ADR-0012](DECISIONS.md) and [ADR-0013](DECISIONS.md). After that, wiring `apps/macos/` into `nd7d` (F5); the sandbox tightens before interactive permission requests via `nd7 mcp` (F6).
 
 ## Known limits
 

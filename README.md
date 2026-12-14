@@ -331,7 +331,7 @@ the measurements behind that and behind not running a daemon.
 - [docs/VAULT.md](docs/VAULT.md): the vault protocol, its keys and its threat model.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): measured cost of record and verify, and how to rerun.
 - [docs/PHASE-1.md](docs/PHASE-1.md): milestone checklist.
-- [docs/DECISIONS.md](docs/DECISIONS.md): decision log (ADR-0001 through ADR-0011).
+- [docs/DECISIONS.md](docs/DECISIONS.md): decision log (ADR-0001 through ADR-0013).
 - [docs/COMPETITIVE-NOTES.md](docs/COMPETITIVE-NOTES.md): comparison with nono.
 - [docs/spikes/](docs/spikes/): sandbox and rendering spikes, including [Spike S2](docs/spikes/2026-12-14-S2-rendering.md).
 
