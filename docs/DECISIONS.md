@@ -505,3 +505,225 @@ design, plan, and decision log now live in that repository (`docs/DESIGN.md`,
 - Cross-repo versions must be pinned between `nd7-core` and `libnd7term`.
 - `docs/rex/libnd7term.md` in `nd7-core` becomes a pointer to the external
   repository while retaining the `nd7-render` design section.
+
+## ADR-0011: `nd7-render` uses `wgpu`, `swash` + `fontdb` (lazy `mmap`), and an opaque `cbindgen` C ABI
+
+- Date: 2026-12-14
+- Status: accepted
+
+### Context
+ADR-0009 chose to build `nd7-render` in Rust behind a C ABI consumed by the
+native Swift/AppKit macOS shell (`apps/macos/`) and future Linux shells. Spike
+S2 ([docs/spikes/2026-12-14-S2-rendering.md](spikes/2026-12-14-S2-rendering.md))
+prototyped and benchmarked the full Swift/AppKit ↔ `CAMetalLayer` ↔ `nd7-render`
+↔ `libnd7term` stack against a live POSIX PTY on Apple Silicon (M1 Pro):
+
+- End-to-end keystroke-to-present latency (200 real PTY + `CAMetalLayer`
+  round-trips): **p50 = 0.455 ms**, p95 = 1.688 ms, p99 = 5.493 ms (well under
+  the 10 ms p50 target).
+- Full 80×24 256-color SGR frame: 90 µs CPU scene build, 1.54 ms total GPU
+  wait; packed 200×62 (12,400-cell) truecolor grid: 489 µs CPU, 2.05 ms total.
+- Clean-frame O(1) skip: 15.9 ns/call.
+- Warm startup → first frame: 182.7 ms (464 ms cold Metal PSO compile); RSS:
+  75.4 MB; final dead-stripped Swift executable: 7.0 MB (`Nd7Render.xcframework`
+  unstripped static archive: 38 MB).
+
+### Decision
+1. **Workspace layout:** Convert `nd7-core`'s root `Cargo.toml` into a Cargo
+   workspace (`default-members = ["."]`, adding `crates/nd7-render` as a
+   `staticlib` + `rlib` depending on `nd7term` pinned to `libnd7term` git
+   revision). Root `nd7` and `nd7-exec` keep ADR-0003's zero-async blocking
+   `std` I/O.
+2. **GPU backend:** Use **`wgpu`** (`metal` + `wgsl` on macOS attaching directly
+   to `CAMetalLayer` via `CoreAnimationLayer`; Vulkan on Linux) with a single
+   render pass and two instanced draw calls (rectangles + dual-atlas glyphs).
+3. **Font and shaping stack:** Use **`swash` + `fontdb`** with **`memmap2`**
+   and lazy fallback loading (only primary monospace faces at startup; emoji,
+   symbol, and CJK `.ttc` collections `mmap`-ed lazily on first non-ASCII miss)
+   feeding dual dynamic shelf-packed atlases (`R8Unorm` mask + `Rgba8UnormSrgb`
+   color emoji).
+4. **C ABI and macOS packaging:** Expose a minimal opaque `Nd7Surface` C ABI in
+   `crates/nd7-render/src/ffi.rs` using `#[repr(C)]` enums (`prefix_with_name`)
+   generated via `cbindgen` in `build.rs` (`include/nd7_render.h` +
+   `include/module.modulemap`), packaged into `Nd7Render.xcframework` by
+   `scripts/build-macos-xcframework.sh` and consumed by `apps/macos/` (SwiftPM).
+   OSC 52 clipboard reads remain denied by default across the ABI boundary.
+
+### Alternatives considered
+- **Direct `metal` crate + `.metallib` on macOS.** Would cut ~150–300 ms from
+  cold shader compilation and shrink the static archive, but forfeits Linux
+  renderer portability and forces maintaining a second Vulkan backend later.
+  `wgpu` already delivers 0.455 ms p50 keystroke latency and 480+ FPS at 200×62.
+- **CoreText on macOS for font discovery and rasterization.** Faster to wire for
+  macOS-only ligatures/emoji, but none of the font/shaping pipeline carries over
+  to Linux; `swash` + `fontdb` handles Apple Color Emoji (`sbix`) and Linux
+  fonts with one pure-Rust implementation.
+- **`cosmic-text` for terminal layout.** Built for multi-paragraph rich text
+  reflow rather than fixed monospace terminal cells; direct `swash` + `fontdb`
+  keeps ASCII lookup O(1) and gives direct control over lazy `mmap` fallback
+  loading (which saved ~250 MB RSS and ~1.2 s startup over eager font reads).
+
+### Consequences
+- Easier: one cross-platform Rust renderer and font stack serves both macOS
+  (`apps/macos/`) and future Linux clients; `cargo fmt`, `clippy`, and headless
+  tests run on both `ubuntu-latest` and `macos-latest` CI.
+- Harder: cold launch pays ~150–440 ms for `wgpu`/Naga WGSL→MSL shader
+  compilation, and `libnd7_render.a` adds ~38 MB to intermediate build artifacts
+  (~7 MB in the linked macOS app).
+- Must revisit: if cold-start time becomes noticeable, add `wgpu` pipeline
+  caching or cached MSL; add `NSTextInputClient` IME composition and multi-cell
+  programming ligature shaping as F5 matures.
+
+## ADR-0012: Identify the owner by socket, not by peer introspection
+
+- Date: 2026-12-14
+- Status: accepted; refines F4 in ADR-0008
+
+### Context
+F4 in [rex/first-five.md](rex/first-five.md) identified the owner principal by
+introspecting the peer of a single socket: `getpeereid` for the UID,
+`LOCAL_PEERPID` for the pid, and `sandbox_check(peer_pid, NULL, 0) == 0` to
+prove the peer was not Seatbelt-confined, with spike S3 to verify the chain and
+`LOCAL_PEERTOKEN` as a candidate cure for pid reuse. That chain re-derives a
+boundary we already have. `sandbox_check` is absent from Apple's public SDK
+headers, the pid is resolved only after the connection is open, and every step
+needs an impersonation argument.
+
+Seatbelt filters Unix-socket connects by path, so the kernel can answer "is this
+peer confined?" before the connection exists. `src/policy.rs` already leans on
+that: a confined block may reach gpg-agent's restricted `S.gpg-agent.extra`
+socket but not its main socket.
+
+### Decision
+`nd7d` listens on two Unix sockets in `~/.nd7/run/` (mode `0700`), both mode
+`0600`:
+
+- `~/.nd7/run/owner.sock` carries the owner principal and grants full access.
+  Neither `render_floor()` nor `render_policy()` allows connecting to it: both
+  are `(deny default)`, and both additionally end with an explicit
+  `(deny network-outbound (literal "<owner.sock>"))` so that a later broad allow
+  rule — a subpath over `~/.nd7/run`, say — cannot open it by accident, since
+  the last matching SBPL rule wins. A successful `connect()` is therefore kernel
+  proof that the peer is not confined. `nd7d` still checks that `getpeereid`
+  reports its own UID.
+- `~/.nd7/run/nd7d.sock` carries block principals and keeps its current name.
+  Blocks reach it through the control-socket allow rule they already have. Every
+  connection must present a valid `ND7_TOKEN`, and `nd7d` keeps verifying that
+  the peer's pid descends from that block's root pid. The same UID check
+  applies.
+
+Control and data connections follow the same split: owner clients use
+`owner.sock` for both, blocks use `nd7d.sock` for both. Blocks cannot write
+under `~/.nd7`, so neither socket can be replaced or shadowed. The `nd7` CLI
+connects to `nd7d.sock` with the token when `ND7_TOKEN` is set and to
+`owner.sock` otherwise; `EPERM` from `owner.sock` means it is running inside a
+sandboxed block without a token, which it reports before exiting `5`. The macOS
+app (F5) connects to `owner.sock`. Owner actions — `--no-sandbox`, `nd7 grant`,
+`policy.allow` and `policy.deny` — are accepted on `owner.sock` only.
+
+An unconfined process with the user's UID gains nothing by reaching
+`owner.sock`: it can already read the user's files or kill `nd7d`. The socket
+only has to keep confined processes out.
+
+### Alternatives considered
+- **Peer introspection via `sandbox_check` (the original F4 plan).** Rebuilds
+  the sandbox boundary after the connection is open, on an API Apple does not
+  publish in its SDK headers, and leaves both a pid-reuse race on owner identity
+  and an impersonation argument to make.
+- **An owner secret file under `~/.nd7` that the floor denies reading.** Works,
+  but adds a secret on disk to create, protect, and rotate, and still rests on
+  the floor denying the read: the same trust boundary with more moving parts.
+- **One socket with tokens for everyone, the owner included.** The owner's token
+  then has to live somewhere confined processes cannot read, which reduces to
+  the secret file above.
+
+### Consequences
+- The data connection no longer needs a ticket. Every connection now
+  authenticates itself, so a client attaches with a `data.attach` frame on a
+  fresh connection to the socket it already uses for control, and `data.connect`
+  disappears from the method set.
+- Spike S3 shrinks from a parallel research spike to a verification checklist of
+  about an hour, run before F4: confined processes, their descendants, and
+  processes they `exec` all get `EPERM` on `owner.sock`; no unconfined helper
+  reachable through `open`, `launchd`/`launchctl`, or `osascript` will connect
+  on a block's behalf, and F2's `open` broker must not become one; a descriptor
+  for `owner.sock` can only arrive from a process that is already
+  owner-equivalent; and a block cannot read another block's environment, which
+  is where `ND7_TOKEN` lives.
+- The pid-reuse question (`LOCAL_PEERTOKEN` audit token vs. `LOCAL_PEERPID` plus
+  process start time) no longer gates owner identity. It stays open as hardening
+  for the block socket's descendant check.
+- F4's principal model, F5's connection, and F2's profile text in
+  [rex/first-five.md](rex/first-five.md) change accordingly.
+- F1 gains a second listener. F2 adds the explicit deny rule to both profiles,
+  with a test.
+
+## ADR-0013: Blocks run allow-all with two deny rules until the sandbox tightens
+
+- Date: 2026-12-14
+- Status: accepted; defers most of F2 in ADR-0008, keeps ADR-0012's owner-socket deny
+
+### Context
+F2 in [rex/first-five.md](rex/first-five.md) gives every block the whole of
+ADR-0007: `render_floor()` with a project write root, the `nd7-exec`
+trampoline, a per-block sandbox directory, per-block `ssh-agent` and `open`
+brokers, and live widening through `nd7 allow`/`deny`. That is ADR-0007 rebuilt
+inside a daemon that does not exist yet, and it stands between us and a working
+multiplexer: F1 has no server, F3 has no CLI, F5 has no client.
+
+Two rules cannot wait for it. ADR-0012 rests the owner principal on the kernel
+refusing a confined process's `connect()` to `owner.sock`; without that refusal
+any agent in a block is the owner, free to approve its own requests, capture any
+pane, and spawn with `--no-sandbox`. And a block that can write under `~/.nd7`
+can delete `owner.sock` and bind its own socket in its place, so the macOS app
+talks to the agent without knowing it; it can also rewrite `nd7d`'s state.
+
+### Decision
+Until the sandbox tightens, `nd7d` spawns every block under this profile:
+
+```scheme
+(version 1)
+(allow default)
+(deny network-outbound (literal "<home>/.nd7/run/owner.sock"))
+(deny file-write* (subpath "<home>/.nd7"))
+```
+
+`<home>` is resolved from `session::home()` (passwd), never `$HOME`, as in the
+existing profiles. A block is still sandboxed, because a profile is applied: a
+nested `sandbox_init` inside a block still fails with `EPERM`, so `nd7 run`
+inside a block keeps execing the program with agent flags only rather than
+stacking a second profile. `--no-sandbox` stays owner-only, and now means no
+profile at all, so such a block can reach `owner.sock`.
+
+This covers blocks spawned by `nd7d`. `nd7 run` and its floor (ADR-0007,
+`render_floor()` / `render_policy()`) are unchanged.
+
+### Alternatives considered
+- **The full `render_floor()` + `nd7-exec` trampoline from day one**, as F2 was
+  originally written. Rejected for now: it front-loads the per-block brokers,
+  live widening, and the trampoline before the multiplexer they confine exists.
+- **Fully open, no deny rules.** Rejected: it hands the owner socket to every
+  agent in a block, and lets any block replace `owner.sock` with a socket of
+  its own.
+
+### Consequences
+- F1, F3, and F5 can be built against blocks that simply run. No per-block
+  sandbox directory, no `Session::create_for_pid`, no per-block `ssh-agent` or
+  `open` broker, and no live widening until the sandbox tightens.
+- A block can write anywhere its user can, except under `~/.nd7`. The profile
+  protects the owner boundary and `nd7d`'s own state, nothing else.
+- Under `(allow default)` a block can read another block's environment, so
+  `ND7_TOKEN` is not private between blocks. F4's descendant-pid check is what
+  stops a stolen token from being used.
+- F4's no-widening invariant now covers capabilities and `--no-sandbox` only:
+  every block gets the same profile, so there is no creator policy to inherit.
+- F5's sandbox badge shows two states, allow-all and unsandboxed, instead of
+  listing a block's grants.
+- S3 gains a check that writes under `~/.nd7` fail with `EPERM`; its remaining
+  checks (unconfined helpers, descriptor passing, reading another block's
+  environment) wait for the tightening.
+- Must revisit: when blocks run untrusted agents unattended, or before F6,
+  whichever comes first. F6 has nothing to request while blocks are allow-all.
+  Tightening means moving blocks onto `render_floor()` plus `nd7-exec`, and
+  ADR-0012's `owner.sock` deny rule then goes into those profiles as it already
+  specifies.

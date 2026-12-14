@@ -270,6 +270,22 @@ automatically. The protocol, the algorithm and the threat model are
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the layout and
 [docs/SCHEMA.md](docs/SCHEMA.md) for the event format.
 
+## Local macOS terminal MVP (`nd7-render` + `apps/macos/`)
+
+Alongside the CLI recorder and sandbox, this workspace includes `crates/nd7-render` (our `wgpu` + `swash`/`fontdb` GPU renderer over [`libnd7term`](https://github.com/nd7-dev/libnd7term), ADR-0011) and a native Swift/AppKit local terminal MVP in `apps/macos/` running `/bin/zsh -l` on a local PTY:
+
+```sh
+scripts/build-macos-xcframework.sh --release
+swift run --package-path apps/macos -c release Nd7Terminal
+```
+
+To reproduce the Spike S2 latency and GPU microbenchmarks:
+
+```sh
+cargo run -p nd7-render --release --example bench_s2
+apps/macos/.build/release/Nd7Terminal --bench-latency 200
+```
+
 ## Layout
 
 ```
@@ -285,9 +301,15 @@ src/session.rs        the directory one `nd7 run` owns, where `nd7-exec` finds i
 src/sandbox.rs        Seatbelt: apply a profile in pre_exec, or to the calling process
 src/hook_prefix.rs    the PreToolUse reply that routes a Bash command through `nd7-exec`
 src/agent_config.rs   `nd7 init`: nd7's hooks in an agent's own config, and the shell aliases
-src/bin/nd7.rs        the command line; `record` is parse, transform, append; `run`, `allow`, `deny`
+src/ssh_proxy.rs      per-session ssh-agent proxy and request logger
+src/ssh_agent.rs      ssh-agent wire frame parser
+src/open_proxy.rs     URL-open broker and `nd7 open` client for sandboxed sessions
+src/bin/nd7.rs        the command line (`record`, `verify`, `enroll`, `ship`, `run`, `init`, `allow`, `deny`, `open`, GPG stand-in)
 src/bin/nd7-exec.rs   the one program the floor lets out: apply the policy, become the shell
-tests/                multi-process concurrency test and a fake vault, against the real binary
+crates/nd7-render/    GPU terminal renderer (`wgpu`), portable font stack (`swash`/`fontdb`), and `cbindgen` C ABI over `libnd7term`
+apps/macos/           native Swift/AppKit macOS terminal MVP hosting `CAMetalLayer` + `Nd7Render.xcframework`
+scripts/              `build-macos-xcframework.sh` packaging `libnd7_render.a` + headers into `Nd7Render.xcframework`
+tests/                multi-process concurrency test, Seatbelt e2e tests, and a fake vault
 bench/                reproducible record/verify benchmark (Python, stdlib only)
 ```
 
@@ -299,14 +321,14 @@ the measurements behind that and behind not running a daemon.
 - [docs/STATUS.md](docs/STATUS.md): where the project stands and what is in flight.
 - [docs/rex/](docs/rex/README.md): research on Rex and the draft direction for nd7.
 - [docs/VISION.md](docs/VISION.md): the four-phase roadmap and the open-core model.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Phase 1 components and where future sources attach.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system architecture (recorder, sandbox, `libnd7term`, `nd7-render`, macOS client, and upcoming `nd7d`).
 - [docs/SCHEMA.md](docs/SCHEMA.md): event envelope, event kinds, frame format options.
 - [docs/VAULT.md](docs/VAULT.md): the vault protocol, its keys and its threat model.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): measured cost of record and verify, and how to rerun.
 - [docs/PHASE-1.md](docs/PHASE-1.md): milestone checklist.
-- [docs/DECISIONS.md](docs/DECISIONS.md): decision log.
+- [docs/DECISIONS.md](docs/DECISIONS.md): decision log (ADR-0001 through ADR-0013).
 - [docs/COMPETITIVE-NOTES.md](docs/COMPETITIVE-NOTES.md): comparison with nono.
-- [docs/spikes/](docs/spikes/): the sandbox spikes, with every measurement behind ADR-0007.
+- [docs/spikes/](docs/spikes/): sandbox and rendering spikes, including [Spike S2](docs/spikes/2026-12-14-S2-rendering.md).
 
 ## Status
 

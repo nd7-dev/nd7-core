@@ -1,6 +1,6 @@
 # Direction: nd7 as a Security-Hardened Rust Replica of Rex
 
-Status: **proposed** — the first five features are defined in [first-five.md](first-five.md) (ADR-0008) and our Rust terminal core/renderer in [libnd7term.md](libnd7term.md) (ADR-0009); everything else here remains proposed. This document records the overall goal, how existing `nd7-core` pieces map onto Rex, the security differentiators we want to design for, open decisions, and a draft milestone ladder.
+Status: **active roadmap** — the first five features are defined in [first-five.md](first-five.md) (ADR-0008), our Rust terminal core/renderer in [libnd7term.md](libnd7term.md) (ADR-0009, ADR-0010, ADR-0011), and Spike S1 (`libnd7term` @ `7e4fa6b`) + Spike S2 (`nd7-render` + `apps/macos/` local MVP) are complete; everything beyond F1–F5 remains proposed. This document records the overall goal, how existing `nd7-core` pieces map onto Rex, the security differentiators we want to design for, open decisions, and a draft milestone ladder.
 
 ## Goal
 
@@ -17,6 +17,7 @@ Build `nd7` in Rust into a replica of Superlogical's Rex terminal and multiplexe
 | `agent_config.rs` (`nd7 init`) | `rex skill setup` | Unified idempotent installer for agent skills, hooks, and shell setup |
 | `hook_prefix.rs` (Bash `PreToolUse` routing) | Agent `SessionStart` hooks | Continues routing agent commands under per-call policies alongside native terminal hooks |
 | `nd7 allow` / `nd7 deny` | None | Live per-block policy widening and revocation without restarting the pane |
+| `libnd7term` + `crates/nd7-render` + `apps/macos/` (ADR-0009..0011) | `libghostty` + Rex Mac app | Pure-Rust VT core, portable `wgpu` + `swash`/`fontdb` renderer, and native Swift/AppKit `CAMetalLayer` terminal MVP (0.455 ms p50 keystroke latency) |
 
 ## Security differentiators to design for
 
@@ -47,7 +48,7 @@ Listed as questions only; none of these are decided yet:
 2. **Client UI:** native macOS app (Swift + `libghostty`), cross-platform Rust GPU GUI (`wgpu`/`winit` or `gpui`), or a TUI attach client first? — **decided 2026-12-12: Swift/AppKit shell we build, hosting our nd7-render; no libghostty (ADR-0009, superseding ADR-0008's client clause).**
 3. **Wire protocol & compatibility:** JSON over HTTP/WebSocket on Unix sockets (Rex-like) or another framing; how closely should CLI commands and API method names mirror Rex?
 4. **Async runtime for the server:** introduce `tokio` for the long-running server (amending ADR-0003 for the server only while keeping `nd7 record` synchronous blocking `std` I/O)?
-5. **Cargo workspace layout:** split into crates (`nd7-core`, `nd7-proto`, `nd7-server`, `nd7-cli`, `nd7-client`) or keep a single crate during early milestones?
+5. **Cargo workspace layout:** split into crates (`nd7-core`, `nd7-proto`, `nd7-server`, `nd7-cli`, `nd7-client`) or keep a single crate during early milestones? — **settled incrementally (ADR-0010, ADR-0011): `libnd7term` lives in its own repo; `nd7-core` is now a Cargo workspace with root `nd7-core` + `crates/nd7-render` (and `crates/nd7-proto` + `crates/nd7d` next).**
 6. **Scripting engine:** `mlua` with Lua 5.4 vs. Luau; how closely should the config API match Rex's `init.lua` (`rex.*` vs. `nd7.*`)?
 7. **Platform order:** macOS first (Seatbelt already exists in `nd7-core`), then Linux server (Landlock + seccomp-bpf + namespaces + cgroups v2); where do Windows and FreeBSD fit? — **decided for the first five: macOS only (ADR-0008).**
 8. **Remote transport order:** `ssh://` bootstrap first; since Tailscale `tsnet` is Go-only, should Tailscale use `tailscaled`'s LocalAPI, be deferred, or be replaced by direct WireGuard/Noise? Where do pairing relays fit?
