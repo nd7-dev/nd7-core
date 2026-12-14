@@ -14,6 +14,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 fontdb = "0.23"
+memmap2 = "0.9"
 nd7term = { git = "https://github.com/nd7-dev/libnd7term", rev = "7e4fa6b" }
 pollster = "0.4"
 swash = "0.2"

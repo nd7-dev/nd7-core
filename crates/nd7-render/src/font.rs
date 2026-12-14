@@ -9,10 +9,12 @@
 //!   into [`GlyphAtlas`].
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
 use fontdb::{Database, Family, ID, Query, Style as DbStyle, Weight};
+use memmap2::Mmap;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
 use swash::shape::ShapeContext;
 use swash::{CacheKey, FontRef};
@@ -102,16 +104,31 @@ pub struct PositionedGlyph {
     pub y_offset: f32,
 }
 
+enum FontBytes {
+    Mapped(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl FontBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mapped(m) => m,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
 struct LoadedFont {
-    data: Arc<Vec<u8>>,
+    data: Arc<FontBytes>,
     offset: u32,
     key: CacheKey,
     is_color_emoji: bool,
 }
 
 impl LoadedFont {
-    fn from_bytes(data: Arc<Vec<u8>>, index: u32, is_color_emoji: bool) -> Option<Self> {
-        let font = FontRef::from_index(&data, index as usize)?;
+    fn from_bytes(data: Arc<FontBytes>, index: u32, is_color_emoji: bool) -> Option<Self> {
+        let font = FontRef::from_index(data.as_slice(), index as usize)?;
         let offset = font.offset;
         let key = font.key;
         Some(Self {
@@ -125,7 +142,7 @@ impl LoadedFont {
     #[inline]
     fn as_ref(&self) -> FontRef<'_> {
         FontRef {
-            data: &self.data,
+            data: self.data.as_slice(),
             offset: self.offset,
             key: self.key,
         }
@@ -147,6 +164,7 @@ struct ClusterCacheKey {
 /// Portable font discovery, shaping, and rasterization engine.
 pub struct FontEngine {
     db: Database,
+    fallbacks_loaded: bool,
     system_fonts_loaded: bool,
     fonts: Vec<LoadedFont>,
     /// Font index for each of `[Regular, Bold, Italic, BoldItalic]`, plus whether
@@ -219,6 +237,7 @@ impl FontEngine {
     pub fn new(font_size_pt: f32, scale_factor: f32, family: Option<&str>) -> Self {
         let mut engine = Self {
             db: Database::new(),
+            fallbacks_loaded: false,
             system_fonts_loaded: false,
             fonts: Vec::new(),
             primary: [(None, false); 4],
@@ -262,13 +281,9 @@ impl FontEngine {
         if self.requested_family.is_some() {
             self.ensure_system_fonts_loaded();
         } else {
+            // Fast path: load only lightweight primary monospace fonts at startup;
+            // emoji/CJK/symbol fallbacks are mmap'd lazily on first non-ASCII miss.
             for p in FAST_MONO_PATHS {
-                let path = Path::new(p);
-                if path.exists() {
-                    let _ = self.db.load_font_file(path);
-                }
-            }
-            for p in FAST_FALLBACK_PATHS {
                 let path = Path::new(p);
                 if path.exists() {
                     let _ = self.db.load_font_file(path);
@@ -278,7 +293,39 @@ impl FontEngine {
                 self.ensure_system_fonts_loaded();
             }
         }
-        self.resolve_primary_and_fallbacks();
+        self.resolve_primary();
+    }
+
+    fn ensure_fast_fallbacks_loaded(&mut self) {
+        if self.fallbacks_loaded {
+            return;
+        }
+        self.fallbacks_loaded = true;
+        for p in FAST_FALLBACK_PATHS {
+            let path = Path::new(p);
+            if path.exists() {
+                let _ = self.db.load_font_file(path);
+            }
+        }
+        let fallback_families = [
+            ("Apple Color Emoji", true),
+            ("Noto Color Emoji", true),
+            ("Apple Symbols", false),
+            ("PingFang SC", false),
+            ("Hiragino Sans GB", false),
+            ("Arial Unicode MS", false),
+            ("DejaVu Sans", false),
+        ];
+        for (name, is_emoji) in fallback_families {
+            if let Some(id) = self.db.query(&Query {
+                families: &[Family::Name(name)],
+                ..Query::default()
+            }) && let Some(idx) = self.load_face_by_id(id, is_emoji)
+                && !self.fallbacks.contains(&idx)
+            {
+                self.fallbacks.push(idx);
+            }
+        }
     }
 
     fn ensure_system_fonts_loaded(&mut self) {
@@ -289,7 +336,7 @@ impl FontEngine {
         self.system_fonts_loaded = true;
     }
 
-    fn resolve_primary_and_fallbacks(&mut self) {
+    fn resolve_primary(&mut self) {
         // Choose primary family name.
         let mut chosen_family: Option<String> = None;
         if let Some(ref req) = self.requested_family
@@ -356,27 +403,6 @@ impl FontEngine {
                 self.primary[style.index()] = (idx, synth_bold);
             }
         }
-
-        // Add emoji & symbol fallback fonts first so emoji render in color.
-        let fallback_families = [
-            ("Apple Color Emoji", true),
-            ("Noto Color Emoji", true),
-            ("Apple Symbols", false),
-            ("PingFang SC", false),
-            ("Hiragino Sans GB", false),
-            ("Arial Unicode MS", false),
-            ("DejaVu Sans", false),
-        ];
-        for (name, is_emoji) in fallback_families {
-            if let Some(id) = self.db.query(&Query {
-                families: &[Family::Name(name)],
-                ..Query::default()
-            }) && let Some(idx) = self.load_face_by_id(id, is_emoji)
-                && !self.fallbacks.contains(&idx)
-            {
-                self.fallbacks.push(idx);
-            }
-        }
     }
 
     fn load_face_by_id(&mut self, id: ID, is_color_emoji: bool) -> Option<u16> {
@@ -385,10 +411,20 @@ impl FontEngine {
         }
         let face = self.db.face(id)?;
         let index = face.index;
-        let bytes: Arc<Vec<u8>> = match &face.source {
-            fontdb::Source::Binary(b) => Arc::new(b.as_ref().as_ref().to_vec()),
-            fontdb::Source::File(path) => Arc::new(std::fs::read(path).ok()?),
-            fontdb::Source::SharedFile(_, b) => Arc::new(b.as_ref().as_ref().to_vec()),
+        let bytes: Arc<FontBytes> = match &face.source {
+            fontdb::Source::Binary(b) => Arc::new(FontBytes::Owned(b.as_ref().as_ref().to_vec())),
+            fontdb::Source::File(path) => {
+                let file = File::open(path).ok()?;
+                // SAFETY: System font files are read-only and immutable during process execution;
+                // fall back to owned read if mmap fails.
+                match unsafe { Mmap::map(&file) } {
+                    Ok(mmap) => Arc::new(FontBytes::Mapped(mmap)),
+                    Err(_) => Arc::new(FontBytes::Owned(std::fs::read(path).ok()?)),
+                }
+            }
+            fontdb::Source::SharedFile(_, b) => {
+                Arc::new(FontBytes::Owned(b.as_ref().as_ref().to_vec()))
+            }
         };
         let loaded = LoadedFont::from_bytes(bytes, index, is_color_emoji)?;
         let idx = u16::try_from(self.fonts.len()).ok()?;
@@ -569,6 +605,7 @@ impl FontEngine {
         prefer_emoji: bool,
     ) -> Option<(u16, bool)> {
         if prefer_emoji {
+            self.ensure_fast_fallbacks_loaded();
             for &idx in &self.fallbacks {
                 let f = &self.fonts[usize::from(idx)];
                 if f.is_color_emoji && f.has_glyph(ch) {
@@ -583,6 +620,7 @@ impl FontEngine {
             return Some((idx, synth_bold));
         }
 
+        self.ensure_fast_fallbacks_loaded();
         for &idx in &self.fallbacks {
             if self.fonts[usize::from(idx)].has_glyph(ch) {
                 return Some((idx, false));

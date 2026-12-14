@@ -1049,6 +1049,7 @@ dependencies = [
  "bytemuck",
  "cbindgen",
  "fontdb",
+ "memmap2",
  "nd7term",
  "pollster",
  "swash",
