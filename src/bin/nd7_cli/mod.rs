@@ -866,20 +866,28 @@ pub fn cmd_capture(mut args: impl Iterator<Item = String>) -> ExitCode {
         Ok(c) => c,
         Err(e) => return emit_client_error("capture", &e, json_mode),
     };
-    let tgt = match resolve_target(
-        &mut client,
-        session_arg.as_deref(),
-        window_arg.as_deref(),
-        block_arg.as_deref(),
-    ) {
-        Ok(t) => t,
-        Err(e) => return emit_target_error("capture", &e, json_mode),
+    let block_id = if session_arg.is_none()
+        && window_arg.is_none()
+        && let Some(raw) = block_arg.as_deref()
+        && let Ok(bid) = raw.parse::<BlockId>()
+    {
+        bid
+    } else {
+        match resolve_target(
+            &mut client,
+            session_arg.as_deref(),
+            window_arg.as_deref(),
+            block_arg.as_deref(),
+        ) {
+            Ok(t) => t.block.id,
+            Err(e) => return emit_target_error("capture", &e, json_mode),
+        }
     };
 
     match client.call::<_, BlockCaptureResult>(
         "block.capture",
         &BlockCaptureParams {
-            block: tgt.block.id,
+            block: block_id,
             format,
             trim,
             unwrap,
