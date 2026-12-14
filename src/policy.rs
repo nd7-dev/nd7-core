@@ -248,6 +248,12 @@ pub fn render_block_profile_paths(nd7_dir: &Path, owner_sock: &Path) -> String {
     )
 }
 
+/// BLAKE3 hex digest of a rendered Seatbelt profile, recorded in `server:nd7d`
+/// `spawn` audit events.
+pub fn profile_hash(profile: &str) -> String {
+    blake3::hash(profile.as_bytes()).to_hex().to_string()
+}
+
 /// A path as an SBPL string literal: wrapped in double quotes, with `\` and
 /// `"` escaped. The one place a path enters profile text, so the one place
 /// that could get the quoting wrong.

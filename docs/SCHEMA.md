@@ -25,7 +25,7 @@ fields. Agent-specific data never appears here; it goes in `body`.
 | `ts`         | i64 (ns)        | yes | nd7    | Wall-clock time at recorder invocation, Unix epoch nanoseconds, UTC. |
 | `mono`       | u64 (ns)        | opt | nd7    | Monotonic clock at invocation. Ordering aid within one host boot; not comparable across hosts. |
 | `host`       | string          | yes | nd7    | Hostname (or configured host id) of the machine that produced the event. Needed for remote continuity. |
-| `source`     | string          | yes | nd7    | Producer and evidence class. Phase 1: `intent:claude-code`. Reserved: `intent:codex`, `effect:es`, `effect:fanotify`, `effect:remote`. Format is `<class>:<producer>`. |
+| `source`     | string          | yes | nd7    | Producer and evidence class. Phase 1: `intent:claude-code`. Multiplexer server: `server:nd7d`. Reserved: `intent:codex`, `effect:es`, `effect:fanotify`, `effect:remote`. Format is `<class>:<producer>`. |
 | `kind`       | string          | yes | nd7    | Event kind, see section 2. |
 | `prev`       | string (hex)    | yes | nd7    | BLAKE3 hash of the previous frame in this file. For `seq` 0: BLAKE3 of `session_id` (genesis binding, decided 2026-09-19). |
 | `hash`       | string (hex)    | yes | nd7    | BLAKE3 over this frame's canonical bytes with `hash` absent (section 4). Always the last member of the frame. |
@@ -132,6 +132,53 @@ Observed distribution over a 116-event session (2026-09-18): `MessageDisplay`
 candidate for dropping from the default registration. `PostToolBatch`
 duplicates every `PostToolUse` response of the batch and was the third-largest
 frame recorded; same candidate.
+
+## 2.1. Server audit event kinds (`source: server:nd7d`)
+
+One hash-chained log is created per `nd7d` instance under session ID
+`nd7d-<uuidv7>`, reusing the exact envelope and BLAKE3 chain of sections 1 and 4
+so `nd7 verify` and `nd7 ship` operate on it unchanged. Bodies for
+`source: server:nd7d` carry only their kind-specific fields (no hook fields):
+
+### `api_call`
+
+| field         | type   | req | source | notes |
+|---------------|--------|-----|--------|-------|
+| `principal`   | object | yes | nd7    | Authenticated caller (`{"kind":"owner"}`, `{"kind":"block","block_id":"block:..."}`, or `{"kind":"unauthenticated"}`). |
+| `method`      | string | yes | nd7    | RPC method name (including `data.attach` handshakes). |
+| `params`      | any    | yes | nd7    | Request parameters with any `token` fields redacted (`"[REDACTED]"`). |
+| `result_code` | string | yes | nd7    | `"ok"` on success, or the wire error code string (e.g. `"permission_denied"`, `"not_found"`). |
+
+### `input`
+
+Recorded for API-injected input (`block.input`) only — never for interactive
+human keystrokes typed over the binary data plane (`0x02`).
+
+| field       | type   | req | source | notes |
+|-------------|--------|-----|--------|-------|
+| `block`     | string | yes | nd7    | Target `block:<uuid>` ID. |
+| `principal` | object | yes | nd7    | Caller principal object. |
+| `parts`     | array  | yes | nd7    | Verbatim `block.input` `parts` array (paste text, named keys, or raw bytes). |
+
+### `spawn`
+
+| field         | type   | req | source | notes |
+|---------------|--------|-----|--------|-------|
+| `block`       | string | yes | nd7    | Spawned `block:<uuid>` ID. |
+| `creator`     | string | opt | nd7    | Creating `block:<uuid>` ID when spawned by a block principal; omitted when spawned by the owner. |
+| `argv`        | array  | yes | nd7    | Resolved argv launched inside the block's PTY. |
+| `cwd`         | string | yes | nd7    | Working directory of the spawned block. |
+| `policy_hash` | string | yes | nd7    | BLAKE3 hex digest of the rendered Seatbelt profile, or `"none"` when `--no-sandbox`. |
+| `sandboxed`   | bool   | yes | nd7    | `true` when confined under the block profile, `false` when `--no-sandbox`. |
+
+### `grant_change`
+
+| field           | type   | req | source | notes |
+|-----------------|--------|-----|--------|-------|
+| `verb`          | string | yes | nd7    | `"add"` or `"remove"`. |
+| `target_block`  | string | yes | nd7    | Target `block:<uuid>` ID whose access is modified. |
+| `grantee_block` | string | yes | nd7    | Grantee `block:<uuid>` ID receiving or losing capabilities. |
+| `capabilities`  | array  | yes | nd7    | Capability class names (`"read"`, `"input"`, `"lifecycle"`). |
 
 ## 3. Join keys stored on purpose
 

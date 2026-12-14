@@ -46,6 +46,7 @@ impl TestEnv {
         let mut cmd = Command::new(nd7_bin());
         cmd.args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
+            .env("ND7_STATE_DIR", self.run_dir.join("state"))
             .env("ND7D_BIN", ND7D)
             .env_remove("ND7_BLOCK")
             .env_remove("ND7_TOKEN")

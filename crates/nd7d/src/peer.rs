@@ -1,4 +1,5 @@
-//! Unix-socket peer credential verification (`getpeereid`, peer PID, ancestry check).
+//! Unix-socket peer credential verification (`getpeereid`, `LOCAL_PEERPID`,
+//! and process-start-time-verified ancestry walk).
 
 use std::{io, os::unix::io::AsRawFd};
 
@@ -9,9 +10,31 @@ pub struct PeerCred {
     pub pid: Option<u32>,
 }
 
+/// Process creation timestamp used to defeat PID-reuse spoofing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProcessStart {
+    pub sec: u64,
+    pub usec: u64,
+}
+
+/// A live process anchored by both PID and kernel start time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start: Option<ProcessStart>,
+}
+
 /// Returns the current process's effective UID.
 pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
+}
+
+/// Captures `(pid, start_time)` for a newly spawned or running process.
+pub fn process_identity(pid: u32) -> ProcessIdentity {
+    ProcessIdentity {
+        pid,
+        start: process_info(pid).map(|(_, start)| start),
+    }
 }
 
 /// Reads the kernel peer UID (via `getpeereid` on macOS, `SO_PEERCRED` on Linux)
@@ -76,25 +99,35 @@ fn peer_cred_fd(fd: std::os::unix::io::RawFd) -> io::Result<PeerCred> {
     })
 }
 
-/// Returns whether `pid` is equal to `ancestor_pid` or descends from it.
-pub fn is_descendant_of(pid: u32, ancestor_pid: u32) -> bool {
-    if pid == 0 || ancestor_pid == 0 {
+/// Returns whether `peer_pid` is equal to `ancestor.pid` or descends from it,
+/// verifying the ancestor's exact kernel process start time so recycled PIDs
+/// cannot spoof a dead block's token.
+pub fn is_descendant_of_verified(peer_pid: u32, ancestor: ProcessIdentity) -> bool {
+    if peer_pid == 0 || ancestor.pid == 0 {
         return false;
     }
-    let mut cur = pid as libc::pid_t;
-    let target = ancestor_pid as libc::pid_t;
+    // Fail closed if we failed to record the ancestor's start time at spawn.
+    let Some(anc_start) = ancestor.start else {
+        return false;
+    };
+    let Some((_, peer_start)) = process_info(peer_pid) else {
+        return false;
+    };
+    // A genuine descendant cannot have started strictly before its ancestor.
+    if peer_start < anc_start {
+        return false;
+    }
+
+    let mut cur = peer_pid;
     // Bound walk depth to guard against malformed loops.
     for _ in 0..256 {
-        if cur == target {
-            return true;
-        }
-        if cur <= 1 {
-            return false;
-        }
-        let Some(ppid) = parent_of(cur) else {
+        let Some((ppid, cur_start)) = process_info(cur) else {
             return false;
         };
-        if ppid == cur {
+        if cur == ancestor.pid {
+            return cur_start == anc_start;
+        }
+        if cur <= 1 || ppid == cur {
             return false;
         }
         cur = ppid;
@@ -102,29 +135,47 @@ pub fn is_descendant_of(pid: u32, ancestor_pid: u32) -> bool {
     false
 }
 
+/// Returns `(ppid, start_time)` for `pid` from the kernel process table.
 #[cfg(target_os = "macos")]
-fn parent_of(pid: libc::pid_t) -> Option<libc::pid_t> {
+pub fn process_info(pid: u32) -> Option<(u32, ProcessStart)> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let n = unsafe {
         libc::proc_pidinfo(
-            pid,
+            pid as libc::pid_t,
             libc::PROC_PIDTBSDINFO,
             0,
             &mut info as *mut _ as *mut libc::c_void,
             size,
         )
     };
-    (n == size).then_some(info.pbi_ppid as libc::pid_t)
+    if n != size {
+        return None;
+    }
+    Some((
+        info.pbi_ppid,
+        ProcessStart {
+            sec: info.pbi_start_tvsec,
+            usec: info.pbi_start_tvusec,
+        },
+    ))
 }
 
 #[cfg(target_os = "linux")]
-fn parent_of(pid: libc::pid_t) -> Option<libc::pid_t> {
+pub fn process_info(pid: u32) -> Option<(u32, ProcessStart)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = stat.rsplit_once(')')?.1;
-    let mut fields = after_comm.split_whitespace();
-    let _state = fields.next()?;
-    fields.next()?.parse::<libc::pid_t>().ok()
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // fields[0] = state, fields[1] = ppid, fields[19] = starttime (field 22 overall).
+    let ppid = fields.get(1)?.parse::<u32>().ok()?;
+    let starttime = fields.get(19)?.parse::<u64>().ok()?;
+    Some((
+        ppid,
+        ProcessStart {
+            sec: starttime,
+            usec: 0,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -132,12 +183,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descendant_check_recognizes_self_parent_and_rejects_unrelated() {
+    fn verified_descendant_check_accepts_self_and_parent_and_rejects_recycled_start_time() {
         let me = std::process::id();
         let parent = unsafe { libc::getppid() } as u32;
-        assert!(is_descendant_of(me, me));
-        assert!(is_descendant_of(me, parent));
-        assert!(!is_descendant_of(me, 2_000_000_000));
-        assert!(!is_descendant_of(0, me));
+
+        let me_id = process_identity(me);
+        let parent_id = process_identity(parent);
+        assert!(me_id.start.is_some());
+        assert!(parent_id.start.is_some());
+
+        assert!(is_descendant_of_verified(me, me_id));
+        assert!(is_descendant_of_verified(me, parent_id));
+
+        // Same PID with a forged/recycled start time must be rejected.
+        let recycled_me = ProcessIdentity {
+            pid: me,
+            start: me_id.start.map(|s| ProcessStart {
+                sec: s.sec.saturating_sub(5),
+                usec: s.usec,
+            }),
+        };
+        assert!(!is_descendant_of_verified(me, recycled_me));
+
+        let recycled_parent = ProcessIdentity {
+            pid: parent,
+            start: parent_id.start.map(|s| ProcessStart {
+                sec: s.sec.saturating_sub(5),
+                usec: s.usec,
+            }),
+        };
+        assert!(!is_descendant_of_verified(me, recycled_parent));
+
+        // Missing start time fails closed.
+        assert!(!is_descendant_of_verified(
+            me,
+            ProcessIdentity {
+                pid: me,
+                start: None
+            }
+        ));
+
+        // Unrelated PID is rejected.
+        assert!(!is_descendant_of_verified(
+            me,
+            ProcessIdentity {
+                pid: 2_000_000_000,
+                start: me_id.start,
+            }
+        ));
     }
 }
