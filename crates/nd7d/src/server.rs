@@ -478,6 +478,7 @@ async fn dispatch_rpc(
             version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: PROTOCOL_VERSION,
             pid: std::process::id(),
+            audit_session_id: None,
         }),
         "server.whoami" => to_val(ServerWhoamiResult {
             principal: principal.to_info(),

@@ -20,6 +20,8 @@ pub struct ServerVersionResult {
     pub version: String,
     pub protocol_version: u32,
     pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -323,6 +325,88 @@ pub struct BlockRespawnParams {
     pub no_sandbox: bool,
 }
 
+// --- Capability grants (F4) ---
+
+/// Grantable capability classes for block principals.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    /// Capture content, view/list sessions, stream events, and attach read-only data plane.
+    Read,
+    /// Inject input (`block.input`) and write binary `0x02`/`0x03` frames on data plane.
+    Input,
+    /// Split, spawn, close, respawn, and destroy blocks/windows/sessions.
+    Lifecycle,
+}
+
+impl Capability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Capability::Read => "read",
+            Capability::Input => "input",
+            Capability::Lifecycle => "lifecycle",
+        }
+    }
+}
+
+impl std::fmt::Display for Capability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Capability {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "read" => Ok(Capability::Read),
+            "input" => Ok(Capability::Input),
+            "lifecycle" => Ok(Capability::Lifecycle),
+            _ => Err(format!(
+                "unknown capability `{s}` (expected read, input, or lifecycle)"
+            )),
+        }
+    }
+}
+
+/// One active capability grant from `target_block` to `grantee_block`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantEntry {
+    pub target_block: BlockId,
+    pub grantee_block: BlockId,
+    pub capabilities: Vec<Capability>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantModifyParams {
+    pub target_block: BlockId,
+    pub grantee_block: BlockId,
+    pub capabilities: Vec<Capability>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantRemoveResult {
+    pub target_block: BlockId,
+    pub grantee_block: BlockId,
+    pub remaining: Vec<Capability>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_block: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grantee_block: Option<BlockId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GrantListResult {
+    pub grants: Vec<GrantEntry>,
+}
+
 // --- Data plane handshake ---
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -457,6 +541,18 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
             "data.attach",
             "Upgrade a fresh socket connection to the binary data plane for a block (sends 0x04 VT snapshot then streams 0x01/0x02/0x03).",
         ),
+        doc::<GrantModifyParams, GrantEntry>(
+            "grant.add",
+            "Grant read, input, or lifecycle capabilities on target_block to grantee_block (owner only).",
+        ),
+        doc::<GrantModifyParams, GrantRemoveResult>(
+            "grant.remove",
+            "Revoke read, input, or lifecycle capabilities on target_block from grantee_block (owner only).",
+        ),
+        doc::<GrantListParams, GrantListResult>(
+            "grant.list",
+            "List active capability grants, optionally filtered by target_block or grantee_block (owner only).",
+        ),
     ]
 }
 
@@ -477,5 +573,19 @@ mod tests {
         assert!(docs.iter().any(|m| m.name == "help.all"));
         assert!(docs.iter().any(|m| m.name == "data.attach"));
         assert!(docs.iter().any(|m| m.name == "block.input"));
+        assert!(docs.iter().any(|m| m.name == "grant.add"));
+        assert!(docs.iter().any(|m| m.name == "grant.remove"));
+        assert!(docs.iter().any(|m| m.name == "grant.list"));
+    }
+
+    #[test]
+    fn capability_parses_and_formats() {
+        assert_eq!("read".parse::<Capability>().unwrap(), Capability::Read);
+        assert_eq!("INPUT".parse::<Capability>().unwrap(), Capability::Input);
+        assert_eq!(
+            "lifecycle".parse::<Capability>().unwrap(),
+            Capability::Lifecycle
+        );
+        assert!("admin".parse::<Capability>().is_err());
     }
 }
