@@ -1,0 +1,93 @@
+import AppKit
+import Foundation
+
+import Nd7CoreModel
+import Nd7TerminalSurface
+
+/// One pane: a block's terminal surface on one side, the backend on the
+/// other. Output the backend delivers reaches the surface; what the surface
+/// reports — keystrokes, a new grid, a new title — goes back to the backend.
+///
+/// The pane keeps nothing of its own about the terminal. Whatever the surface
+/// cannot answer itself, the backend answers.
+@MainActor
+public final class TerminalPaneController: TerminalSurfaceDelegate {
+    /// The block this pane shows.
+    public let block: BlockID
+
+    /// The view to put in the pane.
+    public var view: NSView { surface.view }
+
+    private let backend: any Nd7Backend
+    private let surface: any TerminalSurface
+    private var subscription: OutputSubscription?
+
+    public init(backend: any Nd7Backend, block: BlockID, factory: any TerminalSurfaceFactory) {
+        self.backend = backend
+        self.block = block
+        let directory = backend.sessions
+            .flatMap(\.windows)
+            .compactMap { $0.blocks[block]?.workingDirectory }
+            .first
+        self.surface = factory.makeSurface(
+            blockID: block.rawValue, workingDirectory: directory ?? ""
+        )
+
+        surface.delegate = self
+        subscription = backend.subscribeToOutput(of: block) { [weak self] data in
+            self?.surface.feed(data)
+        }
+    }
+
+    /// Gives the pane the focus or takes it away, and tells the backend when
+    /// it is the pane the user is in.
+    public func setFocus(_ focused: Bool) {
+        surface.setFocus(focused)
+        if focused {
+            backend.focusBlock(block)
+        }
+    }
+
+    /// Stops listening to the block. Whoever made the pane calls this: the
+    /// subscription belongs to the main actor and `deinit` does not run on it,
+    /// so the pane cannot let go of it on its own.
+    public func close() {
+        subscription?.cancel()
+        subscription = nil
+    }
+
+    // MARK: - TerminalSurfaceDelegate
+
+    public func surface(_ surface: any TerminalSurface, didProduceInput data: Data) {
+        backend.sendInput(data, to: block)
+    }
+
+    public func surface(
+        _ surface: any TerminalSurface, didResizeGridToColumns columns: Int, rows: Int
+    ) {
+        backend.resizeBlock(block, to: GridSize(columns: columns, rows: rows))
+    }
+
+    public func surface(_ surface: any TerminalSurface, didChangeTitle title: String) {
+        backend.setLabel(title, forBlock: block)
+    }
+
+    public func surfaceDidRingBell(_ surface: any TerminalSurface) {
+        NSSound.beep()
+    }
+
+    public func surface(_ surface: any TerminalSurface, didRequestClipboardWrite text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    /// Nothing a block runs gets to read the clipboard: OSC 52 reads are
+    /// refused, whoever asks.
+    public func surfaceDidRequestClipboardRead(_ surface: any TerminalSurface) -> String? {
+        nil
+    }
+
+    public func surface(_ surface: any TerminalSurface, didClickLink url: URL) {
+        NSWorkspace.shared.open(url)
+    }
+}
