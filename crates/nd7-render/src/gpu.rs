@@ -249,12 +249,21 @@ impl GpuRenderer {
             .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
             .unwrap_or(caps.alpha_modes[0]);
 
+        // On macOS Metal, `PresentMode::Immediate` sets `CAMetalLayer.displaySyncEnabled = false`,
+        // bypassing the layer's ~16 ms vsync presentation queue while WindowServer still composites
+        // without tearing and the host's display link paces burst rendering.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: width.max(1),
             height: height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             desired_maximum_frame_latency: 1,
             alpha_mode,
             view_formats: vec![],
