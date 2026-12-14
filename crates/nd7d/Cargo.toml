@@ -21,7 +21,7 @@ bytes = "1"
 libc = "0.2"
 nd7-core = { path = "../.." }
 nd7-proto = { path = "../nd7-proto" }
-nd7term = { git = "https://github.com/nd7-dev/libnd7term", rev = "7e4fa6b" }
+nd7term = { git = "https://github.com/nd7-dev/libnd7term", rev = "d0c9d75" }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

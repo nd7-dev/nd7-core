@@ -1183,7 +1183,7 @@ dependencies = [
 [[package]]
 name = "nd7term"
 version = "0.0.1"
-source = "git+https://github.com/nd7-dev/libnd7term?rev=7e4fa6b#7e4fa6bb7ac0d9d2f94a96fcdafd85da240a6827"
+source = "git+https://github.com/nd7-dev/libnd7term?rev=d0c9d75#d0c9d758901cafdf4ce9c2d1ed2875d87b728d2d"
 
 [[package]]
 name = "ndk-sys"

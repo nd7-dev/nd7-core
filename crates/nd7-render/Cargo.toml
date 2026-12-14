@@ -16,7 +16,7 @@ bytemuck = { version = "1", features = ["derive"] }
 fontdb = "0.23"
 harfrust = "0.16"
 memmap2 = "0.9"
-nd7term = { git = "https://github.com/nd7-dev/libnd7term", rev = "7e4fa6b" }
+nd7term = { git = "https://github.com/nd7-dev/libnd7term", rev = "d0c9d75" }
 pollster = "0.4"
 swash = "0.2"
 unicode-bidi = "0.3"
