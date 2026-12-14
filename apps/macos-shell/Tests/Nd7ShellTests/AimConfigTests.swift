@@ -1,0 +1,235 @@
+import Foundation
+import Testing
+
+import Nd7CoreModel
+
+@MainActor
+struct AimConfigTests {
+    private func temporaryDirectory() throws -> URL {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("aim-config-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    // MARK: - Path resolution
+
+    @Test func resolvesConfigPathInPrecedenceOrder() {
+        let home = "/Users/tester"
+
+        // 1. Default ~/.config/aim/config.toml
+        let def = AimConfig.resolvePath(arguments: ["Aim"], environment: [:], homeDirectory: home)
+        #expect(def.path == "/Users/tester/.config/aim/config.toml")
+
+        // 2. XDG_CONFIG_HOME overrides default
+        let xdg = AimConfig.resolvePath(
+            arguments: ["Aim"],
+            environment: ["XDG_CONFIG_HOME": "/tmp/xdg"],
+            homeDirectory: home
+        )
+        #expect(xdg.path == "/tmp/xdg/aim/config.toml")
+
+        // Empty XDG_CONFIG_HOME falls back to default
+        let emptyXdg = AimConfig.resolvePath(
+            arguments: ["Aim"],
+            environment: ["XDG_CONFIG_HOME": ""],
+            homeDirectory: home
+        )
+        #expect(emptyXdg.path == "/Users/tester/.config/aim/config.toml")
+
+        // 3. AIM_CONFIG overrides XDG_CONFIG_HOME
+        let env = AimConfig.resolvePath(
+            arguments: ["Aim"],
+            environment: ["XDG_CONFIG_HOME": "/tmp/xdg", "AIM_CONFIG": "~/my-aim.toml"],
+            homeDirectory: home
+        )
+        #expect(env.path == "/Users/tester/my-aim.toml")
+
+        // 4. --config overrides AIM_CONFIG (both space and '=' forms)
+        let cliSpace = AimConfig.resolvePath(
+            arguments: ["Aim", "--config", "/etc/aim.toml"],
+            environment: ["AIM_CONFIG": "/tmp/env.toml"],
+            homeDirectory: home
+        )
+        #expect(cliSpace.path == "/etc/aim.toml")
+
+        let cliEquals = AimConfig.resolvePath(
+            arguments: ["Aim", "--config=~/override.toml"],
+            environment: ["AIM_CONFIG": "/tmp/env.toml"],
+            homeDirectory: home
+        )
+        #expect(cliEquals.path == "/Users/tester/override.toml")
+    }
+
+    // MARK: - TOML parser
+
+    @Test func parsesSectionsCommentsStringsNumbersBoolsArraysAndInlineTables() throws {
+        let toml = """
+        # Leading comment
+        [font]
+        family = "JetBrains Mono" # inline comment
+        size = 14.5
+        weight = 400
+
+        [colors]
+        preset = 'aim-dark'
+        palette = [
+            "#000000", # black
+            "#FFFFFF",
+        ]
+        meta = { author = "ND7", active = true, count = 2 }
+        """
+
+        let parsed = try TomlParser.parse(toml)
+        let font = try #require(parsed["font"]?.tableValue)
+        #expect(font["family"] == .string("JetBrains Mono"))
+        #expect(font["size"] == .double(14.5))
+        #expect(font["weight"] == .int(400))
+
+        let colors = try #require(parsed["colors"]?.tableValue)
+        #expect(colors["preset"] == .string("aim-dark"))
+        #expect(colors["palette"] == .array([.string("#000000"), .string("#FFFFFF")]))
+        let meta = try #require(colors["meta"]?.tableValue)
+        #expect(meta["author"] == .string("ND7"))
+        #expect(meta["active"] == .bool(true))
+        #expect(meta["count"] == .int(2))
+    }
+
+    @Test func parsesFullAimConfigAndReportsUnknownKeysNonFatally() {
+        let toml = """
+        [font]
+        family = "Menlo"
+        size = 16
+        line_height = 1.25
+        mystery = true
+
+        [colors]
+        preset = "ink-meridian"
+        background = "#0D0E10"
+        foreground = "#F2F2EE"
+        cursor = "#24A148"
+        selection_background = "#26365A"
+        palette = [
+          "#000000", "#111111", "#222222", "#333333",
+          "#444444", "#555555", "#666666", "#777777",
+          "#888888", "#999999", "#AAAAAA", "#BBBBBB",
+          "#CCCCCC", "#DDDDDD", "#EEEEEE", "#FFFFFF"
+        ]
+
+        [window]
+        width = 1440
+        height = 900
+        padding = 4
+        sidebar_visible = false
+        sidebar_width = 280
+        quit_on_last_window_close = false
+        opacity = 0.85
+
+        [terminal]
+        shell = "/bin/zsh"
+        scrollback_lines = 25000
+        cursor_style = "bar"
+        cursor_blink = true
+        copy_on_select = true
+        option_as_alt = "left"
+
+        [keybindings]
+        new_window = "cmd+n"
+        reload_config = "cmd+shift+r"
+        bogus_cmd = "cmd+x"
+
+        [unknown_section]
+        foo = "bar"
+        """
+
+        let result = AimConfig.parse(toml)
+        #expect(result.succeeded)
+        #expect(result.config.font.family == "Menlo")
+        #expect(result.config.font.size == 16)
+        #expect(result.config.font.lineHeight == 1.25)
+        #expect(result.config.colors.preset == "ink-meridian")
+        #expect(result.config.colors.background == "#0D0E10")
+        #expect(result.config.colors.cursor == "#24A148")
+        #expect(result.config.colors.palette?.count == 16)
+        #expect(result.config.window.width == 1440)
+        #expect(result.config.window.padding == 4)
+        #expect(!result.config.window.sidebarVisible)
+        #expect(result.config.window.opacity == 0.85)
+        #expect(result.config.terminal.shell == "/bin/zsh")
+        #expect(result.config.terminal.scrollbackLines == 25000)
+        #expect(result.config.terminal.cursorStyle == .bar)
+        #expect(result.config.terminal.cursorBlink)
+        #expect(result.config.terminal.copyOnSelect)
+        #expect(result.config.terminal.optionAsAlt == .left)
+        #expect(result.config.keybindings["new_window"] == "cmd+n")
+        #expect(result.config.keybindings["reload_config"] == "cmd+shift+r")
+        #expect(result.warnings.count == 3)
+    }
+
+    @Test func malformedTomlKeepsFallbackAndWarns() {
+        var previous = AimConfig()
+        previous.font.size = 18
+
+        let result = AimConfig.parse("[font\nsize = broken", fallback: previous)
+        #expect(!result.succeeded)
+        #expect(result.config.font.size == 18)
+        #expect(!result.warnings.isEmpty)
+    }
+
+    @Test func validatesHexColorsAndMissingFileSilently() throws {
+        #expect(AimConfig.isValidHexColor("#24A148"))
+        #expect(!AimConfig.isValidHexColor("24A148"))
+        #expect(!AimConfig.isValidHexColor("#24A14"))
+        #expect(!AimConfig.isValidHexColor("#GGGGGG"))
+
+        let missing = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("aim-missing-\(UUID().uuidString).toml")
+        let result = AimConfig.load(from: missing)
+        #expect(result.succeeded)
+        #expect(!result.fileExisted)
+        #expect(result.warnings.isEmpty)
+        #expect(result.config == AimConfig())
+    }
+
+    @Test func defaultTemplateRoundTripsCleanlyWithZeroWarnings() throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("aim/config.toml")
+
+        let created = try AimConfig.ensureTemplateExists(at: file)
+        #expect(created)
+        let createdAgain = try AimConfig.ensureTemplateExists(at: file)
+        #expect(!createdAgain)
+
+        let loaded = AimConfig.load(from: file)
+        #expect(loaded.succeeded)
+        #expect(loaded.fileExisted)
+        #expect(loaded.warnings.isEmpty)
+        #expect(loaded.config == AimConfig())
+    }
+
+    @Test func watcherTriggersOnAtomicSaveAndRename() async throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let configURL = dir.appendingPathComponent("config.toml")
+        try "[font]\nsize = 13\n".write(to: configURL, atomically: true, encoding: .utf8)
+
+        var reloadCount = 0
+        let watcher = AimConfigWatcher(configURL: configURL, debounceInterval: 0.05) {
+            reloadCount += 1
+        }
+        watcher.start()
+        defer { watcher.stop() }
+
+        // Atomic write via temp file + rename (as Vim/Neovim/Zed do).
+        let tempURL = dir.appendingPathComponent("config.toml.tmp")
+        try "[font]\nsize = 18\n".write(to: tempURL, atomically: false, encoding: .utf8)
+        _ = try FileManager.default.replaceItemAt(configURL, withItemAt: tempURL)
+
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline, reloadCount == 0 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(reloadCount >= 1)
+    }
+}
