@@ -296,6 +296,8 @@ the measurements behind that and behind not running a daemon.
 
 ## Documents
 
+- [docs/STATUS.md](docs/STATUS.md): where the project stands and what is in flight.
+- [docs/rex/](docs/rex/README.md): research on Rex and the draft direction for nd7.
 - [docs/VISION.md](docs/VISION.md): the four-phase roadmap and the open-core model.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Phase 1 components and where future sources attach.
 - [docs/SCHEMA.md](docs/SCHEMA.md): event envelope, event kinds, frame format options.

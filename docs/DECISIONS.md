@@ -372,3 +372,136 @@ hook given with `-c` carries no trust hash, and `developer_instructions` as
 the `--append-system-prompt` analogue. A second trailing deny now keeps both
 agents' configuration files unwritable, so a session cannot change what the
 next one starts with. Measurements: `docs/spikes/2026-09-22-E-codex.md`.
+
+## ADR-0008: First five multiplexer features, macOS only, native macOS client
+
+- Date: 2026-12-12
+- Status: accepted; client clause (Swift + libghostty) superseded by ADR-0009
+
+### Context
+The project direction is expanding from a standalone hook recorder and sandbox
+wrapper into a security-hardened Rust replica of Superlogical's Rex terminal
+and multiplexer (see [rex/nd7-direction.md](rex/nd7-direction.md)). We needed
+to choose the initial vertical slice, target platforms, and attach-client form
+so engineering can begin with clear boundaries.
+
+### Decision
+Build the first five features defined in [rex/first-five.md](rex/first-five.md)
+for **macOS only**:
+1. F1: Persistent server with sessions, windows, and blocks.
+2. F2: Every block runs in a Seatbelt sandbox (reusing the floor + `nd7-exec`
+   trampoline).
+3. F3: CLI for scripting and agents.
+4. F4: Scoped permissions per block, with hash-chained audit logging.
+5. F5: Attach client built as a **native macOS app in Swift + `libghostty`**.
+
+The server, CLI, sandbox, and audit subsystems remain in Rust; only the macOS
+attach client is Swift.
+
+### Alternatives considered
+- **TUI attach client first (like `tmux attach`).** Faster to ship and pure
+  Rust, but rejected by the owner in favour of starting directly with the
+  native macOS app.
+- **Rust GPU GUI (`wgpu`/`winit` or `gpui`).** Single-language stack, but
+  rejected for the same reason in favour of native macOS + `libghostty`.
+- **Program status (OSC 7501) or session restore/resume (OSC 7577) in place of
+  F4 or F5.** Deferred to the next five so the first slice delivers scoped
+  security, auditing, and human attachment end to end.
+- **macOS and Linux server together from day one.** Deferred; macOS Seatbelt
+  already exists in `nd7-core`, so shipping Linux (Landlock/seccomp) later
+  keeps the first slice focused.
+
+### Consequences
+- The repository will gain a Swift macOS app (`apps/macos/`) and a pinned
+  `libghostty` build alongside the Rust crates.
+- Spike S2 (driving a `libghostty` surface from a server-owned PTY over a
+  socket) is the primary gating risk and must run first.
+- Technical implementation choices outlined in [rex/first-five.md](rex/first-five.md)
+  (`nd7d` binary, `tokio` confined to `nd7d`, wire framing, Cargo workspace
+  layout) remain **proposed** and will receive their own ADRs once settled.
+- ADR-0003 continues to hold for `nd7 record` and the CLI (plain blocking `std`
+  I/O, no async runtime on the hook path).
+
+## ADR-0009: Our own terminal core and renderer in Rust (libnd7term, nd7-render); Swift shell on macOS
+
+- Date: 2026-12-12
+- Status: accepted; supersedes the client clause of ADR-0008; libnd7term's location refined by ADR-0010
+
+### Context
+ADR-0008 chose a native macOS attach client built with Swift and `libghostty`.
+`libghostty` is written in Zig, its embedding API is not promised stable, and it
+was uncertain whether a `libghostty` surface could be fed bytes from a socket
+rather than a local PTY (spike S2 as originally planned). Depending on it also
+adds the Zig toolchain and a terminal emulator we do not control, while `nd7d`
+already needs an emulator on the server for `capture` and attach snapshots. The
+owner wants to build the UI ourselves and own the terminal core in Rust.
+
+### Decision
+1. **libnd7term** (proposed Cargo package name `nd7term`): a headless VT core in
+   Rust, Rust-native in design and modelled on Ghostty's terminal architecture,
+   validated against Ghostty's behaviour and `vttest`/`esctest`, keeping
+   Ghostty's MIT attribution wherever code is translated. Shared by `nd7d` and
+   clients (see [rex/libnd7term.md](rex/libnd7term.md)).
+2. **`nd7-render`**: a separate Rust crate providing the GPU renderer and font
+   stack behind a C ABI, used by clients only.
+3. **macOS client:** a native Swift/AppKit shell we write ourselves, hosting an
+   `nd7-render` Metal view.
+4. **Linux client:** undecided for now; a future native shell will reuse
+   `nd7-render`.
+5. **No `libghostty` or Zig dependency** anywhere in our build or runtime stack.
+
+### Alternatives considered
+- **`libghostty` via C ABI (ADR-0008).** Adds a Zig build dependency, rests on
+  an unstable embedding API, and has uncertain support for externally fed PTY
+  streams.
+- **`alacritty_terminal` / `vte` / wezterm's term crate.** Workable, but not
+  designed around our snapshot/replay needs and not ours to evolve; the owner
+  prefers to own the terminal core.
+- **A close, file-by-file port of Ghostty's Zig code.** Tracks upstream churn
+  and maps Zig idioms (`comptime`, explicit allocators) poorly onto Rust.
+- **One library combining VT core, renderer, and fonts.** Would pull GPU and
+  font dependencies into the headless `nd7d` server.
+- **VT core only, with Swift doing all rendering (CoreText/Metal).** Nothing in
+  the renderer would carry over to Linux. Permitted as a temporary stopgap for
+  F5 if `nd7-render` lags behind.
+
+### Consequences
+- `libnd7term` moves onto the critical path for F1/F3 (`block.capture` and
+  `0x04` attach snapshots).
+- `nd7-render` moves onto the critical path for F5.
+- Pre-build spikes S1 and S2 change to cover `libnd7term` design and the
+  Swift ↔ Rust rendering boundary (see [rex/first-five.md](rex/first-five.md)).
+- Scope grows substantially: we now own both a terminal emulator and a GPU text
+  renderer.
+- F5's user-facing feature scope is unchanged.
+- ADR-0003 is unaffected: `libnd7term` performs no I/O and introduces no async
+  runtime.
+
+## ADR-0010: libnd7term lives in its own repository
+
+- Date: 2026-12-12
+- Status: accepted; refines ADR-0009
+
+### Context
+ADR-0009 proposed placing `libnd7term` at `crates/nd7term` inside `nd7-core`'s
+Cargo workspace. The owner chose to give `libnd7term` its own repository so the
+VT core can evolve independently of the multiplexer.
+
+### Decision
+`libnd7term` lives in a separate repository (`libnd7term`, Cargo package
+`nd7term`), started at `~/code/nd7/libnd7term`, next to `nd7-core`, with no
+remote yet. `nd7-core` consumes it as a path dependency (`../libnd7term`)
+during local development and as a git dependency once a remote exists. Its
+design, plan, and decision log now live in that repository (`docs/DESIGN.md`,
+`docs/PLAN.md`, `docs/DECISIONS.md`). `nd7-render` remains planned within
+`nd7-core`.
+
+### Alternatives considered
+- **Workspace member at `crates/nd7term` inside `nd7-core`.** Lost because it
+  couples release cadence and pulls terminal conformance harnesses, fuzz
+  corpora, and benchmarks into `nd7-core`.
+
+### Consequences
+- Cross-repo versions must be pinned between `nd7-core` and `libnd7term`.
+- `docs/rex/libnd7term.md` in `nd7-core` becomes a pointer to the external
+  repository while retaining the `nd7-render` design section.
