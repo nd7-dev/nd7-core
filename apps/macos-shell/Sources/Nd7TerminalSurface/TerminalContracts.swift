@@ -112,6 +112,9 @@ public protocol TerminalSurfaceDelegate: AnyObject {
     /// A new title, from an escape sequence the surface read.
     func surface(_ surface: any TerminalSurface, didChangeTitle title: String)
 
+    /// A new working directory, reported by the shell via OSC 7.
+    func surface(_ surface: any TerminalSurface, didChangeWorkingDirectory path: String)
+
     /// The surface rang the bell.
     func surfaceDidRingBell(_ surface: any TerminalSurface)
 
@@ -128,6 +131,10 @@ public protocol TerminalSurfaceDelegate: AnyObject {
 
     /// The user clicked a link in the surface.
     func surface(_ surface: any TerminalSurface, didClickLink url: URL)
+}
+
+public extension TerminalSurfaceDelegate {
+    func surface(_ surface: any TerminalSurface, didChangeWorkingDirectory path: String) {}
 }
 
 /// One live terminal view, drawn by whichever engine the app was built with.

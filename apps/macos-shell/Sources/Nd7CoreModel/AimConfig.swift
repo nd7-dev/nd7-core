@@ -127,6 +127,7 @@ public struct AimConfig: Equatable, Sendable {
             "zoom_pane",
             "toggle_sidebar",
             "switcher",
+            "quick_actions",
             "font_increase",
             "font_decrease",
             "font_reset",
@@ -387,6 +388,7 @@ extension AimConfig {
     # zoom_pane = "cmd+shift+return"
     # toggle_sidebar = "ctrl+cmd+s"
     # switcher = "cmd+k"
+    # quick_actions = "ctrl+shift+p"
     # font_increase = "cmd++"
     # font_decrease = "cmd+-"
     # font_reset = "cmd+0"

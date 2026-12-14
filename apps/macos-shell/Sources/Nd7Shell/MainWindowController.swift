@@ -17,7 +17,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     public let settings: AppSettings
 
     private let backend: any Nd7Backend
-    private let host: NSWindow
+    private let host: AimWindow
     private let baseEffectView = NSVisualEffectView()
     private let baseTintView = NSView()
     private let titlebarDragStrip = TitlebarDragView()
@@ -30,6 +30,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var paneTopConstraint: NSLayoutConstraint?
     private var paneLeadingConstraint: NSLayoutConstraint?
     private var switcherView: NSView?
+    private var quickActionsView: NSView?
     private var settingsController: SettingsWindowController?
     private var railWidth: CGFloat
     private var isRailCollapsed: Bool
@@ -40,6 +41,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Whether the floating `⌘K` switcher overlay is currently on screen.
     public var isSwitcherVisible: Bool { switcherView != nil }
+
+    /// Whether the floating `⌃⇧P` Quick Actions palette is currently on screen.
+    public var isQuickActionsVisible: Bool { quickActionsView != nil }
+
+    /// Whether the back-layer session rail is currently collapsed.
+    public var isSidebarCollapsed: Bool { isRailCollapsed }
 
     public init(
         backend: any Nd7Backend,
@@ -61,7 +68,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             width: settings.config.window.width,
             height: settings.config.window.height
         )
-        let host = NSWindow(
+        let host = AimWindow(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -82,9 +89,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         super.init(window: host)
         host.delegate = self
+        host.onKeyDownIntercept = { [weak self] event in
+            self?.handleWindowKeyDown(event) ?? false
+        }
 
         setUpLayers()
         host.setContentSize(initialSize)
+        host.layoutIfNeeded()
         host.center()
 
         followSettings()
@@ -282,7 +293,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         updateRailVisibility()
     }
 
-    /// Opens a shell in a new window of the session the screen is already in (⌘T).
+    /// Opens a shell in a new window of the session the screen is already in (⌘T),
+    /// inheriting the active pane's working directory.
     @objc public func newWindowAction(_ sender: Any?) {
         guard let session = backend.sessions.first(
             where: { $0.windows.contains { $0.id == shown.id } }
@@ -290,17 +302,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         let window = backend.newWindow(
             in: session.id,
             label: "Shell",
-            workingDirectory: NSHomeDirectory(),
+            workingDirectory: currentWorkingDirectory(),
             program: .shell
         )
         if let window { show(window) }
     }
 
-    /// Opens a shell in a session of its own (⇧⌘N).
+    /// Opens a shell in a session of its own (⇧⌘N), inheriting the active
+    /// pane's working directory.
     @objc public func newSessionAction(_ sender: Any?) {
         let session = backend.createSession(
             label: Self.nextSessionLabel(taken: backend.sessions.map(\.label)),
-            workingDirectory: NSHomeDirectory(),
+            workingDirectory: currentWorkingDirectory(),
             program: .shell
         )
         if let window = backend.sessions.first(where: { $0.id == session })?.windows.first {
@@ -356,16 +369,34 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if switcherView != nil {
             dismissSwitcher()
         } else {
+            dismissQuickActions(refocusTerminal: false)
             presentSwitcher()
+        }
+    }
+
+    /// Shows or hides the floating `⌃⇧P` Quick Actions command palette.
+    @objc public func toggleQuickActionsAction(_ sender: Any?) {
+        if quickActionsView != nil {
+            dismissQuickActions()
+        } else {
+            dismissSwitcher(refocusTerminal: false)
+            presentQuickActions()
         }
     }
 
     /// Opens and focuses the Settings window (`⌘,`), creating the commented
     /// default `~/.config/aim/config.toml` template if it does not yet exist.
     @objc public func openSettingsAction(_ sender: Any?) {
+        openSettings(section: nil)
+    }
+
+    private func openSettings(section: SettingsSection?) {
         settings.ensureConfigFileExists()
         let controller = settingsController ?? SettingsWindowController(settings: settings)
         settingsController = controller
+        if let section {
+            controller.selectSection(section)
+        }
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
     }
@@ -442,17 +473,755 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         switcherView = overlay
     }
 
-    private func dismissSwitcher() {
+    private func dismissSwitcher(refocusTerminal: Bool = true) {
         switcherView?.removeFromSuperview()
         switcherView = nil
-        if let focused = currentFocusedBlock() {
+        if refocusTerminal, let focused = currentFocusedBlock() {
             paneLayout.focus(focused)
         }
     }
 
+    private func presentQuickActions() {
+        guard quickActionsView == nil, let container = host.contentView else { return }
+        let overlay = NSHostingView(
+            rootView: QuickActionsOverlay(
+                items: quickActionItems(),
+                currentWindowTitle: currentWindow()?.label ?? "Shell",
+                settings: settings,
+                onRun: { [weak self] actionID in
+                    self?.dismissQuickActions(refocusTerminal: true)
+                    self?.runQuickAction(id: actionID)
+                },
+                onRenameWindow: { [weak self] newTitle in
+                    guard let self else { return }
+                    self.backend.setLabel(newTitle, forWindow: self.shown.id)
+                },
+                onDismiss: { [weak self] in
+                    self?.dismissQuickActions()
+                }
+            )
+        )
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: container.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+        quickActionsView = overlay
+    }
+
+    private func dismissQuickActions(refocusTerminal: Bool = true) {
+        quickActionsView?.removeFromSuperview()
+        quickActionsView = nil
+        if refocusTerminal, let focused = currentFocusedBlock() {
+            paneLayout.focus(focused)
+        }
+    }
+
+    /// Intercepts non-Command keybindings (like the default `⌃⇧P` Quick Actions
+    /// shortcut) before AppKit forwards `keyDown` to the terminal PTY.
+    private func handleWindowKeyDown(_ event: NSEvent) -> Bool {
+        let spec = settings.keybindings["quick_actions"] ?? "ctrl+shift+p"
+        guard let parsed = parseKeybinding(spec), !parsed.modifiers.contains(.command) else {
+            return false
+        }
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard mods == parsed.modifiers else { return false }
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        guard chars == parsed.keyEquivalent else { return false }
+        toggleQuickActionsAction(nil)
+        return true
+    }
+
+    // MARK: - Quick Actions catalog & dispatch
+
+    /// Builds the live list of Quick Actions (commands, toggles, themes, and
+    /// open windows) reflecting current window state, settings, and shortcuts.
+    public func quickActionItems() -> [QuickActionItem] {
+        func shortcut(_ command: String, fallback: String) -> String {
+            if let override = settings.keybindings[command] {
+                return formatShortcutDisplay(override)
+            }
+            return fallback
+        }
+
+        let window = currentWindow()
+        let isZoomed = window?.zoomedBlock != nil
+        let cwd = abbreviateHomePath(currentWorkingDirectory())
+        let fontPt = "\(Int(settings.fontSize)) pt"
+        let padPt = "\(Int(settings.padding)) pt"
+        let isDark = settings.theme.isDark
+
+        var items: [QuickActionItem] = [
+            // Panes & Splits
+            QuickActionItem(
+                id: "panes.split_right",
+                title: "Split Pane Right",
+                category: .panes,
+                symbol: "rectangle.split.2x1",
+                shortcut: shortcut("split_right", fallback: "⌘D"),
+                keywords: "split horizontal vertical side right pane new"
+            ),
+            QuickActionItem(
+                id: "panes.split_down",
+                title: "Split Pane Down",
+                category: .panes,
+                symbol: "rectangle.split.1x2",
+                shortcut: shortcut("split_down", fallback: "⇧⌘D"),
+                keywords: "split bottom below down pane new"
+            ),
+            QuickActionItem(
+                id: "panes.toggle_zoom",
+                title: isZoomed ? "Unzoom Pane" : "Zoom Focused Pane",
+                category: .panes,
+                symbol: isZoomed
+                    ? "arrow.down.right.and.arrow.up.left"
+                    : "arrow.up.left.and.arrow.down.right",
+                shortcut: shortcut("zoom_pane", fallback: "⇧⌘↩"),
+                badge: isZoomed ? "Zoomed" : nil,
+                keywords: "zoom maximize focus fullscreen pane toggle"
+            ),
+            QuickActionItem(
+                id: "panes.equalize",
+                title: "Equalize Split Ratios",
+                category: .panes,
+                symbol: "rectangle.split.2x2",
+                keywords: "balance reset split sizes ratios even equal"
+            ),
+            QuickActionItem(
+                id: "panes.focus_left",
+                title: "Focus Pane Left",
+                category: .panes,
+                symbol: "arrow.left.square",
+                shortcut: "⌥⌘←",
+                keywords: "navigate move focus left pane"
+            ),
+            QuickActionItem(
+                id: "panes.focus_right",
+                title: "Focus Pane Right",
+                category: .panes,
+                symbol: "arrow.right.square",
+                shortcut: "⌥⌘→",
+                keywords: "navigate move focus right pane"
+            ),
+            QuickActionItem(
+                id: "panes.focus_up",
+                title: "Focus Pane Up",
+                category: .panes,
+                symbol: "arrow.up.square",
+                shortcut: "⌥⌘↑",
+                keywords: "navigate move focus up above pane"
+            ),
+            QuickActionItem(
+                id: "panes.focus_down",
+                title: "Focus Pane Down",
+                category: .panes,
+                symbol: "arrow.down.square",
+                shortcut: "⌥⌘↓",
+                keywords: "navigate move focus down below pane"
+            ),
+            QuickActionItem(
+                id: "panes.close",
+                title: "Close Focused Pane",
+                category: .panes,
+                symbol: "xmark.square",
+                shortcut: shortcut("close_pane", fallback: "⌘W"),
+                keywords: "close kill exit pane",
+                isDestructive: true
+            ),
+
+            // Windows & Sessions
+            QuickActionItem(
+                id: "windows.new",
+                title: "New Window",
+                category: .windows,
+                symbol: "plus.rectangle",
+                shortcut: shortcut("new_window", fallback: "⌘T"),
+                keywords: "create open tab window shell"
+            ),
+            QuickActionItem(
+                id: "windows.new_in_cwd",
+                title: "New Window in Current Directory",
+                subtitle: cwd,
+                category: .windows,
+                symbol: "folder.badge.plus",
+                keywords: "new window cwd folder directory here"
+            ),
+            QuickActionItem(
+                id: "windows.new_session",
+                title: "New Session",
+                category: .windows,
+                symbol: "rectangle.stack.badge.plus",
+                shortcut: "⇧⌘N",
+                keywords: "create session workspace group"
+            ),
+            QuickActionItem(
+                id: "windows.switcher",
+                title: "Switch Window…",
+                category: .windows,
+                symbol: "command",
+                shortcut: shortcut("switcher", fallback: "⌘K"),
+                keywords: "jump goto switch window session search"
+            ),
+            QuickActionItem(
+                id: "windows.next",
+                title: "Next Window",
+                category: .windows,
+                symbol: "chevron.right.square",
+                keywords: "cycle next window tab forward"
+            ),
+            QuickActionItem(
+                id: "windows.previous",
+                title: "Previous Window",
+                category: .windows,
+                symbol: "chevron.left.square",
+                keywords: "cycle previous back window tab"
+            ),
+            QuickActionItem(
+                id: "windows.rename",
+                title: "Rename Current Window…",
+                subtitle: window?.label,
+                category: .windows,
+                symbol: "pencil",
+                keywords: "rename title label window tab"
+            ),
+            QuickActionItem(
+                id: "windows.close",
+                title: "Close Current Window",
+                category: .windows,
+                symbol: "trash",
+                keywords: "close kill delete window",
+                isDestructive: true
+            ),
+
+            // Terminal
+            QuickActionItem(
+                id: "terminal.clear",
+                title: "Clear Terminal",
+                category: .terminal,
+                symbol: "eraser",
+                shortcut: "⌃L",
+                keywords: "clear screen scrollback clean reset"
+            ),
+            QuickActionItem(
+                id: "terminal.copy",
+                title: "Copy Selection",
+                category: .terminal,
+                symbol: "doc.on.doc",
+                shortcut: "⌘C",
+                keywords: "copy clipboard yank"
+            ),
+            QuickActionItem(
+                id: "terminal.paste",
+                title: "Paste from Clipboard",
+                category: .terminal,
+                symbol: "doc.on.clipboard",
+                shortcut: "⌘V",
+                keywords: "paste clipboard insert"
+            ),
+            QuickActionItem(
+                id: "terminal.select_all",
+                title: "Select All",
+                category: .terminal,
+                symbol: "selection.pin.in.out",
+                shortcut: "⌘A",
+                keywords: "select all terminal buffer"
+            ),
+            QuickActionItem(
+                id: "terminal.copy_cwd",
+                title: "Copy Working Directory",
+                subtitle: cwd,
+                category: .terminal,
+                symbol: "folder",
+                keywords: "copy path pwd cwd directory clipboard"
+            ),
+            QuickActionItem(
+                id: "terminal.open_finder",
+                title: "Open Working Directory in Finder",
+                subtitle: cwd,
+                category: .terminal,
+                symbol: "folder.badge.gearshape",
+                keywords: "reveal open finder directory pwd folder"
+            ),
+            QuickActionItem(
+                id: "terminal.interrupt",
+                title: "Send Interrupt (Ctrl-C)",
+                category: .terminal,
+                symbol: "stop.circle",
+                shortcut: "⌃C",
+                keywords: "sigint cancel stop abort ctrl c"
+            ),
+            QuickActionItem(
+                id: "terminal.eof",
+                title: "Send End of File (Ctrl-D)",
+                category: .terminal,
+                symbol: "eject",
+                shortcut: "⌃D",
+                keywords: "eof exit logout ctrl d"
+            ),
+
+            // Typography & Cursor
+            QuickActionItem(
+                id: "typography.font_increase",
+                title: "Increase Font Size",
+                category: .typography,
+                symbol: "textformat.size.larger",
+                shortcut: shortcut("font_increase", fallback: "⌘+"),
+                badge: fontPt,
+                keywords: "font bigger zoom in larger text size"
+            ),
+            QuickActionItem(
+                id: "typography.font_decrease",
+                title: "Decrease Font Size",
+                category: .typography,
+                symbol: "textformat.size.smaller",
+                shortcut: shortcut("font_decrease", fallback: "⌘-"),
+                badge: fontPt,
+                keywords: "font smaller zoom out shrink text size"
+            ),
+            QuickActionItem(
+                id: "typography.font_reset",
+                title: "Reset Font Size",
+                category: .typography,
+                symbol: "textformat.size",
+                shortcut: shortcut("font_reset", fallback: "⌘0"),
+                badge: "\(Int(AppSettings.defaultFontSize)) pt",
+                keywords: "font default actual size reset"
+            ),
+            QuickActionItem(
+                id: "typography.cursor_block",
+                title: "Cursor Style: Block",
+                category: .typography,
+                symbol: "rectangle.fill",
+                badge: settings.cursorStyle == .block ? "Active" : nil,
+                keywords: "cursor shape block box"
+            ),
+            QuickActionItem(
+                id: "typography.cursor_underline",
+                title: "Cursor Style: Underline",
+                category: .typography,
+                symbol: "underline",
+                badge: settings.cursorStyle == .underline ? "Active" : nil,
+                keywords: "cursor shape underline line"
+            ),
+            QuickActionItem(
+                id: "typography.cursor_bar",
+                title: "Cursor Style: Bar",
+                category: .typography,
+                symbol: "character.cursor.ibeam",
+                badge: settings.cursorStyle == .bar ? "Active" : nil,
+                keywords: "cursor shape bar beam ibeam vertical"
+            ),
+            QuickActionItem(
+                id: "typography.cursor_blink",
+                title: "Toggle Cursor Blink",
+                category: .typography,
+                symbol: "sparkle",
+                badge: settings.cursorBlink ? "On" : "Off",
+                keywords: "cursor blink flash animate"
+            ),
+            QuickActionItem(
+                id: "typography.copy_on_select",
+                title: "Toggle Copy on Select",
+                category: .typography,
+                symbol: "highlighter",
+                badge: settings.copyOnSelect ? "On" : "Off",
+                keywords: "copy selection auto clipboard mouse"
+            ),
+
+            // Appearance & Themes
+            QuickActionItem(
+                id: "appearance.switch_theme",
+                title: "Switch Theme…",
+                subtitle: "Live preview all \(ThemeCatalog.all.count) themes",
+                category: .appearance,
+                symbol: "paintpalette.fill",
+                badge: settings.theme.name,
+                keywords: "theme color scheme palette dark light rex"
+            ),
+            QuickActionItem(
+                id: "appearance.toggle_dark_light",
+                title: isDark ? "Switch to Aim Light Theme" : "Switch to Aim Dark Theme",
+                category: .appearance,
+                symbol: "circle.lefthalf.filled",
+                badge: isDark ? "Dark" : "Light",
+                keywords: "toggle dark light mode appearance theme"
+            ),
+            QuickActionItem(
+                id: "appearance.padding_increase",
+                title: "Increase Terminal Padding",
+                category: .appearance,
+                symbol: "arrow.up.left.and.arrow.down.right.square",
+                badge: padPt,
+                keywords: "padding spacing inset margin bigger more"
+            ),
+            QuickActionItem(
+                id: "appearance.padding_decrease",
+                title: "Decrease Terminal Padding",
+                category: .appearance,
+                symbol: "arrow.down.right.and.arrow.up.left.square",
+                badge: padPt,
+                keywords: "padding spacing inset margin smaller less"
+            ),
+            QuickActionItem(
+                id: "appearance.padding_reset",
+                title: "Reset Terminal Padding",
+                category: .appearance,
+                symbol: "square.dashed",
+                badge: "8 pt",
+                keywords: "padding default reset"
+            ),
+
+            // View & Window
+            QuickActionItem(
+                id: "view.toggle_sidebar",
+                title: isRailCollapsed ? "Show Session Rail" : "Hide Session Rail",
+                category: .view,
+                symbol: "sidebar.left",
+                shortcut: shortcut("toggle_sidebar", fallback: "⌃⌘S"),
+                badge: isRailCollapsed ? "Hidden" : "Shown",
+                keywords: "toggle sidebar rail sessions list show hide"
+            ),
+            QuickActionItem(
+                id: "view.toggle_headers",
+                title: settings.showPaneHeaders ? "Hide Pane Headers" : "Show Pane Headers",
+                category: .view,
+                symbol: "menubar.rectangle",
+                badge: settings.showPaneHeaders ? "Shown" : "Hidden",
+                keywords: "pane header title bar chrome toggle minimal"
+            ),
+            QuickActionItem(
+                id: "view.toggle_busy",
+                title: settings.showBusyIndicators ? "Hide Busy Indicators" : "Show Busy Indicators",
+                category: .view,
+                symbol: "ellipsis.circle",
+                badge: settings.showBusyIndicators ? "Shown" : "Hidden",
+                keywords: "busy activity dots indicator sidebar"
+            ),
+            QuickActionItem(
+                id: "view.toggle_close_clean_exit",
+                title: "Toggle Close Pane on Clean Exit",
+                category: .view,
+                symbol: "door.left.hand.open",
+                badge: settings.closeOnCleanExit ? "On" : "Off",
+                keywords: "close exit code 0 auto shell"
+            ),
+            QuickActionItem(
+                id: "view.fullscreen",
+                title: "Toggle Full Screen",
+                category: .view,
+                symbol: "arrow.up.left.and.arrow.down.right.circle",
+                shortcut: "⌃⌘F",
+                keywords: "fullscreen enter exit maximize screen"
+            ),
+            QuickActionItem(
+                id: "view.zoom_window",
+                title: "Maximize / Zoom Window",
+                category: .view,
+                symbol: "macwindow.on.rectangle",
+                keywords: "zoom maximize fill screen window size"
+            ),
+            QuickActionItem(
+                id: "view.minimize",
+                title: "Minimize Window",
+                category: .view,
+                symbol: "minus.square",
+                shortcut: "⌘M",
+                keywords: "minimize dock hide window"
+            ),
+
+            // Settings & Config
+            QuickActionItem(
+                id: "settings.open",
+                title: "Open Settings…",
+                category: .settings,
+                symbol: "gearshape.fill",
+                shortcut: shortcut("open_config", fallback: "⌘,"),
+                keywords: "preferences settings options"
+            ),
+            QuickActionItem(
+                id: "settings.themes",
+                title: "Open Settings: Themes",
+                category: .settings,
+                symbol: "paintpalette",
+                keywords: "preferences themes colors palette"
+            ),
+            QuickActionItem(
+                id: "settings.terminal",
+                title: "Open Settings: Terminal",
+                category: .settings,
+                symbol: "terminal",
+                keywords: "preferences font typography cursor"
+            ),
+            QuickActionItem(
+                id: "settings.interface",
+                title: "Open Settings: Interface",
+                category: .settings,
+                symbol: "macwindow",
+                keywords: "preferences interface padding headers"
+            ),
+            QuickActionItem(
+                id: "settings.shortcuts",
+                title: "Open Settings: Shortcuts",
+                category: .settings,
+                symbol: "keyboard",
+                keywords: "preferences shortcuts keybindings keys"
+            ),
+            QuickActionItem(
+                id: "settings.open_config",
+                title: "Open Config File (config.toml)",
+                subtitle: abbreviateHomePath(settings.configURL.path),
+                category: .settings,
+                symbol: "doc.text",
+                shortcut: "⇧⌘,",
+                keywords: "edit config toml file ~/.config/aim"
+            ),
+            QuickActionItem(
+                id: "settings.reload_config",
+                title: "Reload Config (config.toml)",
+                category: .settings,
+                symbol: "arrow.clockwise",
+                shortcut: shortcut("reload_config", fallback: "⇧⌘R"),
+                keywords: "reload refresh config toml"
+            ),
+            QuickActionItem(
+                id: "settings.reset_defaults",
+                title: "Reset Preferences to Defaults",
+                category: .settings,
+                symbol: "arrow.counterclockwise",
+                keywords: "reset factory defaults restore settings",
+                isDestructive: true
+            ),
+            QuickActionItem(
+                id: "settings.about",
+                title: "About \(AimBrand.productName)",
+                category: .settings,
+                symbol: "info.circle",
+                keywords: "about version info credits"
+            ),
+            QuickActionItem(
+                id: "settings.quit",
+                title: "Quit \(AimBrand.productName)",
+                category: .settings,
+                symbol: "power",
+                shortcut: "⌘Q",
+                keywords: "quit exit terminate close app",
+                isDestructive: true
+            ),
+        ]
+
+        // Inline search targets for all bundled themes (shown while typing).
+        for preset in ThemeCatalog.all {
+            items.append(
+                QuickActionItem(
+                    id: "theme:\(preset.id)",
+                    title: "Theme: \(preset.name)",
+                    subtitle: preset.isDark ? "Dark theme" : "Light theme",
+                    category: .themes,
+                    symbol: "paintpalette.fill",
+                    badge: preset.id == settings.themeID ? "Active" : nil,
+                    keywords: "theme color \(preset.name) \(preset.appearance.rawValue)",
+                    swatchColors: [
+                        preset.background,
+                        preset.foreground,
+                        preset.cursor,
+                        preset.ansi.count > 4 ? preset.ansi[4] : preset.cursor,
+                    ],
+                    requiresSearch: true
+                )
+            )
+        }
+
+        // Inline search targets for open windows (shown while typing).
+        for session in backend.sessions {
+            for win in session.windows {
+                items.append(
+                    QuickActionItem(
+                        id: "window:\(win.id.rawValue)",
+                        title: "Go to Window: \(win.label)",
+                        subtitle: session.label,
+                        category: .windows,
+                        symbol: "macwindow",
+                        badge: win.id == shown.id ? "Current" : nil,
+                        keywords: "switch window session \(session.label) \(win.label)",
+                        requiresSearch: true
+                    )
+                )
+            }
+        }
+
+        return items
+    }
+
+    /// Executes a Quick Action by its identifier. Returns `true` when recognized.
+    @discardableResult
+    public func runQuickAction(id: String) -> Bool {
+        if id.hasPrefix("theme:") {
+            let presetID = String(id.dropFirst("theme:".count))
+            guard ThemeCatalog.all.contains(where: { $0.id == presetID }) else { return false }
+            settings.themeID = presetID
+            return true
+        }
+        if id.hasPrefix("window:") {
+            let rawID = String(id.dropFirst("window:".count))
+            if let win = backend.sessions.flatMap(\.windows).first(where: { $0.id.rawValue == rawID }) {
+                show(win.id)
+                return true
+            }
+            return false
+        }
+
+        switch id {
+        case "panes.split_right": splitRightAction(nil)
+        case "panes.split_down": splitDownAction(nil)
+        case "panes.toggle_zoom": toggleZoomAction(nil)
+        case "panes.equalize": equalizeSplits()
+        case "panes.focus_left": focusLeftAction(nil)
+        case "panes.focus_right": focusRightAction(nil)
+        case "panes.focus_up": focusUpAction(nil)
+        case "panes.focus_down": focusDownAction(nil)
+        case "panes.close": closePaneAction(nil)
+
+        case "windows.new": newWindowAction(nil)
+        case "windows.new_in_cwd": openNewWindowInCurrentDirectory()
+        case "windows.new_session": newSessionAction(nil)
+        case "windows.switcher": toggleSwitcherAction(nil)
+        case "windows.next": cycleWindow(delta: 1)
+        case "windows.previous": cycleWindow(delta: -1)
+        case "windows.close": closeCurrentWindow()
+
+        case "terminal.clear":
+            if let block = currentFocusedBlock() {
+                backend.sendInput(Data([0x0C]), to: block)
+            }
+        case "terminal.copy":
+            NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+        case "terminal.paste":
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+        case "terminal.select_all":
+            NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
+        case "terminal.copy_cwd":
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(currentWorkingDirectory(), forType: .string)
+        case "terminal.open_finder":
+            NSWorkspace.shared.open(URL(fileURLWithPath: currentWorkingDirectory()))
+        case "terminal.interrupt":
+            if let block = currentFocusedBlock() {
+                backend.sendInput(Data([0x03]), to: block)
+            }
+        case "terminal.eof":
+            if let block = currentFocusedBlock() {
+                backend.sendInput(Data([0x04]), to: block)
+            }
+
+        case "typography.font_increase": increaseFontSizeAction(nil)
+        case "typography.font_decrease": decreaseFontSizeAction(nil)
+        case "typography.font_reset": resetFontSizeAction(nil)
+        case "typography.cursor_block": settings.cursorStyle = .block
+        case "typography.cursor_underline": settings.cursorStyle = .underline
+        case "typography.cursor_bar": settings.cursorStyle = .bar
+        case "typography.cursor_blink": settings.cursorBlink.toggle()
+        case "typography.copy_on_select": settings.copyOnSelect.toggle()
+
+        case "appearance.toggle_dark_light":
+            settings.themeID = settings.theme.isDark ? "aim-light" : "aim-dark"
+        case "appearance.padding_increase":
+            settings.padding = min(24, settings.padding + 2)
+        case "appearance.padding_decrease":
+            settings.padding = max(0, settings.padding - 2)
+        case "appearance.padding_reset":
+            settings.padding = 8
+
+        case "view.toggle_sidebar": toggleSidebar(nil)
+        case "view.toggle_headers": settings.showPaneHeaders.toggle()
+        case "view.toggle_busy": settings.showBusyIndicators.toggle()
+        case "view.toggle_close_clean_exit": settings.closeOnCleanExit.toggle()
+        case "view.fullscreen": host.toggleFullScreen(nil)
+        case "view.zoom_window": host.performZoom(nil)
+        case "view.minimize": host.performMiniaturize(nil)
+
+        case "settings.open": openSettings(section: nil)
+        case "settings.themes": openSettings(section: .themes)
+        case "settings.terminal": openSettings(section: .terminal)
+        case "settings.interface": openSettings(section: .interface)
+        case "settings.shortcuts": openSettings(section: .shortcuts)
+        case "settings.open_config": openConfigFileAction(nil)
+        case "settings.reload_config": reloadConfigAction(nil)
+        case "settings.reset_defaults": settings.resetToDefaults()
+        case "settings.about": showAboutAction(nil)
+        case "settings.quit": NSApp.terminate(nil)
+
+        default:
+            return false
+        }
+        return true
+    }
+
+    private func equalizeSplits() {
+        guard let window = currentWindow() else { return }
+        for splitID in collectSplitIDs(from: window.layout) {
+            backend.setRatio(0.5, ofSplit: splitID, in: window.id)
+        }
+    }
+
+    private func collectSplitIDs(from node: SplitNode) -> [SplitID] {
+        guard case let .split(id, _, _, first, second) = node else { return [] }
+        return [id] + collectSplitIDs(from: first) + collectSplitIDs(from: second)
+    }
+
+    private func cycleWindow(delta: Int) {
+        let windows = backend.sessions.flatMap(\.windows)
+        guard windows.count > 1,
+              let index = windows.firstIndex(where: { $0.id == shown.id })
+        else { return }
+        let next = moveSwitcherSelection(index, delta: delta, count: windows.count)
+        show(windows[next].id)
+    }
+
+    private func openNewWindowInCurrentDirectory() {
+        guard let session = backend.sessions.first(
+            where: { $0.windows.contains { $0.id == shown.id } }
+        ) else { return }
+        if let id = backend.newWindow(
+            in: session.id,
+            label: "Shell",
+            workingDirectory: currentWorkingDirectory(),
+            program: .shell
+        ) {
+            show(id)
+        }
+    }
+
+    private func closeCurrentWindow() {
+        guard let window = currentWindow() else { return }
+        for block in window.layout.leaves {
+            backend.closeBlock(block)
+        }
+    }
+
+    private func currentWindow() -> Nd7CoreModel.Window? {
+        backend.sessions.flatMap(\.windows).first(where: { $0.id == shown.id })
+    }
+
+    private func currentWorkingDirectory() -> String {
+        guard let window = currentWindow(),
+              let blockID = window.focusedBlock ?? window.layout.leaves.first
+        else { return NSHomeDirectory() }
+        if let local = backend as? LocalNd7Backend,
+           let live = local.liveWorkingDirectory(forBlock: blockID) {
+            return live
+        }
+        if let dir = window.blocks[blockID]?.workingDirectory, !dir.isEmpty {
+            return dir
+        }
+        return NSHomeDirectory()
+    }
+
     private func currentFocusedBlock() -> BlockID? {
-        guard let window = backend.sessions.flatMap(\.windows).first(where: { $0.id == shown.id })
-        else { return nil }
+        guard let window = currentWindow() else { return nil }
         return window.focusedBlock ?? window.layout.leaves.first
     }
 
@@ -475,6 +1244,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             registry.applyAppearance(settings.terminalAppearance)
             if let local = backend as? LocalNd7Backend {
                 local.closeOnCleanExit = settings.closeOnCleanExit
+            } else if let daemon = backend as? Nd7dBackend {
+                daemon.closeOnCleanExit = settings.closeOnCleanExit
             }
             if lastAppliedKeybindings != settings.keybindings {
                 lastAppliedKeybindings = settings.keybindings
@@ -526,9 +1297,24 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             isSandboxed: backend.isSandboxed,
             zoomedBlock: target.zoomedBlock
         )
-        if switcherView == nil, let focused = target.focusedBlock {
+        if switcherView == nil && quickActionsView == nil, let focused = target.focusedBlock {
             paneLayout.focus(focused)
         }
+    }
+}
+
+/// Custom `NSWindow` subclass that intercepts configured non-Command shortcuts
+/// (such as `⌃⇧P` for Quick Actions) before AppKit delivers `keyDown` to the
+/// focused terminal view.
+@MainActor
+private final class AimWindow: NSWindow {
+    var onKeyDownIntercept: ((NSEvent) -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, onKeyDownIntercept?(event) == true {
+            return
+        }
+        super.sendEvent(event)
     }
 }
 

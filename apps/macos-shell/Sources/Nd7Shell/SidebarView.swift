@@ -117,10 +117,12 @@ struct SidebarView: View {
                             )
                             .contextMenu {
                                 Button("New Window") {
+                                    let blockID = window.focusedBlock ?? window.layout.leaves.first
+                                    let dir = blockID.flatMap { window.blocks[$0]?.workingDirectory }
                                     if let id = backend.newWindow(
                                         in: session.id,
                                         label: "Shell",
-                                        workingDirectory: NSHomeDirectory(),
+                                        workingDirectory: (dir?.isEmpty == false ? dir! : NSHomeDirectory()),
                                         program: .shell
                                     ) {
                                         select(id)

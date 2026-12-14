@@ -223,6 +223,14 @@ public func buildMainMenu(keybindings: AimConfig.Keybindings = .init()) -> NSMen
         command: "switcher",
         defaultKey: "k"
     )
+    addItem(
+        to: viewMenu,
+        title: "Quick Actions…",
+        action: #selector(MainWindowController.toggleQuickActionsAction(_:)),
+        command: "quick_actions",
+        defaultKey: "p",
+        defaultModifiers: [.control, .shift]
+    )
     viewMenu.addItem(.separator())
 
     addItem(

@@ -1,0 +1,614 @@
+import Foundation
+import Observation
+
+/// Live `nd7d` daemon backend implementing `Nd7Backend` over `owner.sock`.
+///
+/// Uses a synchronous JSON-RPC control socket for commands, a dedicated
+/// background `session.attach` event socket for live structural sync (including
+/// external `nd7` CLI mutations), and one background binary `data.attach` stream
+/// per visible pane (`0x04` VT replay + `0x01` PTY output + `0x02` input +
+/// `0x03` resize).
+///
+/// Disconnecting (`disconnect()`) closes all sockets cleanly without killing
+/// `nd7d` or any running panes so sessions survive quitting and reopening Aim.
+@Observable
+@MainActor
+public final class Nd7dBackend: Nd7Backend {
+    public private(set) var sessions: [Session] = []
+    public private(set) var auditEntries: [AuditEntry] = []
+
+    /// Blocks spawned by `nd7d` run inside its Seatbelt sandbox by default;
+    /// each `Block.sandbox.sandboxed` reflects the daemon's per-block truth.
+    public var isSandboxed: Bool { true }
+
+    /// When `true`, blocks whose process exits cleanly (`exit_code == 0`) are
+    /// automatically closed; non-zero exits remain open with an `exited (N)` badge.
+    public var closeOnCleanExit: Bool = true
+
+    public let runDir: URL
+    public let socketPath: String
+    public let serverVersion: Nd7dServerVersionResult
+
+    @ObservationIgnored private let controlClient: Nd7dControlClient
+    @ObservationIgnored private var eventStream: Nd7dEventStream?
+    @ObservationIgnored private let shellPath: String?
+    @ObservationIgnored private var dataStreams: [BlockID: Nd7dDataStream] = [:]
+    @ObservationIgnored private var listeners: [Listener] = []
+    @ObservationIgnored private var nextListenerID = 1
+    @ObservationIgnored private var grids: [BlockID: GridSize] = [:]
+    @ObservationIgnored private var windowLabels: [WindowID: String] = [:]
+    @ObservationIgnored private var lastInput: [BlockID: Date] = [:]
+    @ObservationIgnored private var lastOutput: [BlockID: Date] = [:]
+    @ObservationIgnored private var idleTimers: [BlockID: Task<Void, Never>] = [:]
+    @ObservationIgnored private let refreshQueue = DispatchQueue(
+        label: "dev.nd7.control.refresh", qos: .userInitiated
+    )
+    @ObservationIgnored private var disconnected = false
+
+    private static let echoWindowSeconds: TimeInterval = 0.25
+    private static let quietPeriodSeconds: TimeInterval = 1.5
+
+    private struct Listener {
+        let id: Int
+        let block: BlockID
+        let handler: (Data) -> Void
+    }
+
+    /// Connects to `nd7d` in `runDir` (autostarting `nd7d` detached if needed),
+    /// subscribes to the live event stream, and loads all existing sessions.
+    public init(
+        runDir: URL = Nd7dLocator.resolveRunDir(),
+        shellPath: String? = nil,
+        autostart: Bool = true,
+        timeoutSeconds: Double = 5.0
+    ) throws {
+        self.runDir = runDir
+        self.socketPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+        self.shellPath = shellPath
+
+        if autostart {
+            self.serverVersion = try Nd7dLocator.ensureDaemonRunning(
+                runDir: runDir,
+                timeoutSeconds: timeoutSeconds
+            )
+        } else {
+            let probe = try Nd7dControlClient(socketPath: socketPath)
+            defer { probe.close() }
+            self.serverVersion = try probe.call("server.version", params: Nd7dEmptyParams())
+        }
+
+        self.controlClient = try Nd7dControlClient(socketPath: socketPath)
+
+        // Subscribe to server events BEFORE fetching the initial snapshot so no
+        // mutation between initial list and attach can be missed.
+        self.eventStream = try Nd7dEventStream(
+            socketPath: socketPath,
+            onEvent: { [weak self] event in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleEvent(event)
+                    }
+                }
+            }
+        )
+
+        try refreshAllSessionsSync()
+    }
+
+    /// Cleanly disconnects control, event, and data sockets WITHOUT killing
+    /// `nd7d` or any live sessions/blocks.
+    public func disconnect() {
+        guard !disconnected else { return }
+        disconnected = true
+        for timer in idleTimers.values {
+            timer.cancel()
+        }
+        idleTimers.removeAll()
+        eventStream?.stop()
+        eventStream = nil
+        for stream in dataStreams.values {
+            stream.close()
+        }
+        dataStreams.removeAll()
+        listeners.removeAll()
+        controlClient.close()
+    }
+
+    // MARK: - Structural RPCs (`Nd7Backend`)
+
+    @discardableResult
+    public func createSession(
+        label: String, workingDirectory: String, program: ProgramKind
+    ) -> SessionID {
+        struct Params: Encodable {
+            let label: String?
+            let argv: [String]?
+            let cwd: String?
+            let no_sandbox: Bool
+        }
+        let params = Params(
+            label: label.isEmpty ? nil : label,
+            argv: defaultArgv(),
+            cwd: workingDirectory.isEmpty ? nil : workingDirectory,
+            no_sandbox: false
+        )
+        do {
+            let res: Nd7dSessionCreateResult = try controlClient.call(
+                "session.create", params: params
+            )
+            upsertSessionView(res.session)
+            return SessionID(rawValue: res.session.id)
+        } catch {
+            fputs("aim: session.create failed: \(error.localizedDescription)\n", stderr)
+            return SessionID()
+        }
+    }
+
+    @discardableResult
+    public func newWindow(
+        in session: SessionID, label: String, workingDirectory: String, program: ProgramKind
+    ) -> WindowID? {
+        struct Params: Encodable {
+            let session: String
+            let label: String?
+            let argv: [String]?
+            let cwd: String?
+            let focus: Bool
+            let no_sandbox: Bool
+        }
+        let params = Params(
+            session: session.rawValue,
+            label: label.isEmpty ? nil : label,
+            argv: defaultArgv(),
+            cwd: workingDirectory.isEmpty ? nil : workingDirectory,
+            focus: true,
+            no_sandbox: false
+        )
+        do {
+            let res: Nd7dSessionNewWindowResult = try controlClient.call(
+                "session.new_window", params: params
+            )
+            let winID = WindowID(rawValue: res.windowId)
+            if !label.isEmpty {
+                windowLabels[winID] = label
+            }
+            upsertSessionView(res.session)
+            return winID
+        } catch {
+            fputs("aim: session.new_window failed: \(error.localizedDescription)\n", stderr)
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func splitBlock(_ block: BlockID, axis: SplitAxis) -> BlockID? {
+        struct Params: Encodable {
+            let block: String
+            let direction: String
+            let argv: [String]?
+            let cwd: String?
+            let focus: Bool
+            let no_sandbox: Bool
+        }
+        let sourceCwd = currentBlock(block)?.workingDirectory
+        let params = Params(
+            block: block.rawValue,
+            direction: axis == .horizontal ? "right" : "down",
+            argv: defaultArgv(),
+            cwd: (sourceCwd?.isEmpty == false ? sourceCwd : nil),
+            focus: true,
+            no_sandbox: false
+        )
+        do {
+            let res: Nd7dSessionNewSplitResult = try controlClient.call(
+                "session.new_split", params: params
+            )
+            upsertSessionView(res.session)
+            return BlockID(rawValue: res.blockId)
+        } catch {
+            fputs("aim: session.new_split failed: \(error.localizedDescription)\n", stderr)
+            return nil
+        }
+    }
+
+    public func closeBlock(_ block: BlockID) {
+        struct Params: Encodable {
+            let block: String
+        }
+        closeDataStream(for: block)
+        do {
+            let res: Nd7dBlockCloseResult = try controlClient.call(
+                "block.close", params: Params(block: block.rawValue)
+            )
+            if res.sessionDestroyed {
+                removeSession(containingBlock: block)
+            } else if let view = res.session {
+                upsertSessionView(view)
+            }
+        } catch {
+            fputs("aim: block.close failed: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    public func setLabel(_ label: String, forWindow window: WindowID) {
+        windowLabels[window] = label
+        guard let place = place(ofWindow: window) else { return }
+        sessions[place.session].windows[place.window].label = label
+    }
+
+    public func setLabel(_ label: String, forBlock block: BlockID) {
+        guard let place = place(ofBlock: block),
+              sessions[place.session].windows[place.window].blocks[block]?.label != label
+        else { return }
+        sessions[place.session].windows[place.window].blocks[block]?.label = label
+    }
+
+    public func setWorkingDirectory(_ path: String, forBlock block: BlockID) {
+        guard !path.isEmpty,
+              let place = place(ofBlock: block),
+              sessions[place.session].windows[place.window].blocks[block]?.workingDirectory != path
+        else { return }
+        sessions[place.session].windows[place.window].blocks[block]?.workingDirectory = path
+    }
+
+    public func focusBlock(_ block: BlockID) {
+        guard let place = place(ofBlock: block),
+              sessions[place.session].windows[place.window].focusedBlock != block
+        else { return }
+        sessions[place.session].windows[place.window].focusedBlock = block
+
+        struct Params: Encodable { let block: String }
+        let client = controlClient
+        let raw = block.rawValue
+        refreshQueue.async {
+            let _: Nd7dSessionView? = try? client.call(
+                "session.focus_block", params: Params(block: raw)
+            )
+        }
+    }
+
+    public func moveFocus(_ direction: FocusDirection, in window: WindowID) {
+        guard let place = place(ofWindow: window) else { return }
+        let sessionID = sessions[place.session].id
+        struct Params: Encodable {
+            let session: String
+            let window: String
+            let direction: String
+        }
+        let dirStr: String = switch direction {
+        case .left: "left"
+        case .right: "right"
+        case .up: "up"
+        case .down: "down"
+        }
+        do {
+            let view: Nd7dSessionView = try controlClient.call(
+                "session.focus_direction",
+                params: Params(session: sessionID.rawValue, window: window.rawValue, direction: dirStr)
+            )
+            upsertSessionView(view)
+        } catch {
+            fputs("aim: session.focus_direction failed: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    public func toggleZoom(in window: WindowID) {
+        guard let place = place(ofWindow: window) else { return }
+        let win = sessions[place.session].windows[place.window]
+        guard let targetBlock = win.zoomedBlock ?? win.focusedBlock ?? win.layout.leaves.first else {
+            return
+        }
+        struct Params: Encodable { let block: String }
+        do {
+            let view: Nd7dSessionView = try controlClient.call(
+                "session.zoom_block", params: Params(block: targetBlock.rawValue)
+            )
+            upsertSessionView(view)
+        } catch {
+            fputs("aim: session.zoom_block failed: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    public func setRatio(_ ratio: Double, ofSplit split: SplitID, in window: WindowID) {
+        let clamped = min(0.9, max(0.1, ratio))
+        if let place = place(ofWindow: window) {
+            sessions[place.session].windows[place.window].layout =
+                sessions[place.session].windows[place.window].layout.settingRatio(split, clamped)
+        }
+        struct Params: Encodable {
+            let split: String
+            let ratio: Double
+        }
+        let client = controlClient
+        let raw = split.rawValue
+        refreshQueue.async {
+            let _: Nd7dSessionView? = try? client.call(
+                "session.resize_pane", params: Params(split: raw, ratio: clamped)
+            )
+        }
+    }
+
+    // MARK: - Binary data plane (`data.attach`, 0x01..0x04)
+
+    public func sendInput(_ data: Data, to block: BlockID) {
+        lastInput[block] = Date()
+        dataStreams[block]?.sendInput(data)
+    }
+
+    public func resizeBlock(_ block: BlockID, to grid: GridSize) {
+        guard grid.columns > 0, grid.rows > 0 else { return }
+        grids[block] = grid
+        dataStreams[block]?.sendResize(columns: grid.columns, rows: grid.rows)
+    }
+
+    public func subscribeToOutput(
+        of block: BlockID, handler: @escaping (Data) -> Void
+    ) -> OutputSubscription {
+        let id = nextListenerID
+        nextListenerID += 1
+        listeners.append(Listener(id: id, block: block, handler: handler))
+        ensureDataStream(for: block)
+        return OutputSubscription { [weak self] in
+            guard let self else { return }
+            self.listeners.removeAll { $0.id == id }
+            if !self.listeners.contains(where: { $0.block == block }) {
+                self.closeDataStream(for: block)
+            }
+        }
+    }
+
+    private func ensureDataStream(for block: BlockID) {
+        guard !disconnected, dataStreams[block] == nil else { return }
+        do {
+            let stream = try Nd7dDataStream(
+                socketPath: socketPath,
+                blockID: block,
+                onSnapshot: { [weak self] data in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.emit(data, from: block)
+                        }
+                    }
+                },
+                onOutput: { [weak self] data in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.handleLiveOutput(data, from: block)
+                        }
+                    }
+                },
+                onClose: { [weak self] in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.dataStreams[block] = nil
+                        }
+                    }
+                }
+            )
+            dataStreams[block] = stream
+            if let grid = grids[block] {
+                stream.sendResize(columns: grid.columns, rows: grid.rows)
+            }
+        } catch {
+            fputs("aim: data.attach(\(block.rawValue)) failed: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    private func closeDataStream(for block: BlockID) {
+        dataStreams.removeValue(forKey: block)?.close()
+        idleTimers.removeValue(forKey: block)?.cancel()
+        lastInput.removeValue(forKey: block)
+        lastOutput.removeValue(forKey: block)
+    }
+
+    private func emit(_ data: Data, from block: BlockID) {
+        for listener in listeners where listener.block == block {
+            listener.handler(data)
+        }
+    }
+
+    private func handleLiveOutput(_ data: Data, from block: BlockID) {
+        emit(data, from: block)
+        let now = Date()
+        lastOutput[block] = now
+        let isEcho = lastInput[block].map { now.timeIntervalSince($0) < Self.echoWindowSeconds } ?? false
+        if !isEcho {
+            setActivity(.busy, for: block)
+            scheduleIdleCheck(for: block)
+        }
+    }
+
+    private func scheduleIdleCheck(for block: BlockID) {
+        idleTimers[block]?.cancel()
+        let quiet = Self.quietPeriodSeconds
+        idleTimers[block] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(quiet))
+            guard !Task.isCancelled, let self else { return }
+            if let last = self.lastOutput[block], Date().timeIntervalSince(last) >= quiet {
+                if case .busy = self.currentBlock(block)?.activity {
+                    self.setActivity(.idle, for: block)
+                }
+            }
+        }
+    }
+
+    // MARK: - Live server events & session sync
+
+    private func handleEvent(_ event: Nd7dEventFrame) {
+        guard !disconnected else { return }
+
+        switch event.event {
+        case "session.destroyed":
+            if let rawSession = event.payload.session {
+                let sid = SessionID(rawValue: rawSession)
+                if let existing = sessions.first(where: { $0.id == sid }) {
+                    for bid in existing.windows.flatMap(\.layout.leaves) {
+                        closeDataStream(for: bid)
+                    }
+                }
+                sessions.removeAll { $0.id == sid }
+            }
+
+        case "block.exited":
+            guard let rawBlock = event.payload.block else { return }
+            let bid = BlockID(rawValue: rawBlock)
+            let code = event.payload.exitCode ?? 0
+            setActivity(.exited(code: code), for: bid)
+            if closeOnCleanExit && code == 0 {
+                closeBlock(bid)
+            }
+
+        default:
+            if let rawSession = event.payload.session {
+                refreshSessionAsync(SessionID(rawValue: rawSession))
+            } else {
+                refreshAllSessionsAsync()
+            }
+        }
+    }
+
+    /// Forces a synchronous refresh of every session from `nd7d`.
+    public func refreshAllSessionsSync() throws {
+        struct ViewParams: Encodable { let session: String }
+        let list: Nd7dSessionListResult = try controlClient.call(
+            "session.list", params: Nd7dEmptyParams()
+        )
+        var loaded: [Session] = []
+        for (idx, summary) in list.sessions.enumerated() {
+            if let view: Nd7dSessionView = try? controlClient.call(
+                "session.view", params: ViewParams(session: summary.id)
+            ) {
+                let sid = SessionID(rawValue: view.id)
+                let existing = sessions.first(where: { $0.id == sid })
+                loaded.append(applyWindowLabelOverrides(
+                    view.toSession(existing: existing, fallbackIndex: idx + 1)
+                ))
+            }
+        }
+        sessions = loaded
+    }
+
+    private func refreshSessionAsync(_ sessionID: SessionID) {
+        struct ViewParams: Encodable { let session: String }
+        let client = controlClient
+        let raw = sessionID.rawValue
+        refreshQueue.async { [weak self] in
+            guard let view: Nd7dSessionView = try? client.call(
+                "session.view", params: ViewParams(session: raw)
+            ) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.upsertSessionView(view)
+                }
+            }
+        }
+    }
+
+    private func refreshAllSessionsAsync() {
+        let client = controlClient
+        refreshQueue.async { [weak self] in
+            struct ViewParams: Encodable { let session: String }
+            guard let list: Nd7dSessionListResult = try? client.call(
+                "session.list", params: Nd7dEmptyParams()
+            ) else { return }
+            var views: [Nd7dSessionView] = []
+            for summary in list.sessions {
+                if let view: Nd7dSessionView = try? client.call(
+                    "session.view", params: ViewParams(session: summary.id)
+                ) {
+                    views.append(view)
+                }
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, !self.disconnected else { return }
+                    self.sessions = views.enumerated().map { idx, view in
+                        let sid = SessionID(rawValue: view.id)
+                        let existing = self.sessions.first(where: { $0.id == sid })
+                        return self.applyWindowLabelOverrides(
+                            view.toSession(existing: existing, fallbackIndex: idx + 1)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func upsertSessionView(_ view: Nd7dSessionView) {
+        let sid = SessionID(rawValue: view.id)
+        if let idx = sessions.firstIndex(where: { $0.id == sid }) {
+            let mapped = applyWindowLabelOverrides(
+                view.toSession(existing: sessions[idx], fallbackIndex: idx + 1)
+            )
+            let liveBlocks = Set(mapped.windows.flatMap(\.layout.leaves))
+            let removed = Set(sessions[idx].windows.flatMap(\.layout.leaves)).subtracting(liveBlocks)
+            for bid in removed {
+                closeDataStream(for: bid)
+            }
+            sessions[idx] = mapped
+        } else {
+            let mapped = applyWindowLabelOverrides(
+                view.toSession(existing: nil, fallbackIndex: sessions.count + 1)
+            )
+            sessions.append(mapped)
+        }
+    }
+
+    private func applyWindowLabelOverrides(_ session: Session) -> Session {
+        var copy = session
+        for i in copy.windows.indices {
+            if let override = windowLabels[copy.windows[i].id], !override.isEmpty {
+                copy.windows[i].label = override
+            }
+        }
+        return copy
+    }
+
+    private func removeSession(containingBlock block: BlockID) {
+        if let idx = sessions.firstIndex(where: {
+            $0.windows.contains { $0.blocks[block] != nil }
+        }) {
+            sessions.remove(at: idx)
+        }
+    }
+
+    private func setActivity(_ activity: ActivityState, for block: BlockID) {
+        guard let place = place(ofBlock: block),
+              sessions[place.session].windows[place.window].blocks[block]?.activity != activity
+        else { return }
+        sessions[place.session].windows[place.window].blocks[block]?.activity = activity
+    }
+
+    private func defaultArgv() -> [String]? {
+        guard let shellPath, !shellPath.isEmpty else { return nil }
+        return [shellPath, "-l"]
+    }
+
+    private func currentBlock(_ block: BlockID) -> Block? {
+        guard let place = place(ofBlock: block) else { return nil }
+        return sessions[place.session].windows[place.window].blocks[block]
+    }
+
+    private struct Place {
+        let session: Int
+        let window: Int
+    }
+
+    private func place(ofWindow window: WindowID) -> Place? {
+        for (sIdx, session) in sessions.enumerated() {
+            if let wIdx = session.windows.firstIndex(where: { $0.id == window }) {
+                return Place(session: sIdx, window: wIdx)
+            }
+        }
+        return nil
+    }
+
+    private func place(ofBlock block: BlockID) -> Place? {
+        for (sIdx, session) in sessions.enumerated() {
+            for (wIdx, window) in session.windows.enumerated() where window.blocks[block] != nil {
+                return Place(session: sIdx, window: wIdx)
+            }
+        }
+        return nil
+    }
+}

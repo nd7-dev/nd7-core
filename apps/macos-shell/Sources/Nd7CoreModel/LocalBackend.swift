@@ -114,7 +114,8 @@ public final class LocalNd7Backend: Nd7Backend {
               let source = window(at: place).blocks[block]
         else { return nil }
 
-        let spawned = newBlock(workingDirectory: source.workingDirectory, program: .shell)
+        let directory = liveWorkingDirectory(forBlock: block) ?? source.workingDirectory
+        let spawned = newBlock(workingDirectory: directory, program: .shell)
         update(at: place) {
             $0.layout = $0.layout.splitting(block, with: spawned.id, axis: axis)
             $0.blocks[spawned.id] = spawned
@@ -139,6 +140,7 @@ public final class LocalNd7Backend: Nd7Backend {
         ptys.removeValue(forKey: block)?.stop()
         lastInput.removeValue(forKey: block)
         lastOutput.removeValue(forKey: block)
+        osc7Directories.removeValue(forKey: block)
 
         if let remaining = window(at: place).closing(block) {
             sessions[place.session].windows[place.window] = remaining
@@ -166,6 +168,31 @@ public final class LocalNd7Backend: Nd7Backend {
               window(at: place).blocks[block]?.label != label
         else { return }
         update(at: place) { $0.blocks[block]?.label = label }
+    }
+
+    /// Updates a block's live working directory (e.g. from OSC 7 `pwd_changed`)
+    /// so subsequent splits, new windows, and new sessions inherit it.
+    public func setWorkingDirectory(_ path: String, forBlock block: BlockID) {
+        guard !path.isEmpty,
+              let place = place(ofBlock: block)
+        else { return }
+        osc7Directories[block] = path
+        guard window(at: place).blocks[block]?.workingDirectory != path else { return }
+        update(at: place) { $0.blocks[block]?.workingDirectory = path }
+    }
+
+    /// Returns the live working directory of `block`'s running shell if
+    /// available, falling back to the block's recorded working directory.
+    public func liveWorkingDirectory(forBlock block: BlockID) -> String? {
+        if let osc = osc7Directories[block], !osc.isEmpty {
+            return osc
+        }
+        if let live = ptys[block]?.currentWorkingDirectory, !live.isEmpty {
+            return live
+        }
+        guard let place = place(ofBlock: block) else { return nil }
+        let recorded = window(at: place).blocks[block]?.workingDirectory ?? ""
+        return recorded.isEmpty ? nil : recorded
     }
 
     /// Focusing the pane that already has the focus leaves the workspace
@@ -246,6 +273,7 @@ public final class LocalNd7Backend: Nd7Backend {
     // MARK: - Shells
 
     @ObservationIgnored private var ptys: [BlockID: PtyProcess] = [:]
+    @ObservationIgnored private var osc7Directories: [BlockID: String] = [:]
 
     /// Starts the block's shell, unless it already has one, its shell has
     /// already exited, or the workspace no longer holds the block. The grid is

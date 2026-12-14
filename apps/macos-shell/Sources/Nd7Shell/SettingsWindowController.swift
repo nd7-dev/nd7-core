@@ -63,10 +63,19 @@ public func filterSettingsSections(query: String) -> [SettingsSection] {
     }
 }
 
+/// Observable selection state shared between `SettingsWindowController` and
+/// `SettingsRootView` so Quick Actions can jump straight to any settings tab.
+@Observable
+@MainActor
+private final class SettingsNavigation {
+    var section: SettingsSection = .themes
+}
+
 /// Dedicated Settings window (`⌘,`) modeled on Rex's Settings UI.
 @MainActor
 public final class SettingsWindowController: NSWindowController {
     private let settings: AppSettings
+    private let navigation = SettingsNavigation()
 
     public init(settings: AppSettings) {
         self.settings = settings
@@ -85,7 +94,7 @@ public final class SettingsWindowController: NSWindowController {
 
         super.init(window: window)
 
-        let root = SettingsRootView(settings: settings)
+        let root = SettingsRootView(settings: settings, navigation: navigation)
         let hosting = NSHostingController(rootView: root)
         hosting.sizingOptions = []
         window.contentViewController = hosting
@@ -96,6 +105,11 @@ public final class SettingsWindowController: NSWindowController {
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
         fatalError("SettingsWindowController is created in code, never from a nib")
+    }
+
+    /// Switches the Settings window directly to `section`.
+    public func selectSection(_ section: SettingsSection) {
+        navigation.section = section
     }
 
     private func followAppearance() {
@@ -113,7 +127,7 @@ public final class SettingsWindowController: NSWindowController {
 
 private struct SettingsRootView: View {
     @Bindable var settings: AppSettings
-    @State private var selectedSection: SettingsSection = .themes
+    @Bindable var navigation: SettingsNavigation
     @State private var searchQuery = ""
 
     private var visibleSections: [SettingsSection] {
@@ -137,7 +151,7 @@ private struct SettingsRootView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
 
-                List(visibleSections, selection: $selectedSection) { section in
+                List(visibleSections, selection: $navigation.section) { section in
                     HStack(spacing: 9) {
                         Image(systemName: section.symbol)
                             .font(.system(size: 11, weight: .semibold))
@@ -158,10 +172,10 @@ private struct SettingsRootView: View {
         } detail: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text(selectedSection.title)
+                    Text(navigation.section.title)
                         .font(.system(size: 20, weight: .semibold))
 
-                    switch selectedSection {
+                    switch navigation.section {
                     case .general:
                         GeneralSettingsPane(settings: settings)
                     case .interface:
@@ -182,8 +196,8 @@ private struct SettingsRootView: View {
             .background(settings.theme.backgroundColor.opacity(settings.theme.isDark ? 0.45 : 0.25))
         }
         .onChange(of: searchQuery) { _, _ in
-            if !visibleSections.contains(selectedSection), let first = visibleSections.first {
-                selectedSection = first
+            if !visibleSections.contains(navigation.section), let first = visibleSections.first {
+                navigation.section = first
             }
         }
     }
@@ -591,6 +605,7 @@ private struct ShortcutsSettingsPane: View {
         ("Close Pane", "⌘W"),
         ("Focus Neighboring Pane", "⌥⌘← / → / ↑ / ↓"),
         ("Toggle Pane Zoom", "⇧⌘↩"),
+        ("Quick Actions", "⌃⇧P"),
         ("Switch Window", "⌘K"),
         ("Toggle Sidebar", "⌃⌘S"),
         ("Bigger / Smaller / Reset Font", "⌘+ / ⌘- / ⌘0"),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package the macOS SwiftPM shell as build/Aim.app with Info.plist, Aim.icns,
-# and the Nd7Shell resource bundle.
+# bundled nd7d + nd7 binaries, and the Nd7Shell resource bundle.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,7 +15,7 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             cat <<'USAGE'
 Usage: scripts/build-aim-app.sh [options]
-  --skip-build      reuse the existing release build in apps/macos-shell
+  --skip-build      reuse existing release builds for Aim, nd7d, and nd7
   --output PATH     destination .app bundle path (default build/Aim.app)
 USAGE
             exit 0 ;;
@@ -29,6 +29,8 @@ if [[ ! -d "$ROOT_DIR/build/Nd7Render.xcframework" ]]; then
 fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p nd7d --bin nd7d
+    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin nd7
     swift build -c release --package-path "$PKG_DIR"
 fi
 
@@ -36,15 +38,21 @@ BIN_DIR="$(swift build -c release --package-path "$PKG_DIR" --show-bin-path)"
 EXECUTABLE="$BIN_DIR/Nd7App"
 RESOURCE_BUNDLE="$BIN_DIR/nd7-macos-shell_Nd7Shell.bundle"
 ICON_SRC="$ROOT_DIR/assets/brand/Aim.icns"
+ND7D_BIN="$ROOT_DIR/target/release/nd7d"
+ND7_BIN="$ROOT_DIR/target/release/nd7"
 
 test -x "$EXECUTABLE" || { echo "Missing executable at $EXECUTABLE" >&2; exit 1; }
 test -f "$ICON_SRC" || { echo "Missing icon at $ICON_SRC" >&2; exit 1; }
+test -x "$ND7D_BIN" || { echo "Missing nd7d binary at $ND7D_BIN" >&2; exit 1; }
+test -x "$ND7_BIN" || { echo "Missing nd7 binary at $ND7_BIN" >&2; exit 1; }
 
 rm -rf "$OUT_APP"
 mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources"
 
 cp "$EXECUTABLE" "$OUT_APP/Contents/MacOS/Aim"
-chmod +x "$OUT_APP/Contents/MacOS/Aim"
+cp "$ND7D_BIN" "$OUT_APP/Contents/MacOS/nd7d"
+cp "$ND7_BIN" "$OUT_APP/Contents/MacOS/nd7"
+chmod +x "$OUT_APP/Contents/MacOS/Aim" "$OUT_APP/Contents/MacOS/nd7d" "$OUT_APP/Contents/MacOS/nd7"
 cp "$ICON_SRC" "$OUT_APP/Contents/Resources/Aim.icns"
 
 if [[ -d "$RESOURCE_BUNDLE" ]]; then
@@ -87,4 +95,4 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --deep --sign - "$OUT_APP" >/dev/null
-echo "Built $OUT_APP"
+echo "Built $OUT_APP (with bundled nd7d + nd7)"

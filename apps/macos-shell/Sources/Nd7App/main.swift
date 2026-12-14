@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let arguments: [String]
     private let benchMode: BenchMode?
     private var settings: AppSettings?
+    private var daemonBackend: Nd7dBackend?
     private var controller: MainWindowController?
     private var benchRunner: BenchRunner?
 
@@ -45,20 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.settings = settings
         NSApp.mainMenu = buildMainMenu(keybindings: settings.keybindings)
 
-        let backend = LocalNd7Backend(shellPath: settings.config.terminal.shell)
-        backend.closeOnCleanExit = settings.closeOnCleanExit
-        if arguments.contains("--seed-demo") {
-            backend.seedSampleWorkspace()
-        } else {
-            let session = backend.createSession(
-                label: "Session 1",
-                workingDirectory: NSHomeDirectory(),
-                program: .shell
-            )
-            if let firstWindow = backend.sessions.first(where: { $0.id == session })?.windows.first {
-                backend.setLabel("Shell", forWindow: firstWindow.id)
-            }
-        }
+        let backend = makeBackend(settings: settings)
+        let initialWindowID = resolveInitialWindow(in: backend)
 
         let scrollbackBytes = UInt(max(1024, settings.config.terminal.scrollbackLines) * 1024)
         let factory = Nd7RenderSurfaceFactory(
@@ -70,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let controller = MainWindowController(
             backend: backend,
-            showing: backend.sessions[0].windows[0].id,
+            showing: initialWindowID,
             factory: factory,
             settings: settings
         )
@@ -83,11 +72,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Disconnect cleanly from nd7d WITHOUT killing the daemon or its panes.
+        daemonBackend?.disconnect()
+        daemonBackend = nil
         settings?.stopWatchingConfig()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         settings?.quitOnLastWindowClose ?? true
+    }
+
+    private func makeBackend(settings: AppSettings) -> any Nd7Backend {
+        let forceLocal = arguments.contains("--local") || arguments.contains("--seed-demo")
+        if !forceLocal {
+            let runDir = Nd7dLocator.resolveRunDir(arguments: arguments)
+            do {
+                let daemon = try Nd7dBackend(
+                    runDir: runDir,
+                    shellPath: settings.config.terminal.shell,
+                    autostart: true
+                )
+                daemon.closeOnCleanExit = settings.closeOnCleanExit
+                self.daemonBackend = daemon
+                return daemon
+            } catch {
+                fputs(
+                    "aim: could not connect to nd7d (\(error.localizedDescription)); falling back to --local\n",
+                    stderr
+                )
+            }
+        }
+
+        let local = LocalNd7Backend(shellPath: settings.config.terminal.shell)
+        local.closeOnCleanExit = settings.closeOnCleanExit
+        if arguments.contains("--seed-demo") {
+            local.seedSampleWorkspace()
+        }
+        return local
+    }
+
+    private func resolveInitialWindow(in backend: any Nd7Backend) -> WindowID {
+        if let existing = backend.sessions.first?.windows.first {
+            return existing.id
+        }
+        let session = backend.createSession(
+            label: "Session 1",
+            workingDirectory: NSHomeDirectory(),
+            program: .shell
+        )
+        if let firstWindow = backend.sessions.first(where: { $0.id == session })?.windows.first {
+            backend.setLabel("Shell", forWindow: firstWindow.id)
+            return firstWindow.id
+        }
+        return backend.sessions[0].windows[0].id
     }
 }
 
