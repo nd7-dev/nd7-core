@@ -27,6 +27,24 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     private var renderScheduled = false
     private var lastRenderTime: UInt64 = 0
 
+    /// The size the surface draws cells at. The composition overlay matches it.
+    private var fontSize: CGFloat = 13
+
+    /// The text an input method is composing, empty when none is in flight.
+    private var markedText = ""
+
+    /// Draws the composition, which the terminal knows nothing about.
+    private var markedTextOverlay: NSTextField?
+
+    /// The key `interpretKeyEvents(_:)` is working on, so the text an input
+    /// method makes carries the physical key that made it.
+    private var keyInFlight: NSEvent?
+
+    /// Whether the input system turned the key in flight into text, a marked
+    /// composition or a command. It decides whether `keyDown(with:)` still has
+    /// a key to send, so every key goes to the terminal exactly once.
+    private var keyWasInterpreted = false
+
     /// The clipboard `copy(_:)` and `paste(_:)` use. A test points it at a
     /// pasteboard of its own so it leaves the user's clipboard alone.
     var pasteboard: NSPasteboard = .general
@@ -67,7 +85,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             width_px: widthPx,
             height_px: heightPx,
             scale_factor: Float(scale),
-            font_size_pt: 13.0,
+            font_size_pt: Float(fontSize),
             font_family: nil,
             scrollback_bytes: 10 * 1024 * 1024,
             option_as_alt: 0
@@ -183,7 +201,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// with.
     public func applyAppearance(_ appearance: TerminalAppearance) {
         guard let surface else { return }
-        publish(nd7_surface_set_font_size(surface, Float(appearance.font.pointSize)))
+        fontSize = appearance.font.pointSize
+        publish(nd7_surface_set_font_size(surface, Float(fontSize)))
         _ = nd7_surface_render_force(surface)
     }
 
@@ -191,24 +210,55 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override var acceptsFirstResponder: Bool { true }
 
-    /// The one place that decides what text a key carries. An input method
-    /// belongs in front of it, for keys that make text; control and navigation
-    /// keys go straight to the encoder.
+    /// Keys the user holds Ctrl or Cmd with go straight to the encoder, which
+    /// keeps Ctrl-C an interrupt. The rest go through the input system, so a
+    /// dead key, an Arabic layout or a full input method all get their turn
+    /// before the terminal sees anything.
     public override func keyDown(with event: NSEvent) {
-        send(event, action: event.isARepeat ? Nd7KeyAction_Repeat : Nd7KeyAction_Press,
-             text: event.characters ?? "")
+        if event.modifierFlags.contains(.control) || event.modifierFlags.contains(.command) {
+            send(event, text: event.characters ?? "")
+            return
+        }
+
+        keyInFlight = event
+        keyWasInterpreted = false
+        interpretKeyEvents([event])
+        keyInFlight = nil
+        // Nothing came back: no input context, or an input method that neither
+        // made text nor asked for a command. The key is still the user's.
+        if !keyWasInterpreted {
+            send(event, text: event.characters ?? "")
+        }
+    }
+
+    /// Hands a key the user pressed to the encoder, carrying `text` as what it
+    /// typed. The text is not always the event's own: an input method may have
+    /// turned the key into something else.
+    private func send(_ event: NSEvent, text: String) {
+        let mods = KeyMapping.modifiers(from: event.modifierFlags)
+        // With Ctrl held, pass no text: nd7term encodes the control sequence
+        // itself, rather than taking the raw control character the layout made.
+        send(
+            action: event.isARepeat ? Nd7KeyAction_Repeat : Nd7KeyAction_Press,
+            key: KeyMapping.physicalKey(from: event.keyCode),
+            mods: mods,
+            text: (mods & KeyMapping.modCtrl) == 0 ? text : "",
+            unshiftedCodepoint: KeyMapping.unshiftedCodepoint(from: event)
+        )
     }
 
     /// Hands the key to `nd7-render`, which encodes it and gives the bytes
     /// back through `write_pty`, and so to the delegate.
-    private func send(_ event: NSEvent, action: Nd7KeyAction, text: String) {
+    private func send(
+        action: Nd7KeyAction,
+        key: Int32,
+        mods: UInt16,
+        text: String,
+        unshiftedCodepoint: UInt32
+    ) {
         guard let surface else { return }
 
-        let mods = KeyMapping.modifiers(from: event.modifierFlags)
-        // With Ctrl held, pass no text: nd7term encodes the control sequence
-        // itself, rather than taking the raw control character the layout made.
-        let typed = (mods & KeyMapping.modCtrl) == 0 ? text : ""
-        let bytes = Array(typed.utf8)
+        let bytes = Array(text.utf8)
         let consumed: UInt16 = (!bytes.isEmpty && (mods & KeyMapping.modShift) != 0)
             ? KeyMapping.modShift
             : 0
@@ -216,13 +266,16 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         bytes.withUnsafeBufferPointer { buffer in
             var keyEvent = Nd7KeyEvent(
                 action: action,
-                key: KeyMapping.physicalKey(from: event.keyCode),
+                key: key,
                 mods: mods,
                 consumed_mods: consumed,
-                composing: false,
+                // nd7term encodes nothing for a key marked as composing, which
+                // is what a key the input method handed back mid-composition
+                // should do: the composed text comes later, through insertText.
+                composing: !markedText.isEmpty,
                 utf8: buffer.baseAddress,
                 utf8_len: UInt(buffer.count),
-                unshifted_codepoint: KeyMapping.unshiftedCodepoint(from: event)
+                unshifted_codepoint: unshiftedCodepoint
             )
             _ = nd7_surface_key(surface, &keyEvent)
         }
@@ -417,6 +470,159 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                 _ = nd7_surface_render(surface)
             }
         }
+    }
+}
+
+// MARK: - Text input
+
+/// Dead keys, an Arabic or other non-Latin layout, and full input methods all
+/// reach the terminal through here: AppKit interprets the key and reports the
+/// text it made, or the command it stands for.
+///
+/// The protocol predates Swift's concurrency annotations, hence
+/// `@preconcurrency`: AppKit calls it on the main thread, where the view lives.
+extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
+    /// Text an input method settled on. It arrives with the key that triggered
+    /// it still in flight, so the terminal learns which key was pressed as well
+    /// as what it typed.
+    public func insertText(_ string: Any, replacementRange: NSRange) {
+        keyWasInterpreted = true
+        let text = Self.plainText(string)
+        unmarkText()
+        guard !text.isEmpty else { return }
+
+        if let event = keyInFlight {
+            send(event, text: text)
+        } else {
+            // Text with no key behind it: the Character Viewer, dictation.
+            send(
+                action: Nd7KeyAction_Press,
+                key: 0,
+                mods: 0,
+                text: text,
+                unshiftedCodepoint: 0
+            )
+        }
+    }
+
+    /// How AppKit reports Return, Tab, Escape, Backspace and the arrows. The
+    /// key itself goes to the encoder, which knows what each one means to a
+    /// terminal; the selector does not.
+    public override func doCommand(by selector: Selector) {
+        keyWasInterpreted = true
+        guard let event = keyInFlight else { return }
+        send(event, text: event.characters ?? "")
+    }
+
+    public func setMarkedText(
+        _ string: Any,
+        selectedRange: NSRange,
+        replacementRange: NSRange
+    ) {
+        keyWasInterpreted = true
+        markedText = Self.plainText(string)
+        showComposition()
+    }
+
+    public func unmarkText() {
+        markedText = ""
+        showComposition()
+    }
+
+    public func hasMarkedText() -> Bool { !markedText.isEmpty }
+
+    public func markedRange() -> NSRange {
+        markedText.isEmpty
+            ? NSRange(location: NSNotFound, length: 0)
+            : NSRange(location: 0, length: markedText.utf16.count)
+    }
+
+    /// The caret sits after the composition. A terminal has no text an input
+    /// method could select outside one.
+    public func selectedRange() -> NSRange {
+        markedText.isEmpty
+            ? NSRange(location: NSNotFound, length: 0)
+            : NSRange(location: markedText.utf16.count, length: 0)
+    }
+
+    /// The composition is drawn here, not styled by the input method.
+    public func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    /// The screen holds cells, not text an input method can read back.
+    public func attributedSubstring(
+        forProposedRange range: NSRange,
+        actualRange: NSRangePointer?
+    ) -> NSAttributedString? {
+        nil
+    }
+
+    public func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+
+    /// Where an input method puts its candidate window, in screen coordinates.
+    public func firstRect(
+        forCharacterRange range: NSRange,
+        actualRange: NSRangePointer?
+    ) -> NSRect {
+        let anchor = compositionAnchor()
+        guard let window else { return anchor }
+        return window.convertToScreen(convert(anchor, to: nil))
+    }
+
+    /// The cell a composition is shown on: the pane's bottom-left one.
+    ///
+    /// The cursor's cell is the right place, but the renderer's C ABI has no
+    /// call that reports where the cursor is, and reading it out of the output
+    /// stream would be a guess. The overlay and the input method's candidate
+    /// window both read this rectangle, so a cursor query can move the two of
+    /// them together once the ABI offers one.
+    private func compositionAnchor() -> NSRect {
+        guard let surface else { return .zero }
+        let cell = nd7_surface_cell_size(surface)
+        let scale = currentScale()
+        return NSRect(
+            x: 0,
+            y: 0,
+            width: CGFloat(cell.cell_width_px) / scale,
+            height: CGFloat(cell.cell_height_px) / scale
+        )
+    }
+
+    /// Shows the composition over the terminal, underlined as macOS draws
+    /// marked text, and takes it away when the composition ends.
+    private func showComposition() {
+        guard !markedText.isEmpty else {
+            markedTextOverlay?.removeFromSuperview()
+            markedTextOverlay = nil
+            return
+        }
+
+        let overlay = markedTextOverlay ?? makeMarkedTextOverlay()
+        overlay.attributedStringValue = NSAttributedString(
+            string: markedText,
+            attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
+                .foregroundColor: NSColor.textColor,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+            ]
+        )
+        overlay.sizeToFit()
+        overlay.setFrameOrigin(compositionAnchor().origin)
+    }
+
+    private func makeMarkedTextOverlay() -> NSTextField {
+        let overlay = NSTextField(labelWithString: "")
+        overlay.drawsBackground = true
+        overlay.backgroundColor = .textBackgroundColor
+        addSubview(overlay)
+        markedTextOverlay = overlay
+        return overlay
+    }
+
+    /// The text in what an input method hands over, which is a string or an
+    /// attributed one.
+    private static func plainText(_ string: Any) -> String {
+        if let attributed = string as? NSAttributedString { return attributed.string }
+        return string as? String ?? ""
     }
 }
 
