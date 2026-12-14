@@ -25,7 +25,6 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     private let backend: any Nd7Backend
     private let surface: any TerminalSurface
     private var subscription: OutputSubscription?
-    private var isFocused = false
 
     public init(backend: any Nd7Backend, block: BlockID, factory: any TerminalSurfaceFactory) {
         self.backend = backend
@@ -47,7 +46,6 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     /// Gives the pane the focus or takes it away, and tells the backend when
     /// it is the pane the user is in.
     public func setFocus(_ focused: Bool) {
-        isFocused = focused
         surface.setFocus(focused)
         if focused {
             backend.focusBlock(block)
@@ -86,11 +84,14 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
         onClick?()
     }
 
-    /// Only the pane the user is in may set the clipboard, and only up to
-    /// 1 MiB. A block running out of sight could otherwise swap in a command
-    /// for the user to paste somewhere else.
+    /// Only the pane holding the keyboard in the key window may set the
+    /// clipboard, and only up to 1 MiB. A block running out of sight could
+    /// otherwise swap in a command for the user to paste somewhere else. AppKit
+    /// is asked at the moment of the write, so no focus flag can go stale.
     public func surface(_ surface: any TerminalSurface, didRequestClipboardWrite text: String) {
-        guard isFocused, text.utf8.count <= 1 << 20 else { return }
+        guard let window = view.window, window.isKeyWindow, window.firstResponder === view,
+              text.utf8.count <= 1 << 20
+        else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
