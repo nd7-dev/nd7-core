@@ -1,0 +1,229 @@
+import AppKit
+import Foundation
+import Testing
+
+import Nd7CoreModel
+import Nd7Shell
+import Nd7TerminalSurface
+
+/// A surface that draws nothing, one per block.
+@MainActor
+private final class FakeSurface: TerminalSurface {
+    let view = NSView()
+    weak var delegate: (any TerminalSurfaceDelegate)?
+
+    func feed(_ vtBytes: Data) {}
+    func resize(pixelSize: CGSize, scale: CGFloat) {}
+    func setFocus(_ focused: Bool) {}
+    func applyAppearance(_ appearance: TerminalAppearance) {}
+}
+
+@MainActor
+private final class FakeSurfaceFactory: TerminalSurfaceFactory {
+    func makeSurface(blockID: String, workingDirectory: String) -> any TerminalSurface {
+        FakeSurface()
+    }
+}
+
+/// The window following the workspace: which window it shows, what the panes
+/// are, and what it is called.
+@MainActor
+struct MainWindowControllerTests {
+    @MainActor
+    private struct Shell {
+        let backend: LocalNd7Backend
+        let controller: MainWindowController
+
+        var windows: [Window] { backend.sessions.flatMap(\.windows) }
+
+        /// The first block of the nth window.
+        func block(inWindow index: Int) -> BlockID {
+            windows[index].layout.leaves[0]
+        }
+
+        /// Closes the window and the shells the panes started.
+        func stop() {
+            controller.close()
+            for block in windows.flatMap(\.layout.leaves) {
+                backend.closeBlock(block)
+            }
+        }
+    }
+
+    /// Two windows of one block each, the first of them on screen.
+    private func makeShell() -> Shell {
+        let backend = LocalNd7Backend(shellPath: "/bin/sh")
+        let session = backend.createSession(
+            label: "Caffeine", workingDirectory: "/tmp", program: .shell
+        )
+        backend.newWindow(in: session, label: "Rayan", workingDirectory: "/tmp", program: .shell)
+        let suite = "dev.nd7.tests.window.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let missingConfig = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("aim-win-test-\(UUID().uuidString)/config.toml")
+        let controller = MainWindowController(
+            backend: backend,
+            showing: backend.sessions[0].windows[0].id,
+            factory: FakeSurfaceFactory(),
+            settings: AppSettings(defaults: defaults, configURL: missingConfig, watchConfig: false)
+        )
+        return Shell(backend: backend, controller: controller)
+    }
+
+    /// Waits for the window to catch up with the model, and fails the test
+    /// when it does not: a change that never arrives must not hang the suite.
+    private func waitFor(_ what: String, until ready: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if ready() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        Issue.record("timed out waiting for \(what)")
+    }
+
+    @Test func keepsAPaneWhileItsWindowIsAway() {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let block = shell.block(inWindow: 0)
+        let pane = shell.controller.registry.panes[block]
+
+        shell.controller.show(shell.windows[1].id)
+        #expect(pane?.view.superview == nil)
+
+        shell.controller.show(shell.windows[0].id)
+        #expect(shell.controller.registry.panes[block] === pane)
+        #expect(pane?.view.superview != nil)
+    }
+
+    @Test func dropsThePaneOfAClosedBlock() async throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let block = shell.block(inWindow: 0)
+        let other = try #require(shell.backend.splitBlock(block, axis: .horizontal))
+        await waitFor("the new pane") { shell.controller.registry.panes[other] != nil }
+
+        shell.backend.closeBlock(block)
+
+        await waitFor("the closed block's pane to go") {
+            shell.controller.registry.panes[block] == nil
+        }
+        #expect(shell.controller.registry.panes[other] != nil)
+    }
+
+    @Test func showsTheNewPaneOfASplit() async throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+
+        let spawned = try #require(shell.backend.splitBlock(shell.block(inWindow: 0), axis: .vertical))
+
+        await waitFor("the new pane") { shell.controller.registry.panes[spawned] != nil }
+        #expect(shell.controller.registry.panes[spawned]?.view.superview != nil)
+    }
+
+    @Test func takesTheTitleOfTheWindowItShows() async {
+        let shell = makeShell()
+        defer { shell.stop() }
+        #expect(shell.controller.window?.title == "Caffeine")
+
+        shell.backend.setLabel("Deeplinking Thread #1", forWindow: shell.windows[0].id)
+
+        await waitFor("the new title") {
+            shell.controller.window?.title == "Deeplinking Thread #1"
+        }
+    }
+
+    @Test func handlesSplitFocusZoomAndCloseActions() {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let original = shell.block(inWindow: 0)
+
+        shell.controller.splitRightAction(nil)
+        #expect(shell.windows[0].layout.leaves.count == 2)
+        let rightBlock = shell.windows[0].focusedBlock
+        #expect(rightBlock != original)
+
+        shell.controller.focusLeftAction(nil)
+        #expect(shell.windows[0].focusedBlock == original)
+
+        shell.controller.toggleZoomAction(nil)
+        #expect(shell.windows[0].zoomedBlock == original)
+        shell.controller.toggleZoomAction(nil)
+        #expect(shell.windows[0].zoomedBlock == nil)
+
+        shell.controller.closePaneAction(nil)
+        #expect(shell.windows[0].layout.leaves == [rightBlock])
+    }
+
+    @Test func installsExpectedMainMenuShortcuts() {
+        let menu = buildMainMenu()
+        let items = menu.items.compactMap(\.submenu).flatMap(\.items)
+        func has(key: String, modifiers: NSEvent.ModifierFlags, action: Selector) -> Bool {
+            items.contains {
+                $0.keyEquivalent == key
+                    && $0.keyEquivalentModifierMask == modifiers
+                    && $0.action == action
+            }
+        }
+
+        #expect(has(key: "t", modifiers: [.command], action: #selector(MainWindowController.newWindowAction(_:))))
+        #expect(has(key: "d", modifiers: [.command], action: #selector(MainWindowController.splitRightAction(_:))))
+        #expect(has(key: "d", modifiers: [.shift, .command], action: #selector(MainWindowController.splitDownAction(_:))))
+        #expect(has(key: "w", modifiers: [.command], action: #selector(MainWindowController.closePaneAction(_:))))
+        #expect(has(key: "k", modifiers: [.command], action: #selector(MainWindowController.toggleSwitcherAction(_:))))
+        #expect(has(key: ",", modifiers: [.command], action: #selector(MainWindowController.openSettingsAction(_:))))
+        #expect(has(key: "+", modifiers: [.command], action: #selector(MainWindowController.increaseFontSizeAction(_:))))
+        #expect(has(key: "\r", modifiers: [.shift, .command], action: #selector(MainWindowController.toggleZoomAction(_:))))
+        #expect(has(
+            key: String(UnicodeScalar(NSEvent.SpecialKey.leftArrow.rawValue)!),
+            modifiers: [.option, .command],
+            action: #selector(MainWindowController.focusLeftAction(_:))
+        ))
+    }
+
+    @Test func togglesTheWindowSwitcherOverlay() {
+        let shell = makeShell()
+        defer { shell.stop() }
+        #expect(!shell.controller.isSwitcherVisible)
+
+        shell.controller.toggleSwitcherAction(nil)
+        #expect(shell.controller.isSwitcherVisible)
+
+        shell.controller.toggleSwitcherAction(nil)
+        #expect(!shell.controller.isSwitcherVisible)
+    }
+
+    @Test func supportsFullscreenAndResizesBothWidthAndHeightFreely() throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let window = try #require(shell.controller.window)
+
+        window.orderFront(nil)
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        window.layoutIfNeeded()
+
+        #expect(window.collectionBehavior.contains(.fullScreenPrimary))
+        let fallback = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let standard = shell.controller.windowWillUseStandardFrame(window, defaultFrame: fallback)
+        #expect(standard.width >= 640)
+        #expect(standard.height >= 420)
+
+        // Resize larger than the default 1120x700 in both dimensions.
+        window.setFrame(NSRect(x: 0, y: 0, width: 1400, height: 960), display: true)
+        window.layoutIfNeeded()
+        #expect(abs(window.frame.width - 1400) < 2)
+        #expect(abs(window.frame.height - 960) < 2)
+
+        // Resize smaller in both dimensions.
+        window.setFrame(NSRect(x: 0, y: 0, width: 900, height: 520), display: true)
+        window.layoutIfNeeded()
+        #expect(abs(window.frame.width - 900) < 2)
+        #expect(abs(window.frame.height - 520) < 2)
+
+        // Zooming expands to the full visible screen frame vertically as well.
+        window.zoom(nil)
+        window.layoutIfNeeded()
+        #expect(abs(window.frame.width - standard.width) < 4)
+        #expect(abs(window.frame.height - standard.height) < 4)
+    }
+}

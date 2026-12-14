@@ -1,0 +1,923 @@
+import AppKit
+import CNd7Render
+import Foundation
+import QuartzCore
+
+/// Frame timing and primitive counters reported by `nd7-render` for a rendered
+/// frame, exposed as a plain Swift value so callers outside `Nd7TerminalSurface`
+/// never need to import `CNd7Render`.
+public struct SurfaceFrameStats: Equatable, Sendable {
+    public var lastBuildUs: UInt64
+    public var lastGpuUs: UInt64
+    public var framesRendered: UInt64
+    public var rectsDrawn: UInt32
+    public var glyphsDrawn: UInt32
+    public var atlasGlyphs: UInt32
+
+    public init(
+        lastBuildUs: UInt64 = 0,
+        lastGpuUs: UInt64 = 0,
+        framesRendered: UInt64 = 0,
+        rectsDrawn: UInt32 = 0,
+        glyphsDrawn: UInt32 = 0,
+        atlasGlyphs: UInt32 = 0
+    ) {
+        self.lastBuildUs = lastBuildUs
+        self.lastGpuUs = lastGpuUs
+        self.framesRendered = framesRendered
+        self.rectsDrawn = rectsDrawn
+        self.glyphsDrawn = glyphsDrawn
+        self.atlasGlyphs = atlasGlyphs
+    }
+
+    init(_ raw: Nd7FrameStats) {
+        self.lastBuildUs = raw.last_build_us
+        self.lastGpuUs = raw.last_gpu_us
+        self.framesRendered = raw.frames_rendered
+        self.rectsDrawn = raw.rects_drawn
+        self.glyphsDrawn = raw.glyphs_drawn
+        self.atlasGlyphs = raw.atlas_glyphs
+    }
+}
+
+/// `CAMetalLayer` that timestamps the moment each frame reaches the screen.
+///
+/// `wgpu` acquires every frame's `CAMetalDrawable` via `nextDrawable()`, and
+/// keeps that drawable private, so overriding the method here is the only way
+/// to register a presented handler on the frame `nd7-render` is about to
+/// present. Outside benchmark modes `onPresented` is nil and a frame costs one
+/// increment and one nil check.
+private final class TimedMetalLayer: CAMetalLayer {
+    /// Drawables handed out so far. The count at the end of a render
+    /// identifies the frame that render presented.
+    nonisolated(unsafe) private(set) var framesAcquired: UInt64 = 0
+
+    /// Called with `(frame id, presentedTime)` once a frame is on screen.
+    /// `presentedTime` is in the `CACurrentMediaTime` timebase and is `0` if
+    /// the frame never reached the screen. Runs on a Core Animation thread.
+    nonisolated(unsafe) var onPresented: (@Sendable (UInt64, CFTimeInterval) -> Void)?
+
+    override func nextDrawable() -> CAMetalDrawable? {
+        guard let drawable = super.nextDrawable() else { return nil }
+        framesAcquired += 1
+        if let onPresented {
+            let id = framesAcquired
+            drawable.addPresentedHandler { onPresented(id, $0.presentedTime) }
+        }
+        return drawable
+    }
+}
+
+/// A terminal drawn by `nd7-render` into a `CAMetalLayer`.
+///
+/// The view owns the native surface and nothing else: output arrives through
+/// `feed(_:)` and whatever the terminal writes back, such as a cursor position
+/// report, leaves through the delegate. The process behind the terminal belongs
+/// to the backend.
+public final class Nd7RenderSurface: NSView, TerminalSurface {
+    public weak var delegate: (any TerminalSurfaceDelegate)?
+
+    public var view: NSView { self }
+
+    /// Invoked after each rendered frame with the chunk that triggered it, the
+    /// frame stats, and the drawable frame id. Used by the benchmark modes.
+    public var onFramePresented: ((Data, SurfaceFrameStats, UInt64) -> Void)?
+
+    /// Invoked on a Core Animation thread when a presented drawable reaches the
+    /// screen; see `TimedMetalLayer.onPresented`.
+    public var onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)? {
+        get { metalLayer.onPresented }
+        set { metalLayer.onPresented = newValue }
+    }
+
+    /// Current terminal grid dimensions in cells.
+    public var gridSize: (columns: Int, rows: Int) {
+        (Int(grid.cols), Int(grid.rows))
+    }
+
+    private let metalLayer = TimedMetalLayer()
+
+    /// The chunk last fed when `onFramePresented` is active.
+    private var lastFedChunk = Data()
+
+    /// The native surface. Every use but `deinit` runs on the main actor with
+    /// the rest of the view, and `deinit` runs when nothing else holds the view.
+    nonisolated(unsafe) var surface: OpaquePointer?
+
+    /// The grid the native surface last reported, so the delegate hears about
+    /// a resize only when the cell counts really change.
+    private var grid = Nd7CellSize(cols: 0, rows: 0, cell_width_px: 0, cell_height_px: 0)
+
+    /// Output has been fed but not drawn, so the next display-link tick owes
+    /// a frame.
+    private var needsRender = false
+
+    /// When the last render began, the point the pacing gate measures from.
+    private var lastRenderStart: UInt64 = 0
+
+    /// Paces renders while output is arriving. See `scheduleRender()`.
+    private var renderLink: CADisplayLink?
+
+    /// One refresh of the view's display in nanoseconds: the shortest gap
+    /// between two renders.
+    private var refreshIntervalNs: UInt64 = 8_333_333
+
+    /// The size the surface draws cells at. The composition overlay matches it.
+    private var fontSize: CGFloat = 13
+
+    /// Colors used by the marked-text composition overlay, kept in sync with
+    /// the active theme.
+    private var overlayForeground: NSColor = .textColor
+    private var overlayBackground: NSColor = .textBackgroundColor
+
+    /// Whether completing a left-drag selection copies text to the clipboard.
+    private var copyOnSelect = false
+
+    /// Initial surface configuration from `AimConfig` (applied when creating the
+    /// native surface).
+    private let initialFontFamily: String?
+    private let initialOptionAsAlt: Int32
+    private let initialScrollbackBytes: UInt
+
+    /// The text an input method is composing, empty when none is in flight.
+    private var markedText = ""
+
+    /// Draws the composition, which the terminal knows nothing about.
+    private var markedTextOverlay: NSTextField?
+
+    /// The key `interpretKeyEvents(_:)` is working on, so the text an input
+    /// method makes carries the physical key that made it.
+    private var keyInFlight: NSEvent?
+
+    /// Whether the input system turned the key in flight into text, a marked
+    /// composition or a command. It decides whether `keyDown(with:)` still has
+    /// a key to send, so every key goes to the terminal exactly once.
+    private var keyWasInterpreted = false
+
+    /// The clipboard `copy(_:)` and `paste(_:)` use. A test points it at a
+    /// pasteboard of its own so it leaves the user's clipboard alone.
+    var pasteboard: NSPasteboard = .general
+
+    public init(
+        frame frameRect: NSRect,
+        fontFamily: String? = nil,
+        fontSize: CGFloat = 13,
+        optionAsAlt: Int32 = 0,
+        scrollbackBytes: UInt = 10 * 1024 * 1024,
+        onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)?
+    ) {
+        self.initialFontFamily = fontFamily
+        self.initialOptionAsAlt = optionAsAlt
+        self.initialScrollbackBytes = scrollbackBytes
+        super.init(frame: frameRect)
+        self.fontSize = fontSize
+        metalLayer.onPresented = onFrameOnScreen
+        wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
+        createSurface()
+    }
+
+    public override convenience init(frame frameRect: NSRect) {
+        self.init(frame: frameRect, onFrameOnScreen: nil)
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("Nd7RenderSurface is created in code, never from a nib")
+    }
+
+    deinit {
+        if let surface {
+            nd7_surface_free(surface)
+        }
+    }
+
+    public override func makeBackingLayer() -> CALayer { metalLayer }
+
+    // MARK: - Native surface
+
+    private func createSurface() {
+        let scale = currentScale()
+        let widthPx = pixelCount(bounds.width, scale: scale)
+        let heightPx = pixelCount(bounds.height, scale: scale)
+
+        metalLayer.isOpaque = true
+        metalLayer.pixelFormat = .bgra8Unorm_srgb
+        metalLayer.contentsScale = scale
+        metalLayer.drawableSize = CGSize(width: CGFloat(widthPx), height: CGFloat(heightPx))
+
+        var config = Nd7SurfaceConfig(
+            width_px: widthPx,
+            height_px: heightPx,
+            scale_factor: Float(scale),
+            font_size_pt: Float(fontSize),
+            font_family: nil,
+            scrollback_bytes: initialScrollbackBytes,
+            option_as_alt: initialOptionAsAlt
+        )
+        var callbacks = Nd7Callbacks(
+            user_data: Unmanaged.passUnretained(self).toOpaque(),
+            // Called while nd7-render parses output or encodes a key, always on
+            // the thread that called in, which is the main thread.
+            write_pty: { userData, bytes, length in
+                guard let userData, let bytes, length > 0 else { return }
+                MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    let data = Data(UnsafeBufferPointer(start: bytes, count: Int(length)))
+                    surface.delegate?.surface(surface, didProduceInput: data)
+                }
+            },
+            title_changed: { userData, utf8, length in
+                guard let userData, let utf8 else { return }
+                MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    let title = String(
+                        decoding: UnsafeBufferPointer(start: utf8, count: Int(length)),
+                        as: UTF8.self
+                    )
+                    surface.delegate?.surface(surface, didChangeTitle: title)
+                }
+            },
+            pwd_changed: nil,
+            bell: { userData in
+                guard let userData else { return }
+                MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    surface.delegate?.surfaceDidRingBell(surface)
+                }
+            },
+            desktop_notification: nil,
+            // The shell decides what reaches the clipboard. Answering `true`
+            // tells the terminal its request was taken, which is as much as
+            // the surface knows: the shell may still refuse it.
+            clipboard_write: { userData, _, utf8, length in
+                guard let userData, let utf8 else { return false }
+                return MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    guard let delegate = surface.delegate else { return false }
+                    let text = String(
+                        decoding: UnsafeBufferPointer(start: utf8, count: Int(length)),
+                        as: UTF8.self
+                    )
+                    delegate.surface(surface, didRequestClipboardWrite: text)
+                    return true
+                }
+            },
+            clipboard_read: { userData, _ in
+                guard let userData else { return false }
+                return MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    return surface.delegate?.surfaceDidRequestClipboardRead(surface) != nil
+                }
+            },
+            render_hold: nil,
+            progress_report: nil,
+            resize_request: nil
+        )
+
+        let layerPointer = Unmanaged.passUnretained(metalLayer).toOpaque()
+        let created: OpaquePointer?
+        if let family = initialFontFamily, !family.isEmpty {
+            created = family.withCString { cFamily in
+                config.font_family = cFamily
+                return nd7_surface_new_metal(layerPointer, &config, &callbacks)
+            }
+        } else {
+            created = nd7_surface_new_metal(layerPointer, &config, &callbacks)
+        }
+        guard let created else {
+            fputs("nd7-render: no Metal surface; this pane stays blank\n", stderr)
+            return
+        }
+        surface = created
+        grid = nd7_surface_cell_size(created)
+        _ = nd7_surface_render_force(created)
+    }
+
+    // MARK: - TerminalSurface
+
+    public func feed(_ vtBytes: Data) {
+        guard let surface, !vtBytes.isEmpty else { return }
+        if onFramePresented != nil {
+            lastFedChunk = vtBytes
+        }
+        vtBytes.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            _ = nd7_surface_feed(surface, base, UInt(vtBytes.count))
+        }
+        scheduleRender()
+    }
+
+    public func resize(pixelSize: CGSize, scale: CGFloat) {
+        guard let surface else { return }
+        let widthPx = UInt32(max(1, pixelSize.width.rounded()))
+        let heightPx = UInt32(max(1, pixelSize.height.rounded()))
+
+        metalLayer.contentsScale = scale
+        metalLayer.drawableSize = CGSize(width: CGFloat(widthPx), height: CGFloat(heightPx))
+
+        publish(nd7_surface_resize(surface, widthPx, heightPx, Float(scale)))
+        _ = nd7_surface_render_force(surface)
+    }
+
+    public func setFocus(_ focused: Bool) {
+        guard let surface else { return }
+        nd7_surface_focus(surface, focused)
+        scheduleRender()
+    }
+
+    /// Applies the active font size, terminal color palette (via xterm OSC
+    /// 10/11/12/4), cursor shape (via DECSCUSR), copy-on-select, and IME
+    /// overlay colors.
+    public func applyAppearance(_ appearance: TerminalAppearance) {
+        guard let surface else { return }
+        fontSize = appearance.font.pointSize
+        copyOnSelect = appearance.copyOnSelect
+        overlayForeground = appearance.foreground
+        overlayBackground = appearance.background
+        markedTextOverlay?.backgroundColor = overlayBackground
+
+        publish(nd7_surface_set_font_size(surface, Float(fontSize)))
+
+        let sequence = appearance.vtSequence()
+        sequence.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            _ = nd7_surface_feed(surface, base, UInt(sequence.count))
+        }
+        _ = nd7_surface_render_force(surface)
+    }
+
+    // MARK: - Keyboard input
+
+    public override var acceptsFirstResponder: Bool { true }
+
+    /// Keys the user holds Ctrl or Cmd with go straight to the encoder, which
+    /// keeps Ctrl-C an interrupt. The rest go through the input system, so a
+    /// dead key, an Arabic layout or a full input method all get their turn
+    /// before the terminal sees anything.
+    public override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) || event.modifierFlags.contains(.command) {
+            send(event, text: event.characters ?? "")
+            return
+        }
+
+        keyInFlight = event
+        keyWasInterpreted = false
+        interpretKeyEvents([event])
+        keyInFlight = nil
+        // Nothing came back: no input context, or an input method that neither
+        // made text nor asked for a command. The key is still the user's.
+        if !keyWasInterpreted {
+            send(event, text: event.characters ?? "")
+        }
+    }
+
+    /// Hands a key the user pressed to the encoder, carrying `text` as what it
+    /// typed. The text is not always the event's own: an input method may have
+    /// turned the key into something else.
+    private func send(_ event: NSEvent, text: String) {
+        let mods = KeyMapping.modifiers(from: event.modifierFlags)
+        // With Ctrl held, pass no text: nd7term encodes the control sequence
+        // itself, rather than taking the raw control character the layout made.
+        send(
+            action: event.isARepeat ? Nd7KeyAction_Repeat : Nd7KeyAction_Press,
+            key: KeyMapping.physicalKey(from: event.keyCode),
+            mods: mods,
+            text: (mods & KeyMapping.modCtrl) == 0 ? text : "",
+            unshiftedCodepoint: KeyMapping.unshiftedCodepoint(from: event)
+        )
+    }
+
+    /// Hands the key to `nd7-render`, which encodes it and gives the bytes
+    /// back through `write_pty`, and so to the delegate.
+    private func send(
+        action: Nd7KeyAction,
+        key: Int32,
+        mods: UInt16,
+        text: String,
+        unshiftedCodepoint: UInt32
+    ) {
+        guard let surface else { return }
+
+        let bytes = Array(text.utf8)
+        let consumed: UInt16 = (!bytes.isEmpty && (mods & KeyMapping.modShift) != 0)
+            ? KeyMapping.modShift
+            : 0
+
+        bytes.withUnsafeBufferPointer { buffer in
+            var keyEvent = Nd7KeyEvent(
+                action: action,
+                key: key,
+                mods: mods,
+                consumed_mods: consumed,
+                // nd7term encodes nothing for a key marked as composing, which
+                // is what a key the input method handed back mid-composition
+                // should do: the composed text comes later, through insertText.
+                composing: !markedText.isEmpty,
+                utf8: buffer.baseAddress,
+                utf8_len: UInt(buffer.count),
+                unshifted_codepoint: unshiftedCodepoint
+            )
+            _ = nd7_surface_key(surface, &keyEvent)
+        }
+    }
+
+    // MARK: - Mouse input
+
+    public override func mouseDown(with event: NSEvent) {
+        // The pane has no other way to learn it was clicked: the surface sits
+        // over the whole pane, so the click stops here.
+        delegate?.surfaceDidReceiveClick(self)
+        sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Left)
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Motion, button: Nd7MouseButton_Left)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Release, button: Nd7MouseButton_Left)
+        if copyOnSelect {
+            copy(nil)
+        }
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Motion, button: Nd7MouseButton_None)
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Right)
+    }
+
+    public override func rightMouseUp(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Release, button: Nd7MouseButton_Right)
+    }
+
+    public override func otherMouseDown(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Middle)
+    }
+
+    public override func otherMouseUp(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Release, button: Nd7MouseButton_Middle)
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        guard let surface else { return }
+        // A trackpad reports pixels and a wheel reports lines, so the precise
+        // deltas are scaled down; either way a gesture small enough to round
+        // to nothing still moves one line, in its own direction.
+        let delta = event.hasPreciseScrollingDeltas
+            ? event.scrollingDeltaY / 10
+            : event.scrollingDeltaY
+        let lines = Int32((-delta).rounded(.towardZero))
+        let scrolled = lines != 0 ? lines : (delta > 0 ? -1 : (delta < 0 ? 1 : 0))
+        guard scrolled != 0 else { return }
+
+        let point = pixelPoint(of: event)
+        let mods = KeyMapping.modifiers(from: event.modifierFlags)
+        if nd7_surface_scroll(surface, scrolled, mods, point.x, point.y) {
+            scheduleRender()
+        }
+    }
+
+    /// Follows the pointer even when no button is down, so a program that
+    /// asked for motion reporting hears about it.
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero,
+                options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                owner: self
+            )
+        )
+    }
+
+    /// Hands the pointer event to `nd7-render`, which reports it to whatever
+    /// runs in the terminal, or moves the selection itself when nothing asked
+    /// for mouse reporting.
+    private func sendMouse(_ event: NSEvent, action: Nd7MouseAction, button: Nd7MouseButton) {
+        guard let surface else { return }
+        let point = pixelPoint(of: event)
+        var mouseEvent = Nd7MouseEvent(
+            action: action,
+            button: button,
+            mods: KeyMapping.modifiers(from: event.modifierFlags),
+            x_px: point.x,
+            y_px: point.y
+        )
+        if nd7_surface_mouse(surface, &mouseEvent) {
+            scheduleRender()
+        }
+    }
+
+    /// Where the pointer is in the surface's pixels, counted from the top-left
+    /// corner. AppKit counts y up from the bottom of the view.
+    private func pixelPoint(of event: NSEvent) -> (x: Float, y: Float) {
+        let local = convert(event.locationInWindow, from: nil)
+        let scale = currentScale()
+        return (Float(local.x * scale), Float((bounds.height - local.y) * scale))
+    }
+
+    // MARK: - Clipboard
+
+    /// Puts the selected text on the clipboard. Text a program asks to copy
+    /// takes the other road, through the delegate.
+    @objc public func copy(_ sender: Any?) {
+        guard let surface else { return }
+        var length: UInt = 0
+        guard let bytes = nd7_surface_selection_text(surface, &length), length > 0 else { return }
+        let text = String(
+            decoding: UnsafeBufferPointer(start: bytes, count: Int(length)),
+            as: UTF8.self
+        )
+        nd7_bytes_free(bytes, length)
+
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    /// Sends the clipboard's text to the terminal, bracketed when the program
+    /// running in it asked for that.
+    @objc public func paste(_ sender: Any?) {
+        guard let surface, let text = pasteboard.string(forType: .string) else { return }
+        Array(text.utf8).withUnsafeBufferPointer { buffer in
+            _ = nd7_surface_paste(surface, buffer.baseAddress, UInt(buffer.count))
+        }
+    }
+
+    public override func selectAll(_ sender: Any?) {
+        guard let surface else { return }
+        nd7_surface_select_all(surface)
+        scheduleRender()
+    }
+
+    // MARK: - AppKit geometry
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        resizeToBounds()
+    }
+
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateRefreshInterval()
+        resizeToBounds()
+    }
+
+    /// The display link belongs to the window the view has left, and it holds
+    /// the view alive while it exists, so a closed pane frees its surface only
+    /// once the link is gone. A later chunk of output makes a new one for
+    /// whichever window the view has joined.
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateRefreshInterval()
+        renderLink?.invalidate()
+        renderLink = nil
+        if needsRender {
+            needsRender = false
+            renderFrame()
+        }
+    }
+
+    private func resizeToBounds() {
+        let scale = currentScale()
+        resize(
+            pixelSize: CGSize(width: bounds.width * scale, height: bounds.height * scale),
+            scale: scale
+        )
+    }
+
+    private func currentScale() -> CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
+    private func pixelCount(_ points: CGFloat, scale: CGFloat) -> UInt32 {
+        UInt32(max(1, (points * scale).rounded()))
+    }
+
+    private func publish(_ newGrid: Nd7CellSize) {
+        guard newGrid.cols != grid.cols || newGrid.rows != grid.rows else { return }
+        grid = newGrid
+        delegate?.surface(self, didResizeGridToColumns: Int(newGrid.cols), rows: Int(newGrid.rows))
+    }
+
+    // MARK: - Rendering
+
+    /// Decides when the bytes just fed reach the screen.
+    ///
+    /// A render blocks until the compositor hands back a drawable, which can
+    /// take a whole refresh, so rendering every chunk of output pins the main
+    /// thread to the refresh rate and leaves the rest of the output queueing
+    /// behind it. Render on the spot only when nothing is already waiting and
+    /// a refresh has passed since the last render began: that is the idle
+    /// case, where a drawable is free and a keystroke must not wait to echo.
+    /// Otherwise the display link draws the frame, at most one per refresh.
+    private func scheduleRender() {
+        // Off screen there is no refresh to pace against, and a display link
+        // needs the view in a window.
+        guard window != nil else {
+            renderFrame()
+            return
+        }
+
+        let sinceLastRender = DispatchTime.now().uptimeNanoseconds &- lastRenderStart
+        if !needsRender, sinceLastRender >= refreshIntervalNs {
+            renderFrame()
+            return
+        }
+
+        needsRender = true
+        if renderLink == nil {
+            let link = displayLink(target: self, selector: #selector(renderLinkFired))
+            link.add(to: .main, forMode: .common)
+            renderLink = link
+        }
+    }
+
+    /// A tick with nothing to draw ends the burst. The link holds the view, so
+    /// it lives only while output is arriving.
+    @objc private func renderLinkFired() {
+        guard needsRender else {
+            renderLink?.invalidate()
+            renderLink = nil
+            return
+        }
+        needsRender = false
+        renderFrame()
+    }
+
+    private func renderFrame() {
+        guard let surface else { return }
+        lastRenderStart = DispatchTime.now().uptimeNanoseconds
+        guard nd7_surface_render(surface) else { return }
+        if let onFramePresented {
+            onFramePresented(
+                lastFedChunk,
+                SurfaceFrameStats(nd7_surface_stats(surface)),
+                metalLayer.framesAcquired
+            )
+        }
+    }
+
+    private func updateRefreshInterval() {
+        let hz = window?.screen?.maximumFramesPerSecond
+            ?? NSScreen.main?.maximumFramesPerSecond
+            ?? 60
+        refreshIntervalNs = UInt64(1_000_000_000 / max(1, hz))
+    }
+
+    // MARK: - Benchmark support
+
+    /// The `nd7-render` version string reported by the native library.
+    public static func rendererVersion() -> String {
+        String(cString: nd7_render_version())
+    }
+
+    /// Injects a synthetic key press directly into `nd7_surface_key`, routing
+    /// the encoded VT bytes through the delegate just like a real keystroke.
+    public func injectKeyPress(key: Int32, ascii: UInt8) {
+        guard let surface else { return }
+        var byte = ascii
+        withUnsafePointer(to: &byte) { ptr in
+            var event = Nd7KeyEvent(
+                action: Nd7KeyAction_Press,
+                key: key,
+                mods: 0,
+                consumed_mods: 0,
+                composing: false,
+                utf8: ptr,
+                utf8_len: 1,
+                unshifted_codepoint: UInt32(ascii)
+            )
+            _ = nd7_surface_key(surface, &event)
+        }
+    }
+
+    /// Feeds raw VT bytes directly into the terminal without scheduling a
+    /// render, for measuring bulk scrollback ingest separately from present.
+    public func injectOutput(_ bytes: [UInt8]) {
+        guard let surface, !bytes.isEmpty else { return }
+        bytes.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            _ = nd7_surface_feed(surface, base, UInt(buffer.count))
+        }
+    }
+
+    /// Forces a render even when the terminal reports clean.
+    public func renderForced() {
+        guard let surface else { return }
+        _ = nd7_surface_render_force(surface)
+    }
+}
+
+// MARK: - Text input
+
+/// Dead keys, an Arabic or other non-Latin layout, and full input methods all
+/// reach the terminal through here: AppKit interprets the key and reports the
+/// text it made, or the command it stands for.
+///
+/// The protocol predates Swift's concurrency annotations, hence
+/// `@preconcurrency`: AppKit calls it on the main thread, where the view lives.
+extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
+    /// Text an input method settled on. It arrives with the key that triggered
+    /// it still in flight, so the terminal learns which key was pressed as well
+    /// as what it typed.
+    public func insertText(_ string: Any, replacementRange: NSRange) {
+        keyWasInterpreted = true
+        let text = Self.plainText(string)
+        unmarkText()
+        guard !text.isEmpty else { return }
+
+        if let event = keyInFlight {
+            send(event, text: text)
+        } else {
+            // Text with no key behind it: the Character Viewer, dictation.
+            send(
+                action: Nd7KeyAction_Press,
+                key: 0,
+                mods: 0,
+                text: text,
+                unshiftedCodepoint: 0
+            )
+        }
+    }
+
+    /// How AppKit reports Return, Tab, Escape, Backspace and the arrows. The
+    /// key itself goes to the encoder, which knows what each one means to a
+    /// terminal; the selector does not.
+    public override func doCommand(by selector: Selector) {
+        keyWasInterpreted = true
+        guard let event = keyInFlight else { return }
+        send(event, text: event.characters ?? "")
+    }
+
+    public func setMarkedText(
+        _ string: Any,
+        selectedRange: NSRange,
+        replacementRange: NSRange
+    ) {
+        keyWasInterpreted = true
+        markedText = Self.plainText(string)
+        showComposition()
+    }
+
+    public func unmarkText() {
+        markedText = ""
+        showComposition()
+    }
+
+    public func hasMarkedText() -> Bool { !markedText.isEmpty }
+
+    public func markedRange() -> NSRange {
+        markedText.isEmpty
+            ? NSRange(location: NSNotFound, length: 0)
+            : NSRange(location: 0, length: markedText.utf16.count)
+    }
+
+    /// The caret sits after the composition. A terminal has no text an input
+    /// method could select outside one.
+    public func selectedRange() -> NSRange {
+        markedText.isEmpty
+            ? NSRange(location: NSNotFound, length: 0)
+            : NSRange(location: markedText.utf16.count, length: 0)
+    }
+
+    /// The composition is drawn here, not styled by the input method.
+    public func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    /// The screen holds cells, not text an input method can read back.
+    public func attributedSubstring(
+        forProposedRange range: NSRange,
+        actualRange: NSRangePointer?
+    ) -> NSAttributedString? {
+        nil
+    }
+
+    public func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+
+    /// Where an input method puts its candidate window, in screen coordinates.
+    public func firstRect(
+        forCharacterRange range: NSRange,
+        actualRange: NSRangePointer?
+    ) -> NSRect {
+        let anchor = compositionAnchor()
+        guard let window else { return anchor }
+        return window.convertToScreen(convert(anchor, to: nil))
+    }
+
+    /// The cell a composition is shown on: the one the last frame drew the
+    /// cursor in. The overlay and the input method's candidate window both
+    /// read this rectangle, so they stay together.
+    ///
+    /// The renderer measures in physical pixels down from the top-left corner
+    /// of the drawable; the view measures in points up from its bottom-left,
+    /// as a view that does not flip its coordinates does.
+    ///
+    /// A cursor scrolled out of the viewport has no cell, and the pane's
+    /// bottom-left one stands in. A cursor the program has hidden keeps its
+    /// place: a full-screen program hides it and still composes where it is.
+    private func compositionAnchor() -> NSRect {
+        guard let surface else { return .zero }
+        let scale = currentScale()
+        let cursor = nd7_surface_cursor_rect(surface)
+        guard cursor.in_viewport else {
+            let cell = nd7_surface_cell_size(surface)
+            return NSRect(
+                x: 0,
+                y: 0,
+                width: CGFloat(cell.cell_width_px) / scale,
+                height: CGFloat(cell.cell_height_px) / scale
+            )
+        }
+
+        let height = CGFloat(cursor.height_px) / scale
+        return NSRect(
+            x: CGFloat(cursor.x_px) / scale,
+            y: bounds.height - CGFloat(cursor.y_px) / scale - height,
+            width: CGFloat(cursor.width_px) / scale,
+            height: height
+        )
+    }
+
+    /// Shows the composition over the terminal, underlined as macOS draws
+    /// marked text, and takes it away when the composition ends.
+    private func showComposition() {
+        guard !markedText.isEmpty else {
+            markedTextOverlay?.removeFromSuperview()
+            markedTextOverlay = nil
+            return
+        }
+
+        let overlay = markedTextOverlay ?? makeMarkedTextOverlay()
+        overlay.attributedStringValue = NSAttributedString(
+            string: markedText,
+            attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
+                .foregroundColor: overlayForeground,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+            ]
+        )
+        overlay.backgroundColor = overlayBackground
+        overlay.sizeToFit()
+        overlay.setFrameOrigin(compositionAnchor().origin)
+    }
+
+    private func makeMarkedTextOverlay() -> NSTextField {
+        let overlay = NSTextField(labelWithString: "")
+        overlay.drawsBackground = true
+        overlay.backgroundColor = overlayBackground
+        addSubview(overlay)
+        markedTextOverlay = overlay
+        return overlay
+    }
+
+    /// The text in what an input method hands over, which is a string or an
+    /// attributed one.
+    private static func plainText(_ string: Any) -> String {
+        if let attributed = string as? NSAttributedString { return attributed.string }
+        return string as? String ?? ""
+    }
+}
+
+/// Makes the `nd7-render` surfaces the shell puts in its panes.
+public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
+    public var fontFamily: String?
+    public var fontSize: CGFloat
+    public var optionAsAlt: Int32
+    public var scrollbackBytes: UInt
+
+    public init(
+        fontFamily: String? = nil,
+        fontSize: CGFloat = 13,
+        optionAsAlt: Int32 = 0,
+        scrollbackBytes: UInt = 10 * 1024 * 1024
+    ) {
+        self.fontFamily = fontFamily
+        self.fontSize = fontSize
+        self.optionAsAlt = optionAsAlt
+        self.scrollbackBytes = scrollbackBytes
+    }
+
+    /// The surface only draws, so neither the block nor its directory reaches
+    /// it: the backend runs the block's process and feeds the output in.
+    public func makeSurface(blockID: String, workingDirectory: String) -> any TerminalSurface {
+        Nd7RenderSurface(
+            frame: NSRect(x: 0, y: 0, width: 800, height: 480),
+            fontFamily: fontFamily,
+            fontSize: fontSize,
+            optionAsAlt: optionAsAlt,
+            scrollbackBytes: scrollbackBytes,
+            onFrameOnScreen: nil
+        )
+    }
+}

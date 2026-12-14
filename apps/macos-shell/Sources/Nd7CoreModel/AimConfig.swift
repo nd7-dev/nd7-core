@@ -1,0 +1,591 @@
+import Foundation
+
+/// How the macOS Option key behaves in Aim's terminal panes.
+public enum AimOptionAsAlt: String, CaseIterable, Codable, Equatable, Sendable {
+    case none
+    case left
+    case right
+    case both
+
+    /// Integer value matching `Nd7SurfaceConfig.option_as_alt`:
+    /// `0`=false, `1`=true(both), `2`=left, `3`=right.
+    public var renderCode: Int32 {
+        switch self {
+        case .none: 0
+        case .both: 1
+        case .left: 2
+        case .right: 3
+        }
+    }
+}
+
+/// Cursor shape configured in `config.toml`.
+public enum AimCursorStyle: String, CaseIterable, Codable, Equatable, Sendable {
+    case block
+    case bar
+    case underline
+}
+
+/// Complete user configuration loaded from `~/.config/aim/config.toml`.
+public struct AimConfig: Equatable, Sendable {
+    public struct Font: Equatable, Sendable {
+        public var family: String
+        public var size: Double
+        public var lineHeight: Double
+
+        public init(family: String = "SF Mono", size: Double = 13.0, lineHeight: Double = 1.15) {
+            self.family = family
+            self.size = size
+            self.lineHeight = lineHeight
+        }
+    }
+
+    public struct Colors: Equatable, Sendable {
+        public var preset: String
+        public var background: String?
+        public var foreground: String?
+        public var cursor: String?
+        public var selectionBackground: String?
+        public var palette: [String]?
+
+        public init(
+            preset: String = "aim-dark",
+            background: String? = nil,
+            foreground: String? = nil,
+            cursor: String? = nil,
+            selectionBackground: String? = nil,
+            palette: [String]? = nil
+        ) {
+            self.preset = preset
+            self.background = background
+            self.foreground = foreground
+            self.cursor = cursor
+            self.selectionBackground = selectionBackground
+            self.palette = palette
+        }
+    }
+
+    public struct Window: Equatable, Sendable {
+        public var width: Double
+        public var height: Double
+        public var padding: Double
+        public var sidebarVisible: Bool
+        public var sidebarWidth: Double
+        public var quitOnLastWindowClose: Bool
+        public var opacity: Double
+
+        public init(
+            width: Double = 1100,
+            height: Double = 700,
+            padding: Double = 8,
+            sidebarVisible: Bool = true,
+            sidebarWidth: Double = 240,
+            quitOnLastWindowClose: Bool = true,
+            opacity: Double = 1.0
+        ) {
+            self.width = width
+            self.height = height
+            self.padding = padding
+            self.sidebarVisible = sidebarVisible
+            self.sidebarWidth = sidebarWidth
+            self.quitOnLastWindowClose = quitOnLastWindowClose
+            self.opacity = opacity
+        }
+    }
+
+    public struct Terminal: Equatable, Sendable {
+        public var shell: String?
+        public var scrollbackLines: Int
+        public var cursorStyle: AimCursorStyle
+        public var cursorBlink: Bool
+        public var copyOnSelect: Bool
+        public var optionAsAlt: AimOptionAsAlt
+
+        public init(
+            shell: String? = nil,
+            scrollbackLines: Int = 10_000,
+            cursorStyle: AimCursorStyle = .block,
+            cursorBlink: Bool = false,
+            copyOnSelect: Bool = false,
+            optionAsAlt: AimOptionAsAlt = .none
+        ) {
+            self.shell = shell
+            self.scrollbackLines = scrollbackLines
+            self.cursorStyle = cursorStyle
+            self.cursorBlink = cursorBlink
+            self.copyOnSelect = copyOnSelect
+            self.optionAsAlt = optionAsAlt
+        }
+    }
+
+    public struct Keybindings: Equatable, Sendable {
+        public static let knownCommands: Set<String> = [
+            "new_window",
+            "split_right",
+            "split_down",
+            "close_pane",
+            "zoom_pane",
+            "toggle_sidebar",
+            "switcher",
+            "font_increase",
+            "font_decrease",
+            "font_reset",
+            "reload_config",
+            "open_config",
+        ]
+
+        public var overrides: [String: String]
+
+        public init(overrides: [String: String] = [:]) {
+            self.overrides = overrides
+        }
+
+        public subscript(command: String) -> String? {
+            get { overrides[command] }
+            set { overrides[command] = newValue }
+        }
+    }
+
+    public var font: Font
+    public var colors: Colors
+    public var window: Window
+    public var terminal: Terminal
+    public var keybindings: Keybindings
+
+    public init(
+        font: Font = Font(),
+        colors: Colors = Colors(),
+        window: Window = Window(),
+        terminal: Terminal = Terminal(),
+        keybindings: Keybindings = Keybindings()
+    ) {
+        self.font = font
+        self.colors = colors
+        self.window = window
+        self.terminal = terminal
+        self.keybindings = keybindings
+    }
+}
+
+/// Result of reading and decoding a `config.toml` file.
+public struct AimConfigLoadResult: Equatable, Sendable {
+    public let config: AimConfig
+    public let warnings: [String]
+    public let fileExisted: Bool
+    public let succeeded: Bool
+
+    public init(config: AimConfig, warnings: [String], fileExisted: Bool, succeeded: Bool) {
+        self.config = config
+        self.warnings = warnings
+        self.fileExisted = fileExisted
+        self.succeeded = succeeded
+    }
+}
+
+extension AimConfig {
+    /// Resolves the active `config.toml` location in strict precedence order:
+    /// 1. `--config <path>` / `--config=<path>` CLI flag
+    /// 2. `AIM_CONFIG` environment variable
+    /// 3. `$XDG_CONFIG_HOME/aim/config.toml`
+    /// 4. `~/.config/aim/config.toml`
+    public static func resolvePath(
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> URL {
+        if let cliPath = extractConfigArgument(from: arguments), !cliPath.isEmpty {
+            return URL(fileURLWithPath: expandTilde(cliPath, home: homeDirectory))
+        }
+        if let envPath = environment["AIM_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envPath.isEmpty
+        {
+            return URL(fileURLWithPath: expandTilde(envPath, home: homeDirectory))
+        }
+        if let xdg = environment["XDG_CONFIG_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !xdg.isEmpty
+        {
+            let base = URL(fileURLWithPath: expandTilde(xdg, home: homeDirectory), isDirectory: true)
+            return base.appendingPathComponent("aim", isDirectory: true)
+                .appendingPathComponent("config.toml")
+        }
+        return URL(fileURLWithPath: homeDirectory, isDirectory: true)
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("aim", isDirectory: true)
+            .appendingPathComponent("config.toml")
+    }
+
+    private static func extractConfigArgument(from arguments: [String]) -> String? {
+        for (idx, arg) in arguments.enumerated() {
+            if arg == "--config", idx + 1 < arguments.count {
+                return arguments[idx + 1]
+            }
+            if arg.hasPrefix("--config=") {
+                return String(arg.dropFirst("--config=".count))
+            }
+        }
+        return nil
+    }
+
+    private static func expandTilde(_ path: String, home: String) -> String {
+        if path == "~" { return home }
+        if path.hasPrefix("~/") {
+            let trimmedHome = home.hasSuffix("/") ? String(home.dropLast()) : home
+            return trimmedHome + "/" + path.dropFirst(2)
+        }
+        return path
+    }
+
+    /// Validates `#RRGGBB` 6-digit hexadecimal color strings.
+    public static func isValidHexColor(_ value: String) -> Bool {
+        guard value.hasPrefix("#"), value.count == 7 else { return false }
+        return value.dropFirst().allSatisfy { $0.isHexDigit }
+    }
+
+    /// Loads `config.toml` from `url`. A missing file silently returns defaults;
+    /// syntax errors return `fallback` with a non-fatal warning.
+    public static func load(
+        from url: URL, fallback: AimConfig = AimConfig()
+    ) -> AimConfigLoadResult {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return AimConfigLoadResult(
+                config: AimConfig(), warnings: [], fileExisted: false, succeeded: true
+            )
+        }
+        do {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            return parse(text, fallback: fallback, fileExisted: true)
+        } catch {
+            return AimConfigLoadResult(
+                config: fallback,
+                warnings: ["aim config: could not read \(url.path): \(error.localizedDescription)"],
+                fileExisted: true,
+                succeeded: false
+            )
+        }
+    }
+
+    /// Parses TOML text into an `AimConfig`. Unknown keys produce non-fatal
+    /// warnings; syntax errors preserve `fallback`.
+    public static func parse(
+        _ source: String,
+        fallback: AimConfig = AimConfig(),
+        fileExisted: Bool = true
+    ) -> AimConfigLoadResult {
+        let document: [String: TomlValue]
+        do {
+            document = try TomlParser.parse(source)
+        } catch {
+            return AimConfigLoadResult(
+                config: fallback,
+                warnings: ["aim config: syntax error (\(error)); keeping previous config"],
+                fileExisted: fileExisted,
+                succeeded: false
+            )
+        }
+
+        var config = AimConfig()
+        var warnings: [String] = []
+        let knownSections: Set<String> = ["font", "colors", "window", "terminal", "keybindings"]
+
+        for (key, value) in document.sorted(by: { $0.key < $1.key }) {
+            guard knownSections.contains(key) else {
+                warnings.append("aim config: unknown top-level key '\(key)' ignored")
+                continue
+            }
+            guard let table = value.tableValue else {
+                warnings.append("aim config: expected table for '[\(key)]'")
+                continue
+            }
+            switch key {
+            case "font":
+                applyFont(table, to: &config.font, warnings: &warnings)
+            case "colors":
+                applyColors(table, to: &config.colors, warnings: &warnings)
+            case "window":
+                applyWindow(table, to: &config.window, warnings: &warnings)
+            case "terminal":
+                applyTerminal(table, to: &config.terminal, warnings: &warnings)
+            case "keybindings":
+                applyKeybindings(table, to: &config.keybindings, warnings: &warnings)
+            default:
+                break
+            }
+        }
+
+        return AimConfigLoadResult(
+            config: config, warnings: warnings, fileExisted: fileExisted, succeeded: true
+        )
+    }
+
+    /// Creates the parent directory and writes `defaultTemplate` if `url` does
+    /// not yet exist. Returns `true` when the file was created.
+    @discardableResult
+    public static func ensureTemplateExists(at url: URL) throws -> Bool {
+        if FileManager.default.fileExists(atPath: url.path) {
+            return false
+        }
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try defaultTemplate.write(to: url, atomically: true, encoding: .utf8)
+        return true
+    }
+
+    /// Well-commented default `config.toml` template documenting every option.
+    public static let defaultTemplate = """
+    # Aim configuration (~/.config/aim/config.toml)
+    # Agent Interface Multiplexer — aim.nd7.dev
+    #
+    # Changes reload automatically on save (or press Shift-Cmd-R).
+    # Override path with --config <path>, $AIM_CONFIG, or $XDG_CONFIG_HOME/aim/config.toml.
+
+    [font]
+    family = "SF Mono"
+    size = 13.0
+    line_height = 1.15
+
+    [colors]
+    # Built-in presets include "aim-dark", "aim-light", and all 41 Rex themes
+    # (e.g. "ink-meridian", "cobalt-foundry", "whitby-bay", "alpine-milk").
+    preset = "aim-dark"
+    # Optional hex overrides (#RRGGBB):
+    # background = "#0D0E10"
+    # foreground = "#F2F2EE"
+    # cursor = "#24A148"
+    # selection_background = "#26365A"
+    # Optional 16-color ANSI palette:
+    # palette = [
+    #   "#181A1F", "#E06C75", "#24A148", "#E5C07B",
+    #   "#61AFEF", "#C678DD", "#56B6C2", "#D8D8D2",
+    #   "#5C6370", "#F08A92", "#42BE65", "#F2D399",
+    #   "#83A8F2", "#D69AE8", "#78CED8", "#F2F2EE",
+    # ]
+
+    [window]
+    width = 1100
+    height = 700
+    padding = 8
+    sidebar_visible = true
+    sidebar_width = 240
+    quit_on_last_window_close = true
+    # Preserved for upcoming nd7-render background translucency support (0.3..1.0):
+    opacity = 1.0
+
+    [terminal]
+    # shell = "/bin/zsh"
+    scrollback_lines = 10000
+    cursor_style = "block"   # "block" | "bar" | "underline"
+    cursor_blink = false
+    copy_on_select = false
+    option_as_alt = "none"   # "none" | "left" | "right" | "both"
+
+    [keybindings]
+    # Optional shortcut overrides (e.g. "cmd+t", "cmd+shift+d", "ctrl+cmd+s"):
+    # new_window = "cmd+t"
+    # split_right = "cmd+d"
+    # split_down = "cmd+shift+d"
+    # close_pane = "cmd+w"
+    # zoom_pane = "cmd+shift+return"
+    # toggle_sidebar = "ctrl+cmd+s"
+    # switcher = "cmd+k"
+    # font_increase = "cmd++"
+    # font_decrease = "cmd+-"
+    # font_reset = "cmd+0"
+    # reload_config = "cmd+shift+r"
+    # open_config = "cmd+,"
+    """
+
+    // MARK: - Section decoders
+
+    private static func applyFont(
+        _ table: [String: TomlValue], to font: inout Font, warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            switch key {
+            case "family":
+                if let s = value.stringValue, !s.isEmpty {
+                    font.family = s
+                } else {
+                    warnings.append("aim config: font.family must be a non-empty string")
+                }
+            case "size":
+                if let d = value.doubleValue, d >= 6, d <= 72 {
+                    font.size = d
+                } else {
+                    warnings.append("aim config: font.size must be a number between 6 and 72")
+                }
+            case "line_height":
+                if let d = value.doubleValue, d >= 0.8, d <= 3.0 {
+                    font.lineHeight = d
+                } else {
+                    warnings.append("aim config: font.line_height must be a number between 0.8 and 3.0")
+                }
+            default:
+                warnings.append("aim config: unknown key 'font.\(key)' ignored")
+            }
+        }
+    }
+
+    private static func applyColors(
+        _ table: [String: TomlValue], to colors: inout Colors, warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            switch key {
+            case "preset":
+                if let s = value.stringValue, !s.isEmpty {
+                    colors.preset = s
+                } else {
+                    warnings.append("aim config: colors.preset must be a non-empty string")
+                }
+            case "background":
+                colors.background = decodeHex(value, name: "colors.background", warnings: &warnings)
+            case "foreground":
+                colors.foreground = decodeHex(value, name: "colors.foreground", warnings: &warnings)
+            case "cursor":
+                colors.cursor = decodeHex(value, name: "colors.cursor", warnings: &warnings)
+            case "selection_background":
+                colors.selectionBackground = decodeHex(
+                    value, name: "colors.selection_background", warnings: &warnings
+                )
+            case "palette":
+                guard let arr = value.arrayValue else {
+                    warnings.append("aim config: colors.palette must be an array of #RRGGBB strings")
+                    continue
+                }
+                let hexes = arr.compactMap(\.stringValue)
+                if hexes.count == 16, hexes.allSatisfy(Self.isValidHexColor) {
+                    colors.palette = hexes
+                } else {
+                    warnings.append("aim config: colors.palette must contain 16 valid #RRGGBB hex strings")
+                }
+            default:
+                warnings.append("aim config: unknown key 'colors.\(key)' ignored")
+            }
+        }
+    }
+
+    private static func decodeHex(
+        _ value: TomlValue, name: String, warnings: inout [String]
+    ) -> String? {
+        if let s = value.stringValue, isValidHexColor(s) {
+            return s
+        }
+        warnings.append("aim config: \(name) must be a #RRGGBB hex string")
+        return nil
+    }
+
+    private static func applyWindow(
+        _ table: [String: TomlValue], to window: inout Window, warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            switch key {
+            case "width":
+                if let d = value.doubleValue, d >= 400 {
+                    window.width = d
+                } else {
+                    warnings.append("aim config: window.width must be >= 400")
+                }
+            case "height":
+                if let d = value.doubleValue, d >= 300 {
+                    window.height = d
+                } else {
+                    warnings.append("aim config: window.height must be >= 300")
+                }
+            case "padding":
+                if let d = value.doubleValue, d >= 0, d <= 32 {
+                    window.padding = d
+                } else {
+                    warnings.append("aim config: window.padding must be between 0 and 32")
+                }
+            case "sidebar_visible":
+                if let b = value.boolValue {
+                    window.sidebarVisible = b
+                } else {
+                    warnings.append("aim config: window.sidebar_visible must be a boolean")
+                }
+            case "sidebar_width":
+                if let d = value.doubleValue, d >= 160, d <= 480 {
+                    window.sidebarWidth = d
+                } else {
+                    warnings.append("aim config: window.sidebar_width must be between 160 and 480")
+                }
+            case "quit_on_last_window_close":
+                if let b = value.boolValue {
+                    window.quitOnLastWindowClose = b
+                } else {
+                    warnings.append("aim config: window.quit_on_last_window_close must be a boolean")
+                }
+            case "opacity":
+                if let d = value.doubleValue, d >= 0.3, d <= 1.0 {
+                    window.opacity = d
+                } else {
+                    warnings.append("aim config: window.opacity must be between 0.3 and 1.0")
+                }
+            default:
+                warnings.append("aim config: unknown key 'window.\(key)' ignored")
+            }
+        }
+    }
+
+    private static func applyTerminal(
+        _ table: [String: TomlValue], to terminal: inout Terminal, warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            switch key {
+            case "shell":
+                if let s = value.stringValue, !s.isEmpty {
+                    terminal.shell = s
+                } else {
+                    warnings.append("aim config: terminal.shell must be a non-empty string")
+                }
+            case "scrollback_lines":
+                if let n = value.intValue, n >= 0 {
+                    terminal.scrollbackLines = n
+                } else {
+                    warnings.append("aim config: terminal.scrollback_lines must be a non-negative integer")
+                }
+            case "cursor_style":
+                if let s = value.stringValue, let style = AimCursorStyle(rawValue: s.lowercased()) {
+                    terminal.cursorStyle = style
+                } else {
+                    warnings.append("aim config: terminal.cursor_style must be block, bar, or underline")
+                }
+            case "cursor_blink":
+                if let b = value.boolValue {
+                    terminal.cursorBlink = b
+                } else {
+                    warnings.append("aim config: terminal.cursor_blink must be a boolean")
+                }
+            case "copy_on_select":
+                if let b = value.boolValue {
+                    terminal.copyOnSelect = b
+                } else {
+                    warnings.append("aim config: terminal.copy_on_select must be a boolean")
+                }
+            case "option_as_alt":
+                if let s = value.stringValue, let mode = AimOptionAsAlt(rawValue: s.lowercased()) {
+                    terminal.optionAsAlt = mode
+                } else {
+                    warnings.append("aim config: terminal.option_as_alt must be none, left, right, or both")
+                }
+            default:
+                warnings.append("aim config: unknown key 'terminal.\(key)' ignored")
+            }
+        }
+    }
+
+    private static func applyKeybindings(
+        _ table: [String: TomlValue], to keybindings: inout Keybindings, warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            guard Keybindings.knownCommands.contains(key) else {
+                warnings.append("aim config: unknown keybinding '\(key)' ignored")
+                continue
+            }
+            if let shortcut = value.stringValue, !shortcut.isEmpty {
+                keybindings[key] = shortcut
+            } else {
+                warnings.append("aim config: keybindings.\(key) must be a non-empty string")
+            }
+        }
+    }
+}
