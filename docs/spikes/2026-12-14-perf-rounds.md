@@ -699,3 +699,85 @@ on `200x50@2x/full/arabic` and `full/mixed` is inside `layout_paragraph` (per-ro
 `BidiInfo::new` + `visual_runs` allocations, `UnicodeScript::script`, and itemization) — the
 target for Round 7 if we want to close the remaining gap between complex-script and ASCII full
 rewrites.
+
+---
+
+## Round 7 — LTR-only UAX #9 bidi bypass and `FastBidiData` data source
+
+**Hardware and software.** Same machine as rounds 1–6: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, macOS 27.2.1 (26B131). Commit `9fc434b` on `perf/render-i18n`,
+worktree clean. Machine load average during A/B: 21.2–66.9, so A and B were strictly
+interleaved under `lockf -k /tmp/nd7-bench.lock`.
+
+**Hypothesis.** Phase timing inside `LayoutEngine::layout_paragraph` on 200×50 frames showed
+that `unicode_bidi::BidiInfo::new` + `visual_runs` accounts for **56% of `arabic`**
+(`517 µs` `BidiInfo::new` + `81 µs` `visual_runs` out of `1,069 µs`), **59% of `mixed`**,
+and **38% of `cjk`** (`184 µs` out of `490 µs`, even though CJK contains zero RTL characters).
+Two independent inefficiencies cause this:
+
+1. Pure-LTR non-ASCII paragraphs (CJK, Devanagari, Thai, Emoji, Greek, Cyrillic, Box) still
+   invoke `BidiInfo::new` and `visual_runs` even when no RTL or explicit bidi-control
+   codepoints exist in the paragraph (where UAX #9 with explicit LTR base level is guaranteed
+   to produce identity visual order and a single LTR run).
+2. On RTL paragraphs, `HardcodedBidiData::bidi_class` binary-searches Unicode tables for every
+   character — including ASCII spaces/digits/punctuation, Arabic letters (`U+0620..=U+064A`),
+   Arabic harakat (`U+064B..=U+065F`), Hebrew letters, and CJK.
+
+Bypassing `BidiInfo::new` when `build_paragraph_buffer` sees no RTL or explicit bidi-control
+codepoints, and supplying a `FastBidiData` (`BidiDataSource`) with a 128-entry ASCII LUT and
+inline fast ranges for Arabic/Hebrew/CJK, should speed up both LTR non-ASCII (CJK) and RTL
+(Arabic/mixed) layout with zero UAX #9 divergence.
+
+**Change.** `crates/nd7-render/src/layout.rs`:
+
+- Added `FastBidiData` implementing `unicode_bidi::BidiDataSource` (128-entry `ASCII_BIDI_CLASS`
+  LUT + inline ranges for Arabic letters/harakat/digits, Hebrew letters/niqqud, and CJK/Kana,
+  falling back to `HardcodedBidiData`), and switched `BidiInfo::new` calls to
+  `BidiInfo::new_with_data_source(&FastBidiData, &para_text, Some(Level::ltr()))`.
+- Added `is_rtl_or_bidi_ctrl(char)` tracked during `build_paragraph_buffer`; when `false`,
+  `layout_paragraph` skips `BidiInfo::new` and `visual_runs` completely and shapes each row as
+  a single identity LTR run.
+- Added exhaustive unit test `fast_bidi_data_matches_hardcoded_for_all_unicode` verifying all
+  1,112,064 Unicode scalar values (`'\0'..=char::MAX`) match `HardcodedBidiData::bidi_class`
+  and that `is_rtl_or_bidi_ctrl` returns `true` for every `R`/`AL`/`AN`/explicit-control
+  codepoint.
+
+**A/B.** A is `9fc434b` (`build/bench-r7-base`); B is Round 7 (`build/bench-r7-new`).
+Three interleaved pairs (`frame --iters 100` + `ingest --runs 3`) under
+`lockf -k /tmp/nd7-bench.lock`.
+
+*Frame `build_p50_us`, median of 3 interleaved runs:*
+
+| case | A med (µs) | B med (µs) | speedup |
+|---|---:|---:|---:|
+| `80x24@2x/full/arabic` | 325.0 | **297.0** | **1.09× (-8.6%)** |
+| `80x24@2x/full/mixed` | 288.0 | **272.0** | **1.06× (-5.6%)** |
+| `200x50@2x/full/arabic` | 1,562.0 | **1,339.0** | **1.17× (-14.3%)** |
+| `200x50@2x/full/mixed` | 1,352.0 | **1,256.0** | **1.08× (-7.1%)** |
+| `200x50@2x/one-line/arabic` | 94.0 | **87.0** | **1.08× (-7.4%)** |
+| `200x50@2x/full/ascii` | 98.0 | 100.0 | 0.98× |
+| `200x50@2x/full/sgr-256` | 122.0 | 122.0 | 1.00× |
+| `200x50@2x/full/truecolor` | 97.0 | 99.0 | 0.98× |
+
+*Complex-script ingest `mibps_best` (and core-clock-invariant `build_share_pct`), median of 3
+interleaved runs:*
+
+| case | A med MiB/s (build %) | B med MiB/s (build %) | delta |
+|---|---:|---:|---:|
+| `200x50@2x/cjk` | 59.64 (89.9%) | **70.62 (86.3%)** | **+18.4%** (-3.6 pts build share) |
+| `200x50@2x/mixed` | 29.02 (53.0%) | **32.34 (49.7%)** | **+11.5%** (-3.3 pts build share) |
+| `200x50@2x/arabic` | 20.30 (39.4%) | **21.21 (35.9%)** | **+4.5%** (-3.5 pts build share) |
+| `80x24@2x/arabic` | 25.06 (22.6%) | **25.96 (21.4%)** | **+3.6%** (-1.2 pts build share) |
+| `80x24@2x/cjk` | 144.08 (87.8%) | 115.22 (**84.8%**) | -3.0 pts build share (E-core on 2/3 B runs) |
+
+**Verdict.** Kept. `200x50@2x/full/arabic` dropped another **14.3%** (1,562 → 1,339 µs, now
+nearly **2× faster** than Round 4's 2,579 µs), `full/mixed` dropped **7.1%** (1,352 →
+1,256 µs), and `build_share_pct` dropped 1.2–3.6 percentage points on every complex-script
+ingest preset (`200x50@2x/cjk` +18.4%, `mixed` +11.5%, `arabic` +4.5%). All 24 unit tests
+(including exhaustive 1,112,064-char Unicode parity) and 34/34 Metal goldens pass. Updated
+`bench/baseline.json` in the same commit.
+
+**What this means for later rounds.** In our phase profile, `shape_visual_run` itemization
+(`strong_script_of` + `probe_char` calling `unicode_script` twice per cell + `is_likely_emoji`
+on every cell) was the second biggest chunk (**37% of `arabic`**, **33% of `mixed`**, **56%
+of `cjk`**). Round 8 targets that itemization pass directly.

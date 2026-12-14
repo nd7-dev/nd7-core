@@ -12,8 +12,76 @@ use std::ops::Range;
 
 use nd7term::grid::{CellWide, style_flags};
 use nd7term::render::RenderRow;
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::{BidiClass, BidiDataSource, BidiInfo, HardcodedBidiData, Level};
 use unicode_script::{Script, UnicodeScript};
+
+/// Fast `BidiDataSource` with an O(1) ASCII LUT and inline fast paths for
+/// Arabic, Hebrew, and CJK before falling back to `HardcodedBidiData`.
+/// Exhaustively verified against `HardcodedBidiData` for all 1,112,064 Unicode
+/// scalar values in unit tests.
+struct FastBidiData;
+
+const ASCII_BIDI_CLASS: [BidiClass; 128] = {
+    use BidiClass::*;
+    [
+        // 0x00..0x0F
+        BN, BN, BN, BN, BN, BN, BN, BN, BN, S, B, S, WS, B, BN, BN, // 0x10..0x1F
+        BN, BN, BN, BN, BN, BN, BN, BN, BN, BN, BN, BN, B, B, B, S,
+        // 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+        WS, ON, ON, ET, ET, ET, ON, ON, ON, ON, ON, ES, CS, ES, CS, CS,
+        // 0x30..0x3F: 0-9 : ; < = > ?
+        EN, EN, EN, EN, EN, EN, EN, EN, EN, EN, CS, ON, ON, ON, ON, ON,
+        // 0x40..0x4F: @ A-O
+        ON, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, // 0x50..0x5F: P-Z [ \ ] ^ _
+        L, L, L, L, L, L, L, L, L, L, L, ON, ON, ON, ON, ON, // 0x60..0x6F: ` a-o
+        ON, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L, // 0x70..0x7F: p-z { | } ~ DEL
+        L, L, L, L, L, L, L, L, L, L, L, ON, ON, ON, ON, BN,
+    ]
+};
+
+impl BidiDataSource for FastBidiData {
+    #[inline]
+    fn bidi_class(&self, c: char) -> BidiClass {
+        let cp = c as u32;
+        if cp < 128 {
+            return ASCII_BIDI_CLASS[cp as usize];
+        }
+        match cp {
+            // Arabic letters (U+0620..=U+064A) and Arabic harakat (U+064B..=U+065F).
+            0x0620..=0x064A => BidiClass::AL,
+            0x064B..=0x065F => BidiClass::NSM,
+            0x0660..=0x0669 => BidiClass::AN,
+            // Hebrew letters (U+05D0..=U+05EA) and niqqud (U+0591..=U+05BD).
+            0x05D0..=0x05EA => BidiClass::R,
+            0x0591..=0x05BD => BidiClass::NSM,
+            // CJK Unified Ideographs & Kana (pure LTR).
+            0x4E00..=0x9FFF | 0x3041..=0x3096 | 0x30A1..=0x30FA => BidiClass::L,
+            _ => HardcodedBidiData.bidi_class(c),
+        }
+    }
+}
+
+/// Conservative O(1) check for whether `ch` could introduce an RTL level or
+/// explicit bidi formatting state under an LTR base level. Exhaustively
+/// verified against `HardcodedBidiData` for all Unicode scalar values.
+#[inline]
+fn is_rtl_or_bidi_ctrl(ch: char) -> bool {
+    let cp = ch as u32;
+    if cp < 0x0590 {
+        return false;
+    }
+    matches!(
+        cp,
+        0x0590..=0x08FF
+            | 0x200F
+            | 0x202A..=0x202E
+            | 0x2066..=0x2069
+            | 0xFB1D..=0xFDFF
+            | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF
+            | 0x1E800..=0x1EFFF
+    )
+}
 
 use crate::atlas::{CachedGlyph, GlyphAtlas};
 use crate::builtin;
@@ -252,7 +320,7 @@ impl LayoutEngine {
         }
 
         let metrics = fonts.metrics();
-        self.build_paragraph_buffer(&rows[para_range.clone()], cols);
+        let has_rtl_or_bidi = self.build_paragraph_buffer(&rows[para_range.clone()], cols);
 
         if self.para_text.is_empty() {
             for slot in out_rows.iter_mut() {
@@ -269,7 +337,41 @@ impl LayoutEngine {
         let row_ranges = std::mem::take(&mut self.row_ranges);
         let mut run_spans = std::mem::take(&mut self.scratch_run_spans);
 
-        let bidi_info = BidiInfo::new(&para_text, Some(Level::ltr()));
+        if !has_rtl_or_bidi {
+            // Paragraph contains no RTL characters or explicit bidi controls:
+            // under explicit LTR base level, UAX #9 produces identity visual order
+            // with a single LTR visual run per row. Skip `BidiInfo` entirely.
+            for (local_idx, (byte_range, cell_range)) in row_ranges.iter().enumerate() {
+                let row_cells = &para_cells[cell_range.clone()];
+                let slot = &mut out_rows[local_idx];
+                slot.glyphs.clear();
+                slot.bidi.clear_to_identity();
+
+                if row_cells.is_empty() || byte_range.is_empty() {
+                    continue;
+                }
+
+                self.shape_visual_run(
+                    &para_text,
+                    row_cells,
+                    false,
+                    &slot.bidi,
+                    metrics,
+                    fonts,
+                    atlas,
+                    &mut slot.glyphs,
+                );
+            }
+
+            self.para_text = para_text;
+            self.para_cells = para_cells;
+            self.row_ranges = row_ranges;
+            self.scratch_run_spans = run_spans;
+            return;
+        }
+
+        let bidi_info =
+            BidiInfo::new_with_data_source(&FastBidiData, &para_text, Some(Level::ltr()));
         let para_info = &bidi_info.paragraphs[0];
 
         for (local_idx, (byte_range, cell_range)) in row_ranges.iter().enumerate() {
@@ -372,10 +474,11 @@ impl LayoutEngine {
         self.scratch_run_spans = run_spans;
     }
 
-    fn build_paragraph_buffer(&mut self, para_rows: &[RenderRow], cols: usize) {
+    fn build_paragraph_buffer(&mut self, para_rows: &[RenderRow], cols: usize) -> bool {
         self.para_text.clear();
         self.para_cells.clear();
         self.row_ranges.clear();
+        let mut has_rtl_or_bidi = false;
 
         for row in para_rows {
             let row_cols = cols.min(row.raws.len());
@@ -414,13 +517,20 @@ impl LayoutEngine {
                     CellKind::Builtin(cp)
                 } else {
                     let base = char::from_u32(cp).map(sanitize_bidi_char).unwrap_or(' ');
+                    if is_rtl_or_bidi_ctrl(base) {
+                        has_rtl_or_bidi = true;
+                    }
                     self.para_text.push(base);
                     if tag == 1
                         && let Some(suffix) = row.graphemes.get(x)
                     {
                         for &scp in suffix {
                             if let Some(ch) = char::from_u32(scp) {
-                                self.para_text.push(sanitize_bidi_char(ch));
+                                let s = sanitize_bidi_char(ch);
+                                if is_rtl_or_bidi_ctrl(s) {
+                                    has_rtl_or_bidi = true;
+                                }
+                                self.para_text.push(s);
                             }
                         }
                     }
@@ -444,6 +554,7 @@ impl LayoutEngine {
                 row_cell_start..self.para_cells.len(),
             ));
         }
+        has_rtl_or_bidi
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1114,7 +1225,7 @@ pub(crate) fn row_bidi_map(rows: &[RenderRow], target: usize, cols: usize) -> Ro
         return RowBidiMap::identity();
     }
 
-    let bidi_info = BidiInfo::new(&para_text, Some(Level::ltr()));
+    let bidi_info = BidiInfo::new_with_data_source(&FastBidiData, &para_text, Some(Level::ltr()));
     let para_info = &bidi_info.paragraphs[0];
     let (levels, vruns) = bidi_info.visual_runs(para_info, target_byte_range);
 
@@ -1326,4 +1437,45 @@ fn item_has_arabic_join(
         prev_can_left = last.can_join_left();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_bidi_data_matches_hardcoded_for_all_unicode() {
+        for ch in '\0'..=char::MAX {
+            let expected = HardcodedBidiData.bidi_class(ch);
+            let actual = FastBidiData.bidi_class(ch);
+            assert_eq!(
+                actual, expected,
+                "FastBidiData mismatch at U+{:04X}",
+                ch as u32
+            );
+            let needs_bidi = matches!(
+                expected,
+                BidiClass::R
+                    | BidiClass::AL
+                    | BidiClass::AN
+                    | BidiClass::RLE
+                    | BidiClass::RLO
+                    | BidiClass::RLI
+                    | BidiClass::LRE
+                    | BidiClass::LRO
+                    | BidiClass::LRI
+                    | BidiClass::FSI
+                    | BidiClass::PDF
+                    | BidiClass::PDI
+            );
+            if needs_bidi {
+                assert!(
+                    is_rtl_or_bidi_ctrl(ch),
+                    "is_rtl_or_bidi_ctrl missed U+{:04X} (class {:?})",
+                    ch as u32,
+                    expected
+                );
+            }
+        }
+    }
 }
