@@ -568,6 +568,8 @@ mod tests {
             label: label.map(str::to_owned),
             revision: 1,
             active_window: wid,
+            attention_state: nd7_proto::layout::AgentAttentionState::Unknown,
+            completion_seq: 0,
             windows: vec![WindowView {
                 id: wid,
                 label: Some("tab1".to_owned()),
@@ -575,6 +577,8 @@ mod tests {
                 layout: LayoutNode::Leaf { block: bid },
                 focused_block: bid,
                 zoomed_block: None,
+                attention_state: nd7_proto::layout::AgentAttentionState::Unknown,
+                completion_seq: 0,
                 blocks: vec![BlockView {
                     id: bid,
                     label: block_label.map(str::to_owned),
@@ -588,6 +592,11 @@ mod tests {
                     rows: 24,
                     title: None,
                     creator: None,
+                    attention_state: nd7_proto::layout::AgentAttentionState::Unknown,
+                    agent_name: None,
+                    agent_session_id: None,
+                    state_change_seq: 0,
+                    completion_seq: 0,
                 }],
             }],
         }

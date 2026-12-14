@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use crate::{
     id::{BlockId, SessionId, SplitId, WindowId},
-    layout::{BlockView, FocusDirection, SessionSummary, SessionView, SplitSide},
+    layout::{
+        AgentAttentionState, BlockView, FocusDirection, SessionSummary, SessionView, SplitSide,
+    },
 };
 
 /// Empty parameter object for parameterless methods.
@@ -103,6 +105,14 @@ pub struct SessionDestroyResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSetLabelParams {
     pub session: SessionId,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WindowSetLabelParams {
+    pub session: SessionId,
+    pub window: WindowId,
     #[serde(default)]
     pub label: Option<String>,
 }
@@ -270,6 +280,8 @@ pub enum CaptureFormat {
     #[default]
     Text,
     Vt,
+    /// Plain text with soft-wrapped terminal rows rejoined using libnd7term row wrap flags.
+    Unwrapped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -323,6 +335,16 @@ pub struct BlockRespawnParams {
     pub cwd: Option<String>,
     #[serde(default)]
     pub no_sandbox: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockReportStatusParams {
+    pub block: BlockId,
+    pub state: AgentAttentionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
 }
 
 // --- Capability grants (F4) ---
@@ -477,6 +499,10 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
             "session.set_label",
             "Set or clear a session's mutable label (<= 128 chars, no control chars).",
         ),
+        doc::<WindowSetLabelParams, SessionView>(
+            "window.set_label",
+            "Set or clear a window's mutable label (<= 128 chars, no control chars).",
+        ),
         doc::<SessionNewWindowParams, SessionNewWindowResult>(
             "session.new_window",
             "Create a new window (tab) with an initial block inside a session.",
@@ -537,6 +563,10 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
             "block.respawn",
             "Terminate a block's process if alive and spawn a fresh process in the same block.",
         ),
+        doc::<BlockReportStatusParams, BlockView>(
+            "block.report_status",
+            "Report a block's 5-state agent attention status (self-only for block principals, any block for owner).",
+        ),
         doc::<DataAttachParams, DataAttachResult>(
             "data.attach",
             "Upgrade a fresh socket connection to the binary data plane for a block (sends 0x04 VT snapshot then streams 0x01/0x02/0x03).",
@@ -576,6 +606,8 @@ mod tests {
         assert!(docs.iter().any(|m| m.name == "grant.add"));
         assert!(docs.iter().any(|m| m.name == "grant.remove"));
         assert!(docs.iter().any(|m| m.name == "grant.list"));
+        assert!(docs.iter().any(|m| m.name == "window.set_label"));
+        assert!(docs.iter().any(|m| m.name == "block.report_status"));
     }
 
     #[test]

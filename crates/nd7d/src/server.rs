@@ -20,14 +20,15 @@ use nd7_proto::{
     },
     id::{BlockId, SessionId},
     methods::{
-        BlockCaptureParams, BlockCloseParams, BlockInputParams, BlockRespawnParams,
-        BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability, DataAttachParams,
-        DataAttachResult, GrantListParams, GrantModifyParams, HelpAllResult, ServerStopResult,
-        ServerVersionResult, ServerWhoamiResult, SessionAttachParams, SessionAttachResult,
-        SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams, SessionDestroyResult,
-        SessionFocusBlockParams, SessionFocusDirectionParams, SessionNewSplitParams,
-        SessionNewWindowParams, SessionResizePaneParams, SessionSetLabelParams,
-        SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams, all_method_docs,
+        BlockCaptureParams, BlockCloseParams, BlockInputParams, BlockReportStatusParams,
+        BlockRespawnParams, BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability,
+        DataAttachParams, DataAttachResult, GrantListParams, GrantModifyParams, HelpAllResult,
+        ServerStopResult, ServerVersionResult, ServerWhoamiResult, SessionAttachParams,
+        SessionAttachResult, SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams,
+        SessionDestroyResult, SessionFocusBlockParams, SessionFocusDirectionParams,
+        SessionNewSplitParams, SessionNewWindowParams, SessionResizePaneParams,
+        SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams,
+        WindowSetLabelParams, all_method_docs,
     },
 };
 use serde::de::DeserializeOwned;
@@ -605,6 +606,9 @@ async fn dispatch_rpc(
         "session.set_label" => parse_params::<SessionSetLabelParams>(req.params)
             .and_then(|p| state.session_set_label(principal, p))
             .and_then(to_val),
+        "window.set_label" => parse_params::<WindowSetLabelParams>(req.params)
+            .and_then(|p| state.window_set_label(principal, p))
+            .and_then(to_val),
         "session.new_window" => parse_params::<SessionNewWindowParams>(req.params)
             .and_then(|p| state.session_new_window(principal, p))
             .and_then(to_val),
@@ -651,6 +655,9 @@ async fn dispatch_rpc(
             .and_then(to_val),
         "block.respawn" => parse_params::<BlockRespawnParams>(req.params)
             .and_then(|p| state.block_respawn(principal, p))
+            .and_then(to_val),
+        "block.report_status" => parse_params::<BlockReportStatusParams>(req.params)
+            .and_then(|p| state.block_report_status(principal, p))
             .and_then(to_val),
         "grant.add" => parse_params::<GrantModifyParams>(req.params)
             .and_then(|p| state.grant_add(principal, p))

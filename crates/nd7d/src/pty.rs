@@ -292,13 +292,14 @@ impl BlockRuntime {
         Ok(())
     }
 
-    /// Captures scrollback + active screen in `text` or `vt` format.
+    /// Captures scrollback + active screen in `text`, `vt`, or `unwrapped` format.
     pub fn capture(&self, format: CaptureFormat, trim: bool, unwrap: bool) -> (String, u16, u16) {
         let term = self.terminal.lock().expect("terminal lock poisoned");
         let cols = term.cols();
         let rows = term.rows();
         let content = match format {
             CaptureFormat::Text => term.format_text(trim, unwrap),
+            CaptureFormat::Unwrapped => term.format_text(trim, true),
             CaptureFormat::Vt => {
                 let opts = FormatterOptions {
                     emit: Format::Vt,
