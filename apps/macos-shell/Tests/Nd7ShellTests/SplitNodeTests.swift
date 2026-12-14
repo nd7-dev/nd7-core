@@ -1,3 +1,4 @@
+import CoreGraphics
 import Testing
 
 import Nd7CoreModel
@@ -107,5 +108,140 @@ struct SplitNodeTests {
     private func ratio(of node: SplitNode) -> Double? {
         guard case let .split(_, _, ratio, _, _) = node else { return nil }
         return ratio
+    }
+}
+
+struct SplitNodeGeometryTests {
+    private let a = BlockID()
+    private let b = BlockID()
+    private let c = BlockID()
+    private let d = BlockID()
+
+    /// `a` `b` over `c` `d`, in even quarters.
+    private var grid: SplitNode {
+        .split(
+            id: SplitID(),
+            axis: .vertical,
+            ratio: 0.5,
+            first: row(a, b),
+            second: row(c, d)
+        )
+    }
+
+    /// `a` down the left, `b` over `c` on the right.
+    private var uneven: SplitNode {
+        .split(
+            id: SplitID(),
+            axis: .horizontal,
+            ratio: 0.6,
+            first: .leaf(a),
+            second: .split(id: SplitID(), axis: .vertical, ratio: 0.3, first: .leaf(b), second: .leaf(c))
+        )
+    }
+
+    private func row(_ left: BlockID, _ right: BlockID) -> SplitNode {
+        .split(id: SplitID(), axis: .horizontal, ratio: 0.5, first: .leaf(left), second: .leaf(right))
+    }
+
+    @Test func oneLeafFillsTheRect() {
+        let rect = CGRect(x: 0, y: 0, width: 100, height: 50)
+        #expect(SplitNode.leaf(a).frames(in: rect) == [a: rect])
+    }
+
+    @Test func aHorizontalSplitPutsTheFirstChildOnTheLeft() {
+        let tree = SplitNode.split(
+            id: SplitID(), axis: .horizontal, ratio: 0.25, first: .leaf(a), second: .leaf(b)
+        )
+
+        let frames = tree.frames(in: CGRect(x: 0, y: 0, width: 100, height: 50))
+
+        #expect(frames[a] == CGRect(x: 0, y: 0, width: 25, height: 50))
+        #expect(frames[b] == CGRect(x: 25, y: 0, width: 75, height: 50))
+    }
+
+    @Test func aVerticalSplitPutsTheFirstChildOnTop() {
+        let tree = SplitNode.split(
+            id: SplitID(), axis: .vertical, ratio: 0.4, first: .leaf(a), second: .leaf(b)
+        )
+
+        let frames = tree.frames(in: CGRect(x: 0, y: 0, width: 100, height: 50))
+
+        #expect(frames[a] == CGRect(x: 0, y: 0, width: 100, height: 20))
+        #expect(frames[b] == CGRect(x: 0, y: 20, width: 100, height: 30))
+    }
+
+    @Test func framesFillTheRectTheyAreGiven() {
+        let frames = grid.frames(in: CGRect(x: 10, y: 20, width: 100, height: 60))
+
+        #expect(frames.count == 4)
+        #expect(frames[a] == CGRect(x: 10, y: 20, width: 50, height: 30))
+        #expect(frames[b] == CGRect(x: 60, y: 20, width: 50, height: 30))
+        #expect(frames[c] == CGRect(x: 10, y: 50, width: 50, height: 30))
+        #expect(frames[d] == CGRect(x: 60, y: 50, width: 50, height: 30))
+    }
+
+    @Test func movesTheFocusAroundAGrid() {
+        #expect(grid.neighbor(of: a, direction: .right) == b)
+        #expect(grid.neighbor(of: b, direction: .left) == a)
+        #expect(grid.neighbor(of: a, direction: .down) == c)
+        #expect(grid.neighbor(of: d, direction: .up) == b)
+    }
+
+    @Test func findsNoNeighborOffTheEdge() {
+        #expect(grid.neighbor(of: a, direction: .up) == nil)
+        #expect(grid.neighbor(of: a, direction: .left) == nil)
+        #expect(grid.neighbor(of: d, direction: .down) == nil)
+        #expect(grid.neighbor(of: d, direction: .right) == nil)
+        #expect(grid.neighbor(of: BlockID(), direction: .right) == nil)
+    }
+
+    @Test func picksTheNearestPaneInTheDirection() {
+        let columns = SplitNode.split(
+            id: SplitID(),
+            axis: .horizontal,
+            ratio: 0.33,
+            first: .leaf(a),
+            second: .split(id: SplitID(), axis: .horizontal, ratio: 0.5, first: .leaf(b), second: .leaf(c))
+        )
+
+        #expect(columns.neighbor(of: a, direction: .right) == b)
+        #expect(columns.neighbor(of: c, direction: .left) == b)
+    }
+
+    /// The edge between `b` and `c` is one subtree's `0.36 + 0.54` against the
+    /// other's `0.9`, which are not the same double.
+    @Test func findsNeighborsAcrossARoundedEdge() {
+        let columns = SplitNode.split(
+            id: SplitID(),
+            axis: .horizontal,
+            ratio: 0.9,
+            first: .split(id: SplitID(), axis: .horizontal, ratio: 0.4, first: .leaf(a), second: .leaf(b)),
+            second: .leaf(c)
+        )
+
+        #expect(columns.neighbor(of: b, direction: .right) == c)
+        #expect(columns.neighbor(of: c, direction: .left) == b)
+        #expect(columns.neighbor(of: a, direction: .right) == b)
+        #expect(columns.neighbor(of: b, direction: .left) == a)
+    }
+
+    @Test func breaksATieOnOverlapWithTheTallerPane() {
+        #expect(uneven.neighbor(of: a, direction: .right) == c)
+        #expect(uneven.neighbor(of: b, direction: .left) == a)
+        #expect(uneven.neighbor(of: c, direction: .left) == a)
+        #expect(uneven.neighbor(of: b, direction: .down) == c)
+        #expect(uneven.neighbor(of: a, direction: .down) == nil)
+    }
+
+    @Test func breaksAnEvenTieOnLayoutOrder() {
+        let evenRight = SplitNode.split(
+            id: SplitID(),
+            axis: .horizontal,
+            ratio: 0.5,
+            first: .leaf(a),
+            second: .split(id: SplitID(), axis: .vertical, ratio: 0.5, first: .leaf(b), second: .leaf(c))
+        )
+
+        #expect(evenRight.neighbor(of: a, direction: .right) == b)
     }
 }
