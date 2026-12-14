@@ -22,6 +22,9 @@ pub const SCHEMA_VERSION: u16 = 0;
 /// Producer and evidence class for events built from Claude Code hooks.
 pub const SOURCE_CLAUDE_CODE: &str = "intent:claude-code";
 
+/// Producer and evidence class for audit events emitted by `nd7d`.
+pub const SOURCE_SERVER_ND7D: &str = "server:nd7d";
+
 /// One frame of the session log.
 ///
 /// Frames are written here and read back only by the tests, so `Deserialize`
@@ -83,7 +86,7 @@ pub fn hash_sealed_prefix(prefix: &[u8]) -> blake3::Hash {
     blake3::Hasher::new().update(prefix).update(b"}").finalize()
 }
 
-/// Event kinds of Phase 1 (SCHEMA.md section 2).
+/// Event kinds of Phase 1 and `server:nd7d` (SCHEMA.md section 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -95,6 +98,14 @@ pub enum Kind {
     TurnEnd,
     /// Any hook event without a dedicated kind. `body.raw` holds the payload.
     Hook,
+    /// Multiplexer RPC or data-plane handshake recorded by `nd7d`.
+    ApiCall,
+    /// API-injected terminal input (`block.input`) recorded by `nd7d`.
+    Input,
+    /// Block process spawn recorded by `nd7d`.
+    Spawn,
+    /// Capability grant added or removed by the owner.
+    GrantChange,
 }
 
 /// Body of an `intent:claude-code` event: the common section shared by every
@@ -212,15 +223,98 @@ impl Event {
     /// Serializing an `Event` cannot fail: every field is a plain type or a
     /// JSON value.
     pub fn seal(&self) -> (String, String) {
-        let mut line = serde_json::to_string(self).expect("Event is always serializable");
         debug_assert!(self.hash.is_none(), "seal() takes an unsealed event");
-        let hash = blake3::hash(line.as_bytes()).to_hex().to_string();
-        line.pop(); // the closing brace
-        line.push_str(",\"hash\":\"");
-        line.push_str(&hash);
-        line.push_str("\"}\n");
-        (line, hash)
+        seal_serializable(self)
     }
+}
+
+/// Kind-specific body for `source: server:nd7d` audit frames (SCHEMA.md §2.1).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(untagged)]
+pub enum ServerBody {
+    ApiCall {
+        principal: Value,
+        method: String,
+        params: Value,
+        result_code: String,
+    },
+    Input {
+        block: String,
+        principal: Value,
+        parts: Value,
+    },
+    Spawn {
+        block: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creator: Option<String>,
+        argv: Vec<String>,
+        cwd: String,
+        policy_hash: String,
+        sandboxed: bool,
+    },
+    GrantChange {
+        verb: String,
+        target_block: String,
+        grantee_block: String,
+        capabilities: Vec<String>,
+    },
+}
+
+/// One server audit frame emitted by `nd7d`, sharing the exact envelope layout
+/// of [`Event`] so `SessionLog::verify`, `nd7 verify`, and `nd7 ship` handle
+/// both unchanged.
+///
+/// Field order matters: do not reorder.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub struct ServerEvent {
+    pub v: u16,
+    pub session_id: String,
+    pub seq: u64,
+    pub ts: i64,
+    pub host: String,
+    pub source: String,
+    pub kind: Kind,
+    pub prev: String,
+    pub body: ServerBody,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+impl ServerEvent {
+    /// Builds an unsealed `server:nd7d` audit frame; `seq`, `prev`, and `hash`
+    /// are assigned by [`crate::session_log::SessionLog::append_server_event`].
+    pub fn new(session_id: String, inv: Invocation, kind: Kind, body: ServerBody) -> Self {
+        Self {
+            v: SCHEMA_VERSION,
+            session_id,
+            seq: 0,
+            ts: inv.ts,
+            host: inv.host,
+            source: SOURCE_SERVER_ND7D.to_owned(),
+            kind,
+            prev: String::new(),
+            body,
+            hash: None,
+        }
+    }
+
+    /// Serializes once and splices the BLAKE3 hash as the final JSON member.
+    pub fn seal(&self) -> (String, String) {
+        debug_assert!(self.hash.is_none(), "seal() takes an unsealed event");
+        seal_serializable(self)
+    }
+}
+
+fn seal_serializable<T: Serialize>(value: &T) -> (String, String) {
+    let mut line = serde_json::to_string(value).expect("audit event is always serializable");
+    let hash = blake3::hash(line.as_bytes()).to_hex().to_string();
+    line.pop(); // the closing brace
+    line.push_str(",\"hash\":\"");
+    line.push_str(&hash);
+    line.push_str("\"}\n");
+    (line, hash)
 }
 
 impl Body {
