@@ -27,6 +27,8 @@ use nd7term::{
 };
 use tokio::sync::{broadcast, watch};
 
+use crate::peer::{ProcessIdentity, process_identity};
+
 /// Default server-side scrollback cap in lines (per F1 specification).
 pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 /// Default initial PTY width.
@@ -69,6 +71,7 @@ pub struct BlockRuntime {
     master_write: Mutex<File>,
     master_fd: RawFd,
     pid: u32,
+    process_id: ProcessIdentity,
     terminal: Arc<Mutex<Terminal>>,
     title: Arc<Mutex<Option<String>>>,
     output_tx: broadcast::Sender<Bytes>,
@@ -121,6 +124,7 @@ impl BlockRuntime {
 
         let mut child = cmd.spawn()?;
         let pid = child.id();
+        let process_id = process_identity(pid);
 
         // Drop the parent's copy of the slave PTY so the master sees EOF when
         // all child processes close it.
@@ -192,6 +196,7 @@ impl BlockRuntime {
             master_write: Mutex::new(master_write_file),
             master_fd: master_raw,
             pid,
+            process_id,
             terminal,
             title,
             output_tx,
@@ -204,6 +209,10 @@ impl BlockRuntime {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub fn process_identity(&self) -> ProcessIdentity {
+        self.process_id
     }
 
     pub fn exit_state(&self) -> ExitState {

@@ -28,6 +28,7 @@ use serde_json::json;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
+    peer::ProcessIdentity,
     pty::{BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, SpawnSpec},
     tree,
 };
@@ -165,8 +166,8 @@ pub struct ServerState {
 #[derive(Default)]
 struct InnerState {
     sessions: Vec<SessionEntry>,
-    /// Fast token -> (BlockId, root_pid) lookup for `nd7d.sock` authentication.
-    tokens: HashMap<String, (BlockId, u32)>,
+    /// Fast token -> (BlockId, ProcessIdentity) lookup for `nd7d.sock` authentication.
+    tokens: HashMap<String, (BlockId, ProcessIdentity)>,
 }
 
 struct SpawnOpts {
@@ -226,8 +227,8 @@ impl ServerState {
         let _ = self.event_tx.send(frame);
     }
 
-    /// Validates a block token on `nd7d.sock`, returning `(block_id, root_pid)`.
-    pub fn lookup_token(&self, token: &str) -> Option<(BlockId, u32)> {
+    /// Validates a block token on `nd7d.sock`, returning `(block_id, ProcessIdentity)`.
+    pub fn lookup_token(&self, token: &str) -> Option<(BlockId, ProcessIdentity)> {
         let inner = self.inner.lock().expect("state lock poisoned");
         inner.tokens.get(token).copied()
     }
@@ -353,7 +354,7 @@ impl ServerState {
             no_sandbox: params.no_sandbox,
             token: token.clone(),
         })?;
-        let pid = runtime.pid();
+        let proc_id = runtime.process_identity();
 
         let block_entry = BlockEntry {
             id: block_id,
@@ -391,7 +392,7 @@ impl ServerState {
                     format!("maximum of {MAX_SESSIONS} sessions reached"),
                 ));
             }
-            inner.tokens.insert(token, (block_id, pid));
+            inner.tokens.insert(token, (block_id, proc_id));
             inner.sessions.push(session);
         }
 
@@ -538,7 +539,7 @@ impl ServerState {
             no_sandbox: params.no_sandbox,
             token: token.clone(),
         })?;
-        let pid = runtime.pid();
+        let proc_id = runtime.process_identity();
 
         let view = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -580,7 +581,7 @@ impl ServerState {
             }
             session.revision += 1;
             let view = session.view();
-            inner.tokens.insert(token, (block_id, pid));
+            inner.tokens.insert(token, (block_id, proc_id));
             view
         };
 
@@ -661,7 +662,7 @@ impl ServerState {
             no_sandbox: params.no_sandbox,
             token: token.clone(),
         })?;
-        let pid = runtime.pid();
+        let proc_id = runtime.process_identity();
 
         let (view, window_id) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -723,7 +724,7 @@ impl ServerState {
             let wid = window.id;
             session.revision += 1;
             let view = session.view();
-            inner.tokens.insert(token, (new_block_id, pid));
+            inner.tokens.insert(token, (new_block_id, proc_id));
             (view, wid)
         };
 
@@ -1265,7 +1266,7 @@ impl ServerState {
             no_sandbox: effective_no_sandbox,
             token: token.clone(),
         })?;
-        let new_pid = new_rt.pid();
+        let new_proc_id = new_rt.process_identity();
 
         let (old_rt, session_id, rev, view) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -1295,7 +1296,7 @@ impl ServerState {
             session.revision += 1;
             let sid = session.id;
             let rev = session.revision;
-            inner.tokens.insert(token, (params.block, new_pid));
+            inner.tokens.insert(token, (params.block, new_proc_id));
             (old, sid, rev, view)
         };
 

@@ -38,7 +38,7 @@ use tokio::{
 };
 
 use crate::{
-    peer::{current_uid, is_descendant_of, peer_cred},
+    peer::{current_uid, is_descendant_of_verified, peer_cred},
     state::{Principal, ServerState},
 };
 
@@ -334,7 +334,7 @@ fn authenticate(
                     "missing ND7_TOKEN on nd7d.sock",
                 ));
             };
-            let Some((block_id, root_pid)) = state.lookup_token(tok) else {
+            let Some((block_id, proc_id)) = state.lookup_token(tok) else {
                 return Err(RpcError::new(
                     ErrorCode::PermissionDenied,
                     "invalid ND7_TOKEN",
@@ -346,7 +346,7 @@ fn authenticate(
                     "could not verify peer PID for block token",
                 ));
             };
-            if !is_descendant_of(pid, root_pid) {
+            if !is_descendant_of_verified(pid, proc_id) {
                 return Err(RpcError::new(
                     ErrorCode::PermissionDenied,
                     "peer process does not descend from token's block",
