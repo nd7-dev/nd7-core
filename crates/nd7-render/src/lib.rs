@@ -6,6 +6,7 @@
 pub mod atlas;
 pub mod ffi;
 pub mod font;
+pub mod scene;
 
 /// Crate version exposed to native clients.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
