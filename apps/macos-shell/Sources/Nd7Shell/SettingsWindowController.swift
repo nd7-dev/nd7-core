@@ -630,7 +630,7 @@ private struct ShortcutsSettingsPane: View {
         ("Close Pane", "⌘W"),
         ("Focus Neighboring Pane", "⌥⌘← / → / ↑ / ↓"),
         ("Toggle Pane Zoom", "⇧⌘↩"),
-        ("Quick Actions", "⌃⇧P"),
+        ("Quick Actions", "⇧⌘P"),
         ("Switch Window", "⌘K"),
         ("Toggle Sidebar", "⌃⌘S"),
         ("Bigger / Smaller / Reset Font", "⌘+ / ⌘- / ⌘0"),

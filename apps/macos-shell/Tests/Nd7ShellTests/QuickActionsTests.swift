@@ -200,7 +200,7 @@ struct QuickActionsTests {
         #expect(!controller.runQuickAction(id: "nonexistent.command"))
     }
 
-    @Test func installsCtrlShiftPMenuItemAndHonorsConfigOverride() {
+    @Test func installsShiftCmdPMenuItemAndHonorsConfigOverride() {
         let defaultMenu = buildMainMenu()
         let items = defaultMenu.items.compactMap(\.submenu).flatMap(\.items)
         let quickItem = items.first {
@@ -208,13 +208,13 @@ struct QuickActionsTests {
         }
         #expect(quickItem != nil)
         #expect(quickItem?.keyEquivalent == "p")
-        #expect(quickItem?.keyEquivalentModifierMask == [.control, .shift])
+        #expect(quickItem?.keyEquivalentModifierMask == [.shift, .command])
 
-        let custom = buildMainMenu(keybindings: .init(overrides: ["quick_actions": "cmd+shift+p"]))
+        let custom = buildMainMenu(keybindings: .init(overrides: ["quick_actions": "ctrl+shift+p"]))
         let customItem = custom.items.compactMap(\.submenu).flatMap(\.items).first {
             $0.action == #selector(MainWindowController.toggleQuickActionsAction(_:))
         }
         #expect(customItem?.keyEquivalent == "p")
-        #expect(customItem?.keyEquivalentModifierMask == [.command, .shift])
+        #expect(customItem?.keyEquivalentModifierMask == [.control, .shift])
     }
 }

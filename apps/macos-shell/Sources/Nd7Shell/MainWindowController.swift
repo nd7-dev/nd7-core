@@ -567,6 +567,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
         quickActionsView = overlay
+        host.makeFirstResponder(overlay)
     }
 
     private func dismissQuickActions(refocusTerminal: Bool = true) {
@@ -577,8 +578,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Intercepts non-Command keybindings (like the default `⌃⇧P` Quick Actions
-    /// shortcut) before AppKit forwards `keyDown` to the terminal PTY.
+    /// Intercepts non-Command Quick Actions shortcuts (`⌃⇧P` secondary alias by
+    /// default, or any custom non-Command `[keybindings] quick_actions` override)
+    /// before AppKit forwards `keyDown` to the terminal PTY. The primary `⇧⌘P`
+    /// default is handled natively by `MainMenu`.
     private func handleWindowKeyDown(_ event: NSEvent) -> Bool {
         let spec = settings.keybindings["quick_actions"] ?? "ctrl+shift+p"
         guard let parsed = parseKeybinding(spec), !parsed.modifiers.contains(.command) else {
