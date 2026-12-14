@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/nd7-render"]
+members = [".", "crates/nd7-proto", "crates/nd7-render"]
 default-members = ["."]
 resolver = "3"
 
