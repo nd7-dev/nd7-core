@@ -7,7 +7,7 @@
 //! Plain ASCII / built-in-only paragraphs bypass bidi and shaping completely.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
 use nd7term::grid::{CellWide, style_flags};
@@ -22,6 +22,60 @@ use crate::shaper::{Direction, ShapedGlyph};
 
 /// Maximum cached shaped runs before the cache is cleared.
 const MAX_CACHED_RUNS: usize = 4096;
+
+/// Pass-through hasher for pre-hashed `u64` cache keys (avoids SipHash on hot lookups).
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("IdentityU64Hasher only hashes precomputed u64 keys");
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
+
+/// Fast 64-bit FNV-1a hash for shaped-run cache keys (verified with exact equality on hit).
+#[inline]
+fn hash_run_key(
+    font_idx: u16,
+    script_tag: &str,
+    direction: Direction,
+    synth_bold: bool,
+    cell_width: u8,
+    cell_count: u16,
+    text: &str,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let meta = u64::from(font_idx)
+        | (u64::from(direction as u8) << 16)
+        | (u64::from(synth_bold) << 17)
+        | (u64::from(cell_width) << 18)
+        | (u64::from(cell_count) << 24);
+    mix(&mut h, meta);
+    for &b in script_tag.as_bytes() {
+        mix(&mut h, u64::from(b));
+    }
+    for &b in text.as_bytes() {
+        mix(&mut h, u64::from(b));
+    }
+    h
+}
 
 /// Logical <-> visual column map for one viewport row.
 ///
@@ -38,6 +92,13 @@ impl RowBidiMap {
     #[inline]
     pub(crate) fn identity() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn clear_to_identity(&mut self) {
+        self.logical_to_visual.clear();
+        self.visual_to_logical.clear();
+        self.visual_is_rtl.clear();
     }
 
     #[inline]
@@ -111,24 +172,44 @@ struct LogicalCell {
     wide: bool,
 }
 
+/// One cached, already-rasterized glyph positioned relative to its item's
+/// visual span left (`vis_min * cw`).
+#[derive(Debug, Clone, Copy)]
+struct CachedPlacedGlyph {
+    cached: CachedGlyph,
+    /// Index into `item_cells` that supplies the glyph's logical source column.
+    cell_idx: u16,
+    /// X offset from `span_left` in physical pixels (already includes `cached.left`).
+    x_off_px: f32,
+    width_px: f32,
+    y_offset: f32,
+}
+
 #[derive(Debug)]
 struct CachedRun {
     font_idx: u16,
     script_tag: &'static str,
     direction: Direction,
+    synth_bold: bool,
+    cell_width: u8,
+    cell_count: u16,
     text: String,
-    glyphs: Vec<ShapedGlyph>,
+    glyphs: Vec<CachedPlacedGlyph>,
 }
 
-/// Reusable per-frame layout scratch buffers and shaped-run cache.
+/// Reusable per-frame layout scratch buffers and rasterized shaped-run cache.
 #[derive(Default)]
 pub(crate) struct LayoutEngine {
     para_text: String,
     para_cells: Vec<LogicalCell>,
     row_ranges: Vec<(Range<usize>, Range<usize>)>,
+    scratch_run_spans: Vec<(Range<usize>, bool, u16)>,
+    scratch_items: Vec<RunItem>,
+    scratch_scripts: Vec<Script>,
     scratch_shaped: Vec<ShapedGlyph>,
     cache_generation: u64,
-    run_cache: HashMap<u64, CachedRun>,
+    cache_atlas_gen: (u64, u64),
+    run_cache: FastU64Map<CachedRun>,
 }
 
 impl LayoutEngine {
@@ -137,9 +218,13 @@ impl LayoutEngine {
             para_text: String::with_capacity(512),
             para_cells: Vec::with_capacity(256),
             row_ranges: Vec::with_capacity(8),
+            scratch_run_spans: Vec::with_capacity(16),
+            scratch_items: Vec::with_capacity(32),
+            scratch_scripts: Vec::with_capacity(256),
             scratch_shaped: Vec::with_capacity(128),
             cache_generation: 0,
-            run_cache: HashMap::with_capacity(256),
+            cache_atlas_gen: (0, 0),
+            run_cache: FastU64Map::with_capacity_and_hasher(256, Default::default()),
         }
     }
 
@@ -156,9 +241,14 @@ impl LayoutEngine {
         atlas: &mut GlyphAtlas,
         out_rows: &mut [RowLayout],
     ) {
-        if self.cache_generation != fonts.cache_generation() {
+        let atlas_gen = (
+            atlas.mask_atlas().generation(),
+            atlas.color_atlas().generation(),
+        );
+        if self.cache_generation != fonts.cache_generation() || self.cache_atlas_gen != atlas_gen {
             self.run_cache.clear();
             self.cache_generation = fonts.cache_generation();
+            self.cache_atlas_gen = atlas_gen;
         }
 
         let metrics = fonts.metrics();
@@ -166,7 +256,7 @@ impl LayoutEngine {
 
         if self.para_text.is_empty() {
             for slot in out_rows.iter_mut() {
-                slot.bidi = RowBidiMap::identity();
+                slot.bidi.clear_to_identity();
                 slot.glyphs.clear();
             }
             return;
@@ -177,6 +267,7 @@ impl LayoutEngine {
         let para_text = std::mem::take(&mut self.para_text);
         let para_cells = std::mem::take(&mut self.para_cells);
         let row_ranges = std::mem::take(&mut self.row_ranges);
+        let mut run_spans = std::mem::take(&mut self.scratch_run_spans);
 
         let bidi_info = BidiInfo::new(&para_text, Some(Level::ltr()));
         let para_info = &bidi_info.paragraphs[0];
@@ -189,23 +280,27 @@ impl LayoutEngine {
             slot.glyphs.clear();
 
             if row_cells.is_empty() || byte_range.is_empty() {
-                slot.bidi = RowBidiMap::identity();
+                slot.bidi.clear_to_identity();
                 continue;
             }
 
             let (levels, vruns) = bidi_info.visual_runs(para_info, byte_range.clone());
-            let mut l2v = vec![0u16; row_cols];
-            let mut v2l = vec![0u16; row_cols];
-            let mut v_rtl = vec![false; row_cols];
+            // Reuse `slot.bidi`'s existing allocations in place.
+            slot.bidi.logical_to_visual.clear();
+            slot.bidi.visual_to_logical.clear();
+            slot.bidi.visual_is_rtl.clear();
+            slot.bidi.logical_to_visual.reserve(row_cols);
+            slot.bidi.visual_to_logical.reserve(row_cols);
+            slot.bidi.visual_is_rtl.resize(row_cols, false);
             for c in 0..row_cols {
-                l2v[c] = c as u16;
-                v2l[c] = c as u16;
+                slot.bidi.logical_to_visual.push(c as u16);
+                slot.bidi.visual_to_logical.push(c as u16);
             }
 
             let mut any_reordered = false;
             let mut any_rtl = false;
             let mut vis_col = 0u16;
-            let mut run_spans: Vec<(Range<usize>, bool, u16)> = Vec::with_capacity(vruns.len());
+            run_spans.clear();
 
             for vrun in &vruns {
                 let c_start = row_cells.partition_point(|c| c.byte_start < vrun.start);
@@ -222,9 +317,9 @@ impl LayoutEngine {
                             let lc = cell.logical_col + w;
                             let vc = vis_col + w;
                             if usize::from(lc) < row_cols && usize::from(vc) < row_cols {
-                                l2v[usize::from(lc)] = vc;
-                                v2l[usize::from(vc)] = lc;
-                                v_rtl[usize::from(vc)] = true;
+                                slot.bidi.logical_to_visual[usize::from(lc)] = vc;
+                                slot.bidi.visual_to_logical[usize::from(vc)] = lc;
+                                slot.bidi.visual_is_rtl[usize::from(vc)] = true;
                                 if lc != vc {
                                     any_reordered = true;
                                 }
@@ -238,8 +333,8 @@ impl LayoutEngine {
                             let lc = cell.logical_col + w;
                             let vc = vis_col + w;
                             if usize::from(lc) < row_cols && usize::from(vc) < row_cols {
-                                l2v[usize::from(lc)] = vc;
-                                v2l[usize::from(vc)] = lc;
+                                slot.bidi.logical_to_visual[usize::from(lc)] = vc;
+                                slot.bidi.visual_to_logical[usize::from(vc)] = lc;
                                 if lc != vc {
                                     any_reordered = true;
                                 }
@@ -251,22 +346,16 @@ impl LayoutEngine {
                 run_spans.push((c_start..c_end, rtl, run_vis_start));
             }
 
-            slot.bidi = if any_reordered || any_rtl {
-                RowBidiMap {
-                    logical_to_visual: l2v,
-                    visual_to_logical: v2l,
-                    visual_is_rtl: v_rtl,
-                }
-            } else {
-                RowBidiMap::identity()
-            };
+            if !any_reordered && !any_rtl {
+                slot.bidi.clear_to_identity();
+            }
 
             // Itemize and shape each visual run left to right.
-            for (c_range, rtl, _run_vis_start) in run_spans {
+            for (c_range, rtl, _run_vis_start) in &run_spans {
                 self.shape_visual_run(
                     &para_text,
-                    &row_cells[c_range],
-                    rtl,
+                    &row_cells[c_range.clone()],
+                    *rtl,
                     &slot.bidi,
                     metrics,
                     fonts,
@@ -280,6 +369,7 @@ impl LayoutEngine {
         self.para_text = para_text;
         self.para_cells = para_cells;
         self.row_ranges = row_ranges;
+        self.scratch_run_spans = run_spans;
     }
 
     fn build_paragraph_buffer(&mut self, para_rows: &[RenderRow], cols: usize) {
@@ -368,11 +458,13 @@ impl LayoutEngine {
         atlas: &mut GlyphAtlas,
         out_glyphs: &mut Vec<PlacedGlyph>,
     ) {
-        let mut items: Vec<RunItem> = Vec::with_capacity(8);
+        let mut items = std::mem::take(&mut self.scratch_items);
+        let mut cell_scripts = std::mem::take(&mut self.scratch_scripts);
+        items.clear();
+        cell_scripts.clear();
 
         // First resolve the script of every `Text` cell in this run, attaching
         // Common/Inherited/Unknown characters to their neighbor's script.
-        let mut cell_scripts: Vec<Script> = Vec::with_capacity(run_cells.len());
         let mut prev_script: Option<Script> = None;
         for cell in run_cells {
             if cell.kind != CellKind::Text {
@@ -507,8 +599,8 @@ impl LayoutEngine {
         }
 
         let direction = if rtl { Direction::Rtl } else { Direction::Ltr };
-        for item in items {
-            match item {
+        for item in &items {
+            match item.clone() {
                 RunItem::Builtin { logical_col, cp } => {
                     if let Some(cached) = builtin::builtin_glyph(cp, metrics, atlas) {
                         let vis_col = bidi.logical_to_visual(logical_col);
@@ -533,39 +625,39 @@ impl LayoutEngine {
                     let item_byte_end = item_cells[item_cells.len() - 1].byte_end;
                     let item_text = &para_text[item_byte_start..item_byte_end];
 
-                    // Fast path inside mixed rows: single printable ASCII cell with primary font.
+                    // Fast path inside mixed rows: pure printable LTR ASCII runs
+                    // (e.g. "0123456789", "hello", "ls") go straight through the O(1)
+                    // ASCII cache without hashing, shaping, or atlas lookups.
                     if !rtl
                         && !is_emoji
-                        && item_cells.len() == 1
-                        && item_text.len() == 1
-                        && item_text.as_bytes()[0].is_ascii_graphic()
+                        && item_text.len() == item_cells.len()
+                        && item_text.is_ascii()
                     {
-                        let cell = item_cells[0];
-                        let cached =
-                            fonts.rasterize_ascii(item_text.as_bytes()[0], cell.style, atlas);
-                        let vis_col = bidi.logical_to_visual(cell.logical_col);
-                        out_glyphs.push(PlacedGlyph {
-                            cached,
-                            logical_col: cell.logical_col,
-                            x_px: f32::from(vis_col) * metrics.width_px + cached.left as f32,
-                            width_px: cached.width as f32,
-                            y_offset: 0.0,
-                        });
+                        for (cell, &b) in item_cells.iter().zip(item_text.as_bytes()) {
+                            if b.is_ascii_graphic() {
+                                let cached = fonts.rasterize_ascii(b, cell.style, atlas);
+                                let vis_col = bidi.logical_to_visual(cell.logical_col);
+                                out_glyphs.push(PlacedGlyph {
+                                    cached,
+                                    logical_col: cell.logical_col,
+                                    x_px: f32::from(vis_col) * metrics.width_px
+                                        + cached.left as f32,
+                                    width_px: cached.width as f32,
+                                    y_offset: 0.0,
+                                });
+                            }
+                        }
                         continue;
                     }
 
-                    let script_tag = script.short_name();
-                    let shaped =
-                        self.shape_cached(fonts, font_idx, script_tag, direction, item_text);
-
-                    place_item_glyphs(
+                    self.place_item_cached(
                         item_text,
                         item_byte_start,
                         item_cells,
-                        &shaped,
                         font_idx,
                         synth_bold,
                         script,
+                        direction,
                         rtl,
                         bidi,
                         metrics,
@@ -573,59 +665,191 @@ impl LayoutEngine {
                         atlas,
                         out_glyphs,
                     );
-                    self.scratch_shaped = shaped;
                 }
             }
         }
+
+        self.scratch_items = items;
+        self.scratch_scripts = cell_scripts;
     }
 
-    fn shape_cached(
+    #[allow(clippy::too_many_arguments)]
+    fn place_item_cached(
         &mut self,
-        fonts: &mut FontEngine,
+        item_text: &str,
+        item_byte_start: usize,
+        item_cells: &[LogicalCell],
         font_idx: u16,
-        script_tag: &'static str,
+        synth_bold: bool,
+        script: Script,
         direction: Direction,
-        text: &str,
-    ) -> Vec<ShapedGlyph> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        font_idx.hash(&mut h);
-        script_tag.hash(&mut h);
-        direction.hash(&mut h);
-        text.hash(&mut h);
-        let key_hash = h.finish();
-
-        if let Some(hit) = self.run_cache.get(&key_hash)
-            && hit.font_idx == font_idx
-            && hit.script_tag == script_tag
-            && hit.direction == direction
-            && hit.text == text
-        {
-            let mut out = std::mem::take(&mut self.scratch_shaped);
-            out.clear();
-            out.extend_from_slice(&hit.glyphs);
-            return out;
+        rtl: bool,
+        bidi: &RowBidiMap,
+        metrics: CellMetrics,
+        fonts: &mut FontEngine,
+        atlas: &mut GlyphAtlas,
+        out_glyphs: &mut Vec<PlacedGlyph>,
+    ) {
+        if item_cells.is_empty() {
+            return;
         }
 
-        let mut out = std::mem::take(&mut self.scratch_shaped);
-        fonts.shape_run_into(font_idx, text, Some(script_tag), direction, &mut out);
-
-        if self.run_cache.len() >= MAX_CACHED_RUNS {
-            self.run_cache.clear();
+        // Compute the item's visual column span and check whether cell widths are
+        // uniform (1 = all narrow, 2 = all wide, 0 = mixed). Uniform-width items
+        // cache their already-rasterized relative glyph placements directly.
+        let mut vis_min = u16::MAX;
+        let mut vis_max = 0u16;
+        let first_w = item_cells[0].width;
+        let mut uniform_width = first_w;
+        for c in item_cells {
+            if c.width != first_w {
+                uniform_width = 0;
+            }
+            for w in 0..u16::from(c.width) {
+                let vc = bidi.logical_to_visual(c.logical_col + w);
+                vis_min = vis_min.min(vc);
+                vis_max = vis_max.max(vc + 1);
+            }
         }
-        self.run_cache.insert(
-            key_hash,
-            CachedRun {
+        if vis_min >= vis_max {
+            return;
+        }
+
+        let span_left = f32::from(vis_min) * metrics.width_px;
+        let script_tag = script.short_name();
+        let cell_count = u16::try_from(item_cells.len()).unwrap_or(0);
+        let cacheable = uniform_width != 0 && cell_count > 0;
+
+        if cacheable {
+            let key_hash = hash_run_key(
                 font_idx,
                 script_tag,
                 direction,
-                text: text.to_owned(),
-                glyphs: out.clone(),
-            },
-        );
-        out
+                synth_bold,
+                uniform_width,
+                cell_count,
+                item_text,
+            );
+            if let Some(hit) = self.run_cache.get(&key_hash)
+                && hit.font_idx == font_idx
+                && hit.script_tag == script_tag
+                && hit.direction == direction
+                && hit.synth_bold == synth_bold
+                && hit.cell_width == uniform_width
+                && hit.cell_count == cell_count
+                && hit.text == item_text
+            {
+                out_glyphs.reserve(hit.glyphs.len());
+                for g in &hit.glyphs {
+                    out_glyphs.push(PlacedGlyph {
+                        cached: g.cached,
+                        logical_col: item_cells[usize::from(g.cell_idx)].logical_col,
+                        x_px: span_left + g.x_off_px,
+                        width_px: g.width_px,
+                        y_offset: g.y_offset,
+                    });
+                }
+                return;
+            }
+
+            let mut shaped = std::mem::take(&mut self.scratch_shaped);
+            fonts.shape_run_into(
+                font_idx,
+                item_text,
+                Some(script_tag),
+                direction,
+                &mut shaped,
+            );
+
+            let mut cached_glyphs = Vec::with_capacity(shaped.len());
+            place_item_glyphs(
+                item_text,
+                item_byte_start,
+                item_cells,
+                &shaped,
+                font_idx,
+                synth_bold,
+                script,
+                rtl,
+                bidi,
+                metrics,
+                fonts,
+                atlas,
+                vis_min,
+                vis_max,
+                &mut cached_glyphs,
+            );
+            self.scratch_shaped = shaped;
+
+            out_glyphs.reserve(cached_glyphs.len());
+            for g in &cached_glyphs {
+                out_glyphs.push(PlacedGlyph {
+                    cached: g.cached,
+                    logical_col: item_cells[usize::from(g.cell_idx)].logical_col,
+                    x_px: span_left + g.x_off_px,
+                    width_px: g.width_px,
+                    y_offset: g.y_offset,
+                });
+            }
+
+            if self.run_cache.len() >= MAX_CACHED_RUNS {
+                self.run_cache.clear();
+            }
+            self.run_cache.insert(
+                key_hash,
+                CachedRun {
+                    font_idx,
+                    script_tag,
+                    direction,
+                    synth_bold,
+                    cell_width: uniform_width,
+                    cell_count,
+                    text: item_text.to_owned(),
+                    glyphs: cached_glyphs,
+                },
+            );
+        } else {
+            let mut shaped = std::mem::take(&mut self.scratch_shaped);
+            fonts.shape_run_into(
+                font_idx,
+                item_text,
+                Some(script_tag),
+                direction,
+                &mut shaped,
+            );
+            let mut tmp = Vec::with_capacity(shaped.len());
+            place_item_glyphs(
+                item_text,
+                item_byte_start,
+                item_cells,
+                &shaped,
+                font_idx,
+                synth_bold,
+                script,
+                rtl,
+                bidi,
+                metrics,
+                fonts,
+                atlas,
+                vis_min,
+                vis_max,
+                &mut tmp,
+            );
+            self.scratch_shaped = shaped;
+            for g in &tmp {
+                out_glyphs.push(PlacedGlyph {
+                    cached: g.cached,
+                    logical_col: item_cells[usize::from(g.cell_idx)].logical_col,
+                    x_px: span_left + g.x_off_px,
+                    width_px: g.width_px,
+                    y_offset: g.y_offset,
+                });
+            }
+        }
     }
 }
 
+#[derive(Clone)]
 enum RunItem {
     Builtin {
         logical_col: u16,
@@ -640,7 +864,8 @@ enum RunItem {
     },
 }
 
-/// Place shaped glyphs of one item onto the terminal cell grid.
+/// Place shaped glyphs of one item relative to its visual span left
+/// (`item_vis_min * cw`).
 ///
 /// - Connected cursive Arabic phrases (items containing at least one cursive
 ///   join) and Devanagari runs (which share a continuous top shirorekha bar)
@@ -664,7 +889,9 @@ fn place_item_glyphs(
     metrics: CellMetrics,
     fonts: &mut FontEngine,
     atlas: &mut GlyphAtlas,
-    out_glyphs: &mut Vec<PlacedGlyph>,
+    item_vis_min: u16,
+    item_vis_max: u16,
+    out_glyphs: &mut Vec<CachedPlacedGlyph>,
 ) {
     if shaped.is_empty() || item_cells.is_empty() {
         return;
@@ -677,24 +904,8 @@ fn place_item_glyphs(
         || script == Script::Devanagari;
 
     if proportional_flow {
-        let mut vis_min = u16::MAX;
-        let mut vis_max = 0u16;
-        let mut any_wide = false;
-        for c in item_cells {
-            if c.wide {
-                any_wide = true;
-            }
-            for w in 0..u16::from(c.width) {
-                let vc = bidi.logical_to_visual(c.logical_col + w);
-                vis_min = vis_min.min(vc);
-                vis_max = vis_max.max(vc + 1);
-            }
-        }
-        if vis_min >= vis_max {
-            return;
-        }
-        let span_left = f32::from(vis_min) * cw;
-        let target_w = f32::from(vis_max - vis_min) * cw;
+        let any_wide = item_cells.iter().any(|c| c.wide);
+        let target_w = f32::from(item_vis_max - item_vis_min) * cw;
         let total_adv: f32 = shaped.iter().map(|g| g.x_advance).sum();
         let x_scale = if total_adv > target_w && total_adv > 0.5 {
             target_w / total_adv
@@ -712,30 +923,26 @@ fn place_item_glyphs(
             let c_idx = item_cells
                 .partition_point(|c| c.byte_end <= abs_start)
                 .min(item_cells.len() - 1);
-            let source_col = item_cells[c_idx].logical_col;
 
             let cached =
                 fonts.rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, atlas);
             if cached.width > 0 && cached.height > 0 {
-                let (x_px, width_px) = if (x_scale - 1.0).abs() < 0.005 {
-                    (
-                        span_left + pen_x + g.x_offset + cached.left as f32,
-                        cached.width as f32,
-                    )
+                let (x_off_px, width_px) = if (x_scale - 1.0).abs() < 0.005 {
+                    (pen_x + g.x_offset + cached.left as f32, cached.width as f32)
                 } else if g.x_advance <= 0.0 {
                     let w = cached.width as f32;
                     let unscaled_center = pen_x + g.x_offset + cached.left as f32 + w * 0.5;
-                    (span_left + unscaled_center * x_scale - w * 0.5, w)
+                    (unscaled_center * x_scale - w * 0.5, w)
                 } else {
                     (
-                        span_left + (pen_x + g.x_offset + cached.left as f32) * x_scale,
+                        (pen_x + g.x_offset + cached.left as f32) * x_scale,
                         (cached.width as f32 * x_scale).max(1.0),
                     )
                 };
-                out_glyphs.push(PlacedGlyph {
+                out_glyphs.push(CachedPlacedGlyph {
                     cached,
-                    logical_col: source_col,
-                    x_px,
+                    cell_idx: c_idx as u16,
+                    x_off_px,
                     width_px,
                     y_offset: g.y_offset,
                 });
@@ -745,7 +952,7 @@ fn place_item_glyphs(
         return;
     }
 
-    // Per-cluster grid-anchored placement.
+    // Per-cluster grid-anchored placement (relative to `item_vis_min * cw`).
     let mut gi = 0usize;
     while gi < shaped.len() {
         let cluster_start = shaped[gi].cluster_start;
@@ -787,8 +994,7 @@ fn place_item_glyphs(
             continue;
         }
 
-        let span_left = f32::from(vis_min) * cw;
-        let source_col = item_cells[c_start].logical_col;
+        let rel_left = f32::from(vis_min.saturating_sub(item_vis_min)) * cw;
 
         let mut pen_x = 0.0f32;
         for g in cluster_glyphs {
@@ -799,10 +1005,10 @@ fn place_item_glyphs(
             let cached =
                 fonts.rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, atlas);
             if cached.width > 0 && cached.height > 0 {
-                out_glyphs.push(PlacedGlyph {
+                out_glyphs.push(CachedPlacedGlyph {
                     cached,
-                    logical_col: source_col,
-                    x_px: span_left + pen_x + g.x_offset + cached.left as f32,
+                    cell_idx: c_start as u16,
+                    x_off_px: rel_left + pen_x + g.x_offset + cached.left as f32,
                     width_px: cached.width as f32,
                     y_offset: g.y_offset,
                 });

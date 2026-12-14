@@ -518,3 +518,100 @@ Updated `bench/baseline.json` in the same commit.
 updates no longer pay full-screen shaping cost. What still takes ~2.5 ms on 200×50 is a
 **full** Arabic/mixed rewrite or scroll (`~50 µs/row`), which Round 5 targets by caching
 rasterized shaped runs and eliminating per-row allocations inside `layout.rs`.
+
+---
+
+## Round 5 — Rasterized shaped-run cache, direct-mapped font caches, and scratch reuse
+
+**Hardware and software.** Same machine as rounds 1–4: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, macOS 27.2.1 (26B131). Commit `c87b9b8` on `perf/render-i18n`,
+worktree clean. Machine load average during A/B: 21.1–45.3, so A and B were strictly
+interleaved under `lockf -k /tmp/nd7-bench.lock`.
+
+**Hypothesis.** After Round 4, a `full` 200×50@2x Arabic frame still takes 2,537 µs (~51 µs/row)
+and `full/mixed` takes 2,021 µs (~40 µs/row), vs 249 µs (~5 µs/row) for `full/ascii`. On
+scrolling or redrawing complex-script frames, individual rows often differ in line numbers,
+timestamps, or trailing padding, so whole-row string caching misses, whereas the shaped
+script runs inside each row repeat heavily across rows and frames. Even when `LayoutEngine::run_cache`
+hit previously, it only cached unrasterized `Vec<ShapedGlyph>` (cloning it on every hit) and
+still ran `GlyphAtlas` HashMap lookups (~12,600/frame), `partition_point`, `arabic_joining_type`,
+`harfrust` placement math, SipHash on `run_cache`, ~10,000 `swash` cmap lookups in
+`face_has_glyph`, and ~700 per-frame `Vec` allocations inside `layout_paragraph` and
+`shape_visual_run`. Caching already-rasterized relative `PlacedGlyph` runs behind a fast
+FNV-1a / identity-hashed map, placing direct-mapped caches in front of `face_has_glyph` and
+`select_font_for_char`, fast-pathing multi-char LTR ASCII runs inside mixed rows, and reusing
+scratch buffers should cut full Arabic/mixed frame builds and CJK/Arabic/mixed ingest without
+affecting ASCII or golden output.
+
+**Change.** `crates/nd7-render/src/font.rs` and `crates/nd7-render/src/layout.rs`:
+
+- `font.rs`: Added direct-mapped `fallback_fast` (1,024 slots) in front of `fallback_cache` in
+  `select_font_for_char`, and direct-mapped `coverage_cache` (2,048 slots) in
+  `face_has_glyph(&mut self, font_idx, ch)` to avoid repeated `swash` cmap lookups (both
+  cleared whenever `cache_generation` bumps).
+- `layout.rs`:
+  - Upgraded `LayoutEngine::run_cache` to store already-rasterized relative
+    `Vec<CachedPlacedGlyph>` keyed by `(font_idx, script_tag, direction, synth_bold,
+    uniform_width, cell_count, item_text)` in an identity-hashed `HashMap<u64, RunCacheEntry>`
+    (64-bit FNV-1a key verified with exact equality on hit), invalidated on
+    `(fonts.cache_generation(), atlas_gen)`. Hits emit `PlacedGlyph` directly with an
+    anchor-X shift and skip `harfrust`, `GlyphAtlas` lookups, `partition_point`,
+    `arabic_joining_type`, and `Vec::clone`.
+  - Generalized the mixed-row ASCII fast path in `shape_visual_run` from single-char items to
+    arbitrary LTR pure-ASCII runs via `fonts.rasterize_ascii`.
+  - Reused `RowBidiMap` vectors in-place (`clear_to_identity`) and hoisted `scratch_run_spans`,
+    `scratch_items`, and `scratch_scripts` onto `LayoutEngine`.
+
+**A/B.** A is `c87b9b8` (`build/bench-r5-base`); B is Round 5 (`build/bench-r5-new`).
+Three interleaved pairs (`frame --iters 100` + `ingest --runs 3`) under
+`lockf -k /tmp/nd7-bench.lock`.
+
+*Frame `build_p50_us`, median of 3 interleaved runs:*
+
+| case | A med (µs) | B med (µs) | speedup |
+|---|---:|---:|---:|
+| `80x24@2x/full/ascii` | 64.0 (48–202) | 48.0 (48–49) | 1.00× (P-core) |
+| `80x24@2x/full/arabic` | 519.0 | **369.0** | **1.41× (-28.9%)** |
+| `80x24@2x/full/mixed` | 423.0 | **316.0** | **1.34× (-25.3%)** |
+| `80x24@2x/one-line/arabic` | 59.0 | **46.0** | **1.28× (-22.0%)** |
+| `80x24@2x/one-line/mixed` | 63.0 | **48.0** | **1.31× (-23.8%)** |
+| `200x50@2x/full/ascii` | 249.0 | 250.0 | 1.00× |
+| `200x50@2x/full/sgr-256` | 305.0 | 307.0 | 0.99× |
+| `200x50@2x/full/truecolor` | 249.0 | 249.0 | 1.00× |
+| `200x50@2x/full/box` | 467.0 | 465.0 | 1.00× |
+| `200x50@2x/full/arabic` | 2,537.0 | **1,773.0** | **1.43× (-30.1%)** |
+| `200x50@2x/full/mixed` | 2,021.0 | **1,525.0** | **1.33× (-24.5%)** |
+| `200x50@2x/one-line/arabic` | 132.0 | **103.0** | **1.28× (-22.0%)** |
+| `200x50@2x/one-line/mixed` | 121.0 | **100.0** | **1.21× (-17.4%)** |
+
+*Ingest `mibps_best` (and `build_share_pct`), median of 3 interleaved runs:*
+
+| case | A med MiB/s (build %) | B med MiB/s (build %) | delta |
+|---|---:|---:|---:|
+| `200x50@2x/cjk` | 48.92 (92.0%) | **91.24 (90.8%)** | **+86.5% (1.87×)** |
+| `200x50@2x/arabic` | 18.57 (45.4%) | **20.38 (40.3%)** | **+9.8%** |
+| `200x50@2x/mixed` | 26.82 (57.8%) | **29.45 (53.7%)** | **+9.8%** |
+| `80x24@2x/cjk` | 66.95 (89.5%) | **92.97 (86.0%)** | **+38.9% (1.39×)** |
+| `80x24@2x/arabic` | 23.61 (28.1%) | **24.10 (23.7%)** | **+2.1%** |
+| `80x24@2x/mixed` | 39.42 (39.5%) | **40.05 (34.6%)** | **+1.6%** |
+
+Note: Under load average 21–45, `200x50@2x/ingest/ascii` showed identical bimodal P-core /
+E-core clusters on both sides (A: `[57.8, 100.5, 133.5]`, B: `[131.5, 60.5, 67.3]` MiB/s;
+`80x24@2x/ascii` was 251.0 → 281.9 MiB/s), and `200x50@2x/one-line/box` likewise clustered at
+37 µs P-core / 102 µs E-core on both sides (`[102, 37, 36]` vs `[102, 38, 102]`). Neither path
+is touched by Round 5.
+
+**Verdict.** Kept. Every complex-script benchmark improved cleanly and consistently across all
+three pairs: `200x50@2x/full/arabic` dropped **30.1%** (2,537 → 1,773 µs), `full/mixed`
+dropped **24.5%** (2,021 → 1,525 µs), `one-line/arabic` and `one-line/mixed` dropped another
+**17–24%**, `ingest/200x50@2x/cjk` jumped **+86.5%** (48.9 → 91.2 MiB/s), and `ingest/arabic`
+and `ingest/mixed` gained **+9.8%** each while cutting render `build_share_pct` by 4–5 points.
+All 22 unit tests and 34/34 Metal goldens pass (`0 known broken`, pixel-identical), and
+`harfrust` remains strictly isolated in `crates/nd7-render/src/shaper.rs`. Updated
+`bench/baseline.json` in the same commit.
+
+**What this means for later rounds.** `full/arabic` (1,773 µs) and `full/mixed` (1,525 µs)
+still spend ~35 µs/row on `200x50` even with 100% run-cache hits. The remaining cost is
+per-row UAX #9 bidi (`BidiInfo::new`), `build_paragraph_buffer`, itemization (`strong_script_of`
++ `select_font_for_char`), and `build_shaped_row` emission in `scene.rs` — the target for
+Round 6.

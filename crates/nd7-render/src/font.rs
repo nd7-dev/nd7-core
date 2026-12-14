@@ -172,6 +172,9 @@ struct ClusterCacheKey {
     text: String,
 }
 
+/// Direct-mapped entry for `fallback_fast`: `(packed_key, cached_font_choice)`.
+type FallbackFastSlot = (u64, Option<(u16, bool)>);
+
 /// Portable font discovery, shaping, and rasterization engine.
 pub struct FontEngine {
     db: Database,
@@ -198,6 +201,10 @@ pub struct FontEngine {
     cluster_cache: HashMap<ClusterCacheKey, Vec<PositionedGlyph>>,
     /// Per-character font selection cache keyed by `(char, style, prefer_emoji)`.
     fallback_cache: HashMap<(char, FontStyle, bool), Option<(u16, bool)>>,
+    /// Direct-mapped fast cache in front of `fallback_cache` (avoids SipHash on hits).
+    fallback_fast: Box<[FallbackFastSlot; 1024]>,
+    /// Direct-mapped `(font_idx, char) -> bool` glyph coverage cache (avoids repeated cmap lookups).
+    coverage_cache: Box<[(u64, bool); 2048]>,
     /// Scratch buffer used by `shape_cluster_uncached`.
     scratch_shaped: Vec<ShapedGlyph>,
 }
@@ -296,6 +303,8 @@ impl FontEngine {
             ascii_cache: [[None; 96]; 4],
             cluster_cache: HashMap::with_capacity(256),
             fallback_cache: HashMap::with_capacity(256),
+            fallback_fast: Box::new([(u64::MAX, None); 1024]),
+            coverage_cache: Box::new([(u64::MAX, false); 2048]),
             scratch_shaped: Vec::with_capacity(16),
         };
         engine.load_initial_fonts();
@@ -703,10 +712,19 @@ impl FontEngine {
     }
 
     #[inline]
-    pub(crate) fn face_has_glyph(&self, font_idx: u16, ch: char) -> bool {
-        self.fonts
+    pub(crate) fn face_has_glyph(&mut self, font_idx: u16, ch: char) -> bool {
+        let key = (u64::from(font_idx) << 32) | u64::from(ch as u32);
+        let slot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 53) as usize;
+        let entry = &mut self.coverage_cache[slot];
+        if entry.0 == key {
+            return entry.1;
+        }
+        let has = self
+            .fonts
             .get(usize::from(font_idx))
-            .is_some_and(|f| f.has_glyph(ch))
+            .is_some_and(|f| f.has_glyph(ch));
+        *entry = (key, has);
+        has
     }
 
     #[inline]
@@ -733,12 +751,21 @@ impl FontEngine {
         style: FontStyle,
         prefer_emoji: bool,
     ) -> Option<(u16, bool)> {
-        let cache_key = (ch, style, prefer_emoji);
-        if let Some(&cached) = self.fallback_cache.get(&cache_key) {
-            return cached;
+        let fast_key =
+            (u64::from(ch as u32) << 4) | ((style as u64) << 1) | u64::from(prefer_emoji);
+        let slot = ((fast_key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize;
+        if self.fallback_fast[slot].0 == fast_key {
+            return self.fallback_fast[slot].1;
         }
-        let found = self.select_font_for_char_uncached(ch, style, prefer_emoji);
-        self.fallback_cache.insert(cache_key, found);
+        let cache_key = (ch, style, prefer_emoji);
+        let found = if let Some(&cached) = self.fallback_cache.get(&cache_key) {
+            cached
+        } else {
+            let f = self.select_font_for_char_uncached(ch, style, prefer_emoji);
+            self.fallback_cache.insert(cache_key, f);
+            f
+        };
+        self.fallback_fast[slot] = (fast_key, found);
         found
     }
 
