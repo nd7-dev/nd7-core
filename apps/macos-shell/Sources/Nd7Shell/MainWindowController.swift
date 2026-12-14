@@ -181,18 +181,17 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         content.view.addSubview(paneLayout)
 
         let safe = content.view.safeAreaLayoutGuide
-        let pad = CGFloat(settings.padding)
         let topConstraint = paneLayout.topAnchor.constraint(
-            equalTo: content.view.topAnchor, constant: max(2, pad + 1)
+            equalTo: content.view.topAnchor, constant: 0
         )
         let leadingConstraint = paneLayout.leadingAnchor.constraint(
-            equalTo: safe.leadingAnchor, constant: pad
+            equalTo: safe.leadingAnchor, constant: 0
         )
         let trailingConstraint = paneLayout.trailingAnchor.constraint(
-            equalTo: content.view.trailingAnchor, constant: -max(2, pad + 1)
+            equalTo: content.view.trailingAnchor, constant: 0
         )
         let bottomConstraint = paneLayout.bottomAnchor.constraint(
-            equalTo: content.view.bottomAnchor, constant: -max(2, pad + 1)
+            equalTo: content.view.bottomAnchor, constant: 0
         )
         paneTopConstraint = topConstraint
         paneLeadingConstraint = leadingConstraint
@@ -473,8 +472,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
             host.appearance = NSAppearance(named: appearanceName)
             host.backgroundColor = theme.windowBackgroundNSColor
-            let pad = CGFloat(settings.padding)
-            paneLayout.applyTheme(theme, showHeaders: settings.showPaneHeaders, gap: pad)
+            paneLayout.applyTheme(
+                theme,
+                showHeaders: settings.showPaneHeaders,
+                contentPadding: CGFloat(settings.padding)
+            )
             updateContentEdgeInsets(sidebarCollapsed: sidebarItemRef?.isCollapsed ?? false)
             registry.applyAppearance(settings.terminalAppearance)
             if let local = backend as? LocalNd7Backend {
@@ -492,11 +494,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     private func updateContentEdgeInsets(sidebarCollapsed: Bool) {
-        let pad = CGFloat(settings.padding)
-        paneTopConstraint?.constant = sidebarCollapsed ? 40 : max(2, pad + 1)
-        paneLeadingConstraint?.constant = pad
-        paneTrailingConstraint?.constant = -max(2, pad + 1)
-        paneBottomConstraint?.constant = -max(2, pad + 1)
+        paneTopConstraint?.constant = sidebarCollapsed ? 38 : 0
+        paneLeadingConstraint?.constant = 0
+        paneTrailingConstraint?.constant = 0
+        paneBottomConstraint?.constant = 0
     }
 
     /// Lays the shown window out and waits for the next change to the

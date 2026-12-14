@@ -43,16 +43,16 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
         cursorNSColor.withAlphaComponent(isDark ? 0.75 : 0.85)
     }
 
-    /// Subtle hairline border for unfocused pane cards.
+    /// Subtle hairline border for split dividers and chrome seams.
     public var cardBorderColor: NSColor {
-        foregroundNSColor.withAlphaComponent(isDark ? 0.10 : 0.12)
+        foregroundNSColor.withAlphaComponent(isDark ? 0.11 : 0.13)
     }
 
-    /// Blended background for the window frame and sidebar, derived from the
-    /// theme's own hue so the sidebar harmonizes with the terminal canvas.
+    /// Blended background for the sidebar, derived from the theme's own hue so
+    /// it feels like one unified translucent surface beside the terminal.
     public var sidebarBackgroundNSColor: NSColor {
         let target: NSColor = isDark ? .white : .black
-        return backgroundNSColor.blended(withFraction: isDark ? 0.045 : 0.035, of: target)
+        return backgroundNSColor.blended(withFraction: isDark ? 0.04 : 0.035, of: target)
             ?? backgroundNSColor
     }
 
@@ -60,11 +60,10 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
         Color(nsColor: sidebarBackgroundNSColor)
     }
 
-    /// Subtle elevated background for the window container behind split cards.
+    /// Window canvas background matches the terminal background directly so
+    /// there is no visible darker base layer behind panes.
     public var windowBackgroundNSColor: NSColor {
-        let target: NSColor = isDark ? .black : .black
-        return backgroundNSColor.blended(withFraction: isDark ? 0.18 : 0.06, of: target)
-            ?? backgroundNSColor
+        backgroundNSColor
     }
 
     /// Selection pill color in the sidebar and switcher, harmonized with the theme.

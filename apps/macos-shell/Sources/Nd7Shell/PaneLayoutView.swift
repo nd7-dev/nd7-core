@@ -41,25 +41,24 @@ public final class PaneLayoutView: NSView {
     private var cards: [BlockID: PaneCardView] = [:]
     private var dividerViews: [SplitID: SplitDividerView] = [:]
 
-    /// The space between two panes, and half of it around the edge.
-    private var gap: CGFloat = 2
+    /// Internal breathing room inside each pane around the terminal canvas.
+    private var contentPadding: CGFloat = 8
 
-    /// Applies the active theme, header visibility, and split gap to all
-    /// visible pane cards and split divider highlights.
-    public func applyTheme(_ theme: AppTheme, showHeaders: Bool, gap: CGFloat = 2) {
+    /// Applies the active theme, header visibility, and internal terminal
+    /// padding to all visible panes and split dividers.
+    public func applyTheme(_ theme: AppTheme, showHeaders: Bool, contentPadding: CGFloat = 8) {
         self.theme = theme
         self.showHeaders = showHeaders
-        let gapChanged = self.gap != gap
-        self.gap = max(0, gap)
+        self.contentPadding = max(0, contentPadding)
+        wantsLayer = true
+        layer?.backgroundColor = theme.backgroundNSColor.cgColor
         for card in cards.values {
             card.applyTheme(theme)
             card.setHeaderVisible(showHeaders)
+            card.setContentPadding(self.contentPadding)
         }
         for divider in dividerViews.values {
-            divider.setAccentColor(theme.focusRingColor)
-        }
-        if gapChanged {
-            layOutPanes()
+            divider.applyTheme(theme)
         }
     }
 
@@ -176,6 +175,7 @@ public final class PaneLayoutView: NSView {
         let card = PaneCardView()
         card.applyTheme(theme)
         card.setHeaderVisible(showHeaders)
+        card.setContentPadding(contentPadding)
         card.header.onClick = { [weak self] in self?.focus(block) }
         card.header.onSplit = { [weak self] axis in self?.onSplit?(block, axis) }
         card.header.onToggleZoom = { [weak self] in self?.onToggleZoom?(block) }
@@ -187,7 +187,9 @@ public final class PaneLayoutView: NSView {
     private func layOutPanes() {
         guard let layout else { return }
         let active = Self.effectiveLayout(of: layout, zoomed: zoomedBlock)
-        let frames = Self.paneFrames(of: active, in: bounds, gap: gap)
+        // Panes fill edge-to-edge (gap = 0); splits are drawn as crisp 1 pt
+        // hairlines on top by SplitDividerView, matching Rex's seamless canvas.
+        let frames = Self.paneFrames(of: active, in: bounds, gap: 0)
 
         for (block, card) in cards {
             if let frame = frames[block] {
@@ -216,7 +218,7 @@ public final class PaneLayoutView: NSView {
 
     private func makeDividerView(for divider: SplitDivider) -> SplitDividerView {
         let view = SplitDividerView(divider: divider)
-        view.setAccentColor(theme.focusRingColor)
+        view.applyTheme(theme)
         view.onDrag = { [weak self] splitID, point, axis, parentRect in
             let nextRatio = Self.ratio(for: point, along: axis, in: parentRect)
             self?.onResizeSplit?(splitID, nextRatio)
@@ -317,12 +319,15 @@ public final class PaneLayoutView: NSView {
     }
 }
 
-/// Transparent draggable handle placed over the gap between split panes.
+/// Transparent draggable handle placed over the seam between split panes,
+/// drawing a crisp 1 pt hairline at rest and a 2 pt accent bar while hovered
+/// or dragged.
 @MainActor
 private final class SplitDividerView: NSView {
     var onDrag: ((SplitID, CGPoint, SplitAxis, CGRect) -> Void)?
 
     private var divider: SplitDivider
+    private let hairline = NSView()
     private let indicator = NSView()
     private var hovered = false
     private var dragging = false
@@ -330,6 +335,10 @@ private final class SplitDividerView: NSView {
     init(divider: SplitDivider) {
         self.divider = divider
         super.init(frame: divider.frame)
+        hairline.wantsLayer = true
+        hairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
+        addSubview(hairline)
+
         indicator.wantsLayer = true
         indicator.layer?.cornerRadius = 1
         indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
@@ -351,8 +360,9 @@ private final class SplitDividerView: NSView {
         layOutIndicator()
     }
 
-    func setAccentColor(_ color: NSColor) {
-        indicator.layer?.backgroundColor = color.cgColor
+    func applyTheme(_ theme: AppTheme) {
+        hairline.layer?.backgroundColor = theme.cardBorderColor.cgColor
+        indicator.layer?.backgroundColor = theme.focusRingColor.cgColor
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -417,19 +427,31 @@ private final class SplitDividerView: NSView {
     private func layOutIndicator() {
         switch divider.axis {
         case .horizontal:
+            hairline.frame = NSRect(
+                x: (bounds.width - 1) / 2,
+                y: 0,
+                width: 1,
+                height: bounds.height
+            )
             let barWidth: CGFloat = 2
             indicator.frame = NSRect(
                 x: (bounds.width - barWidth) / 2,
-                y: 8,
+                y: 0,
                 width: barWidth,
-                height: max(0, bounds.height - 16)
+                height: bounds.height
             )
         case .vertical:
+            hairline.frame = NSRect(
+                x: 0,
+                y: (bounds.height - 1) / 2,
+                width: bounds.width,
+                height: 1
+            )
             let barHeight: CGFloat = 2
             indicator.frame = NSRect(
-                x: 8,
+                x: 0,
                 y: (bounds.height - barHeight) / 2,
-                width: max(0, bounds.width - 16),
+                width: bounds.width,
                 height: barHeight
             )
         }

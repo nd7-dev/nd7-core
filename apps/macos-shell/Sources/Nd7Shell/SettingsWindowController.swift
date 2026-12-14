@@ -270,14 +270,14 @@ private struct InterfaceSettingsPane: View {
             Divider().opacity(0.25)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Window & split padding")
+                    Text("Terminal padding")
                         .font(.system(size: 13, weight: .medium))
-                    Text("Outer margin around panes and gap between splits (also set via [window] padding in config.toml).")
+                    Text("Internal breathing room around terminal text inside each pane ([window] padding in config.toml).")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Slider(value: $settings.padding, in: 0...16, step: 1)
+                Slider(value: $settings.padding, in: 0...24, step: 1)
                     .frame(width: 120)
                 Text("\(Int(settings.padding)) pt")
                     .font(.system(size: 12, design: .monospaced))

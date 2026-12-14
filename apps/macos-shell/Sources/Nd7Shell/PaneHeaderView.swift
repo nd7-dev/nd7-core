@@ -59,7 +59,7 @@ public func exitedBadgeTitle(for activity: ActivityState) -> String? {
 /// split / zoom / close controls.
 @MainActor
 public final class PaneHeaderView: NSView {
-    public static let height: CGFloat = 26
+    public static let height: CGFloat = 32
 
     public var onClick: (() -> Void)?
     public var onSplit: ((SplitAxis) -> Void)?
@@ -94,9 +94,12 @@ public final class PaneHeaderView: NSView {
         toolTip: "Close Pane (⌘W)"
     )
     private let hairline = NSView()
-
+    private let focusBar = NSView()
+    private var leftPaddingConstraint: NSLayoutConstraint?
+    private var rightPaddingConstraint: NSLayoutConstraint?
     private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
     private var emphasized = true
+    private var showFocusBar = false
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -159,28 +162,37 @@ public final class PaneHeaderView: NSView {
         }
     }
 
-    func setEmphasized(_ emphasized: Bool) {
+    func setEmphasized(_ emphasized: Bool, showFocusBar: Bool = false) {
         self.emphasized = emphasized
+        self.showFocusBar = showFocusBar
         updateForegroundColors()
+    }
+
+    func setHorizontalPadding(_ padding: CGFloat) {
+        let inset = max(8, padding)
+        leftPaddingConstraint?.constant = inset
+        rightPaddingConstraint?.constant = -max(6, inset - 2)
     }
 
     func applyTheme(_ theme: AppTheme) {
         activeTheme = theme
         layer?.backgroundColor = theme.headerTintColor.cgColor
         hairline.layer?.backgroundColor = theme.headerDividerColor.cgColor
+        focusBar.layer?.backgroundColor = theme.focusRingColor.cgColor
         updateForegroundColors()
     }
 
     private func updateForegroundColors() {
         let fg = activeTheme.foregroundNSColor
-        titleField.textColor = fg.withAlphaComponent(emphasized ? 0.88 : 0.52)
-        directoryField.textColor = fg.withAlphaComponent(emphasized ? 0.48 : 0.34)
-        iconView.contentTintColor = fg.withAlphaComponent(emphasized ? 0.62 : 0.40)
+        titleField.textColor = fg.withAlphaComponent(emphasized ? 0.88 : 0.48)
+        directoryField.textColor = fg.withAlphaComponent(emphasized ? 0.48 : 0.30)
+        iconView.contentTintColor = fg.withAlphaComponent(emphasized ? 0.62 : 0.36)
         let controlTint = fg.withAlphaComponent(0.46)
         splitRightButton.contentTintColor = controlTint
         splitDownButton.contentTintColor = controlTint
         zoomButton.contentTintColor = controlTint
         closeButton.contentTintColor = controlTint
+        focusBar.isHidden = !showFocusBar
     }
 
     private func setUpViews() {
@@ -272,25 +284,40 @@ public final class PaneHeaderView: NSView {
         rightStack.translatesAutoresizingMaskIntoConstraints = false
 
         hairline.wantsLayer = true
-        hairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        hairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
         hairline.translatesAutoresizingMaskIntoConstraints = false
+
+        focusBar.wantsLayer = true
+        focusBar.isHidden = true
+        focusBar.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(leftStack)
         addSubview(rightStack)
         addSubview(hairline)
+        addSubview(focusBar)
+
+        let leading = leftStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12)
+        let trailing = rightStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10)
+        leftPaddingConstraint = leading
+        rightPaddingConstraint = trailing
 
         NSLayoutConstraint.activate([
-            leftStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            leading,
             leftStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             leftStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -8),
 
-            rightStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            trailing,
             rightStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             hairline.leadingAnchor.constraint(equalTo: leadingAnchor),
             hairline.trailingAnchor.constraint(equalTo: trailingAnchor),
             hairline.bottomAnchor.constraint(equalTo: bottomAnchor),
             hairline.heightAnchor.constraint(equalToConstant: 1),
+
+            focusBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            focusBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            focusBar.topAnchor.constraint(equalTo: topAnchor),
+            focusBar.heightAnchor.constraint(equalToConstant: 2),
         ])
     }
 
@@ -321,8 +348,9 @@ public final class PaneHeaderView: NSView {
     @objc private func closePressed() { onClose?() }
 }
 
-/// One pane card: a rounded container with a hairline border holding the pane
-/// header on top and the borrowed terminal surface underneath.
+/// One seamless terminal pane: fills its region with the terminal's own
+/// background color (no floating card border), hosting the blended pane header
+/// on top and the terminal surface inset by comfortable internal padding.
 @MainActor
 final class PaneCardView: NSView {
     let header = PaneHeaderView()
@@ -331,14 +359,12 @@ final class PaneCardView: NSView {
     private var isFocusedState = false
     private var showRingState = false
     private var headerVisible = true
+    private var contentPadding: CGFloat = 8
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        layer?.borderWidth = 1
         addSubview(header)
         applyTheme(theme)
     }
@@ -365,7 +391,14 @@ final class PaneCardView: NSView {
         self.theme = theme
         layer?.backgroundColor = theme.backgroundNSColor.cgColor
         header.applyTheme(theme)
-        updateBorder()
+    }
+
+    func setContentPadding(_ padding: CGFloat) {
+        let clamped = max(0, padding)
+        guard contentPadding != clamped else { return }
+        contentPadding = clamped
+        header.setHorizontalPadding(clamped + 4)
+        layOutChildren()
     }
 
     func setHeaderVisible(_ visible: Bool) {
@@ -378,23 +411,12 @@ final class PaneCardView: NSView {
     func setFocused(_ focused: Bool, showRing: Bool) {
         isFocusedState = focused
         showRingState = showRing
-        updateBorder()
-        header.setEmphasized(!showRing || focused)
+        header.setEmphasized(!showRing || focused, showFocusBar: showRing && focused)
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         layOutChildren()
-    }
-
-    private func updateBorder() {
-        if showRingState && isFocusedState {
-            layer?.borderWidth = 1.5
-            layer?.borderColor = theme.focusRingColor.cgColor
-        } else {
-            layer?.borderWidth = 1
-            layer?.borderColor = theme.cardBorderColor.cgColor
-        }
     }
 
     private func layOutChildren() {
@@ -405,11 +427,15 @@ final class PaneCardView: NSView {
             width: bounds.width,
             height: headerHeight
         )
+        let padX = min(contentPadding, bounds.width / 4)
+        let padBottom = min(contentPadding, max(0, bounds.height - headerHeight) / 4)
+        let padTop: CGFloat = headerVisible ? min(4, contentPadding / 2) : padBottom
+        let terminalHeight = max(0, bounds.height - headerHeight - padBottom - padTop)
         terminalView?.frame = NSRect(
-            x: 0,
-            y: 0,
-            width: bounds.width,
-            height: max(0, bounds.height - headerHeight)
+            x: padX,
+            y: padBottom,
+            width: max(0, bounds.width - padX * 2),
+            height: terminalHeight
         )
     }
 }

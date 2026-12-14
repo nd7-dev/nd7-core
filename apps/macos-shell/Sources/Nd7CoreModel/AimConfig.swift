@@ -77,7 +77,7 @@ public struct AimConfig: Equatable, Sendable {
         public init(
             width: Double = 1100,
             height: Double = 700,
-            padding: Double = 5,
+            padding: Double = 8,
             sidebarVisible: Bool = true,
             sidebarWidth: Double = 240,
             quitOnLastWindowClose: Bool = true,
@@ -363,7 +363,7 @@ extension AimConfig {
     [window]
     width = 1100
     height = 700
-    padding = 5
+    padding = 8
     sidebar_visible = true
     sidebar_width = 240
     quit_on_last_window_close = true
