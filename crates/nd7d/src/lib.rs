@@ -4,6 +4,7 @@
 pub mod audit;
 pub mod keys;
 pub mod peer;
+pub mod permissions;
 pub mod pty;
 pub mod server;
 pub mod state;

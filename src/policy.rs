@@ -276,9 +276,10 @@ pub fn render_block_profile_for_daemon(
         ));
     } else {
         out.push_str(&format!(
-            "(deny {WRITE_OPS} (subpath {}) (subpath {}))\n",
+            "(deny {WRITE_OPS} (subpath {}) (subpath {}) (subpath {}))\n",
             sbpl_string(nd7_dir),
-            sbpl_string(run_dir),
+            sbpl_string(&run_dir.join("blocks")),
+            sbpl_string(&run_dir.join("once")),
         ));
     }
     out

@@ -9,7 +9,7 @@ use std::{
         io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         process::{CommandExt, ExitStatusExt},
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -56,10 +56,12 @@ pub struct SpawnSpec {
     pub rows: u16,
     pub sandboxed: bool,
     pub home: PathBuf,
+    pub run_dir: PathBuf,
     pub owner_sock: PathBuf,
     pub block_sock: PathBuf,
     pub token: String,
     pub nd7_bin: PathBuf,
+    pub nd7_exec_bin: Option<PathBuf>,
 }
 
 /// Callback invoked when the block's root process exits (after PTY output has drained).
@@ -98,6 +100,7 @@ impl BlockRuntime {
         let (program, args, display_argv) = resolve_spawn_argv(&spec)?;
 
         let (mut cmd, policy_hash) = build_command(&program, &spec)?;
+        let once_dir = spec.run_dir.join("once").join(spec.block_id.to_string());
         cmd.args(&args)
             .current_dir(&spec.cwd)
             .stdin(Stdio::from(stdin_fd))
@@ -106,6 +109,8 @@ impl BlockRuntime {
             .env("TERM", "xterm-256color")
             .env("ND7_BLOCK", spec.block_id.to_string())
             .env("ND7_SERVER", &spec.block_sock)
+            .env("ND7_RUN_DIR", &spec.run_dir)
+            .env("ND7_ONCE_DIR", &once_dir)
             .env("ND7_TOKEN", &spec.token);
 
         // Create a new session and acquire the slave PTY (fd 0) as the
@@ -525,9 +530,19 @@ fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, String
     if !spec.sandboxed {
         return Ok((Command::new(program), "none".to_owned()));
     }
-    let nd7_dir = canonical_or_join(&spec.home.join(".nd7"));
-    let owner_sock = canonical_or_join(&spec.owner_sock);
-    let profile = nd7_core::policy::render_block_profile_paths(&nd7_dir, &owner_sock);
+    let nd7_dir = nd7_core::policy::canonical_or_join(&spec.home.join(".nd7"));
+    let owner_sock = nd7_core::policy::canonical_or_join(&spec.owner_sock);
+    let run_dir = nd7_core::policy::canonical_or_join(&spec.run_dir);
+    let nd7_exec = spec
+        .nd7_exec_bin
+        .as_deref()
+        .map(nd7_core::policy::canonical_or_join);
+    let profile = nd7_core::policy::render_block_profile_for_daemon(
+        &nd7_dir,
+        &owner_sock,
+        &run_dir,
+        nd7_exec.as_deref(),
+    );
     let hash = nd7_core::policy::profile_hash(&profile);
     Ok((
         nd7_core::sandbox::spawn_with_profile(&profile, program, &[]),
@@ -538,37 +553,24 @@ fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, String
 #[cfg(not(target_os = "macos"))]
 fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, String)> {
     let hash = if spec.sandboxed {
-        let nd7_dir = canonical_or_join(&spec.home.join(".nd7"));
-        let owner_sock = canonical_or_join(&spec.owner_sock);
-        let profile = nd7_core::policy::render_block_profile_paths(&nd7_dir, &owner_sock);
+        let nd7_dir = nd7_core::policy::canonical_or_join(&spec.home.join(".nd7"));
+        let owner_sock = nd7_core::policy::canonical_or_join(&spec.owner_sock);
+        let run_dir = nd7_core::policy::canonical_or_join(&spec.run_dir);
+        let nd7_exec = spec
+            .nd7_exec_bin
+            .as_deref()
+            .map(nd7_core::policy::canonical_or_join);
+        let profile = nd7_core::policy::render_block_profile_for_daemon(
+            &nd7_dir,
+            &owner_sock,
+            &run_dir,
+            nd7_exec.as_deref(),
+        );
         nd7_core::policy::profile_hash(&profile)
     } else {
         "none".to_owned()
     };
     Ok((Command::new(program), hash))
-}
-
-/// Resolves symlinks on existing prefixes (e.g. `/var` -> `/private/var` on macOS)
-/// even when the leaf entry itself does not yet exist.
-fn canonical_or_join(path: &Path) -> PathBuf {
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
-    let mut tail = Vec::new();
-    let mut cur = path;
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(mut canon) = parent.canonicalize() {
-            for part in tail.into_iter().rev() {
-                canon.push(part);
-            }
-            return canon;
-        }
-        cur = parent;
-    }
-    path.to_path_buf()
 }
 
 fn open_pty_pair(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
@@ -703,10 +705,12 @@ mod tests {
             rows: 24,
             sandboxed: true,
             home: dir.clone(),
+            run_dir: dir.clone(),
             owner_sock: dir.join("owner.sock"),
             block_sock: dir.join("nd7d.sock"),
             token: "00".repeat(32),
             nd7_bin: dir.join("nd7"),
+            nd7_exec_bin: None,
         };
         let (prog, args, _) = resolve_spawn_argv(&spec).unwrap();
         assert_eq!(prog, "/nowhere/claude");

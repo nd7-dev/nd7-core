@@ -13,7 +13,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nd7_proto::{
     control::{ErrorCode, EventFrame, RpcError},
-    id::{BlockId, SessionId, SplitId, WindowId, validate_label},
+    id::{BlockId, DelegateId, SessionId, SplitId, WindowId, validate_label},
     layout::{
         AgentAttentionState, BlockView, FocusDirection, LayoutNode, SessionSummary, SessionView,
         WindowView,
@@ -36,6 +36,10 @@ use tokio::sync::{broadcast, watch};
 use crate::{
     audit::AuditLog,
     peer::ProcessIdentity,
+    permissions::{
+        ConsumedOnceBlockGrant, PermissionStore, now_ms, remove_pid_marker,
+        write_block_policy_files,
+    },
     pty::{BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, SpawnSpec},
     tree,
 };
@@ -52,6 +56,7 @@ const EVENT_CHANNEL_CAP: usize = 1024;
 pub enum Principal {
     Owner,
     Block(BlockId),
+    ApproveDelegate(DelegateId),
 }
 
 impl Principal {
@@ -59,6 +64,9 @@ impl Principal {
         match self {
             Principal::Owner => PrincipalInfo::Owner,
             Principal::Block(block_id) => PrincipalInfo::Block { block_id },
+            Principal::ApproveDelegate(delegate_id) => {
+                PrincipalInfo::ApproveDelegate { delegate_id }
+            }
         }
     }
 }
@@ -207,18 +215,21 @@ impl SessionEntry {
 /// Shared daemon state synchronized across control and data connections.
 pub struct ServerState {
     pub home: PathBuf,
+    pub run_dir: PathBuf,
+    pub state_dir: PathBuf,
     pub owner_sock: PathBuf,
     pub block_sock: PathBuf,
     pub nd7_bin: PathBuf,
+    pub nd7_exec_bin: Option<PathBuf>,
     pub audit: Arc<AuditLog>,
-    inner: Mutex<InnerState>,
+    pub(crate) inner: Mutex<InnerState>,
     next_seq: AtomicU64,
     event_tx: broadcast::Sender<EventFrame>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 #[derive(Default)]
-struct InnerState {
+pub(crate) struct InnerState {
     sessions: Vec<SessionEntry>,
     /// Fast token -> (BlockId, ProcessIdentity) lookup for `nd7d.sock` authentication.
     tokens: HashMap<String, (BlockId, ProcessIdentity)>,
@@ -226,24 +237,47 @@ struct InnerState {
     /// even if an intermediate block closes.
     creators: HashMap<BlockId, Option<BlockId>>,
     /// Explicit owner-issued grants keyed by `(target_block, grantee_block)`.
-    grants: BTreeMap<(BlockId, BlockId), BTreeSet<Capability>>,
+    pub(crate) grants: BTreeMap<(BlockId, BlockId), BTreeSet<Capability>>,
+    /// F6 interactive permission requests, TTL/once grants, and approve delegate tokens.
+    pub(crate) permissions: PermissionStore,
 }
 
 impl InnerState {
-    fn block_exists(&self, block_id: BlockId) -> bool {
+    pub(crate) fn block_exists(&self, block_id: BlockId) -> bool {
         self.sessions.iter().any(|s| s.contains_block(block_id))
+    }
+
+    pub(crate) fn find_block_meta(
+        &self,
+        block_id: BlockId,
+    ) -> Option<(SessionId, Option<String>, PathBuf)> {
+        for s in &self.sessions {
+            for w in &s.windows {
+                if let Some(b) = w.blocks.get(&block_id) {
+                    return Some((s.id, s.label.clone(), b.runtime.cwd.clone()));
+                }
+            }
+        }
+        None
     }
 
     fn has_capability(&self, principal: Principal, target: BlockId, cap: Capability) -> bool {
         match principal {
             Principal::Owner => true,
+            Principal::ApproveDelegate(_) => false,
             Principal::Block(caller) => {
                 if caller == target || is_creator_ancestor(&self.creators, caller, target) {
                     return true;
                 }
-                self.grants
+                if self
+                    .grants
                     .get(&(target, caller))
                     .is_some_and(|caps| caps.contains(&cap))
+                {
+                    return true;
+                }
+                self.permissions
+                    .has_timed_block_cap(target, caller, cap, now_ms())
             }
         }
     }
@@ -264,18 +298,52 @@ impl InnerState {
         }
     }
 
+    /// Checks capability, atomically consuming a matching unexpired `once`
+    /// `block_access` grant if the caller does not already hold a permanent or
+    /// TTL grant.
+    fn require_and_consume_capability(
+        &mut self,
+        principal: Principal,
+        target: BlockId,
+        cap: Capability,
+    ) -> Result<Option<ConsumedOnceBlockGrant>, RpcError> {
+        if self.has_capability(principal, target, cap) {
+            return Ok(None);
+        }
+        if let Principal::Block(caller) = principal
+            && let Some(consumed) =
+                self.permissions
+                    .consume_once_block_cap(target, caller, cap, now_ms())
+        {
+            return Ok(Some(consumed));
+        }
+        Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            format!("principal lacks `{cap}` capability on {target}"),
+        ))
+    }
+
     /// Structural session read (`session.list`, `session.view`, `session.attach`):
     /// allowed for the owner, for a block's own session, or for any session
-    /// containing a block the caller holds `Read` on.
+    /// containing a block the caller holds `Read` (including an unclaimed `once`
+    /// grant, peeked without consuming so target resolution does not burn it).
     fn has_structural_read(&self, principal: Principal, session: &SessionEntry) -> bool {
         match principal {
             Principal::Owner => true,
+            Principal::ApproveDelegate(_) => false,
             Principal::Block(caller) => {
+                let now = now_ms();
                 session.contains_block(caller)
                     || session.windows.iter().any(|w| {
-                        w.blocks
-                            .keys()
-                            .any(|&bid| self.has_capability(principal, bid, Capability::Read))
+                        w.blocks.keys().any(|&bid| {
+                            self.has_capability(principal, bid, Capability::Read)
+                                || self.permissions.has_once_block_cap(
+                                    bid,
+                                    caller,
+                                    Capability::Read,
+                                    now,
+                                )
+                        })
                     })
             }
         }
@@ -323,20 +391,27 @@ struct SpawnOpts {
 }
 
 impl ServerState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         home: PathBuf,
+        run_dir: PathBuf,
+        state_dir: PathBuf,
         owner_sock: PathBuf,
         block_sock: PathBuf,
         nd7_bin: PathBuf,
+        nd7_exec_bin: Option<PathBuf>,
         audit: Arc<AuditLog>,
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAP);
         let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             home,
+            run_dir,
+            state_dir,
             owner_sock,
             block_sock,
             nd7_bin,
+            nd7_exec_bin,
             audit,
             inner: Mutex::new(InnerState::default()),
             next_seq: AtomicU64::new(1),
@@ -401,20 +476,23 @@ impl ServerState {
 
     /// Terminates every running block and clears all sessions (used on `server.stop` / signals).
     pub fn shutdown_all_blocks(&self) {
-        let runtimes: Vec<Arc<BlockRuntime>> = {
+        let (runtimes, cleaned) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let mut rts = Vec::new();
+            let mut bids = Vec::new();
             for s in inner.sessions.drain(..) {
                 for w in s.windows {
-                    for (_, b) in w.blocks {
+                    for (bid, b) in w.blocks {
+                        bids.push((bid, Some(b.runtime.pid())));
                         rts.push(b.runtime);
                     }
                 }
             }
             inner.tokens.clear();
             inner.grants.clear();
-            rts
+            (rts, bids)
         };
+        self.cleanup_permissions_for_blocks(&cleaned);
         for rt in runtimes {
             rt.terminate();
         }
@@ -441,21 +519,25 @@ impl ServerState {
         let spec = SpawnSpec {
             block_id: opts.block_id,
             argv: opts.argv.unwrap_or_default(),
-            cwd: cwd_path,
+            cwd: cwd_path.clone(),
             cols: opts.cols.unwrap_or(DEFAULT_COLS),
             rows: opts.rows.unwrap_or(DEFAULT_ROWS),
             sandboxed: !opts.no_sandbox,
             home: self.home.clone(),
+            run_dir: self.run_dir.clone(),
             owner_sock: self.owner_sock.clone(),
             block_sock: self.block_sock.clone(),
             token: opts.token,
             nd7_bin: self.nd7_bin.clone(),
+            nd7_exec_bin: self.nd7_exec_bin.clone(),
         };
 
         let weak = Arc::downgrade(self);
         let on_exit = Box::new(move |bid: BlockId, exit_code: Option<i32>| {
             if let Some(state) = weak.upgrade() {
                 let session_id = state.find_session_of_block(bid);
+                let pid = state.find_pid_of_block(bid);
+                state.cleanup_permissions_for_blocks(&[(bid, pid)]);
                 state.emit_event(
                     "block.exited",
                     json!({
@@ -470,6 +552,18 @@ impl ServerState {
         let runtime = BlockRuntime::spawn(spec, on_exit).map_err(|e| {
             RpcError::new(ErrorCode::Internal, format!("failed to spawn block: {e}"))
         })?;
+
+        if runtime.sandboxed {
+            let cmd_policy = self.block_command_policy_for(&cwd_path, Vec::new());
+            if let Err(e) =
+                write_block_policy_files(&self.run_dir, opts.block_id, runtime.pid(), &cmd_policy)
+            {
+                eprintln!(
+                    "nd7d: failed to write command policy for {}: {e}",
+                    opts.block_id
+                );
+            }
+        }
 
         self.audit.record_spawn(
             opts.block_id,
@@ -488,6 +582,18 @@ impl ServerState {
         for s in &inner.sessions {
             if s.contains_block(block_id) {
                 return Some(s.id);
+            }
+        }
+        None
+    }
+
+    fn find_pid_of_block(&self, block_id: BlockId) -> Option<u32> {
+        let inner = self.inner.lock().expect("state lock poisoned");
+        for s in &inner.sessions {
+            for w in &s.windows {
+                if let Some(b) = w.blocks.get(&block_id) {
+                    return Some(b.runtime.pid());
+                }
             }
         }
         None
@@ -518,6 +624,12 @@ impl ServerState {
         let creator = match principal {
             Principal::Owner => None,
             Principal::Block(b) => Some(b),
+            Principal::ApproveDelegate(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "approve delegate cannot create sessions",
+                ));
+            }
         };
 
         let runtime = self.spawn_block_runtime(SpawnOpts {
@@ -637,7 +749,7 @@ impl ServerState {
         principal: Principal,
         session_id: SessionId,
     ) -> Result<bool, RpcError> {
-        let removed = {
+        let (removed, cleaned) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let pos = inner
                 .sessions
@@ -655,16 +767,19 @@ impl ServerState {
             }
             let session = inner.sessions.remove(pos);
             let mut rts = Vec::new();
+            let mut bids = Vec::new();
             for w in session.windows {
-                for (_, b) in w.blocks {
+                for (bid, b) in w.blocks {
                     inner.tokens.remove(&b.token);
+                    bids.push((bid, Some(b.runtime.pid())));
                     rts.push(b.runtime);
                 }
             }
             inner.cleanup_grants_for_blocks(&block_ids);
-            rts
+            (rts, bids)
         };
 
+        self.cleanup_permissions_for_blocks(&cleaned);
         for rt in removed {
             rt.terminate();
         }
@@ -694,6 +809,7 @@ impl ServerState {
             // Renaming any other session still requires Owner or Lifecycle on all of its blocks.
             let allowed = match principal {
                 Principal::Owner => true,
+                Principal::ApproveDelegate(_) => false,
                 Principal::Block(caller) => {
                     inner.sessions[si].contains_block(caller)
                         || inner.sessions[si]
@@ -755,6 +871,7 @@ impl ServerState {
             // on a block in this window.
             let allowed = match principal {
                 Principal::Owner => true,
+                Principal::ApproveDelegate(_) => false,
                 Principal::Block(caller) => {
                     inner.sessions[si].windows[wi].blocks.contains_key(&caller)
                         || inner.sessions[si].windows[wi]
@@ -835,6 +952,12 @@ impl ServerState {
         let creator = match principal {
             Principal::Owner => None,
             Principal::Block(b) => Some(b),
+            Principal::ApproveDelegate(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "approve delegate cannot create windows",
+                ));
+            }
         };
 
         let runtime = self.spawn_block_runtime(SpawnOpts {
@@ -931,13 +1054,12 @@ impl ServerState {
         };
 
         // Verify target block exists, caller has `lifecycle` on it, and limit holds.
-        let default_cwd = {
-            let inner = self.inner.lock().expect("state lock poisoned");
+        let (default_cwd, consumed_grant) = {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
             let mut found = None;
             for s in &inner.sessions {
                 for w in &s.windows {
                     if let Some(b) = w.blocks.get(&params.block) {
-                        inner.require_capability(principal, params.block, Capability::Lifecycle)?;
                         if w.blocks.len() >= MAX_BLOCKS_PER_WINDOW {
                             return Err(RpcError::new(
                                 ErrorCode::LimitExceeded,
@@ -951,13 +1073,22 @@ impl ServerState {
                     }
                 }
             }
-            found.ok_or_else(|| {
+            let cwd = found.ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
                     format!("block not found: {}", params.block),
                 )
-            })?
+            })?;
+            let consumed = inner.require_and_consume_capability(
+                principal,
+                params.block,
+                Capability::Lifecycle,
+            )?;
+            (cwd, consumed)
         };
+        if let Some(consumed) = consumed_grant {
+            self.record_consumed_block_grant(consumed);
+        }
 
         let split_id = SplitId::new_v7();
         let new_block_id = BlockId::new_v7();
@@ -965,6 +1096,12 @@ impl ServerState {
         let creator = match principal {
             Principal::Owner => None,
             Principal::Block(b) => Some(b),
+            Principal::ApproveDelegate(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "approve delegate cannot split blocks",
+                ));
+            }
         };
         let cwd = params.cwd.or(Some(default_cwd));
 
@@ -1075,7 +1212,7 @@ impl ServerState {
         session_id: SessionId,
         window_id: WindowId,
     ) -> Result<SessionCloseWindowResult, RpcError> {
-        let (runtimes, result) = {
+        let (runtimes, cleaned, result) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let si = inner
                 .sessions
@@ -1109,8 +1246,10 @@ impl ServerState {
 
             let win = inner.sessions[si].windows.remove(wi);
             let mut rts = Vec::new();
-            for (_, b) in win.blocks {
+            let mut bids = Vec::new();
+            for (bid, b) in win.blocks {
                 inner.tokens.remove(&b.token);
+                bids.push((bid, Some(b.runtime.pid())));
                 rts.push(b.runtime);
             }
             inner.cleanup_grants_for_blocks(&win_blocks);
@@ -1119,6 +1258,7 @@ impl ServerState {
                 inner.sessions.remove(si);
                 (
                     rts,
+                    bids,
                     SessionCloseWindowResult {
                         session: None,
                         session_destroyed: true,
@@ -1133,6 +1273,7 @@ impl ServerState {
                 session.revision += 1;
                 (
                     rts,
+                    bids,
                     SessionCloseWindowResult {
                         session: Some(session.view()),
                         session_destroyed: false,
@@ -1141,6 +1282,7 @@ impl ServerState {
             }
         };
 
+        self.cleanup_permissions_for_blocks(&cleaned);
         for rt in runtimes {
             rt.terminate();
         }
@@ -1387,7 +1529,7 @@ impl ServerState {
         principal: Principal,
         block_id: BlockId,
     ) -> Result<BlockCloseResult, RpcError> {
-        let (runtime, session_id, result) = {
+        let (runtime, session_id, consumed_grant, result) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let mut loc = None;
             'outer: for (si, s) in inner.sessions.iter().enumerate() {
@@ -1401,7 +1543,8 @@ impl ServerState {
             let (si, wi) = loc.ok_or_else(|| {
                 RpcError::new(ErrorCode::NotFound, format!("block not found: {block_id}"))
             })?;
-            inner.require_capability(principal, block_id, Capability::Lifecycle)?;
+            let consumed =
+                inner.require_and_consume_capability(principal, block_id, Capability::Lifecycle)?;
 
             let session_id = inner.sessions[si].id;
             let entry = inner.sessions[si].windows[wi]
@@ -1458,9 +1601,13 @@ impl ServerState {
                     }
                 }
             };
-            (entry.runtime, session_id, res)
+            (entry.runtime, session_id, consumed, res)
         };
 
+        if let Some(consumed) = consumed_grant {
+            self.record_consumed_block_grant(consumed);
+        }
+        self.cleanup_permissions_for_blocks(&[(block_id, Some(runtime.pid()))]);
         runtime.terminate();
 
         if result.session_destroyed {
@@ -1480,19 +1627,27 @@ impl ServerState {
         block_id: BlockId,
         cap: Capability,
     ) -> Result<Arc<BlockRuntime>, RpcError> {
-        let inner = self.inner.lock().expect("state lock poisoned");
-        for s in &inner.sessions {
-            for w in &s.windows {
-                if let Some(b) = w.blocks.get(&block_id) {
-                    inner.require_capability(principal, block_id, cap)?;
-                    return Ok(Arc::clone(&b.runtime));
+        let (rt, consumed) = {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
+            let mut found = None;
+            'outer: for s in &inner.sessions {
+                for w in &s.windows {
+                    if let Some(b) = w.blocks.get(&block_id) {
+                        found = Some(Arc::clone(&b.runtime));
+                        break 'outer;
+                    }
                 }
             }
+            let rt = found.ok_or_else(|| {
+                RpcError::new(ErrorCode::NotFound, format!("block not found: {block_id}"))
+            })?;
+            let consumed = inner.require_and_consume_capability(principal, block_id, cap)?;
+            (rt, consumed)
+        };
+        if let Some(c) = consumed {
+            self.record_consumed_block_grant(c);
         }
-        Err(RpcError::new(
-            ErrorCode::NotFound,
-            format!("block not found: {block_id}"),
-        ))
+        Ok(rt)
     }
 
     pub fn block_input(
@@ -1690,6 +1845,7 @@ impl ServerState {
             (old, sid, rev, view)
         };
 
+        remove_pid_marker(&self.run_dir, old_rt.pid());
         old_rt.terminate();
         self.emit_event(
             "block.respawned",
@@ -1711,7 +1867,7 @@ impl ServerState {
         match principal {
             Principal::Owner => {}
             Principal::Block(caller) if caller == params.block => {}
-            Principal::Block(_) => {
+            Principal::Block(_) | Principal::ApproveDelegate(_) => {
                 return Err(RpcError::new(
                     ErrorCode::PermissionDenied,
                     "block.report_status is only permitted for the caller's own block",
@@ -1948,7 +2104,7 @@ fn normalize_label(label: Option<String>) -> Result<Option<String>, RpcError> {
     }
 }
 
-fn generate_token() -> String {
+pub(crate) fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     let mut out = String::with_capacity(64);
