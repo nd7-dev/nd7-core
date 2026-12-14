@@ -177,7 +177,14 @@ struct LocalBackendTests {
         backend.moveFocus(.right, in: window.id)
         backend.toggleZoom(in: window.id)
         backend.setRatio(0.3, ofSplit: SplitID(), in: window.id)
+        backend.setLabel("zsh — ~/code", forBlock: window.layout.leaves[0])
 
         #expect(backend.auditEntries.count == before)
+    }
+
+    @Test func reportsPlainLocalShellsAsUnsandboxed() {
+        let backend = makeBackend()
+
+        #expect(!backend.isSandboxed)
     }
 }

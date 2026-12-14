@@ -41,6 +41,11 @@ public protocol Nd7Backend: AnyObject {
     /// The audit log, oldest first.
     var auditEntries: [AuditEntry] { get }
 
+    /// Whether the backend runs blocks inside the ND7 sandbox. `LocalNd7Backend`
+    /// runs plain local shells (`false`); `nd7d` reports `true` unless launched
+    /// with `--no-sandbox`.
+    var isSandboxed: Bool { get }
+
     /// Starts a session with one window and one block in it.
     @discardableResult
     func createSession(

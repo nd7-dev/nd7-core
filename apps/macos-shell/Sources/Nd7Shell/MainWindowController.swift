@@ -113,13 +113,26 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         paneLayout.translatesAutoresizingMaskIntoConstraints = false
         content.view.addSubview(paneLayout)
 
-        let safe = content.view.safeAreaLayoutGuide
+        // All toolbar items sit over the sidebar, so the content side rises up
+        // to align its pane cards beside the toolbar strip, as in Rex.
         NSLayoutConstraint.activate([
-            paneLayout.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
-            paneLayout.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            paneLayout.topAnchor.constraint(equalTo: safe.topAnchor),
-            paneLayout.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
+            paneLayout.leadingAnchor.constraint(equalTo: content.view.leadingAnchor, constant: 6),
+            paneLayout.trailingAnchor.constraint(equalTo: content.view.trailingAnchor, constant: -6),
+            paneLayout.topAnchor.constraint(equalTo: content.view.topAnchor, constant: 8),
+            paneLayout.bottomAnchor.constraint(equalTo: content.view.bottomAnchor, constant: -6),
         ])
+
+        paneLayout.onSplit = { [weak self] block, axis in
+            self?.backend.splitBlock(block, axis: axis)
+        }
+        paneLayout.onToggleZoom = { [weak self] block in
+            guard let self else { return }
+            self.backend.focusBlock(block)
+            self.backend.toggleZoom(in: self.shown.id)
+        }
+        paneLayout.onClose = { [weak self] block in
+            self?.backend.closeBlock(block)
+        }
         return content
     }
 
@@ -246,9 +259,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         host.title = target.label
         paneLayout.show(
             layout: target.layout,
+            blocks: target.blocks,
             panes: target.layout.leaves.reduce(into: [:]) { panes, block in
                 panes[block] = registry.pane(for: block)
-            }
+            },
+            isSandboxed: backend.isSandboxed,
+            zoomedBlock: target.zoomedBlock
         )
         if let focused = target.focusedBlock {
             paneLayout.focus(focused)

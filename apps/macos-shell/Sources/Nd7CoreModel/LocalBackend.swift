@@ -14,6 +14,9 @@ public final class LocalNd7Backend: Nd7Backend {
     public private(set) var sessions: [Session] = []
     public private(set) var auditEntries: [AuditEntry] = []
 
+    /// Local shells run directly on the host without `nd7d`'s sandbox.
+    public var isSandboxed: Bool { false }
+
     private let now: () -> Date
     private let shell: String
     private let afterDelay: @MainActor (
@@ -150,12 +153,14 @@ public final class LocalNd7Backend: Nd7Backend {
         ])
     }
 
+    /// A terminal updates its own title on every prompt and command, so block
+    /// titles are not audited and repeated writes of the same title leave the
+    /// workspace untouched.
     public func setLabel(_ label: String, forBlock block: BlockID) {
-        guard let place = place(ofBlock: block) else { return }
+        guard let place = place(ofBlock: block),
+              window(at: place).blocks[block]?.label != label
+        else { return }
         update(at: place) { $0.blocks[block]?.label = label }
-        record(.apiCall, [
-            "method": "set_label", "block": block.rawValue, "label": label,
-        ])
     }
 
     /// Focusing the pane that already has the focus leaves the workspace
