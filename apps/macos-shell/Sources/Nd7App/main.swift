@@ -7,6 +7,32 @@ import Nd7TerminalSurface
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 
+// ⌘C, ⌘V and ⌘A reach the focused pane only through the menu: AppKit offers a
+// key equivalent to the main menu, and nothing else sends these down the
+// responder chain. Every item has a nil target, so each one finds whichever
+// pane holds the focus.
+let mainMenu = NSMenu()
+
+let appItem = NSMenuItem()
+let appMenu = NSMenu()
+appMenu.addItem(
+    withTitle: "Quit nd7", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"
+)
+appItem.submenu = appMenu
+mainMenu.addItem(appItem)
+
+let editItem = NSMenuItem()
+let editMenu = NSMenu(title: "Edit")
+editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+editMenu.addItem(
+    withTitle: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "a"
+)
+editItem.submenu = editMenu
+mainMenu.addItem(editItem)
+
+app.mainMenu = mainMenu
+
 let backend = LocalNd7Backend()
 backend.seedSampleWorkspace()
 
