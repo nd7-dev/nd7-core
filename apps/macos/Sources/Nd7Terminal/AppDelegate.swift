@@ -238,38 +238,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let gpuP50 = percentile(sortedGpu, 0.50)
         let gpuP95 = percentile(sortedGpu, 0.95)
         let ver = String(cString: nd7_render_version())
+        let f2: (Double) -> String = { String(format: "%.2f", $0) }
+        let f3: (Double) -> String = { String(format: "%.3f", $0) }
+        let f1: (Double) -> String = { String(format: "%.1f", $0) }
 
-        print(
-            String(
-                format: """
-                nd7-render %@ — Spike S2 End-to-End CAMetalLayer + PTY Benchmark (%d samples)
-                  startup_to_first_frame_ms : %.2f
-                  resident_memory_mb        : %.2f
-                  keystroke_to_present_p50  : %.3f ms
-                  keystroke_to_present_p95  : %.3f ms
-                  keystroke_to_present_p99  : %.3f ms
-                  keystroke_to_present_min  : %.3f ms
-                  keystroke_to_present_max  : %.3f ms
-                  scene_build_p50_us        : %.1f us
-                  gpu_render_present_p50_us : %.1f us
-                  gpu_render_present_p95_us : %.1f us
-                  final_atlas_glyphs        : %u
-                """,
-                ver,
-                latenciesUs.count,
-                startupMs,
-                rssMb,
-                p50Ms,
-                p95Ms,
-                p99Ms,
-                minMs,
-                maxMs,
-                buildP50,
-                gpuP50,
-                gpuP95,
-                stats.atlas_glyphs
-            )
-        )
+        print("nd7-render \(ver) — Spike S2 End-to-End CAMetalLayer + PTY Benchmark (\(latenciesUs.count) samples)")
+        print("  startup_to_first_frame_ms : \(f2(startupMs))")
+        print("  resident_memory_mb        : \(f2(rssMb))")
+        print("  keystroke_to_present_p50  : \(f3(p50Ms)) ms")
+        print("  keystroke_to_present_p95  : \(f3(p95Ms)) ms")
+        print("  keystroke_to_present_p99  : \(f3(p99Ms)) ms")
+        print("  keystroke_to_present_min  : \(f3(minMs)) ms")
+        print("  keystroke_to_present_max  : \(f3(maxMs)) ms")
+        print("  scene_build_p50_us        : \(f1(buildP50)) us")
+        print("  gpu_render_present_p50_us : \(f1(gpuP50)) us")
+        print("  gpu_render_present_p95_us : \(f1(gpuP95)) us")
+        print("  final_atlas_glyphs        : \(stats.atlas_glyphs)")
         fflush(stdout)
     }
 }
