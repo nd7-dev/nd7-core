@@ -24,6 +24,8 @@ public final class AppSettings {
         static let showPaneHeaders = "aim.settings.showPaneHeaders"
         static let closeOnCleanExit = "aim.settings.closeOnCleanExit"
         static let padding = "aim.settings.padding"
+        static let opacity = "aim.settings.opacity"
+        static let backgroundBlur = "aim.settings.backgroundBlur"
         static let foldedSessionIDs = "aim.settings.foldedSessionIDs"
     }
 
@@ -72,7 +74,21 @@ public final class AppSettings {
             if !isApplyingConfig { defaults.set(padding, forKey: Keys.padding) }
         }
     }
-    public var opacity: Double
+    public var opacity: Double {
+        didSet {
+            let clamped = Self.clampOpacity(opacity)
+            if clamped != opacity {
+                opacity = clamped
+                return
+            }
+            if !isApplyingConfig { defaults.set(opacity, forKey: Keys.opacity) }
+        }
+    }
+    public var backgroundBlur: Bool {
+        didSet {
+            if !isApplyingConfig { defaults.set(backgroundBlur, forKey: Keys.backgroundBlur) }
+        }
+    }
     public var quitOnLastWindowClose: Bool
     public var copyOnSelect: Bool
     public var optionAsAlt: AimOptionAsAlt
@@ -154,7 +170,18 @@ public final class AppSettings {
         } else {
             self.padding = loaded.config.window.padding
         }
-        self.opacity = loaded.config.window.opacity
+        if loaded.fileExisted {
+            self.opacity = Self.clampOpacity(loaded.config.window.opacity)
+            self.backgroundBlur = loaded.config.window.backgroundBlur
+        } else {
+            if let storedOpacity = defaults.object(forKey: Keys.opacity) as? Double {
+                self.opacity = Self.clampOpacity(storedOpacity)
+            } else {
+                self.opacity = Self.clampOpacity(loaded.config.window.opacity)
+            }
+            self.backgroundBlur = defaults.object(forKey: Keys.backgroundBlur) as? Bool
+                ?? loaded.config.window.backgroundBlur
+        }
         self.quitOnLastWindowClose = loaded.config.window.quitOnLastWindowClose
         self.copyOnSelect = loaded.config.terminal.copyOnSelect
         self.optionAsAlt = loaded.config.terminal.optionAsAlt
@@ -188,7 +215,8 @@ public final class AppSettings {
             cursorBlink: cursorBlink,
             copyOnSelect: copyOnSelect,
             optionAsAlt: optionAsAlt.renderCode,
-            macosEditingShortcuts: macosEditingShortcuts
+            macosEditingShortcuts: macosEditingShortcuts,
+            backgroundOpacity: opacity
         )
     }
 
@@ -226,7 +254,8 @@ public final class AppSettings {
             fontSize = Self.clampFontSize(result.config.font.size)
             lineHeight = result.config.font.lineHeight
             padding = result.config.window.padding
-            opacity = result.config.window.opacity
+            opacity = Self.clampOpacity(result.config.window.opacity)
+            backgroundBlur = result.config.window.backgroundBlur
             quitOnLastWindowClose = result.config.window.quitOnLastWindowClose
             cursorStyle = Self.cursorStyle(from: result.config.terminal.cursorStyle)
             cursorBlink = result.config.terminal.cursorBlink
@@ -310,6 +339,7 @@ public final class AppSettings {
         lineHeight = 1.15
         padding = AimConfig.Window().padding
         opacity = 1.0
+        backgroundBlur = true
         quitOnLastWindowClose = true
         cursorStyle = .block
         cursorBlink = false
@@ -339,6 +369,11 @@ public final class AppSettings {
         case .bar: .bar
         case .underline: .underline
         }
+    }
+
+    public static func clampOpacity(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.0 }
+        return min(1.0, max(0.0, value))
     }
 
     private static func clampFontSize(_ value: Double) -> Double {

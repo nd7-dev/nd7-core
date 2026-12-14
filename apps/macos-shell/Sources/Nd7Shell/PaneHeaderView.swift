@@ -352,6 +352,12 @@ public final class PaneHeaderView: NSView {
 /// translucent base layer: an `NSGlassEffectView` with rounded corners,
 /// specular rim, and elevation shadow housing the blended pane header and
 /// padded terminal surface.
+///
+/// When `backgroundOpacity < 1.0`, `surroundFillView` fills the header and
+/// internal padding at the exact same `backgroundOpacity` while masking out
+/// `terminalView.frame` (even-odd cutout) so the premultiplied Metal layer
+/// never double-blends over an opaque backing and the blurred desktop wallpaper
+/// shines cleanly through both header and terminal.
 @MainActor
 final class PaneCardView: NSView {
     private static let cornerRadius: CGFloat = 11
@@ -359,12 +365,15 @@ final class PaneCardView: NSView {
     let header = PaneHeaderView()
     private let glassView = NSGlassEffectView()
     private let contentContainer = NSView()
+    private let surroundFillView = NSView()
+    private let surroundMask = CAShapeLayer()
     private var terminalView: NSView?
     private var theme: AppTheme = ThemeCatalog.defaultTheme
     private var isFocusedState = false
     private var showRingState = false
     private var headerVisible = true
     private var contentPadding: CGFloat = 8
+    private var backgroundOpacity: Double = 1.0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -374,18 +383,24 @@ final class PaneCardView: NSView {
         layer?.shadowRadius = 12
         layer?.shadowOffset = CGSize(width: 0, height: -3)
 
+        surroundFillView.wantsLayer = true
+        surroundMask.fillRule = .evenOdd
+        surroundFillView.layer?.mask = surroundMask
+
         contentContainer.wantsLayer = true
         contentContainer.layer?.cornerRadius = Self.cornerRadius
         contentContainer.layer?.masksToBounds = true
         contentContainer.layer?.borderWidth = 1
+        contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
         contentContainer.autoresizingMask = [.width, .height]
+        contentContainer.addSubview(surroundFillView)
         contentContainer.addSubview(header)
 
         glassView.cornerRadius = Self.cornerRadius
         glassView.contentView = contentContainer
         addSubview(glassView)
 
-        applyTheme(theme)
+        applyTheme(theme, backgroundOpacity: backgroundOpacity)
     }
 
     @available(*, unavailable)
@@ -404,16 +419,23 @@ final class PaneCardView: NSView {
     func detachTerminal() {
         terminalView?.removeFromSuperview()
         terminalView = nil
+        updateSurroundMask()
     }
 
-    func applyTheme(_ theme: AppTheme) {
+    func applyTheme(_ theme: AppTheme, backgroundOpacity: Double = 1.0) {
         self.theme = theme
-        layer?.shadowOpacity = theme.isDark ? 0.42 : 0.16
-        glassView.tintColor = theme.glassTintColor
-        contentContainer.layer?.backgroundColor = theme.backgroundNSColor
-            .withAlphaComponent(theme.isDark ? 0.90 : 0.94).cgColor
+        let clamped = backgroundOpacity.isFinite ? min(1.0, max(0.0, backgroundOpacity)) : 1.0
+        self.backgroundOpacity = clamped
+        let isTranslucent = clamped < 0.999
+
+        layer?.shadowOpacity = theme.isDark ? (isTranslucent ? 0.34 : 0.42) : 0.16
+        glassView.tintColor = isTranslucent ? .clear : theme.glassTintColor
+        contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
+        surroundFillView.layer?.backgroundColor = theme.backgroundNSColor
+            .withAlphaComponent(CGFloat(clamped)).cgColor
         header.applyTheme(theme)
         updateBorderAppearance()
+        updateSurroundMask()
     }
 
     func setContentPadding(_ padding: CGFloat) {
@@ -456,6 +478,7 @@ final class PaneCardView: NSView {
     private func layOutChildren() {
         glassView.frame = bounds
         contentContainer.frame = bounds
+        surroundFillView.frame = bounds
         layer?.shadowPath = CGPath(
             roundedRect: bounds,
             cornerWidth: Self.cornerRadius,
@@ -480,5 +503,21 @@ final class PaneCardView: NSView {
             width: max(0, bounds.width - padX * 2),
             height: terminalHeight
         )
+        updateSurroundMask()
+    }
+
+    private func updateSurroundMask() {
+        let path = CGMutablePath()
+        path.addRect(bounds)
+        if backgroundOpacity < 0.999, let terminalFrame = terminalView?.frame,
+           terminalFrame.width > 0, terminalFrame.height > 0
+        {
+            // Punch out the terminal Metal layer area so surroundFillView fills
+            // only the header + padding ring at `backgroundOpacity` without
+            // double-blending behind the premultiplied Metal layer.
+            path.addRect(terminalFrame)
+        }
+        surroundMask.frame = bounds
+        surroundMask.path = path
     }
 }

@@ -18,6 +18,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private let backend: any Nd7Backend
     private let host: AimWindow
+    private let rootView = NSView()
     private let baseEffectView = NSVisualEffectView()
     private let baseTintView = NSView()
     private let titlebarDragStrip = TitlebarDragView()
@@ -141,21 +142,28 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Two-layer window layout
 
     private func setUpLayers() {
-        // 1. Back layer: full-window behind-window frosted vibrancy + theme tint.
+        // 1. Root transparent host view + optional behind-window frosted blur +
+        // subtle theme tint layer so translucent terminal panes show the
+        // blurred desktop wallpaper smoothly through without double-darkening.
+        rootView.wantsLayer = true
+        rootView.layer?.backgroundColor = NSColor.clear.cgColor
+        rootView.autoresizingMask = [.width, .height]
+        host.contentView = rootView
+
         baseEffectView.blendingMode = .behindWindow
         baseEffectView.state = .active
         baseEffectView.material = .underWindowBackground
-        baseEffectView.autoresizingMask = [.width, .height]
-        host.contentView = baseEffectView
+        baseEffectView.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(baseEffectView)
 
         baseTintView.wantsLayer = true
         baseTintView.translatesAutoresizingMaskIntoConstraints = false
-        baseEffectView.addSubview(baseTintView)
+        rootView.addSubview(baseTintView)
 
         // Invisible drag strip along the top edge of the back layer so dragging
         // moves the window and double-clicking zooms it.
         titlebarDragStrip.translatesAutoresizingMaskIntoConstraints = false
-        baseEffectView.addSubview(titlebarDragStrip)
+        rootView.addSubview(titlebarDragStrip)
 
         // 2. Session & window list directly on the back layer (no sidebar box).
         let rail = NSHostingController(
@@ -198,7 +206,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         rail.view.layer?.backgroundColor = NSColor.clear.cgColor
         rail.view.translatesAutoresizingMaskIntoConstraints = false
         self.railController = rail
-        baseEffectView.addSubview(rail.view)
+        rootView.addSubview(rail.view)
 
         // Compact toggle button shown next to the traffic lights only while the
         // back-layer list is collapsed.
@@ -213,7 +221,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         collapsedToggleButton.target = self
         collapsedToggleButton.action = #selector(toggleSidebar(_:))
         collapsedToggleButton.translatesAutoresizingMaskIntoConstraints = false
-        baseEffectView.addSubview(collapsedToggleButton)
+        rootView.addSubview(collapsedToggleButton)
 
         // 3. Front layer: popped-up Liquid Glass terminal windows.
         paneLayout.translatesAutoresizingMaskIntoConstraints = false
@@ -232,7 +240,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             self.backend.setRatio(ratio, ofSplit: split, in: self.shown.id)
         }
-        baseEffectView.addSubview(paneLayout)
+        rootView.addSubview(paneLayout)
 
         // Invisible drag strip between the back-layer rail and front panes.
         railResizeHandle.translatesAutoresizingMaskIntoConstraints = false
@@ -242,13 +250,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             self.railWidth = clamped
             self.railWidthConstraint?.constant = clamped
         }
-        baseEffectView.addSubview(railResizeHandle)
+        rootView.addSubview(railResizeHandle)
 
         let railWidth = rail.view.widthAnchor.constraint(
             equalToConstant: isRailCollapsed ? 0 : self.railWidth
         )
         let paneTop = paneLayout.topAnchor.constraint(
-            equalTo: baseEffectView.topAnchor,
+            equalTo: rootView.topAnchor,
             constant: isRailCollapsed ? 30 : 6
         )
         let paneLeading = paneLayout.leadingAnchor.constraint(
@@ -260,26 +268,31 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         self.paneLeadingConstraint = paneLeading
 
         NSLayoutConstraint.activate([
-            baseTintView.leadingAnchor.constraint(equalTo: baseEffectView.leadingAnchor),
-            baseTintView.trailingAnchor.constraint(equalTo: baseEffectView.trailingAnchor),
-            baseTintView.topAnchor.constraint(equalTo: baseEffectView.topAnchor),
-            baseTintView.bottomAnchor.constraint(equalTo: baseEffectView.bottomAnchor),
+            baseEffectView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            baseEffectView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            baseEffectView.topAnchor.constraint(equalTo: rootView.topAnchor),
+            baseEffectView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
 
-            titlebarDragStrip.leadingAnchor.constraint(equalTo: baseEffectView.leadingAnchor),
-            titlebarDragStrip.trailingAnchor.constraint(equalTo: baseEffectView.trailingAnchor),
-            titlebarDragStrip.topAnchor.constraint(equalTo: baseEffectView.topAnchor),
+            baseTintView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            baseTintView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            baseTintView.topAnchor.constraint(equalTo: rootView.topAnchor),
+            baseTintView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+
+            titlebarDragStrip.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            titlebarDragStrip.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            titlebarDragStrip.topAnchor.constraint(equalTo: rootView.topAnchor),
             titlebarDragStrip.heightAnchor.constraint(equalToConstant: 36),
 
-            rail.view.leadingAnchor.constraint(equalTo: baseEffectView.leadingAnchor),
-            rail.view.topAnchor.constraint(equalTo: baseEffectView.topAnchor),
-            rail.view.bottomAnchor.constraint(equalTo: baseEffectView.bottomAnchor),
+            rail.view.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            rail.view.topAnchor.constraint(equalTo: rootView.topAnchor),
+            rail.view.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             railWidth,
 
             collapsedToggleButton.leadingAnchor.constraint(
-                equalTo: baseEffectView.leadingAnchor, constant: 74
+                equalTo: rootView.leadingAnchor, constant: 74
             ),
             collapsedToggleButton.topAnchor.constraint(
-                equalTo: baseEffectView.topAnchor, constant: 2
+                equalTo: rootView.topAnchor, constant: 2
             ),
             collapsedToggleButton.widthAnchor.constraint(equalToConstant: 24),
             collapsedToggleButton.heightAnchor.constraint(equalToConstant: 24),
@@ -287,15 +300,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             paneLeading,
             paneTop,
             paneLayout.trailingAnchor.constraint(
-                equalTo: baseEffectView.trailingAnchor, constant: -6
+                equalTo: rootView.trailingAnchor, constant: -6
             ),
             paneLayout.bottomAnchor.constraint(
-                equalTo: baseEffectView.bottomAnchor, constant: -6
+                equalTo: rootView.bottomAnchor, constant: -6
             ),
 
             railResizeHandle.centerXAnchor.constraint(equalTo: rail.view.trailingAnchor),
-            railResizeHandle.topAnchor.constraint(equalTo: baseEffectView.topAnchor, constant: 38),
-            railResizeHandle.bottomAnchor.constraint(equalTo: baseEffectView.bottomAnchor),
+            railResizeHandle.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 38),
+            railResizeHandle.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             railResizeHandle.widthAnchor.constraint(equalToConstant: 6),
         ])
 
@@ -941,6 +954,24 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 badge: "8 pt",
                 keywords: "padding default reset"
             ),
+            QuickActionItem(
+                id: "appearance.toggle_frosted_glass",
+                title: settings.opacity < 0.999
+                    ? "Switch to Opaque Terminal (100%)"
+                    : "Switch to Frosted Glass Terminal (80%)",
+                category: .appearance,
+                symbol: "drop.halffull",
+                badge: "\(Int((settings.opacity * 100).rounded()))%",
+                keywords: "opacity transparent frosted glass translucent blur"
+            ),
+            QuickActionItem(
+                id: "appearance.toggle_background_blur",
+                title: "Toggle Background Blur",
+                category: .appearance,
+                symbol: "aqi.medium",
+                badge: settings.backgroundBlur ? "On" : "Off",
+                keywords: "blur frosted glass vibrancy background"
+            ),
 
             // View & Window
             QuickActionItem(
@@ -1233,6 +1264,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             settings.padding = max(0, settings.padding - 2)
         case "appearance.padding_reset":
             settings.padding = 8
+        case "appearance.toggle_frosted_glass":
+            settings.opacity = settings.opacity < 0.999 ? 1.0 : 0.80
+        case "appearance.toggle_background_blur":
+            settings.backgroundBlur.toggle()
 
         case "view.toggle_sidebar": toggleSidebar(nil)
         case "view.toggle_fold_session":
@@ -1425,12 +1460,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             let theme = settings.theme
             let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
             host.appearance = NSAppearance(named: appearanceName)
-            baseTintView.layer?.backgroundColor = theme.baseLayerTintColor.cgColor
+            baseEffectView.isHidden = !settings.backgroundBlur
+            let isTranslucent = settings.opacity < 0.999
+            let baseTint = isTranslucent
+                ? theme.backgroundNSColor.withAlphaComponent(theme.isDark ? 0.24 : 0.28)
+                : theme.baseLayerTintColor
+            baseTintView.layer?.backgroundColor = baseTint.cgColor
             collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)
             paneLayout.applyTheme(
                 theme,
                 showHeaders: settings.showPaneHeaders,
-                contentPadding: CGFloat(settings.padding)
+                contentPadding: CGFloat(settings.padding),
+                backgroundOpacity: settings.opacity
             )
             registry.applyAppearance(settings.terminalAppearance)
             if let local = backend as? LocalNd7Backend {

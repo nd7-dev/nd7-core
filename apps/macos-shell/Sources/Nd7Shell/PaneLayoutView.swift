@@ -43,18 +43,26 @@ public final class PaneLayoutView: NSView {
 
     /// Internal breathing room inside each pane around the terminal canvas.
     private var contentPadding: CGFloat = 8
+    /// Live terminal background opacity (`0.0..=1.0`).
+    private var backgroundOpacity: Double = 1.0
 
-    /// Applies the active theme, header visibility, and internal terminal
-    /// padding to all visible panes and split dividers.
-    public func applyTheme(_ theme: AppTheme, showHeaders: Bool, contentPadding: CGFloat = 8) {
+    /// Applies the active theme, header visibility, internal terminal padding,
+    /// and background opacity to all visible panes and split dividers.
+    public func applyTheme(
+        _ theme: AppTheme,
+        showHeaders: Bool,
+        contentPadding: CGFloat = 8,
+        backgroundOpacity: Double = 1.0
+    ) {
         self.theme = theme
         self.showHeaders = showHeaders
         self.contentPadding = max(0, contentPadding)
+        self.backgroundOpacity = backgroundOpacity
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.masksToBounds = false
         for card in cards.values {
-            card.applyTheme(theme)
+            card.applyTheme(theme, backgroundOpacity: backgroundOpacity)
             card.setHeaderVisible(showHeaders)
             card.setContentPadding(self.contentPadding)
         }
@@ -174,7 +182,7 @@ public final class PaneLayoutView: NSView {
 
     private func makeCard(for block: BlockID) -> PaneCardView {
         let card = PaneCardView()
-        card.applyTheme(theme)
+        card.applyTheme(theme, backgroundOpacity: backgroundOpacity)
         card.setHeaderVisible(showHeaders)
         card.setContentPadding(contentPadding)
         card.header.onClick = { [weak self] in self?.focus(block) }

@@ -298,6 +298,30 @@ private struct InterfaceSettingsPane: View {
                     .frame(width: 38, alignment: .trailing)
             }
         }
+
+        SettingsCard(title: "Frosted Glass & Opacity") {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Background opacity")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Terminal background translucency ([window] opacity in config.toml); foreground text stays crisp and opaque.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Slider(value: $settings.opacity, in: 0.0...1.0, step: 0.05)
+                    .frame(width: 120)
+                Text("\(Int((settings.opacity * 100).rounded()))%")
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 42, alignment: .trailing)
+            }
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Background blur (frosted glass)",
+                subtitle: "Blur the desktop behind translucent terminal panes ([window] background_blur in config.toml).",
+                isOn: $settings.backgroundBlur
+            )
+        }
     }
 }
 

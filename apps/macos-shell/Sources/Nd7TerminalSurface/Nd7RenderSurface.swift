@@ -68,6 +68,25 @@ private final class TimedMetalLayer: CAMetalLayer {
     }
 }
 
+/// Shared `nd7-render` GPU context (one Metal device, queue, pipelines,
+/// glyph atlas, and font cache) reused across every terminal pane created by
+/// an `Nd7RenderSurfaceFactory` (Stage 6).
+public final class SharedRenderContext: @unchecked Sendable {
+    nonisolated(unsafe) let pointer: OpaquePointer?
+
+    public init() {
+        self.pointer = nd7_render_context_new()
+    }
+
+    public var isValid: Bool { pointer != nil }
+
+    deinit {
+        if let pointer {
+            nd7_render_context_free(pointer)
+        }
+    }
+}
+
 /// A terminal drawn by `nd7-render` into a `CAMetalLayer`.
 ///
 /// The view owns the native surface and nothing else: output arrives through
@@ -130,6 +149,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     private var overlayForeground: NSColor = .textColor
     private var overlayBackground: NSColor = .textBackgroundColor
 
+    /// Shared GPU/atlas/font context retained for the lifetime of this surface.
+    private let sharedContext: SharedRenderContext?
+
     /// Whether completing a left-drag selection copies text to the clipboard.
     private var copyOnSelect = false
 
@@ -138,6 +160,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     /// Whether macOS line/word editing shortcuts translate to Emacs sequences.
     private var macosEditingShortcuts: Bool
+
+    /// Live background opacity (`0.0` = transparent .. `1.0` = opaque).
+    public private(set) var backgroundOpacity: Double
 
     /// Initial surface configuration from `AimConfig` (applied when creating the
     /// native surface).
@@ -169,12 +194,16 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         fontSize: CGFloat = 13,
         optionAsAlt: Int32 = 2,
         macosEditingShortcuts: Bool = true,
+        backgroundOpacity: Double = 1.0,
         scrollbackBytes: UInt = 10 * 1024 * 1024,
+        sharedContext: SharedRenderContext? = nil,
         onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)?
     ) {
+        self.sharedContext = sharedContext
         self.initialFontFamily = fontFamily
         self.optionAsAlt = optionAsAlt
         self.macosEditingShortcuts = macosEditingShortcuts
+        self.backgroundOpacity = Self.clampOpacity(backgroundOpacity)
         self.initialScrollbackBytes = scrollbackBytes
         super.init(frame: frameRect)
         self.fontSize = fontSize
@@ -182,6 +211,11 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         wantsLayer = true
         layerContentsRedrawPolicy = .duringViewResize
         createSurface()
+    }
+
+    public static func clampOpacity(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.0 }
+        return min(1.0, max(0.0, value))
     }
 
     public override convenience init(frame frameRect: NSRect) {
@@ -220,7 +254,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         let widthPx = pixelCount(bounds.width, scale: scale)
         let heightPx = pixelCount(bounds.height, scale: scale)
 
-        metalLayer.isOpaque = true
+        metalLayer.isOpaque = backgroundOpacity >= 0.999
+        metalLayer.backgroundColor = NSColor.clear.cgColor
         metalLayer.pixelFormat = .bgra8Unorm_srgb
         metalLayer.contentsScale = scale
         metalLayer.drawableSize = CGSize(width: CGFloat(widthPx), height: CGFloat(heightPx))
@@ -319,12 +354,18 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         )
 
         let layerPointer = Unmanaged.passUnretained(metalLayer).toOpaque()
+        let sharedPtr = sharedContext?.pointer
         let created: OpaquePointer?
         if let family = initialFontFamily, !family.isEmpty {
             created = family.withCString { cFamily in
                 config.font_family = cFamily
+                if let sharedPtr {
+                    return nd7_surface_new_metal_shared(sharedPtr, layerPointer, &config, &callbacks)
+                }
                 return nd7_surface_new_metal(layerPointer, &config, &callbacks)
             }
+        } else if let sharedPtr {
+            created = nd7_surface_new_metal_shared(sharedPtr, layerPointer, &config, &callbacks)
         } else {
             created = nd7_surface_new_metal(layerPointer, &config, &callbacks)
         }
@@ -333,6 +374,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             return
         }
         surface = created
+        nd7_surface_set_background_opacity(created, Float(backgroundOpacity))
+        metalLayer.isOpaque = backgroundOpacity >= 0.999
+        metalLayer.backgroundColor = NSColor.clear.cgColor
         grid = nd7_surface_cell_size(created)
         _ = nd7_surface_render_force(created)
     }
@@ -360,6 +404,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         metalLayer.drawableSize = CGSize(width: CGFloat(widthPx), height: CGFloat(heightPx))
 
         publish(nd7_surface_resize(surface, widthPx, heightPx, Float(scale)))
+        metalLayer.isOpaque = backgroundOpacity >= 0.999
+        metalLayer.backgroundColor = NSColor.clear.cgColor
         _ = nd7_surface_render_force(surface)
     }
 
@@ -378,6 +424,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         copyOnSelect = appearance.copyOnSelect
         optionAsAlt = appearance.optionAsAlt
         macosEditingShortcuts = appearance.macosEditingShortcuts
+        setBackgroundOpacity(appearance.backgroundOpacity, renderImmediately: false)
         overlayForeground = appearance.foreground
         overlayBackground = appearance.background
         markedTextOverlay?.backgroundColor = overlayBackground
@@ -390,6 +437,22 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             _ = nd7_surface_feed(surface, base, UInt(sequence.count))
         }
         _ = nd7_surface_render_force(surface)
+    }
+
+    /// Updates the premultiplied terminal background opacity live (`0.0..=1.0`),
+    /// toggling `CAMetalLayer.isOpaque` so frosted behind-window blur shows
+    /// smoothly through translucent backgrounds while opaque mode stays fast.
+    public func setBackgroundOpacity(_ opacity: Double, renderImmediately: Bool = true) {
+        let clamped = Self.clampOpacity(opacity)
+        backgroundOpacity = clamped
+        if let surface {
+            nd7_surface_set_background_opacity(surface, Float(clamped))
+        }
+        metalLayer.isOpaque = clamped >= 0.999
+        metalLayer.backgroundColor = NSColor.clear.cgColor
+        if renderImmediately, let surface {
+            _ = nd7_surface_render_force(surface)
+        }
     }
 
     // MARK: - Keyboard input
@@ -985,10 +1048,15 @@ extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
 
 /// Makes the `nd7-render` surfaces the shell puts in its panes.
 public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
+    /// Shared GPU device, queue, pipelines, glyph atlas, and font cache reused
+    /// across every terminal surface created by this factory.
+    public let sharedContext = SharedRenderContext()
+
     public var fontFamily: String?
     public var fontSize: CGFloat
     public var optionAsAlt: Int32
     public var macosEditingShortcuts: Bool
+    public var backgroundOpacity: Double
     public var scrollbackBytes: UInt
 
     public init(
@@ -996,12 +1064,14 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
         fontSize: CGFloat = 13,
         optionAsAlt: Int32 = 2,
         macosEditingShortcuts: Bool = true,
+        backgroundOpacity: Double = 1.0,
         scrollbackBytes: UInt = 10 * 1024 * 1024
     ) {
         self.fontFamily = fontFamily
         self.fontSize = fontSize
         self.optionAsAlt = optionAsAlt
         self.macosEditingShortcuts = macosEditingShortcuts
+        self.backgroundOpacity = Nd7RenderSurface.clampOpacity(backgroundOpacity)
         self.scrollbackBytes = scrollbackBytes
     }
 
@@ -1014,7 +1084,9 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
             fontSize: fontSize,
             optionAsAlt: optionAsAlt,
             macosEditingShortcuts: macosEditingShortcuts,
+            backgroundOpacity: backgroundOpacity,
             scrollbackBytes: scrollbackBytes,
+            sharedContext: sharedContext,
             onFrameOnScreen: nil
         )
     }

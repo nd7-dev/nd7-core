@@ -124,6 +124,7 @@ struct AimConfigTests {
         sidebar_width = 280
         quit_on_last_window_close = false
         opacity = 0.85
+        background_blur = false
 
         [terminal]
         shell = "/bin/zsh"
@@ -156,6 +157,7 @@ struct AimConfigTests {
         #expect(result.config.window.padding == 4)
         #expect(!result.config.window.sidebarVisible)
         #expect(result.config.window.opacity == 0.85)
+        #expect(!result.config.window.backgroundBlur)
         #expect(result.config.terminal.shell == "/bin/zsh")
         #expect(result.config.terminal.scrollbackLines == 25000)
         #expect(result.config.terminal.cursorStyle == .bar)
@@ -208,6 +210,17 @@ struct AimConfigTests {
         #expect(loaded.fileExisted)
         #expect(loaded.warnings.isEmpty)
         #expect(loaded.config == AimConfig())
+        #expect(loaded.config.window.backgroundBlur)
+
+        // Boundary opacity values (0.0 and 1.0) are valid; out-of-range warns.
+        let zero = AimConfig.parse("[window]\nopacity = 0.0\n")
+        #expect(zero.warnings.isEmpty)
+        #expect(zero.config.window.opacity == 0.0)
+
+        let invalid = AimConfig.parse("[window]\nopacity = 1.5\nbackground_blur = \"yes\"\n")
+        #expect(invalid.warnings.count == 2)
+        #expect(invalid.config.window.opacity == 1.0)
+        #expect(invalid.config.window.backgroundBlur)
     }
 
     @Test func watcherTriggersOnAtomicSaveAndRename() async throws {

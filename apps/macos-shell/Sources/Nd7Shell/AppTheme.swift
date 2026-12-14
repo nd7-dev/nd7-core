@@ -123,7 +123,8 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
         cursorBlink: Bool,
         copyOnSelect: Bool = false,
         optionAsAlt: Int32 = 2,
-        macosEditingShortcuts: Bool = true
+        macosEditingShortcuts: Bool = true,
+        backgroundOpacity: Double = 1.0
     ) -> TerminalAppearance {
         let size = CGFloat(fontSize)
         let font = NSFont(name: fontFamily, size: size)
@@ -139,7 +140,8 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
             cursorBlink: cursorBlink,
             copyOnSelect: copyOnSelect,
             optionAsAlt: optionAsAlt,
-            macosEditingShortcuts: macosEditingShortcuts
+            macosEditingShortcuts: macosEditingShortcuts,
+            backgroundOpacity: backgroundOpacity
         )
     }
 }

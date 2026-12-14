@@ -190,4 +190,53 @@ struct Nd7RenderSurfaceTests {
 
         #expect(pasteboard.string(forType: .string)?.contains("mark-5") == true)
     }
+
+    @Test func sharedRenderContextCreatesMultipleLiveSurfaces() throws {
+        let factory = Nd7RenderSurfaceFactory(backgroundOpacity: 0.80)
+        #expect(factory.sharedContext.isValid)
+
+        let surfaces = (0..<3).compactMap { idx in
+            factory.makeSurface(blockID: "block:\(idx)", workingDirectory: "/tmp") as? Nd7RenderSurface
+        }
+        #expect(surfaces.count == 3)
+
+        for (idx, surface) in surfaces.enumerated() {
+            #expect(surface.surface != nil)
+            #expect(abs(surface.backgroundOpacity - 0.80) < 0.001)
+            #expect(surface.layer?.isOpaque == false)
+            surface.feed(Data("pane-\(idx)\r\n".utf8))
+            surface.renderForced()
+            #expect(framesRendered(of: surface) >= 1)
+        }
+    }
+
+    @Test func clampsOpacityAndTogglesMetalLayerOpacityLive() {
+        #expect(Nd7RenderSurface.clampOpacity(-0.2) == 0.0)
+        #expect(Nd7RenderSurface.clampOpacity(0.80) == 0.80)
+        #expect(Nd7RenderSurface.clampOpacity(1.4) == 1.0)
+        #expect(Nd7RenderSurface.clampOpacity(.nan) == 1.0)
+        #expect(Nd7RenderSurface.clampOpacity(.infinity) == 1.0)
+
+        let (surface, _) = surfaceAndRecorder()
+        #expect(surface.backgroundOpacity == 1.0)
+        #expect(surface.layer?.isOpaque == true)
+
+        let frosted = TerminalAppearance(
+            font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            foreground: .white,
+            background: .black,
+            cursorColor: .green,
+            selectionColor: .gray,
+            backgroundOpacity: 0.80
+        )
+        surface.applyAppearance(frosted)
+        #expect(abs(surface.backgroundOpacity - 0.80) < 0.001)
+        #expect(surface.layer?.isOpaque == false)
+
+        var opaque = frosted
+        opaque.backgroundOpacity = 1.0
+        surface.applyAppearance(opaque)
+        #expect(surface.backgroundOpacity == 1.0)
+        #expect(surface.layer?.isOpaque == true)
+    }
 }

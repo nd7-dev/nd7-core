@@ -73,6 +73,7 @@ public struct AimConfig: Equatable, Sendable {
         public var sidebarWidth: Double
         public var quitOnLastWindowClose: Bool
         public var opacity: Double
+        public var backgroundBlur: Bool
 
         public init(
             width: Double = 1100,
@@ -81,7 +82,8 @@ public struct AimConfig: Equatable, Sendable {
             sidebarVisible: Bool = true,
             sidebarWidth: Double = 240,
             quitOnLastWindowClose: Bool = true,
-            opacity: Double = 1.0
+            opacity: Double = 1.0,
+            backgroundBlur: Bool = true
         ) {
             self.width = width
             self.height = height
@@ -90,6 +92,7 @@ public struct AimConfig: Equatable, Sendable {
             self.sidebarWidth = sidebarWidth
             self.quitOnLastWindowClose = quitOnLastWindowClose
             self.opacity = opacity
+            self.backgroundBlur = backgroundBlur
         }
     }
 
@@ -371,8 +374,10 @@ extension AimConfig {
     sidebar_visible = true
     sidebar_width = 240
     quit_on_last_window_close = true
-    # Preserved for upcoming nd7-render background translucency support (0.3..1.0):
+    # Terminal background opacity (0.0 = fully transparent .. 1.0 = opaque; try 0.80 for frosted glass):
     opacity = 1.0
+    # Blur the desktop behind translucent terminal panes (frosted glass effect):
+    background_blur = true
 
     [terminal]
     # shell = "/bin/zsh"
@@ -522,10 +527,16 @@ extension AimConfig {
                     warnings.append("aim config: window.quit_on_last_window_close must be a boolean")
                 }
             case "opacity":
-                if let d = value.doubleValue, d >= 0.3, d <= 1.0 {
+                if let d = value.doubleValue, d.isFinite, d >= 0.0, d <= 1.0 {
                     window.opacity = d
                 } else {
-                    warnings.append("aim config: window.opacity must be between 0.3 and 1.0")
+                    warnings.append("aim config: window.opacity must be between 0.0 and 1.0")
+                }
+            case "background_blur":
+                if let b = value.boolValue {
+                    window.backgroundBlur = b
+                } else {
+                    warnings.append("aim config: window.background_blur must be a boolean")
                 }
             default:
                 warnings.append("aim config: unknown key 'window.\(key)' ignored")

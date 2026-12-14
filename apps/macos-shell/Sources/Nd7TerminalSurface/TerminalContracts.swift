@@ -53,6 +53,9 @@ public struct TerminalAppearance {
     /// and `Opt+Left/Right/Backspace/ForwardDelete`) translate to Emacs sequences.
     public var macosEditingShortcuts: Bool
 
+    /// Default terminal background opacity (`0.0` = transparent .. `1.0` = opaque).
+    public var backgroundOpacity: Double
+
     public init(
         font: NSFont,
         foreground: NSColor,
@@ -64,7 +67,8 @@ public struct TerminalAppearance {
         cursorBlink: Bool = false,
         copyOnSelect: Bool = false,
         optionAsAlt: Int32 = 2,
-        macosEditingShortcuts: Bool = true
+        macosEditingShortcuts: Bool = true,
+        backgroundOpacity: Double = 1.0
     ) {
         self.font = font
         self.foreground = foreground
@@ -77,6 +81,9 @@ public struct TerminalAppearance {
         self.copyOnSelect = copyOnSelect
         self.optionAsAlt = optionAsAlt
         self.macosEditingShortcuts = macosEditingShortcuts
+        self.backgroundOpacity = backgroundOpacity.isFinite
+            ? min(1.0, max(0.0, backgroundOpacity))
+            : 1.0
     }
 
     /// Encodes the appearance's colors and cursor shape as standard xterm OSC

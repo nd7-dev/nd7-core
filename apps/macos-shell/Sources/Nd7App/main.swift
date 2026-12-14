@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fontSize: CGFloat(settings.fontSize),
             optionAsAlt: settings.optionAsAlt.renderCode,
             macosEditingShortcuts: settings.macosEditingShortcuts,
+            backgroundOpacity: settings.opacity,
             scrollbackBytes: scrollbackBytes
         )
 
