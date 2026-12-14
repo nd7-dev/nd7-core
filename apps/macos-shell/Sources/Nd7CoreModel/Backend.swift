@@ -68,6 +68,16 @@ public protocol Nd7Backend: AnyObject {
     /// and its session when that was the last window.
     func closeBlock(_ block: BlockID)
 
+    /// Closes an entire window and all blocks in it; destroys the session if
+    /// it was the last window.
+    func closeWindow(_ window: WindowID, in session: SessionID)
+
+    /// Destroys a session and terminates all of its windows and blocks.
+    func destroySession(_ session: SessionID)
+
+    /// Renames a session.
+    func renameSession(_ session: SessionID, label: String)
+
     /// Renames a window.
     func setLabel(_ label: String, forWindow window: WindowID)
 

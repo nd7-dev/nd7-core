@@ -600,6 +600,7 @@ private struct ShortcutsSettingsPane: View {
     private let entries: [(String, String)] = [
         ("New Window", "⌘T"),
         ("New Session", "⇧⌘N"),
+        ("Rename Session", "⇧⌘E"),
         ("Split Right", "⌘D"),
         ("Split Down", "⇧⌘D"),
         ("Close Pane", "⌘W"),

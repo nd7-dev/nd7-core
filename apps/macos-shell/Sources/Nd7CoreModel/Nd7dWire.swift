@@ -676,6 +676,20 @@ public struct Nd7dBlockCloseResult: Decodable, Equatable, Sendable {
     }
 }
 
+public struct Nd7dSessionCloseWindowResult: Decodable, Equatable, Sendable {
+    public let session: Nd7dSessionView?
+    public let sessionDestroyed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case session
+        case sessionDestroyed = "session_destroyed"
+    }
+}
+
+public struct Nd7dSessionDestroyResult: Decodable, Equatable, Sendable {
+    public let destroyed: Bool
+}
+
 public struct Nd7dSessionAttachResult: Decodable, Equatable, Sendable {
     public let subscribed: Bool
     public let currentSeq: UInt64

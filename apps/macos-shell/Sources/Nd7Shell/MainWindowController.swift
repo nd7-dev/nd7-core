@@ -25,6 +25,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let collapsedToggleButton = NSButton()
     private let paneLayout = PaneLayoutView()
     private let shown: ShownWindow
+    private let railEditing = RailEditingState()
     private var railController: NSHostingController<SidebarView>?
     private var railWidthConstraint: NSLayoutConstraint?
     private var paneTopConstraint: NSLayoutConstraint?
@@ -107,9 +108,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         fatalError("MainWindowController is created in code, never from a nib")
     }
 
-    /// Puts a workspace window on screen, with the keyboard in the pane it
-    /// left the focus in.
+    /// Puts a workspace window on screen, auto-unfolding its parent session in
+    /// the rail if folded, with the keyboard in the pane it left the focus in.
     public func show(_ window: WindowID) {
+        if let parent = backend.sessions.first(where: { $0.windows.contains { $0.id == window } }) {
+            settings.setSessionFolded(parent.id, folded: false)
+        }
         shown.id = window
         layOut()
     }
@@ -158,12 +162,34 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             rootView: SidebarView(
                 backend: backend,
                 shown: shown,
+                editing: railEditing,
                 settings: settings,
                 select: { [weak self] window in self?.show(window) },
                 toggleRail: { [weak self] in self?.toggleSidebar(nil) },
                 toggleSwitcher: { [weak self] in self?.toggleSwitcherAction(nil) },
                 newWindow: { [weak self] in self?.newWindowAction(nil) },
+                newWindowInSession: { [weak self] sessionID in
+                    self?.newWindow(inSession: sessionID)
+                },
                 newSession: { [weak self] in self?.newSessionAction(nil) },
+                renameSession: { [weak self] sessionID, label in
+                    self?.backend.renameSession(sessionID, label: label)
+                },
+                renameWindow: { [weak self] windowID, label in
+                    self?.backend.setLabel(label, forWindow: windowID)
+                },
+                splitWindow: { [weak self] windowID, axis in
+                    self?.splitWindow(windowID, axis: axis)
+                },
+                duplicateWindow: { [weak self] sessionID, window in
+                    self?.duplicateWindow(window, in: sessionID)
+                },
+                closeWindow: { [weak self] windowID, sessionID in
+                    self?.backend.closeWindow(windowID, in: sessionID)
+                },
+                destroySession: { [weak self] session in
+                    self?.requestDestroySession(session)
+                },
                 openSettings: { [weak self] in self?.openSettingsAction(nil) }
             )
         )
@@ -319,6 +345,17 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if let window = backend.sessions.first(where: { $0.id == session })?.windows.first {
             show(window.id)
         }
+    }
+
+    /// Starts inline renaming for the active session (`⇧⌘E`), expanding the
+    /// back-layer rail first if collapsed.
+    @objc public func renameSessionAction(_ sender: Any?) {
+        guard let session = currentSession() else { return }
+        if isRailCollapsed {
+            isRailCollapsed = false
+            updateRailVisibility()
+        }
+        railEditing.beginRenaming(session: session)
     }
 
     /// Splits the focused pane side by side (⌘D).
@@ -487,6 +524,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             rootView: QuickActionsOverlay(
                 items: quickActionItems(),
                 currentWindowTitle: currentWindow()?.label ?? "Shell",
+                currentSessionTitle: currentSession()?.label ?? "Session 1",
                 settings: settings,
                 onRun: { [weak self] actionID in
                     self?.dismissQuickActions(refocusTerminal: true)
@@ -495,6 +533,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 onRenameWindow: { [weak self] newTitle in
                     guard let self else { return }
                     self.backend.setLabel(newTitle, forWindow: self.shown.id)
+                },
+                onRenameSession: { [weak self] newTitle in
+                    guard let self, let session = self.currentSession() else { return }
+                    self.backend.renameSession(session.id, label: newTitle)
                 },
                 onDismiss: { [weak self] in
                     self?.dismissQuickActions()
@@ -688,11 +730,37 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 keywords: "rename title label window tab"
             ),
             QuickActionItem(
+                id: "windows.rename_session",
+                title: "Rename Current Session…",
+                subtitle: currentSession()?.label,
+                category: .windows,
+                symbol: "pencil.line",
+                shortcut: "⇧⌘E",
+                keywords: "rename title label session group"
+            ),
+            QuickActionItem(
+                id: "windows.duplicate",
+                title: "Duplicate Current Window",
+                subtitle: cwd,
+                category: .windows,
+                symbol: "plus.square.on.square",
+                keywords: "duplicate clone copy window tab"
+            ),
+            QuickActionItem(
                 id: "windows.close",
                 title: "Close Current Window",
                 category: .windows,
                 symbol: "trash",
                 keywords: "close kill delete window",
+                isDestructive: true
+            ),
+            QuickActionItem(
+                id: "windows.destroy_session",
+                title: "Close Current Session…",
+                subtitle: currentSession()?.label,
+                category: .windows,
+                symbol: "xmark.bin",
+                keywords: "close kill destroy delete session",
                 isDestructive: true
             ),
 
@@ -883,6 +951,29 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 shortcut: shortcut("toggle_sidebar", fallback: "⌃⌘S"),
                 badge: isRailCollapsed ? "Hidden" : "Shown",
                 keywords: "toggle sidebar rail sessions list show hide"
+            ),
+            QuickActionItem(
+                id: "view.toggle_fold_session",
+                title: (currentSession().map { settings.isSessionFolded($0.id) } ?? false)
+                    ? "Unfold Current Session"
+                    : "Fold Current Session",
+                category: .view,
+                symbol: "chevron.down.square",
+                keywords: "fold unfold collapse expand session rail"
+            ),
+            QuickActionItem(
+                id: "view.collapse_all_sessions",
+                title: "Collapse All Sessions",
+                category: .view,
+                symbol: "rectangle.compress.vertical",
+                keywords: "fold collapse all sessions rail"
+            ),
+            QuickActionItem(
+                id: "view.expand_all_sessions",
+                title: "Expand All Sessions",
+                category: .view,
+                symbol: "rectangle.expand.vertical",
+                keywords: "unfold expand all sessions rail"
             ),
             QuickActionItem(
                 id: "view.toggle_headers",
@@ -1090,7 +1181,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "windows.switcher": toggleSwitcherAction(nil)
         case "windows.next": cycleWindow(delta: 1)
         case "windows.previous": cycleWindow(delta: -1)
+        case "windows.duplicate":
+            if let session = currentSession(), let win = currentWindow() {
+                duplicateWindow(win, in: session.id)
+            }
         case "windows.close": closeCurrentWindow()
+        case "windows.destroy_session":
+            if let session = currentSession() {
+                requestDestroySession(session)
+            }
 
         case "terminal.clear":
             if let block = currentFocusedBlock() {
@@ -1136,6 +1235,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             settings.padding = 8
 
         case "view.toggle_sidebar": toggleSidebar(nil)
+        case "view.toggle_fold_session":
+            if let session = currentSession() {
+                settings.toggleSessionFolded(session.id)
+            }
+        case "view.collapse_all_sessions":
+            settings.collapseAllSessions(backend.sessions.map(\.id))
+        case "view.expand_all_sessions":
+            settings.expandAllSessions()
         case "view.toggle_headers": settings.showPaneHeaders.toggle()
         case "view.toggle_busy": settings.showBusyIndicators.toggle()
         case "view.toggle_close_clean_exit": settings.closeOnCleanExit.toggle()
@@ -1195,11 +1302,95 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func closeCurrentWindow() {
-        guard let window = currentWindow() else { return }
-        for block in window.layout.leaves {
-            backend.closeBlock(block)
+    private func newWindow(inSession sessionID: SessionID) {
+        let dir: String
+        if let activeSession = currentSession(), activeSession.id == sessionID {
+            dir = currentWorkingDirectory()
+        } else if let session = backend.sessions.first(where: { $0.id == sessionID }),
+                  let lastWin = session.windows.last,
+                  let blockID = lastWin.focusedBlock ?? lastWin.layout.leaves.first,
+                  let recorded = lastWin.blocks[blockID]?.workingDirectory,
+                  !recorded.isEmpty
+        {
+            dir = recorded
+        } else {
+            dir = NSHomeDirectory()
         }
+        if let id = backend.newWindow(
+            in: sessionID,
+            label: "Shell",
+            workingDirectory: dir,
+            program: .shell
+        ) {
+            show(id)
+        }
+    }
+
+    private func splitWindow(_ windowID: WindowID, axis: SplitAxis) {
+        show(windowID)
+        if let block = currentFocusedBlock() {
+            backend.splitBlock(block, axis: axis)
+        }
+    }
+
+    private func duplicateWindow(_ window: Nd7CoreModel.Window, in sessionID: SessionID) {
+        let dir: String
+        if window.id == shown.id {
+            dir = currentWorkingDirectory()
+        } else if let blockID = window.focusedBlock ?? window.layout.leaves.first,
+                  let recorded = window.blocks[blockID]?.workingDirectory,
+                  !recorded.isEmpty
+        {
+            dir = recorded
+        } else {
+            dir = NSHomeDirectory()
+        }
+        if let id = backend.newWindow(
+            in: sessionID,
+            label: window.label,
+            workingDirectory: dir,
+            program: .shell
+        ) {
+            show(id)
+        }
+    }
+
+    /// Returns whether destroying `session` should prompt for confirmation
+    /// (more than one pane or any live running process).
+    public static func sessionNeedsCloseConfirmation(_ session: Session) -> Bool {
+        let allBlocks = session.windows.flatMap { Array($0.blocks.values) }
+        if allBlocks.count > 1 { return true }
+        return allBlocks.contains {
+            if case .exited = $0.activity { return false }
+            return true
+        }
+    }
+
+    private func requestDestroySession(_ session: Session) {
+        let paneCount = session.windows.reduce(0) { $0 + $1.layout.leaves.count }
+        if Self.sessionNeedsCloseConfirmation(session) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Close session “\(session.label)”?"
+            let unit = paneCount == 1 ? "pane" : "panes"
+            alert.informativeText = "This will terminate \(paneCount) \(unit) in this session."
+            alert.addButton(withTitle: "Close Session")
+            alert.addButton(withTitle: "Cancel")
+            if let destructive = alert.buttons.first {
+                destructive.hasDestructiveAction = true
+            }
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        backend.destroySession(session.id)
+    }
+
+    private func closeCurrentWindow() {
+        guard let session = currentSession(), let window = currentWindow() else { return }
+        backend.closeWindow(window.id, in: session.id)
+    }
+
+    private func currentSession() -> Session? {
+        backend.sessions.first(where: { $0.windows.contains { $0.id == shown.id } })
     }
 
     private func currentWindow() -> Nd7CoreModel.Window? {
@@ -1297,7 +1488,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             isSandboxed: backend.isSandboxed,
             zoomedBlock: target.zoomedBlock
         )
-        if switcherView == nil && quickActionsView == nil, let focused = target.focusedBlock {
+        if switcherView == nil && quickActionsView == nil && railEditing.target == nil,
+           let focused = target.focusedBlock
+        {
             paneLayout.focus(focused)
         }
     }

@@ -17,6 +17,34 @@ final class ShownWindow {
     }
 }
 
+/// Which session or window row is currently being edited inline in the rail.
+@Observable
+@MainActor
+final class RailEditingState {
+    enum Target: Equatable {
+        case session(SessionID)
+        case window(WindowID)
+    }
+
+    var target: Target?
+    var draft: String = ""
+
+    func beginRenaming(session: Session) {
+        draft = session.label
+        target = .session(session.id)
+    }
+
+    func beginRenaming(window: Nd7CoreModel.Window) {
+        draft = window.label
+        target = .window(window.id)
+    }
+
+    func cancel() {
+        target = nil
+        draft = ""
+    }
+}
+
 /// The symbol and tint the session rail draws a program's icon with. Plain SF
 /// Symbols on flat colour: nothing here imitates a vendor's mark.
 public func sidebarIcon(for program: ProgramKind) -> (symbol: String, tint: Color) {
@@ -31,16 +59,24 @@ public func sidebarIcon(for program: ProgramKind) -> (symbol: String, tint: Colo
 
 /// Session and window info living directly on the window's translucent back
 /// layer (no separate sidebar container or floating sidebar chrome), matching
-/// Rex's two-layer layout.
+/// Rex's two-layer layout with folding sessions, inline rename, and full CRUD.
 struct SidebarView: View {
     let backend: any Nd7Backend
     let shown: ShownWindow
+    let editing: RailEditingState
     let settings: AppSettings
     let select: (WindowID) -> Void
     let toggleRail: () -> Void
     let toggleSwitcher: () -> Void
     let newWindow: () -> Void
+    let newWindowInSession: (SessionID) -> Void
     let newSession: () -> Void
+    let renameSession: (SessionID, String) -> Void
+    let renameWindow: (WindowID, String) -> Void
+    let splitWindow: (WindowID, SplitAxis) -> Void
+    let duplicateWindow: (SessionID, Nd7CoreModel.Window) -> Void
+    let closeWindow: (WindowID, SessionID) -> Void
+    let destroySession: (Session) -> Void
     let openSettings: () -> Void
 
     var body: some View {
@@ -99,38 +135,56 @@ struct SidebarView: View {
                     .padding(.vertical, 6)
 
                     ForEach(backend.sessions) { session in
-                        Text(session.label)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(theme.foregroundColor.opacity(0.42))
-                            .padding(.horizontal, 10)
-                            .padding(.top, 10)
-                            .padding(.bottom, 3)
+                        let folded = settings.isSessionFolded(session.id)
+                        SessionHeaderRow(
+                            session: session,
+                            folded: folded,
+                            showBusy: settings.showBusyIndicators,
+                            theme: theme,
+                            editing: editing,
+                            onToggleFold: { settings.toggleSessionFolded(session.id) },
+                            onNewWindow: {
+                                settings.setSessionFolded(session.id, folded: false)
+                                newWindowInSession(session.id)
+                            },
+                            onCommitRename: { newLabel in
+                                renameSession(session.id, newLabel)
+                            },
+                            onDestroy: { destroySession(session) }
+                        )
 
-                        ForEach(session.windows) { window in
-                            let selected = window.id == shown.id
-                            WindowRow(
-                                window: window,
-                                showBusy: settings.showBusyIndicators,
-                                theme: theme,
-                                selected: selected,
-                                onSelect: { select(window.id) }
-                            )
-                            .contextMenu {
-                                Button("New Window") {
-                                    let blockID = window.focusedBlock ?? window.layout.leaves.first
-                                    let dir = blockID.flatMap { window.blocks[$0]?.workingDirectory }
-                                    if let id = backend.newWindow(
-                                        in: session.id,
-                                        label: "Shell",
-                                        workingDirectory: (dir?.isEmpty == false ? dir! : NSHomeDirectory()),
-                                        program: .shell
-                                    ) {
-                                        select(id)
+                        if !folded {
+                            ForEach(session.windows) { window in
+                                let selected = window.id == shown.id
+                                WindowRow(
+                                    window: window,
+                                    showBusy: settings.showBusyIndicators,
+                                    theme: theme,
+                                    selected: selected,
+                                    editing: editing,
+                                    onSelect: { select(window.id) },
+                                    onCommitRename: { newLabel in
+                                        renameWindow(window.id, newLabel)
+                                    },
+                                    onClose: { closeWindow(window.id, session.id) }
+                                )
+                                .contextMenu {
+                                    Button("Rename Window…") {
+                                        editing.beginRenaming(window: window)
                                     }
-                                }
-                                Button("Close Window", role: .destructive) {
-                                    for block in window.layout.leaves {
-                                        backend.closeBlock(block)
+                                    Divider()
+                                    Button("Split Right") {
+                                        splitWindow(window.id, .horizontal)
+                                    }
+                                    Button("Split Down") {
+                                        splitWindow(window.id, .vertical)
+                                    }
+                                    Button("Duplicate Window") {
+                                        duplicateWindow(session.id, window)
+                                    }
+                                    Divider()
+                                    Button("Close Window", role: .destructive) {
+                                        closeWindow(window.id, session.id)
                                     }
                                 }
                             }
@@ -162,6 +216,130 @@ struct SidebarView: View {
     }
 }
 
+private struct SessionHeaderRow: View {
+    let session: Session
+    let folded: Bool
+    let showBusy: Bool
+    let theme: AppTheme
+    @Bindable var editing: RailEditingState
+    let onToggleFold: () -> Void
+    let onNewWindow: () -> Void
+    let onCommitRename: (String) -> Void
+    let onDestroy: () -> Void
+
+    @State private var hovered = false
+    @FocusState private var renameFocused: Bool
+
+    private var isEditing: Bool {
+        editing.target == .session(session.id)
+    }
+
+    private var hasBusyWindow: Bool {
+        session.windows.contains { window in
+            window.blocks.values.contains { $0.activity == .busy }
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.65 : 0.38))
+                .rotationEffect(.degrees(folded ? 0 : 90))
+                .animation(.easeOut(duration: 0.14), value: folded)
+                .frame(width: 11, height: 11)
+
+            if isEditing {
+                TextField("Session name", text: $editing.draft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.95))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(theme.foregroundColor.opacity(0.12))
+                    )
+                    .focused($renameFocused)
+                    .onAppear { renameFocused = true }
+                    .onSubmit { commitRename() }
+                    .onExitCommand { editing.cancel() }
+                    .onChange(of: renameFocused) { _, focused in
+                        if !focused && isEditing { commitRename() }
+                    }
+            } else {
+                Text(session.label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.68 : 0.45))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if folded && showBusy && hasBusyWindow {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(theme.cursorColor)
+                    .symbolEffect(.variableColor.iterative)
+            }
+
+            if folded {
+                Text("\(session.windows.count)")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.55))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule()
+                            .fill(theme.foregroundColor.opacity(0.08))
+                    )
+            }
+
+            if hovered && !isEditing {
+                Button(action: onNewWindow) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.62))
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("New Window in \(session.label)")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 9)
+        .padding(.bottom, 3)
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+        .onTapGesture(count: 2) {
+            editing.beginRenaming(session: session)
+        }
+        .onTapGesture(count: 1) {
+            if !isEditing {
+                onToggleFold()
+            }
+        }
+        .contextMenu {
+            Button("New Window in Session", action: onNewWindow)
+            Button("Rename Session…") {
+                editing.beginRenaming(session: session)
+            }
+            Button(folded ? "Unfold Session" : "Fold Session", action: onToggleFold)
+            Divider()
+            Button("Close Session…", role: .destructive, action: onDestroy)
+        }
+    }
+
+    private func commitRename() {
+        let trimmed = editing.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        editing.cancel()
+        if !trimmed.isEmpty && trimmed != session.label {
+            onCommitRename(trimmed)
+        }
+    }
+}
+
 private struct RailIconButton: View {
     let symbol: String
     let help: String
@@ -187,53 +365,106 @@ private struct RailIconButton: View {
     }
 }
 
-/// One window row directly on the translucent back layer: program icon, label,
-/// and busy indicator, with a subtle glass selection capsule when active.
+/// One window row directly on the translucent back layer: program icon, label
+/// (with double-click inline rename), busy indicator, and hover close button.
 private struct WindowRow: View {
     let window: Nd7CoreModel.Window
     let showBusy: Bool
     let theme: AppTheme
     let selected: Bool
+    @Bindable var editing: RailEditingState
     let onSelect: () -> Void
+    let onCommitRename: (String) -> Void
+    let onClose: () -> Void
+
     @State private var hovered = false
+    @FocusState private var renameFocused: Bool
+
+    private var isEditing: Bool {
+        editing.target == .window(window.id)
+    }
 
     var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 8) {
-                ProgramIcon(program: program)
+        HStack(spacing: 8) {
+            ProgramIcon(program: program)
+            if isEditing {
+                TextField("Window name", text: $editing.draft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.96))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(theme.foregroundColor.opacity(0.12))
+                    )
+                    .focused($renameFocused)
+                    .onAppear { renameFocused = true }
+                    .onSubmit { commitRename() }
+                    .onExitCommand { editing.cancel() }
+                    .onChange(of: renameFocused) { _, focused in
+                        if !focused && isEditing { commitRename() }
+                    }
+            } else {
                 Text(window.label)
                     .font(.system(size: 12.5, weight: selected ? .medium : .regular))
                     .foregroundStyle(theme.foregroundColor.opacity(selected ? 0.96 : 0.74))
                     .lineLimit(1)
-                Spacer(minLength: 12)
-                if showBusy && isBusy {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(theme.cursorColor)
-                        .symbolEffect(.variableColor.iterative)
-                }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5.5)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        selected
-                            ? theme.sidebarSelectionColor
-                            : (hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(
-                                selected ? theme.sidebarSelectionBorderColor : Color.clear,
-                                lineWidth: 0.75
-                            )
-                    )
-            )
-            .contentShape(Rectangle())
+            Spacer(minLength: 8)
+            if showBusy && isBusy {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.cursorColor)
+                    .symbolEffect(.variableColor.iterative)
+            }
+            if hovered && !isEditing {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.55))
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Close Window")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5.5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(
+                    selected
+                        ? theme.sidebarSelectionColor
+                        : (hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            selected ? theme.sidebarSelectionBorderColor : Color.clear,
+                            lineWidth: 0.75
+                        )
+                )
+        )
+        .contentShape(Rectangle())
         .onHover { hovered = $0 }
+        .onTapGesture(count: 2) {
+            editing.beginRenaming(window: window)
+        }
+        .onTapGesture(count: 1) {
+            if !isEditing {
+                onSelect()
+            }
+        }
+    }
+
+    private func commitRename() {
+        let trimmed = editing.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        editing.cancel()
+        if !trimmed.isEmpty && trimmed != window.label {
+            onCommitRename(trimmed)
+        }
     }
 
     /// One pane working marks the whole row, as in Rex: the row stands for

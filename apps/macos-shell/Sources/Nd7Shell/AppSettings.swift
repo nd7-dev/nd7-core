@@ -24,6 +24,7 @@ public final class AppSettings {
         static let showPaneHeaders = "aim.settings.showPaneHeaders"
         static let closeOnCleanExit = "aim.settings.closeOnCleanExit"
         static let padding = "aim.settings.padding"
+        static let foldedSessionIDs = "aim.settings.foldedSessionIDs"
     }
 
     public let configURL: URL
@@ -102,6 +103,10 @@ public final class AppSettings {
         didSet { defaults.set(closeOnCleanExit, forKey: Keys.closeOnCleanExit) }
     }
 
+    public var foldedSessionIDs: Set<String> {
+        didSet { defaults.set(Array(foldedSessionIDs).sorted(), forKey: Keys.foldedSessionIDs) }
+    }
+
     public init(
         defaults: UserDefaults = .standard,
         configURL: URL = AimConfig.resolvePath(),
@@ -159,6 +164,7 @@ public final class AppSettings {
         self.showBusyIndicators = defaults.object(forKey: Keys.showBusyIndicators) as? Bool ?? true
         self.showPaneHeaders = defaults.object(forKey: Keys.showPaneHeaders) as? Bool ?? true
         self.closeOnCleanExit = defaults.object(forKey: Keys.closeOnCleanExit) as? Bool ?? true
+        self.foldedSessionIDs = Set(defaults.stringArray(forKey: Keys.foldedSessionIDs) ?? [])
 
         if watchConfig {
             startWatchingConfig()
@@ -254,6 +260,34 @@ public final class AppSettings {
     public func openConfigInEditor() {
         ensureConfigFileExists()
         NSWorkspace.shared.open(configURL)
+    }
+
+    public func isSessionFolded(_ session: SessionID) -> Bool {
+        foldedSessionIDs.contains(session.rawValue)
+    }
+
+    public func toggleSessionFolded(_ session: SessionID) {
+        if foldedSessionIDs.contains(session.rawValue) {
+            foldedSessionIDs.remove(session.rawValue)
+        } else {
+            foldedSessionIDs.insert(session.rawValue)
+        }
+    }
+
+    public func setSessionFolded(_ session: SessionID, folded: Bool) {
+        if folded {
+            foldedSessionIDs.insert(session.rawValue)
+        } else {
+            foldedSessionIDs.remove(session.rawValue)
+        }
+    }
+
+    public func collapseAllSessions(_ ids: [SessionID]) {
+        foldedSessionIDs = Set(ids.map(\.rawValue))
+    }
+
+    public func expandAllSessions() {
+        foldedSessionIDs.removeAll()
     }
 
     public func increaseFontSize() {

@@ -159,13 +159,16 @@ struct QuickActionsOverlay: View {
         case commands
         case themePicker
         case renameWindow
+        case renameSession
     }
 
     let items: [QuickActionItem]
     let currentWindowTitle: String
+    let currentSessionTitle: String
     let settings: AppSettings
     let onRun: (String) -> Void
     let onRenameWindow: (String) -> Void
+    let onRenameSession: (String) -> Void
     let onDismiss: () -> Void
 
     @State private var mode: Mode = .commands
@@ -202,8 +205,12 @@ struct QuickActionsOverlay: View {
         switch mode {
         case .commands: filteredCommands.count
         case .themePicker: filteredThemes.count
-        case .renameWindow: 0
+        case .renameWindow, .renameSession: 0
         }
+    }
+
+    private var isRenameMode: Bool {
+        mode == .renameWindow || mode == .renameSession
     }
 
     var body: some View {
@@ -231,12 +238,12 @@ struct QuickActionsOverlay: View {
             }
         }
         .onKeyPress(.upArrow) {
-            guard mode != .renameWindow else { return .ignored }
+            guard !isRenameMode else { return .ignored }
             selectedIndex = moveSwitcherSelection(selectedIndex, delta: -1, count: activeCount)
             return .handled
         }
         .onKeyPress(.downArrow) {
-            guard mode != .renameWindow else { return .ignored }
+            guard !isRenameMode else { return .ignored }
             selectedIndex = moveSwitcherSelection(selectedIndex, delta: 1, count: activeCount)
             return .handled
         }
@@ -249,7 +256,7 @@ struct QuickActionsOverlay: View {
             return .handled
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "np"), phases: .down) { press in
-            guard press.modifiers == .control, mode != .renameWindow else { return .ignored }
+            guard press.modifiers == .control, !isRenameMode else { return .ignored }
             let delta = press.characters == "n" ? 1 : -1
             selectedIndex = moveSwitcherSelection(selectedIndex, delta: delta, count: activeCount)
             return .handled
@@ -268,7 +275,7 @@ struct QuickActionsOverlay: View {
                 commandsBody
             case .themePicker:
                 themePickerBody
-            case .renameWindow:
+            case .renameWindow, .renameSession:
                 renameBody
             }
 
@@ -299,7 +306,11 @@ struct QuickActionsOverlay: View {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10, weight: .bold))
-                        Text(mode == .themePicker ? "Themes" : "Rename")
+                        Text(
+                            mode == .themePicker
+                                ? "Themes"
+                                : (mode == .renameSession ? "Rename Session" : "Rename Window")
+                        )
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(theme.foregroundColor.opacity(0.9))
@@ -314,8 +325,11 @@ struct QuickActionsOverlay: View {
                     .foregroundStyle(theme.cursorColor)
             }
 
-            if mode == .renameWindow {
-                TextField("Window name…", text: $renameDraft)
+            if isRenameMode {
+                TextField(
+                    mode == .renameSession ? "Session name…" : "Window name…",
+                    text: $renameDraft
+                )
                     .textFieldStyle(.plain)
                     .font(.system(size: 15))
                     .focused($fieldFocused)
@@ -333,7 +347,7 @@ struct QuickActionsOverlay: View {
                 .onSubmit { commitCurrent() }
             }
 
-            if mode != .renameWindow {
+            if !isRenameMode {
                 Text("\(activeCount)")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -448,11 +462,12 @@ struct QuickActionsOverlay: View {
     }
 
     private var renameBody: some View {
-        HStack(spacing: 10) {
+        let target = mode == .renameSession ? currentSessionTitle : currentWindowTitle
+        return HStack(spacing: 10) {
             Image(systemName: "pencil.line")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
-            Text("Press Return to rename “\(currentWindowTitle)” or Escape to go back.")
+            Text("Press Return to rename “\(target)” or Escape to go back.")
                 .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
             Spacer()
@@ -472,7 +487,7 @@ struct QuickActionsOverlay: View {
                 hintPair("↑↓", "Live Preview")
                 hintPair("↩", "Apply Theme")
                 hintPair("esc", "Restore")
-            case .renameWindow:
+            case .renameWindow, .renameSession:
                 hintPair("↩", "Save Name")
                 hintPair("esc", "Back")
             }
@@ -523,6 +538,13 @@ struct QuickActionsOverlay: View {
                 onRenameWindow(trimmed)
             }
             onDismiss()
+
+        case .renameSession:
+            let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                onRenameSession(trimmed)
+            }
+            onDismiss()
         }
     }
 
@@ -542,6 +564,11 @@ struct QuickActionsOverlay: View {
         case "windows.rename":
             renameDraft = currentWindowTitle
             mode = .renameWindow
+            fieldFocused = true
+
+        case "windows.rename_session":
+            renameDraft = currentSessionTitle
+            mode = .renameSession
             fieldFocused = true
 
         default:

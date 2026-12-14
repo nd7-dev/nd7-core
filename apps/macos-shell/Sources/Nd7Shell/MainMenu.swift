@@ -169,6 +169,13 @@ public func buildMainMenu(keybindings: AimConfig.Keybindings = .init()) -> NSMen
         defaultKey: "n",
         defaultModifiers: [.shift, .command]
     )
+    addItem(
+        to: shellMenu,
+        title: "Rename Session…",
+        action: #selector(MainWindowController.renameSessionAction(_:)),
+        defaultKey: "e",
+        defaultModifiers: [.shift, .command]
+    )
     shellMenu.addItem(.separator())
     addItem(
         to: shellMenu,

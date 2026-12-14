@@ -230,10 +230,100 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
+    public func closeWindow(_ window: WindowID, in session: SessionID) {
+        struct Params: Encodable {
+            let session: String
+            let window: String
+        }
+        if let place = place(ofWindow: window) {
+            for block in sessions[place.session].windows[place.window].layout.leaves {
+                closeDataStream(for: block)
+            }
+        }
+        windowLabels.removeValue(forKey: window)
+        do {
+            let res: Nd7dSessionCloseWindowResult = try controlClient.call(
+                "session.close_window",
+                params: Params(session: session.rawValue, window: window.rawValue)
+            )
+            if res.sessionDestroyed {
+                sessions.removeAll { $0.id == session }
+            } else if let view = res.session {
+                upsertSessionView(view)
+            }
+        } catch {
+            fputs("aim: session.close_window failed: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    public func destroySession(_ session: SessionID) {
+        struct Params: Encodable {
+            let session: String
+        }
+        if let existing = sessions.first(where: { $0.id == session }) {
+            for win in existing.windows {
+                windowLabels.removeValue(forKey: win.id)
+                for block in win.layout.leaves {
+                    closeDataStream(for: block)
+                }
+            }
+        }
+        do {
+            let _: Nd7dSessionDestroyResult = try controlClient.call(
+                "session.destroy", params: Params(session: session.rawValue)
+            )
+            sessions.removeAll { $0.id == session }
+        } catch {
+            fputs("aim: session.destroy failed: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
+    public func renameSession(_ session: SessionID, label: String) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let idx = sessions.firstIndex(where: { $0.id == session }) {
+            sessions[idx].label = trimmed
+        }
+        struct Params: Encodable {
+            let session: String
+            let label: String
+        }
+        do {
+            let view: Nd7dSessionView = try controlClient.call(
+                "session.set_label", params: Params(session: session.rawValue, label: trimmed)
+            )
+            upsertSessionView(view)
+        } catch {
+            fputs("aim: session.set_label failed: \(error.localizedDescription)\n", stderr)
+        }
+    }
+
     public func setLabel(_ label: String, forWindow window: WindowID) {
-        windowLabels[window] = label
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        windowLabels[window] = trimmed
         guard let place = place(ofWindow: window) else { return }
-        sessions[place.session].windows[place.window].label = label
+        let sessionID = sessions[place.session].id
+        sessions[place.session].windows[place.window].label = trimmed
+
+        struct Params: Encodable {
+            let session: String
+            let window: String
+            let label: String
+        }
+        do {
+            let view: Nd7dSessionView = try controlClient.call(
+                "window.set_label",
+                params: Params(session: sessionID.rawValue, window: window.rawValue, label: trimmed)
+            )
+            windowLabels.removeValue(forKey: window)
+            upsertSessionView(view)
+        } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
+            // Older nd7d without `window.set_label`: keep the local optimistic
+            // label cleanly without spamming stderr.
+        } catch {
+            fputs("aim: window.set_label failed: \(error.localizedDescription)\n", stderr)
+        }
     }
 
     public func setLabel(_ label: String, forBlock block: BlockID) {
@@ -481,7 +571,8 @@ public final class Nd7dBackend: Nd7Backend {
                 let sid = SessionID(rawValue: view.id)
                 let existing = sessions.first(where: { $0.id == sid })
                 loaded.append(applyWindowLabelOverrides(
-                    view.toSession(existing: existing, fallbackIndex: idx + 1)
+                    view.toSession(existing: existing, fallbackIndex: idx + 1),
+                    from: view
                 ))
             }
         }
@@ -526,7 +617,8 @@ public final class Nd7dBackend: Nd7Backend {
                         let sid = SessionID(rawValue: view.id)
                         let existing = self.sessions.first(where: { $0.id == sid })
                         return self.applyWindowLabelOverrides(
-                            view.toSession(existing: existing, fallbackIndex: idx + 1)
+                            view.toSession(existing: existing, fallbackIndex: idx + 1),
+                            from: view
                         )
                     }
                 }
@@ -538,7 +630,8 @@ public final class Nd7dBackend: Nd7Backend {
         let sid = SessionID(rawValue: view.id)
         if let idx = sessions.firstIndex(where: { $0.id == sid }) {
             let mapped = applyWindowLabelOverrides(
-                view.toSession(existing: sessions[idx], fallbackIndex: idx + 1)
+                view.toSession(existing: sessions[idx], fallbackIndex: idx + 1),
+                from: view
             )
             let liveBlocks = Set(mapped.windows.flatMap(\.layout.leaves))
             let removed = Set(sessions[idx].windows.flatMap(\.layout.leaves)).subtracting(liveBlocks)
@@ -548,16 +641,29 @@ public final class Nd7dBackend: Nd7Backend {
             sessions[idx] = mapped
         } else {
             let mapped = applyWindowLabelOverrides(
-                view.toSession(existing: nil, fallbackIndex: sessions.count + 1)
+                view.toSession(existing: nil, fallbackIndex: sessions.count + 1),
+                from: view
             )
             sessions.append(mapped)
         }
     }
 
-    private func applyWindowLabelOverrides(_ session: Session) -> Session {
+    /// Server-provided window labels always win (enabling live renames from
+    /// agents and `nd7` CLI); local fallback labels only apply when the server
+    /// reports `nil`/empty.
+    private func applyWindowLabelOverrides(_ session: Session, from view: Nd7dSessionView) -> Session {
+        let serverLabels: [WindowID: String] = view.windows.reduce(into: [:]) { map, win in
+            if let label = win.label, !label.isEmpty {
+                map[WindowID(rawValue: win.id)] = label
+            }
+        }
         var copy = session
         for i in copy.windows.indices {
-            if let override = windowLabels[copy.windows[i].id], !override.isEmpty {
+            let wid = copy.windows[i].id
+            if let serverLabel = serverLabels[wid] {
+                windowLabels.removeValue(forKey: wid)
+                copy.windows[i].label = serverLabel
+            } else if let override = windowLabels[wid], !override.isEmpty {
                 copy.windows[i].label = override
             }
         }

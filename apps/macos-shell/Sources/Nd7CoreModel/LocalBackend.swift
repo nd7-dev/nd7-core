@@ -152,6 +152,51 @@ public final class LocalNd7Backend: Nd7Backend {
         }
     }
 
+    public func closeWindow(_ window: WindowID, in session: SessionID) {
+        guard let sessionIdx = sessions.firstIndex(where: { $0.id == session }),
+              let windowIdx = sessions[sessionIdx].windows.firstIndex(where: { $0.id == window })
+        else { return }
+        record(.apiCall, [
+            "method": "close_window", "session": session.rawValue, "window": window.rawValue,
+        ])
+        let leaves = sessions[sessionIdx].windows[windowIdx].layout.leaves
+        for block in leaves {
+            ptys.removeValue(forKey: block)?.stop()
+            lastInput.removeValue(forKey: block)
+            lastOutput.removeValue(forKey: block)
+            osc7Directories.removeValue(forKey: block)
+        }
+        sessions[sessionIdx].windows.remove(at: windowIdx)
+        if sessions[sessionIdx].windows.isEmpty {
+            sessions.remove(at: sessionIdx)
+        }
+    }
+
+    public func destroySession(_ session: SessionID) {
+        guard let sessionIdx = sessions.firstIndex(where: { $0.id == session }) else { return }
+        record(.apiCall, ["method": "destroy_session", "session": session.rawValue])
+        for win in sessions[sessionIdx].windows {
+            for block in win.layout.leaves {
+                ptys.removeValue(forKey: block)?.stop()
+                lastInput.removeValue(forKey: block)
+                lastOutput.removeValue(forKey: block)
+                osc7Directories.removeValue(forKey: block)
+            }
+        }
+        sessions.remove(at: sessionIdx)
+    }
+
+    public func renameSession(_ session: SessionID, label: String) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let sessionIdx = sessions.firstIndex(where: { $0.id == session })
+        else { return }
+        sessions[sessionIdx].label = trimmed
+        record(.apiCall, [
+            "method": "session.set_label", "session": session.rawValue, "label": trimmed,
+        ])
+    }
+
     public func setLabel(_ label: String, forWindow window: WindowID) {
         guard let place = place(ofWindow: window) else { return }
         update(at: place) { $0.label = label }
