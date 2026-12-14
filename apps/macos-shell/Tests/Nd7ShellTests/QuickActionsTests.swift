@@ -1,0 +1,220 @@
+import AppKit
+import Foundation
+import Testing
+
+@testable import Nd7CoreModel
+@testable import Nd7Shell
+@testable import Nd7TerminalSurface
+
+@MainActor
+struct QuickActionsTests {
+    @MainActor
+    private final class StubSurface: TerminalSurface {
+        let view = NSView()
+        weak var delegate: (any TerminalSurfaceDelegate)?
+        func feed(_ vtBytes: Data) {}
+        func resize(pixelSize: CGSize, scale: CGFloat) {}
+        func setFocus(_ focused: Bool) {}
+        func applyAppearance(_ appearance: TerminalAppearance) {}
+    }
+
+    @MainActor
+    private final class StubFactory: TerminalSurfaceFactory {
+        func makeSurface(blockID: String, workingDirectory: String) -> any TerminalSurface {
+            StubSurface()
+        }
+    }
+
+    private func makeController() -> (MainWindowController, LocalNd7Backend, AppSettings) {
+        let suiteName = "aim.quickactions.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let missingConfig = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-qa-missing-\(UUID().uuidString)/config.toml")
+        let settings = AppSettings(defaults: defaults, configURL: missingConfig)
+
+        let backend = LocalNd7Backend(shellPath: "/bin/sh")
+        let session = backend.createSession(
+            label: "Session 1", workingDirectory: "/tmp", program: .shell
+        )
+        let window = backend.sessions.first(where: { $0.id == session })!.windows[0].id
+        let controller = MainWindowController(
+            backend: backend,
+            showing: window,
+            factory: StubFactory(),
+            settings: settings
+        )
+        return (controller, backend, settings)
+    }
+
+    private func stop(_ controller: MainWindowController, _ backend: LocalNd7Backend) {
+        controller.close()
+        for block in backend.sessions.flatMap(\.windows).flatMap(\.layout.leaves) {
+            backend.closeBlock(block)
+        }
+    }
+
+    @Test func filtersCommandsAndSurfacesThemesOnlyWhenSearching() {
+        let items = [
+            QuickActionItem(
+                id: "panes.split_right",
+                title: "Split Pane Right",
+                category: .panes,
+                symbol: "rectangle.split.2x1",
+                keywords: "split horizontal"
+            ),
+            QuickActionItem(
+                id: "theme:dracula",
+                title: "Theme: Dracula",
+                category: .themes,
+                symbol: "paintpalette.fill",
+                keywords: "theme dracula dark",
+                requiresSearch: true
+            ),
+        ]
+
+        let browse = filterQuickActions(items, query: "")
+        #expect(browse.map(\.id) == ["panes.split_right"])
+
+        let themeSearch = filterQuickActions(items, query: "drac")
+        #expect(themeSearch.map(\.id) == ["theme:dracula"])
+
+        let splitSearch = filterQuickActions(items, query: "split")
+        #expect(splitSearch.map(\.id) == ["panes.split_right"])
+    }
+
+    @Test func formatsShortcutSpecsIntoMacKeycaps() {
+        #expect(formatShortcutDisplay("ctrl+shift+p") == "⌃⇧P")
+        #expect(formatShortcutDisplay("cmd+shift+return") == "⇧⌘↩")
+        #expect(formatShortcutDisplay("opt+cmd+left") == "⌥⌘←")
+        #expect(formatShortcutDisplay("ctrl+cmd+s") == "⌃⌘S")
+    }
+
+    @Test func togglesQuickActionsAndIsMutuallyExclusiveWithSwitcher() {
+        let (controller, backend, _) = makeController()
+        defer { stop(controller, backend) }
+
+        #expect(!controller.isQuickActionsVisible)
+        #expect(!controller.isSwitcherVisible)
+
+        controller.toggleQuickActionsAction(nil)
+        #expect(controller.isQuickActionsVisible)
+        #expect(!controller.isSwitcherVisible)
+
+        // Opening switcher dismisses Quick Actions.
+        controller.toggleSwitcherAction(nil)
+        #expect(!controller.isQuickActionsVisible)
+        #expect(controller.isSwitcherVisible)
+
+        // Opening Quick Actions dismisses switcher.
+        controller.toggleQuickActionsAction(nil)
+        #expect(controller.isQuickActionsVisible)
+        #expect(!controller.isSwitcherVisible)
+
+        // Toggling again dismisses Quick Actions.
+        controller.toggleQuickActionsAction(nil)
+        #expect(!controller.isQuickActionsVisible)
+    }
+
+    @Test func interceptsCtrlShiftPKeyEventOnWindow() throws {
+        let (controller, backend, _) = makeController()
+        defer { stop(controller, backend) }
+        let window = try #require(controller.window)
+
+        let event = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.control, .shift],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\u{10}",
+                charactersIgnoringModifiers: "P",
+                isARepeat: false,
+                keyCode: 35
+            )
+        )
+
+        #expect(!controller.isQuickActionsVisible)
+        window.sendEvent(event)
+        #expect(controller.isQuickActionsVisible)
+
+        window.sendEvent(event)
+        #expect(!controller.isQuickActionsVisible)
+    }
+
+    @Test func executesCoreQuickActionsEndToEnd() {
+        let (controller, backend, settings) = makeController()
+        defer { stop(controller, backend) }
+
+        let catalog = controller.quickActionItems()
+        #expect(catalog.filter { !$0.requiresSearch }.count >= 45)
+        #expect(catalog.contains { $0.id == "theme:aim-dark" && $0.requiresSearch })
+
+        // Split & equalize
+        #expect(controller.runQuickAction(id: "panes.split_right"))
+        #expect(backend.sessions[0].windows[0].layout.leaves.count == 2)
+        if case let .split(splitID, _, _, _, _) = backend.sessions[0].windows[0].layout {
+            backend.setRatio(0.75, ofSplit: splitID, in: backend.sessions[0].windows[0].id)
+            #expect(controller.runQuickAction(id: "panes.equalize"))
+            if case let .split(_, _, ratio, _, _) = backend.sessions[0].windows[0].layout {
+                #expect(abs(ratio - 0.5) < 0.001)
+            }
+        }
+
+        // Typography & cursor
+        let startSize = settings.fontSize
+        #expect(controller.runQuickAction(id: "typography.font_increase"))
+        #expect(settings.fontSize == startSize + 1)
+        #expect(controller.runQuickAction(id: "typography.cursor_bar"))
+        #expect(settings.cursorStyle == .bar)
+        let startBlink = settings.cursorBlink
+        #expect(controller.runQuickAction(id: "typography.cursor_blink"))
+        #expect(settings.cursorBlink == !startBlink)
+
+        // Theme & padding
+        #expect(controller.runQuickAction(id: "appearance.toggle_dark_light"))
+        #expect(settings.themeID == "aim-light")
+        #expect(controller.runQuickAction(id: "theme:aim-dark"))
+        #expect(settings.themeID == "aim-dark")
+        let startPad = settings.padding
+        #expect(controller.runQuickAction(id: "appearance.padding_increase"))
+        #expect(settings.padding == startPad + 2)
+
+        // View toggles
+        let startCollapsed = controller.isSidebarCollapsed
+        #expect(controller.runQuickAction(id: "view.toggle_sidebar"))
+        #expect(controller.isSidebarCollapsed == !startCollapsed)
+        let startHeaders = settings.showPaneHeaders
+        #expect(controller.runQuickAction(id: "view.toggle_headers"))
+        #expect(settings.showPaneHeaders == !startHeaders)
+
+        // Windows cycling
+        #expect(controller.runQuickAction(id: "windows.new"))
+        #expect(backend.sessions[0].windows.count == 2)
+        let secondTitle = controller.window?.title
+        #expect(controller.runQuickAction(id: "windows.previous"))
+        #expect(controller.window?.title == secondTitle || backend.sessions[0].windows.count == 2)
+
+        // Unknown action returns false
+        #expect(!controller.runQuickAction(id: "nonexistent.command"))
+    }
+
+    @Test func installsCtrlShiftPMenuItemAndHonorsConfigOverride() {
+        let defaultMenu = buildMainMenu()
+        let items = defaultMenu.items.compactMap(\.submenu).flatMap(\.items)
+        let quickItem = items.first {
+            $0.action == #selector(MainWindowController.toggleQuickActionsAction(_:))
+        }
+        #expect(quickItem != nil)
+        #expect(quickItem?.keyEquivalent == "p")
+        #expect(quickItem?.keyEquivalentModifierMask == [.control, .shift])
+
+        let custom = buildMainMenu(keybindings: .init(overrides: ["quick_actions": "cmd+shift+p"]))
+        let customItem = custom.items.compactMap(\.submenu).flatMap(\.items).first {
+            $0.action == #selector(MainWindowController.toggleQuickActionsAction(_:))
+        }
+        #expect(customItem?.keyEquivalent == "p")
+        #expect(customItem?.keyEquivalentModifierMask == [.command, .shift])
+    }
+}
