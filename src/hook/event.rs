@@ -106,6 +106,14 @@ pub enum Kind {
     Spawn,
     /// Capability grant added or removed by the owner.
     GrantChange,
+    /// Interactive F6 permission request submitted by a block or owner.
+    PermissionRequest,
+    /// Interactive F6 permission request resolved (approved, denied, cancelled, timeout).
+    PermissionDecision,
+    /// Single-use F6 `once` permission grant atomically consumed.
+    PermissionConsumed,
+    /// Block Seatbelt filesystem policy updated, revoked, or expired.
+    PolicyChange,
 }
 
 /// Body of an `intent:claude-code` event: the common section shared by every
@@ -258,6 +266,48 @@ pub enum ServerBody {
         target_block: String,
         grantee_block: String,
         capabilities: Vec<String>,
+    },
+    PermissionRequest {
+        request_id: String,
+        block: String,
+        session: String,
+        kind: String,
+        canonical_target: String,
+        requested_scope: String,
+        reason: String,
+    },
+    PermissionDecision {
+        request_id: String,
+        block: String,
+        decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        granted_scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approver: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    PermissionConsumed {
+        request_id: String,
+        grant_id: String,
+        block: String,
+        kind: String,
+        canonical_target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_argv: Option<Vec<String>>,
+    },
+    PolicyChange {
+        verb: String,
+        block: String,
+        canonical_target: String,
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_id: Option<String>,
+        policy_hash: String,
     },
 }
 

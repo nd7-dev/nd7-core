@@ -248,6 +248,249 @@ pub fn render_block_profile_paths(nd7_dir: &Path, owner_sock: &Path) -> String {
     )
 }
 
+/// Renders the `nd7d` block Seatbelt profile (ADR-0013 allow-all + deny
+/// `owner.sock` + deny writes to `nd7_dir` and `run_dir`) with an optional
+/// `(with no-sandbox)` exec transition for `nd7-exec` so per-command policies
+/// and single-use F6 `once` grants apply cleanly inside blocks.
+pub fn render_block_profile_for_daemon(
+    nd7_dir: &Path,
+    owner_sock: &Path,
+    run_dir: &Path,
+    nd7_exec: Option<&Path>,
+) -> String {
+    let mut out = String::from("(version 1)\n(allow default)\n");
+    if let Some(exit) = nd7_exec {
+        out.push_str(&format!(
+            "(allow process-exec (with no-sandbox) (literal {}))\n",
+            sbpl_string(exit)
+        ));
+    }
+    out.push_str(&format!(
+        "(deny network-outbound (literal {}))\n",
+        sbpl_string(owner_sock)
+    ));
+    if run_dir.starts_with(nd7_dir) {
+        out.push_str(&format!(
+            "(deny {WRITE_OPS} (subpath {}))\n",
+            sbpl_string(nd7_dir)
+        ));
+    } else {
+        out.push_str(&format!(
+            "(deny {WRITE_OPS} (subpath {}) (subpath {}))\n",
+            sbpl_string(nd7_dir),
+            sbpl_string(run_dir),
+        ));
+    }
+    out
+}
+
+/// Per-command Seatbelt policy applied by `nd7-exec` inside an `nd7d` block.
+/// Uses the same `(deny default)` floor as [`Policy::render_policy`], permits
+/// `block_sock` (`nd7d.sock`) and active `grants`, and finishes with immutable
+/// denies on `owner_sock`, `~/.nd7`, `state`, `run_dir`, and agent configs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockCommandPolicy {
+    pub project: PathBuf,
+    pub home: PathBuf,
+    pub state: PathBuf,
+    pub tmp: PathBuf,
+    pub run_dir: PathBuf,
+    pub owner_sock: PathBuf,
+    pub block_sock: PathBuf,
+    pub grants: Vec<PathBuf>,
+}
+
+impl BlockCommandPolicy {
+    /// Renders the per-command Seatbelt profile with `extra_grants` appended
+    /// before the immutable final deny rules.
+    pub fn render_with_extra_grants(&self, extra_grants: &[PathBuf]) -> String {
+        let mut grants = self.grants.clone();
+        grants.extend_from_slice(extra_grants);
+        let base = Policy {
+            project: self.project.clone(),
+            home: self.home.clone(),
+            state: self.state.clone(),
+            tmp: self.tmp.clone(),
+            exit: PathBuf::from("/usr/bin/false"),
+            grants,
+            ssh_agent: None,
+            open_sock: self.owner_sock.clone(),
+        };
+        let mut out = base.body();
+        if !base.grants.is_empty() {
+            out.push_str("\n;; Write roots granted for this block.\n");
+            for grant in &base.grants {
+                out.push_str(&format!(
+                    "(allow file-write* (subpath {}))\n",
+                    sbpl_string(grant)
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "\n;; Allow the block's scoped control socket; never owner.sock.\n\
+             (allow network-outbound (literal {block_sock}))\n\
+             (deny network-outbound (literal {owner_sock}))\n",
+            block_sock = sbpl_string(&self.block_sock),
+            owner_sock = sbpl_string(&self.owner_sock),
+        ));
+        out.push_str(&base.deny_records());
+        let nd7_dir = self.home.join(".nd7");
+        if !self.run_dir.starts_with(&nd7_dir) && !self.run_dir.starts_with(&self.state) {
+            out.push_str(&format!(
+                "(deny {WRITE_OPS} (subpath {}))\n",
+                sbpl_string(&self.run_dir)
+            ));
+        }
+        out.push_str(&base.deny_agent_config());
+        out
+    }
+
+    pub fn render(&self) -> String {
+        self.render_with_extra_grants(&[])
+    }
+}
+
+/// On-disk metadata JSON stored beside `<grant_id>.sb` inside
+/// `<run_dir>/once/<block_id>/` for single-command atomic F6 `once` grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnceGrantMeta {
+    pub request_id: String,
+    pub grant_id: String,
+    pub block_id: String,
+    pub canonical_target: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Resolves symlinks on existing prefixes (e.g. `/var` -> `/private/var` on macOS)
+/// even when the leaf entry itself does not yet exist, normalizing `.` and `..`.
+pub fn canonical_or_join(path: &Path) -> PathBuf {
+    let normalized = normalize_lexical(path);
+    if let Ok(canon) = normalized.canonicalize() {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = parent.canonicalize() {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    normalized
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Expands leading `~` (against passwd `home`), resolves relative paths against
+/// `cwd`, rejects NUL/empty paths, and canonicalizes existing symlink prefixes.
+pub fn canonicalize_write_target(raw: &str, home: &Path, cwd: &Path) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("write_access path must not be empty".to_owned());
+    }
+    if trimmed.contains('\0') {
+        return Err("write_access path must not contain NUL bytes".to_owned());
+    }
+    let expanded = if trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    };
+    Ok(canonical_or_join(&expanded))
+}
+
+/// Returns `Some(reason)` if `canonical_target` hits an immutable floor deny
+/// that F6 permission requests must reject immediately before creating a
+/// request or emitting `permission.requested`.
+pub fn immutable_floor_denial(
+    canonical_target: &Path,
+    home: &Path,
+    state: &Path,
+    run_dir: &Path,
+) -> Option<&'static str> {
+    if canonical_target == Path::new("/") {
+        return Some("filesystem root `/` cannot be granted");
+    }
+    let home = canonical_or_join(home);
+    let state = canonical_or_join(state);
+    let run_dir = canonical_or_join(run_dir);
+    let default_state = canonical_or_join(&home.join(".local/state/nd7"));
+
+    let protected_dirs: &[(&Path, &'static str)] = &[
+        (
+            &home.join(".nd7"),
+            "~/.nd7 is protected by the immutable floor",
+        ),
+        (
+            &default_state,
+            "~/.local/state/nd7 is protected by the immutable floor",
+        ),
+        (
+            &state,
+            "nd7 state directory is protected by the immutable floor",
+        ),
+        (
+            &run_dir,
+            "nd7 runtime directory is protected by the immutable floor",
+        ),
+    ];
+    for (dir, reason) in protected_dirs {
+        let dir = canonical_or_join(dir);
+        if canonical_target.starts_with(&dir) {
+            return Some(reason);
+        }
+    }
+
+    let protected_files: &[(PathBuf, &'static str)] = &[
+        (
+            canonical_or_join(&home.join(".claude/settings.json")),
+            "~/.claude/settings.json is protected by the immutable floor",
+        ),
+        (
+            canonical_or_join(&home.join(".codex/config.toml")),
+            "~/.codex/config.toml is protected by the immutable floor",
+        ),
+        (
+            canonical_or_join(&home.join(".codex/hooks.json")),
+            "~/.codex/hooks.json is protected by the immutable floor",
+        ),
+    ];
+    for (file, reason) in protected_files {
+        if canonical_target == file || canonical_target.starts_with(file) {
+            return Some(reason);
+        }
+    }
+
+    None
+}
+
 /// BLAKE3 hex digest of a rendered Seatbelt profile, recorded in `server:nd7d`
 /// `spawn` audit events.
 pub fn profile_hash(profile: &str) -> String {
@@ -472,6 +715,62 @@ mod tests {
         let nd7_deny_pos = profile.find("(deny file-write*").unwrap();
         assert!(owner_deny_pos > allow_pos);
         assert!(nd7_deny_pos > allow_pos);
+    }
+
+    #[test]
+    fn immutable_floor_denies_protected_paths_and_symlinks() {
+        let root = std::env::temp_dir()
+            .join(format!("nd7-floor-deny-{}", std::process::id()))
+            .canonicalize()
+            .unwrap_or_else(|_| {
+                let d = std::env::temp_dir().join(format!("nd7-floor-deny-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&d);
+                d.canonicalize().unwrap()
+            });
+        let home = root.join("home");
+        let state = home.join(".local/state/nd7");
+        let run_dir = home.join(".nd7/run");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(state.join("vault")).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+
+        let symlink = root.join("sneaky-claude");
+        let _ = std::fs::remove_file(&symlink);
+        std::os::unix::fs::symlink(home.join(".claude/settings.json"), &symlink).unwrap();
+
+        for denied in [
+            "~/.nd7",
+            "~/.nd7/run/once/block:1",
+            "~/.local/state/nd7",
+            "~/.local/state/nd7/vault/machine.key",
+            "~/.claude/settings.json",
+            "~/.codex/config.toml",
+            "~/.codex/hooks.json",
+            "/",
+        ] {
+            let canon = canonicalize_write_target(denied, &home, &root).unwrap();
+            assert!(
+                immutable_floor_denial(&canon, &home, &state, &run_dir).is_some(),
+                "expected immutable denial for {denied} -> {}",
+                canon.display()
+            );
+        }
+
+        // Symlink resolving to ~/.claude/settings.json is also denied.
+        let canon_link =
+            canonicalize_write_target(symlink.to_str().unwrap(), &home, &root).unwrap();
+        assert!(immutable_floor_denial(&canon_link, &home, &state, &run_dir).is_some());
+
+        // Normal directory outside protected roots is allowed to be requested.
+        let ok_target = canonicalize_write_target("workspace/out", &home, &root).unwrap();
+        assert_eq!(
+            immutable_floor_denial(&ok_target, &home, &state, &run_dir),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "macos")]
