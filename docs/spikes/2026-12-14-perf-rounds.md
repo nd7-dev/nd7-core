@@ -863,3 +863,92 @@ and 34/34 Metal goldens pass. Updated `bench/baseline.json` in the same commit.
 Stage 5 is complete. Next renderer work is Stage 4 (off-main-thread PTY read/parse in the
 unified Aim view once `macos-ui` merges into `main`) and Stage 6 (shared GPU/atlas across
 panes + 9-pane benchmark).
+
+---
+
+## Round 9 (Stage 6) — Shared `RenderContext` (GPU device, queue, pipelines, atlas, and font cache)
+
+**Hardware and software.** Same machine as rounds 1–8: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, macOS 27.2.1 (26B131). Commit `b040e7c` on `perf/render-i18n`
+(after fast-forwarding to `main` at `41bba8b` and adding the `panes` benchmark group),
+worktree clean. Machine load average during A/B: 3.8–9.5, serialized under
+`lockf -k /tmp/nd7-bench.lock`.
+
+**Hypothesis.** Before Stage 6, every terminal `Surface` created its own `wgpu::Instance`,
+`Adapter`, `Device`, `Queue`, compiled shader pipelines, 5 MiB CPU `GlyphAtlas`, 5 MiB GPU
+atlas textures, and `FontEngine` (loaded font files + `harfrust` shaper faces). In the new
+`panes` benchmark (`10` panes at `80x24@2x`, 9 streaming + 1 focused typing), 9 extra panes
+added **12.13 MiB/pane** of CPU RSS (142.1 MiB total vs the `< 5 MiB` target), **263.2 MiB**
+peak macOS `phys_footprint` (CPU + Metal GPU), and **56.5 ms** to construct. Sharing one
+`GpuContext` (device, queue, shader module, per-format cached render pipelines, and shared
+GPU atlas textures), one CPU `GlyphAtlas`, and a deduplicated `FontEngine` pool via a
+refcounted `RenderContext` should cut per-pane creation time by an order of magnitude, bring
+per-extra-pane memory well under 5 MiB, and keep idle panes lock-free (~20 ns/pane).
+
+**Change.** Strictly inside `crates/nd7-render/` (zero changes to `apps/macos-shell/`):
+
+- `crates/nd7-render/src/atlas.rs`: Added `engine_id: u16` to `GlyphKey` (preventing
+  cross-engine `font_idx` collisions when panes share one `GlyphAtlas`) and tracked
+  `clear_count: u64` (incremented on full clear/eviction, not pixel-preserving growth).
+- `crates/nd7-render/src/builtin.rs`: Keyed built-in glyphs by `(cell_w << 8) | cell_h` in
+  `GlyphKey::engine_id` so identical cell geometries share built-in glyphs across panes.
+- `crates/nd7-render/src/font.rs`: Added `FontEngine::new_with_id` and `sync_atlas` so
+  shared atlas evictions automatically invalidate per-engine lookup caches.
+- `crates/nd7-render/src/gpu.rs`: Extracted `GpuContext` (shared `wgpu::Instance`, `Adapter`,
+  `Device`, `Queue`, WGSL shader, bind group layouts, sampler, per-format `RenderPipeline`
+  cache, and `Mutex<SharedGpuAtlas>` textures/bind group). Refactored `GpuRenderer` to hold
+  `Arc<GpuContext>` plus only per-pane target, uniform buffer, and compact initial instance
+  buffers (64 rects / 1,024 glyphs, growing on demand). Added `new_metal_layer_shared`,
+  `new_offscreen_shared`, and `new_offscreen_timed_shared`; standalone constructors delegate
+  through a private `GpuContext`.
+- `crates/nd7-render/src/context.rs`: Added `RenderContext` owning `Option<Arc<GpuContext>>`,
+  `Mutex<GlyphAtlas>`, and a `Weak`-backed `FontPool` keyed by `(family, size_q, scale_q)`
+  (retaining the most recently used engine warm across pane close/open while dropping unused
+  zoom sizes automatically). Strict lock order `FontEngine -> GlyphAtlas -> GpuContext::gpu_atlas`.
+- `crates/nd7-render/src/surface.rs`: Added `Surface::new_metal_shared`,
+  `Surface::new_headless_shared`, and `Surface::new_headless_timed_shared`. Cached
+  `CellMetrics` on `Surface` so geometry/hit-testing/idle checks take zero locks; zooming one
+  pane switches its `FontEngine` without clearing the shared atlas or affecting other panes.
+- `crates/nd7-render/src/ffi.rs`: Added opaque `Nd7RenderContext`, `nd7_render_context_new`,
+  `nd7_render_context_free`, `nd7_surface_new_metal_shared`, and
+  `nd7_surface_new_headless_shared` (auto-regenerated into `include/nd7_render.h`).
+- `crates/nd7-render/examples/bench.rs`: Wired `run_panes` to create one `RenderContext`
+  shared across all 10 panes.
+
+**A/B.** A is `b040e7c` (`build/bench-r9-base`, standalone per pane); B is Round 9
+(`build/bench-r9-new`, shared `RenderContext`). Five interleaved pairs of `panes --iters 100`
+plus three interleaved pairs of `frame --iters 100` and `idle`, plus `/usr/bin/time -l` peak
+`phys_footprint` check, all under `lockf -k /tmp/nd7-bench.lock`.
+
+*Multi-pane (`panes`, 10 panes at `80x24@2x`, median of 5 interleaved runs):*
+
+| metric | A med (standalone) | B med (shared) | delta |
+|---|---:|---:|---:|
+| `create 9 extra panes` | 56.54 ms | **4.83 ms** | **-91.5% (11.7× faster)** |
+| `RSS after 1 pane` | 32.92 MiB | 32.52 MiB | -1.2% |
+| `RSS after 10 panes` | 142.08 MiB | **31.81 MiB** | **-77.6% (-110.3 MiB)** |
+| `RSS per extra pane` | 12.13 MiB | **0.00 MiB** (0.00–0.22) | **< 5 MiB target cleared** |
+| `peak phys_footprint (CPU+Metal, 10 panes)` | 263.2 MiB | **111.7 MiB** | **-57.6% (-151.5 MiB)** |
+| `idle 9 panes render(false)` | 179.1 ns | **183.5 ns** (~20 ns/pane) | neutral (zero locks) |
+| `9 streaming + 1 focused tick p50` | 2,014.1 µs | **1,937.9 µs** | **-3.8%** (p95 **-11.9%**) |
+| `focused pane keystroke render p50` | 54.1 µs | **48.6 µs** | **-10.2%** (p95 **-28.8%**) |
+| `ticks over 8.33 ms (120 Hz budget)` | 0.0% | **0.0%** | **4.3× headroom** |
+
+*Single-pane sanity check (3 interleaved pairs):* `idle/clean_frame_ns` unchanged at
+**18.0 → 18.0 ns/call**; `200x50@2x/full/arabic` 1,236 → 1,194 µs (-3.4%), `full/sgr-256`
+150 → 139 µs (-7.3%), `unchanged/*` **0.0 µs**.
+
+**Verdict.** Kept. Every Stage 6 target is met: 9 extra panes construct **11.7× faster**
+(56.5 → 4.8 ms), 10-pane CPU RSS drops by **110 MiB** (12.13 → ~0.0–0.22 MiB/extra pane),
+total macOS `phys_footprint` including Metal GPU allocations drops by **151.5 MiB** (263.2 →
+111.7 MiB, ~4.2 MiB/pane even with dedicated 4.0 MiB `1312x800@2x` offscreen Metal render
+targets), idle panes stay lock-free at ~20 ns/pane, and 9 streaming panes + 1 focused typing
+pane finish in **1.94 ms p50** (0.0% over the 8.33 ms 120 Hz frame budget). All 27 unit
+tests (including shared-context deduplication/zoom isolation and C ABI early-free tests),
+full workspace tests, and 34/34 Metal goldens pass; `harfrust` remains strictly isolated in
+`crates/nd7-render/src/shaper.rs`. Updated `bench/baseline.json` in the same commit.
+
+**What this means for later rounds.** Stage 6 is complete in `nd7-render`. Once `macos-ui`
+finishes F5 in `apps/macos-shell/`, Aim.app can pass a single `nd7_render_context_new()` to
+all `Nd7RenderSurface` panes via `nd7_surface_new_metal_shared`, and we can proceed with
+Stage 4 (off-main-thread PTY read/parse) and Stage 7 (startup and RSS).

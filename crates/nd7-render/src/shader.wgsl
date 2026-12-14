@@ -54,7 +54,7 @@ fn vs_rect(@builtin(vertex_index) vid: u32, inst: RectIn) -> RectOut {
 
 @fragment
 fn fs_rect(in: RectOut) -> @location(0) vec4<f32> {
-    return in.color;
+    return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
 }
 
 // ---------------------------------------------------------------------------
@@ -103,8 +103,10 @@ fn vs_glyph(@builtin(vertex_index) vid: u32, inst: GlyphIn) -> GlyphOut {
 fn fs_glyph(in: GlyphOut) -> @location(0) vec4<f32> {
     if in.kind == 1u {
         let texel = textureSample(color_tex, atlas_sampler, in.uv);
-        return vec4<f32>(texel.rgb, texel.a * in.color.a);
+        let a = texel.a * in.color.a;
+        return vec4<f32>(texel.rgb * a, a);
     }
     let alpha = textureSample(mask_tex, atlas_sampler, in.uv).r;
-    return vec4<f32>(in.color.rgb, in.color.a * alpha);
+    let a = in.color.a * alpha;
+    return vec4<f32>(in.color.rgb * a, a);
 }

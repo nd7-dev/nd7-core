@@ -16,6 +16,9 @@ const GLYPH_PADDING: u32 = 1;
 /// Lookup key for a cached rasterized glyph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
+    /// Identifies the `FontEngine` (or built-in cell geometry) that produced `font_idx`.
+    /// Prevents collisions when multiple `FontEngine` instances share one [`GlyphAtlas`].
+    pub engine_id: u16,
     /// Index into `FontEngine`'s loaded font table.
     pub font_idx: u16,
     /// Glyph ID within that font.
@@ -263,6 +266,9 @@ pub struct GlyphAtlas {
     mask: TextureAtlas,
     color: TextureAtlas,
     entries: HashMap<GlyphKey, CachedGlyph>,
+    /// Monotonically incremented whenever existing cached coordinates are invalidated
+    /// (full `clear()` or eviction reset at `MAX_ATLAS_SIZE`, not pixel-preserving growth).
+    clear_count: u64,
 }
 
 impl Default for GlyphAtlas {
@@ -277,7 +283,14 @@ impl GlyphAtlas {
             mask: TextureAtlas::new(INITIAL_ATLAS_SIZE, 1),
             color: TextureAtlas::new(INITIAL_ATLAS_SIZE, 4),
             entries: HashMap::with_capacity(512),
+            clear_count: 0,
         }
+    }
+
+    /// Number of times this atlas has been cleared or evicted.
+    #[inline]
+    pub fn clear_count(&self) -> u64 {
+        self.clear_count
     }
 
     #[inline]
@@ -320,6 +333,7 @@ impl GlyphAtlas {
         self.entries.clear();
         self.mask.reset();
         self.color.reset();
+        self.clear_count = self.clear_count.wrapping_add(1);
     }
 
     /// Insert a rasterized glyph bitmap into the appropriate atlas.
@@ -343,6 +357,7 @@ impl GlyphAtlas {
             None => {
                 // Atlas full at MAX_ATLAS_SIZE: evict and retry once.
                 self.entries.retain(|_, v| v.kind != bitmap.kind);
+                self.clear_count = self.clear_count.wrapping_add(1);
                 let target = match bitmap.kind {
                     AtlasKind::Mask => &mut self.mask,
                     AtlasKind::Color => &mut self.color,
@@ -403,12 +418,14 @@ mod tests {
     fn dual_atlas_separates_mask_and_color_glyphs() {
         let mut cache = GlyphAtlas::new();
         let k_mask = GlyphKey {
+            engine_id: 0,
             font_idx: 0,
             glyph_id: 42,
             size_q: 112,
             synthetic_bold: false,
         };
         let k_color = GlyphKey {
+            engine_id: 0,
             font_idx: 1,
             glyph_id: 99,
             size_q: 112,

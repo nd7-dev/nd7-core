@@ -193,6 +193,10 @@ pub struct FontEngine {
     metrics: CellMetrics,
     shaper: Shaper,
     scale_ctx: ScaleContext,
+    /// Identifier embedded in `GlyphKey::engine_id` to prevent cross-engine atlas collisions.
+    engine_id: u16,
+    /// Last observed `GlyphAtlas::clear_count()` so shared atlas evictions invalidate caches.
+    atlas_clear_count: u64,
     /// Monotonically incremented whenever font size, scale, or caches are invalidated.
     cache_generation: u64,
     /// Fast O(1) cache for printable ASCII `0x20..=0x7E` per style.
@@ -287,6 +291,16 @@ const PREFERRED_MONO_FAMILIES: &[&str] = &[
 impl FontEngine {
     /// Initialize a font engine for `font_size_pt` at `scale_factor` and optional `family`.
     pub fn new(font_size_pt: f32, scale_factor: f32, family: Option<&str>) -> Self {
+        Self::new_with_id(font_size_pt, scale_factor, family, 0)
+    }
+
+    /// Initialize a font engine tagged with `engine_id` for safe sharing of a [`GlyphAtlas`].
+    pub(crate) fn new_with_id(
+        font_size_pt: f32,
+        scale_factor: f32,
+        family: Option<&str>,
+        engine_id: u16,
+    ) -> Self {
         let mut engine = Self {
             db: Database::new(),
             fallbacks_loaded: false,
@@ -299,6 +313,8 @@ impl FontEngine {
             metrics: CellMetrics::fallback(font_size_pt, scale_factor),
             shaper: Shaper::new(),
             scale_ctx: ScaleContext::new(),
+            engine_id,
+            atlas_clear_count: 0,
             cache_generation: 1,
             ascii_cache: [[None; 96]; 4],
             cluster_cache: HashMap::with_capacity(256),
@@ -310,6 +326,17 @@ impl FontEngine {
         engine.load_initial_fonts();
         engine.recompute_metrics(font_size_pt, scale_factor);
         engine
+    }
+
+    /// Synchronize cached glyph coordinates against `atlas`; invalidates lookup caches
+    /// if the shared atlas has been cleared or evicted since the last frame.
+    #[inline]
+    pub(crate) fn sync_atlas(&mut self, atlas: &GlyphAtlas) {
+        let cc = atlas.clear_count();
+        if self.atlas_clear_count != cc {
+            self.atlas_clear_count = cc;
+            self.clear_caches();
+        }
     }
 
     #[inline]
@@ -834,6 +861,7 @@ impl FontEngine {
     ) -> CachedGlyph {
         let size_q = self.size_q();
         let key = GlyphKey {
+            engine_id: self.engine_id,
             font_idx,
             glyph_id,
             size_q,

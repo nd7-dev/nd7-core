@@ -112,9 +112,11 @@ struct RowMeta {
 }
 
 /// Reusable CPU-side scene buffers ready for upload to `wgpu`.
-#[derive(Default)]
 pub struct Scene {
+    /// Linear premultiplied RGBA clear color (default terminal background * opacity).
     pub clear_color: [f64; 4],
+    /// Default background opacity in `0.0..=1.0` (`1.0` = fully opaque).
+    background_opacity: f32,
     pub rects: Vec<RectInstance>,
     pub glyphs: Vec<GlyphInstance>,
     /// Previous frame's flat buffers, swapped in on partial updates so clean rows
@@ -138,10 +140,17 @@ pub struct Scene {
     cache_cursor: (Option<RenderCursorViewport>, RenderCursorStyle, Rgb),
 }
 
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Scene {
     pub fn new() -> Self {
         Self {
             clear_color: [0.0, 0.0, 0.0, 1.0],
+            background_opacity: 1.0,
             rects: Vec::with_capacity(256),
             glyphs: Vec::with_capacity(2048),
             prev_rects: Vec::new(),
@@ -160,6 +169,15 @@ impl Scene {
             cache_assembled: false,
             cache_cursor: (None, RenderCursorStyle::Block, Rgb::new(0, 0, 0)),
         }
+    }
+
+    /// Configure default background opacity (`0.0..=1.0`; non-finite defaults to `1.0`).
+    pub fn set_background_opacity(&mut self, opacity: f32) {
+        self.background_opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
     }
 
     /// Map a visual column on viewport row `vp_row` back to its logical grid
@@ -196,12 +214,13 @@ impl Scene {
         let colors = state.colors();
         let default_bg = colors.background;
         let default_fg = colors.foreground;
+        let op = f64::from(self.background_opacity);
         let clear = rgb_to_linear(default_bg, 1.0);
         self.clear_color = [
-            f64::from(clear[0]),
-            f64::from(clear[1]),
-            f64::from(clear[2]),
-            1.0,
+            f64::from(clear[0]) * op,
+            f64::from(clear[1]) * op,
+            f64::from(clear[2]) * op,
+            op,
         ];
 
         let metrics = fonts.metrics();
