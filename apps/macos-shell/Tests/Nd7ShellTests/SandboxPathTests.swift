@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 import Nd7CoreModel
@@ -59,5 +60,45 @@ struct SandboxPathTests {
     @Test func matchesOnlyWholePathSegments() {
         #expect(!isFloor("~/.nd7-backup"))
         #expect(!isFloor("~/.local/state/nd7x/log"))
+    }
+
+    @Test func refusesThePathsThatHoldAFloorPath() {
+        #expect(isFloor("/"))
+        #expect(isFloor("~"))
+        #expect(isFloor("~/.codex"))
+        #expect(isFloor("~/.local"))
+        #expect(isFloor("~/.local/state"))
+    }
+
+    @Test func refusesAFloorPathWrittenInAnotherCase() {
+        #expect(isFloor("~/.ND7/x"))
+        #expect(isFloor("~/.Claude/Settings.json"))
+        #expect(isFloor("~/.CODEX"))
+    }
+
+    @Test func refusesAPathThatIsStillRelative() {
+        #expect(isFloor("data/logs"))
+        #expect(isFloor("../x"))
+        #expect(isFloor("~other/foo"))
+    }
+
+    @Test func refusesASymlinkThatLeadsToAFloorPath() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appending(path: "nd7-floor-\(UUID().uuidString)")
+        let fakeHome = root.appending(path: "home")
+        try files.createDirectory(
+            at: fakeHome.appending(path: ".nd7"), withIntermediateDirectories: true
+        )
+        defer { try? files.removeItem(at: root) }
+        try files.createSymbolicLink(
+            at: root.appending(path: "link"), withDestinationURL: fakeHome.appending(path: ".nd7")
+        )
+
+        #expect(isImmutableFloorPath(
+            root.appending(path: "link/x").path, homeDirectory: fakeHome.path
+        ))
+        #expect(!isImmutableFloorPath(
+            root.appending(path: "project/src").path, homeDirectory: fakeHome.path
+        ))
     }
 }
