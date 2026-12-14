@@ -2,8 +2,24 @@ import AppKit
 
 import Nd7CoreModel
 
+/// A draggable divider between the two halves of a split, in AppKit view
+/// coordinates (y growing upward).
+public struct SplitDivider: Equatable, Sendable {
+    public let splitID: SplitID
+    public let axis: SplitAxis
+    public let frame: CGRect
+    public let parentFrame: CGRect
+
+    public init(splitID: SplitID, axis: SplitAxis, frame: CGRect, parentFrame: CGRect) {
+        self.splitID = splitID
+        self.axis = axis
+        self.frame = frame
+        self.parentFrame = parentFrame
+    }
+}
+
 /// The panes of one window, each framed as a rounded card with its own header
-/// and terminal surface.
+/// and terminal surface, separated by draggable split dividers.
 ///
 /// The split tree says where the panes go; this view lends the terminal views
 /// from the registry and never creates them, so the same surfaces come back
@@ -14,13 +30,20 @@ public final class PaneLayoutView: NSView {
     public var onSplit: ((BlockID, SplitAxis) -> Void)?
     public var onToggleZoom: ((BlockID) -> Void)?
     public var onClose: ((BlockID) -> Void)?
+    public var onResizeSplit: ((SplitID, Double) -> Void)?
 
     private var layout: SplitNode?
+    private var zoomedBlock: BlockID?
+    private var focusedBlock: BlockID?
     private var panes: [BlockID: TerminalPaneController] = [:]
     private var cards: [BlockID: PaneCardView] = [:]
+    private var dividerViews: [SplitID: SplitDividerView] = [:]
 
     /// The space between two panes, and half of it around the edge.
     private static let gap: CGFloat = 6
+
+    /// Minimum hit width/height of a draggable divider strip.
+    private static let dividerHitThickness: CGFloat = 8
 
     /// Shows one window: its panes, where its split tree puts them. The panes
     /// of whatever was on screen before step aside.
@@ -37,6 +60,7 @@ public final class PaneLayoutView: NSView {
             cards[block] = nil
         }
         self.layout = layout
+        self.zoomedBlock = zoomedBlock
         self.panes = panes
 
         for (block, pane) in panes {
@@ -55,6 +79,16 @@ public final class PaneLayoutView: NSView {
             }
         }
         layOutPanes()
+        updateFocusAppearance()
+    }
+
+    /// The layout actually drawn: a zoomed block fills the window on its own
+    /// as a single leaf, so splits and sibling panes step aside while zoomed.
+    public static func effectiveLayout(of layout: SplitNode, zoomed: BlockID?) -> SplitNode {
+        if let zoomed, layout.leaves.contains(zoomed) {
+            return .leaf(zoomed)
+        }
+        return layout
     }
 
     /// Where each pane goes in a view of `bounds`, with `gap` points between
@@ -73,11 +107,40 @@ public final class PaneLayoutView: NSView {
         }
     }
 
+    /// Every split divider in `layout`, expressed in AppKit view coordinates
+    /// (y growing upward), ready to position hit-testable divider views.
+    public static func dividers(
+        of layout: SplitNode, in bounds: CGRect, thickness: CGFloat
+    ) -> [SplitDivider] {
+        var result: [SplitDivider] = []
+        collectDividers(of: layout, in: bounds, totalBounds: bounds, thickness: thickness, into: &result)
+        return result
+    }
+
+    /// Converts a drag point in AppKit view coordinates into a split ratio
+    /// clamped to `0.1...0.9`.
+    public static func ratio(
+        for point: CGPoint, along axis: SplitAxis, in parentRect: CGRect
+    ) -> Double {
+        let raw: CGFloat
+        switch axis {
+        case .horizontal:
+            guard parentRect.width > 0 else { return 0.5 }
+            raw = (point.x - parentRect.minX) / parentRect.width
+        case .vertical:
+            guard parentRect.height > 0 else { return 0.5 }
+            raw = (parentRect.maxY - point.y) / parentRect.height
+        }
+        return min(0.9, max(0.1, Double(raw)))
+    }
+
     /// Gives one pane the focus and takes it from the rest.
     public func focus(_ block: BlockID) {
+        focusedBlock = block
         for (id, pane) in panes {
             pane.setFocus(id == block)
         }
+        updateFocusAppearance()
         if let pane = panes[block] {
             window?.makeFirstResponder(pane.view)
         }
@@ -100,8 +163,247 @@ public final class PaneLayoutView: NSView {
 
     private func layOutPanes() {
         guard let layout else { return }
-        for (block, frame) in Self.paneFrames(of: layout, in: bounds, gap: Self.gap) {
-            cards[block]?.frame = frame
+        let active = Self.effectiveLayout(of: layout, zoomed: zoomedBlock)
+        let frames = Self.paneFrames(of: active, in: bounds, gap: Self.gap)
+
+        for (block, card) in cards {
+            if let frame = frames[block] {
+                card.isHidden = false
+                card.frame = frame
+            } else {
+                card.isHidden = true
+            }
+        }
+
+        let dividers = Self.dividers(of: active, in: bounds, thickness: Self.dividerHitThickness)
+        let liveSplits = Set(dividers.map(\.splitID))
+        for (splitID, view) in dividerViews where !liveSplits.contains(splitID) {
+            view.removeFromSuperview()
+            dividerViews[splitID] = nil
+        }
+        for divider in dividers {
+            let view = dividerViews[divider.splitID] ?? makeDividerView(for: divider)
+            view.configure(divider)
+            view.frame = divider.frame
+            if view.superview !== self {
+                addSubview(view)
+            }
+        }
+    }
+
+    private func makeDividerView(for divider: SplitDivider) -> SplitDividerView {
+        let view = SplitDividerView(divider: divider)
+        view.onDrag = { [weak self] splitID, point, axis, parentRect in
+            let nextRatio = Self.ratio(for: point, along: axis, in: parentRect)
+            self?.onResizeSplit?(splitID, nextRatio)
+        }
+        dividerViews[divider.splitID] = view
+        return view
+    }
+
+    private func updateFocusAppearance() {
+        let visibleCount = cards.values.filter { !$0.isHidden }.count
+        let showRing = visibleCount > 1
+        for (block, card) in cards {
+            card.setFocused(block == focusedBlock, showRing: showRing)
+        }
+    }
+
+    private static func collectDividers(
+        of node: SplitNode,
+        in rect: CGRect,
+        totalBounds: CGRect,
+        thickness: CGFloat,
+        into result: inout [SplitDivider]
+    ) {
+        guard case let .split(id, axis, ratio, first, second) = node else { return }
+        let parentFlipped = CGRect(
+            x: rect.minX,
+            y: totalBounds.minY + totalBounds.maxY - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+
+        switch axis {
+        case .horizontal:
+            let firstWidth = rect.width * CGFloat(ratio)
+            let splitX = rect.minX + firstWidth
+            let dividerRect = CGRect(
+                x: splitX - thickness / 2,
+                y: parentFlipped.minY,
+                width: thickness,
+                height: parentFlipped.height
+            )
+            result.append(
+                SplitDivider(splitID: id, axis: axis, frame: dividerRect, parentFrame: parentFlipped)
+            )
+            collectDividers(
+                of: first,
+                in: CGRect(x: rect.minX, y: rect.minY, width: firstWidth, height: rect.height),
+                totalBounds: totalBounds,
+                thickness: thickness,
+                into: &result
+            )
+            collectDividers(
+                of: second,
+                in: CGRect(
+                    x: splitX,
+                    y: rect.minY,
+                    width: rect.width - firstWidth,
+                    height: rect.height
+                ),
+                totalBounds: totalBounds,
+                thickness: thickness,
+                into: &result
+            )
+
+        case .vertical:
+            let firstHeight = rect.height * CGFloat(ratio)
+            let splitYTopDown = rect.minY + firstHeight
+            let splitYAppKit = totalBounds.minY + totalBounds.maxY - splitYTopDown
+            let dividerRect = CGRect(
+                x: parentFlipped.minX,
+                y: splitYAppKit - thickness / 2,
+                width: parentFlipped.width,
+                height: thickness
+            )
+            result.append(
+                SplitDivider(splitID: id, axis: axis, frame: dividerRect, parentFrame: parentFlipped)
+            )
+            collectDividers(
+                of: first,
+                in: CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: firstHeight),
+                totalBounds: totalBounds,
+                thickness: thickness,
+                into: &result
+            )
+            collectDividers(
+                of: second,
+                in: CGRect(
+                    x: rect.minX,
+                    y: splitYTopDown,
+                    width: rect.width,
+                    height: rect.height - firstHeight
+                ),
+                totalBounds: totalBounds,
+                thickness: thickness,
+                into: &result
+            )
+        }
+    }
+}
+
+/// Transparent draggable handle placed over the gap between split panes.
+@MainActor
+private final class SplitDividerView: NSView {
+    var onDrag: ((SplitID, CGPoint, SplitAxis, CGRect) -> Void)?
+
+    private var divider: SplitDivider
+    private let indicator = NSView()
+    private var hovered = false
+    private var dragging = false
+
+    init(divider: SplitDivider) {
+        self.divider = divider
+        super.init(frame: divider.frame)
+        indicator.wantsLayer = true
+        indicator.layer?.cornerRadius = 1
+        indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+        indicator.isHidden = true
+        addSubview(indicator)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("SplitDividerView is created in code, never from a nib")
+    }
+
+    func configure(_ divider: SplitDivider) {
+        let axisChanged = self.divider.axis != divider.axis
+        self.divider = divider
+        if axisChanged {
+            window?.invalidateCursorRects(for: self)
+        }
+        layOutIndicator()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        layOutIndicator()
+    }
+
+    override func resetCursorRects() {
+        let cursor: NSCursor = divider.axis == .horizontal ? .resizeLeftRight : .resizeUpDown
+        addCursorRect(bounds, cursor: cursor)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero,
+                options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self
+            )
+        )
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        updateIndicatorVisibility()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        updateIndicatorVisibility()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragging = true
+        updateIndicatorVisibility()
+        reportDrag(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        reportDrag(event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragging = false
+        updateIndicatorVisibility()
+    }
+
+    private func reportDrag(_ event: NSEvent) {
+        guard let superview else { return }
+        let point = superview.convert(event.locationInWindow, from: nil)
+        onDrag?(divider.splitID, point, divider.axis, divider.parentFrame)
+    }
+
+    private func updateIndicatorVisibility() {
+        indicator.isHidden = !(hovered || dragging)
+    }
+
+    private func layOutIndicator() {
+        switch divider.axis {
+        case .horizontal:
+            let barWidth: CGFloat = 2
+            indicator.frame = NSRect(
+                x: (bounds.width - barWidth) / 2,
+                y: 8,
+                width: barWidth,
+                height: max(0, bounds.height - 16)
+            )
+        case .vertical:
+            let barHeight: CGFloat = 2
+            indicator.frame = NSRect(
+                x: 8,
+                y: (bounds.height - barHeight) / 2,
+                width: max(0, bounds.width - 16),
+                height: barHeight
+            )
         }
     }
 }

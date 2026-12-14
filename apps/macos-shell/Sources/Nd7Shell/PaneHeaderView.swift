@@ -137,6 +137,10 @@ public final class PaneHeaderView: NSView {
         onClick?()
     }
 
+    func setEmphasized(_ emphasized: Bool) {
+        titleField.textColor = emphasized ? .labelColor : .secondaryLabelColor
+    }
+
     private func setUpViews() {
         iconView.contentTintColor = .secondaryLabelColor
         iconView.setContentHuggingPriority(.required, for: .horizontal)
@@ -304,6 +308,17 @@ final class PaneCardView: NSView {
     func detachTerminal() {
         terminalView?.removeFromSuperview()
         terminalView = nil
+    }
+
+    func setFocused(_ focused: Bool, showRing: Bool) {
+        if showRing && focused {
+            layer?.borderWidth = 1.5
+            layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+        } else {
+            layer?.borderWidth = 1
+            layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        }
+        header.setEmphasized(!showRing || focused)
     }
 
     override func setFrameSize(_ newSize: NSSize) {

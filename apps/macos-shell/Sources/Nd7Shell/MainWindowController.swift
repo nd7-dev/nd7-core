@@ -133,6 +133,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         paneLayout.onClose = { [weak self] block in
             self?.backend.closeBlock(block)
         }
+        paneLayout.onResizeSplit = { [weak self] split, ratio in
+            guard let self else { return }
+            self.backend.setRatio(ratio, ofSplit: split, in: self.shown.id)
+        }
         return content
     }
 
@@ -182,10 +186,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             item.autovalidates = false
             let menu = NSMenu()
             menu.addItem(
-                withTitle: "New Window", action: #selector(newWindow), keyEquivalent: ""
+                withTitle: "New Window", action: #selector(newWindowAction(_:)), keyEquivalent: ""
             )
             menu.addItem(
-                withTitle: "New Session", action: #selector(newSession), keyEquivalent: ""
+                withTitle: "New Session", action: #selector(newSessionAction(_:)), keyEquivalent: ""
             )
             for entry in menu.items {
                 entry.target = self
@@ -199,8 +203,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         }
     }
 
-    /// Opens a shell in a new window of the session the screen is already in.
-    @objc private func newWindow() {
+    // MARK: - Window and pane actions
+
+    /// Opens a shell in a new window of the session the screen is already in (⌘T).
+    @objc public func newWindowAction(_ sender: Any?) {
         guard let session = backend.sessions.first(
             where: { $0.windows.contains { $0.id == shown.id } }
         ) else { return }
@@ -213,8 +219,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         if let window { show(window) }
     }
 
-    /// Opens a shell in a session of its own.
-    @objc private func newSession() {
+    /// Opens a shell in a session of its own (⇧⌘N).
+    @objc public func newSessionAction(_ sender: Any?) {
         let session = backend.createSession(
             label: Self.nextSessionLabel(taken: backend.sessions.map(\.label)),
             workingDirectory: NSHomeDirectory(),
@@ -223,6 +229,55 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         if let window = backend.sessions.first(where: { $0.id == session })?.windows.first {
             show(window.id)
         }
+    }
+
+    /// Splits the focused pane side by side (⌘D).
+    @objc public func splitRightAction(_ sender: Any?) {
+        guard let block = currentFocusedBlock() else { return }
+        backend.splitBlock(block, axis: .horizontal)
+    }
+
+    /// Splits the focused pane top and bottom (⇧⌘D).
+    @objc public func splitDownAction(_ sender: Any?) {
+        guard let block = currentFocusedBlock() else { return }
+        backend.splitBlock(block, axis: .vertical)
+    }
+
+    /// Closes the focused pane, and its window or session if it was the last one (⌘W).
+    @objc public func closePaneAction(_ sender: Any?) {
+        guard let block = currentFocusedBlock() else { return }
+        backend.closeBlock(block)
+    }
+
+    /// Zooms the focused pane to fill the window, or restores the split (⇧⌘↩).
+    @objc public func toggleZoomAction(_ sender: Any?) {
+        backend.toggleZoom(in: shown.id)
+    }
+
+    /// Moves focus to the pane on the left (⌥⌘←).
+    @objc public func focusLeftAction(_ sender: Any?) {
+        backend.moveFocus(.left, in: shown.id)
+    }
+
+    /// Moves focus to the pane on the right (⌥⌘→).
+    @objc public func focusRightAction(_ sender: Any?) {
+        backend.moveFocus(.right, in: shown.id)
+    }
+
+    /// Moves focus to the pane above (⌥⌘↑).
+    @objc public func focusUpAction(_ sender: Any?) {
+        backend.moveFocus(.up, in: shown.id)
+    }
+
+    /// Moves focus to the pane below (⌥⌘↓).
+    @objc public func focusDownAction(_ sender: Any?) {
+        backend.moveFocus(.down, in: shown.id)
+    }
+
+    private func currentFocusedBlock() -> BlockID? {
+        guard let window = backend.sessions.flatMap(\.windows).first(where: { $0.id == shown.id })
+        else { return nil }
+        return window.focusedBlock ?? window.layout.leaves.first
     }
 
     // MARK: - Following the workspace

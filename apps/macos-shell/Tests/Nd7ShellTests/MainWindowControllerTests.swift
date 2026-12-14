@@ -126,4 +126,49 @@ struct MainWindowControllerTests {
             shell.controller.window?.title == "Deeplinking Thread #1"
         }
     }
+
+    @Test func handlesSplitFocusZoomAndCloseActions() {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let original = shell.block(inWindow: 0)
+
+        shell.controller.splitRightAction(nil)
+        #expect(shell.windows[0].layout.leaves.count == 2)
+        let rightBlock = shell.windows[0].focusedBlock
+        #expect(rightBlock != original)
+
+        shell.controller.focusLeftAction(nil)
+        #expect(shell.windows[0].focusedBlock == original)
+
+        shell.controller.toggleZoomAction(nil)
+        #expect(shell.windows[0].zoomedBlock == original)
+        shell.controller.toggleZoomAction(nil)
+        #expect(shell.windows[0].zoomedBlock == nil)
+
+        shell.controller.closePaneAction(nil)
+        #expect(shell.windows[0].layout.leaves == [rightBlock])
+    }
+
+    @Test func installsExpectedMainMenuShortcuts() {
+        let menu = buildMainMenu()
+        let items = menu.items.compactMap(\.submenu).flatMap(\.items)
+        func has(key: String, modifiers: NSEvent.ModifierFlags, action: Selector) -> Bool {
+            items.contains {
+                $0.keyEquivalent == key
+                    && $0.keyEquivalentModifierMask == modifiers
+                    && $0.action == action
+            }
+        }
+
+        #expect(has(key: "t", modifiers: [.command], action: #selector(MainWindowController.newWindowAction(_:))))
+        #expect(has(key: "d", modifiers: [.command], action: #selector(MainWindowController.splitRightAction(_:))))
+        #expect(has(key: "d", modifiers: [.shift, .command], action: #selector(MainWindowController.splitDownAction(_:))))
+        #expect(has(key: "w", modifiers: [.command], action: #selector(MainWindowController.closePaneAction(_:))))
+        #expect(has(key: "\r", modifiers: [.shift, .command], action: #selector(MainWindowController.toggleZoomAction(_:))))
+        #expect(has(
+            key: String(UnicodeScalar(NSEvent.SpecialKey.leftArrow.rawValue)!),
+            modifiers: [.option, .command],
+            action: #selector(MainWindowController.focusLeftAction(_:))
+        ))
+    }
 }
