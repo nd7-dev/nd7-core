@@ -51,7 +51,8 @@ public final class PaneLayoutView: NSView {
         self.showHeaders = showHeaders
         self.contentPadding = max(0, contentPadding)
         wantsLayer = true
-        layer?.backgroundColor = theme.backgroundNSColor.cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
         for card in cards.values {
             card.applyTheme(theme)
             card.setHeaderVisible(showHeaders)
@@ -187,9 +188,21 @@ public final class PaneLayoutView: NSView {
     private func layOutPanes() {
         guard let layout else { return }
         let active = Self.effectiveLayout(of: layout, zoomed: zoomedBlock)
-        // Panes fill edge-to-edge (gap = 0); splits are drawn as crisp 1 pt
-        // hairlines on top by SplitDividerView, matching Rex's seamless canvas.
-        let frames = Self.paneFrames(of: active, in: bounds, gap: 0)
+        // Each popped-up Liquid Glass pane sits over the translucent base
+        // layer. A single pane fills `bounds` (outer margin is applied by the
+        // window controller); splits separate panes by a crisp 6 pt gap while
+        // keeping outer edges aligned with `bounds`.
+        let splitGap: CGFloat = 6
+        let frames: [BlockID: CGRect]
+        if active.leaves.count > 1 {
+            frames = Self.paneFrames(
+                of: active,
+                in: bounds.insetBy(dx: -splitGap / 2, dy: -splitGap / 2),
+                gap: splitGap
+            )
+        } else {
+            frames = Self.paneFrames(of: active, in: bounds, gap: 0)
+        }
 
         for (block, card) in cards {
             if let frame = frames[block] {
@@ -319,15 +332,14 @@ public final class PaneLayoutView: NSView {
     }
 }
 
-/// Transparent draggable handle placed over the seam between split panes,
-/// drawing a crisp 1 pt hairline at rest and a 2 pt accent bar while hovered
-/// or dragged.
+/// Transparent draggable handle placed in the gap between popped-up Liquid
+/// Glass split panes, invisible at rest and showing a subtle accent pill while
+/// hovered or dragged.
 @MainActor
 private final class SplitDividerView: NSView {
     var onDrag: ((SplitID, CGPoint, SplitAxis, CGRect) -> Void)?
 
     private var divider: SplitDivider
-    private let hairline = NSView()
     private let indicator = NSView()
     private var hovered = false
     private var dragging = false
@@ -335,12 +347,8 @@ private final class SplitDividerView: NSView {
     init(divider: SplitDivider) {
         self.divider = divider
         super.init(frame: divider.frame)
-        hairline.wantsLayer = true
-        hairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
-        addSubview(hairline)
-
         indicator.wantsLayer = true
-        indicator.layer?.cornerRadius = 1
+        indicator.layer?.cornerRadius = 1.5
         indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
         indicator.isHidden = true
         addSubview(indicator)
@@ -361,7 +369,6 @@ private final class SplitDividerView: NSView {
     }
 
     func applyTheme(_ theme: AppTheme) {
-        hairline.layer?.backgroundColor = theme.cardBorderColor.cgColor
         indicator.layer?.backgroundColor = theme.focusRingColor.cgColor
     }
 
@@ -425,34 +432,23 @@ private final class SplitDividerView: NSView {
     }
 
     private func layOutIndicator() {
+        let thickness: CGFloat = 3
         switch divider.axis {
         case .horizontal:
-            hairline.frame = NSRect(
-                x: (bounds.width - 1) / 2,
-                y: 0,
-                width: 1,
-                height: bounds.height
-            )
-            let barWidth: CGFloat = 2
+            let length = min(64, max(20, bounds.height - 24))
             indicator.frame = NSRect(
-                x: (bounds.width - barWidth) / 2,
-                y: 0,
-                width: barWidth,
-                height: bounds.height
+                x: (bounds.width - thickness) / 2,
+                y: (bounds.height - length) / 2,
+                width: thickness,
+                height: length
             )
         case .vertical:
-            hairline.frame = NSRect(
-                x: 0,
-                y: (bounds.height - 1) / 2,
-                width: bounds.width,
-                height: 1
-            )
-            let barHeight: CGFloat = 2
+            let length = min(64, max(20, bounds.width - 24))
             indicator.frame = NSRect(
-                x: 0,
-                y: (bounds.height - barHeight) / 2,
-                width: bounds.width,
-                height: barHeight
+                x: (bounds.width - length) / 2,
+                y: (bounds.height - thickness) / 2,
+                width: length,
+                height: thickness
             )
         }
     }

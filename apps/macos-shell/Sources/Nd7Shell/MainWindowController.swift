@@ -4,35 +4,39 @@ import SwiftUI
 import Nd7CoreModel
 import Nd7TerminalSurface
 
-/// The app's window: a sidebar of the workspace's windows beside the panes of
-/// whichever one is on screen. The titlebar is transparent and carries the
-/// toolbar, and the content runs the whole height behind it.
-///
-/// Which workspace window is on screen is the controller's to say; everything
-/// else about it comes from the backend, and is read again whenever the
-/// workspace changes.
+/// The app's window: a translucent frosted-glass base layer carrying the
+/// session/window list directly on the back layer, with each terminal window
+/// floating on the front layer as a popped-up Liquid Glass card.
 @MainActor
-public final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// The panes of every block the window has shown.
     public let registry: PaneRegistry
 
-    /// User preferences observed live by the window, sidebar, panes, and
+    /// User preferences observed live by the window, back-layer rail, panes, and
     /// Settings window.
     public let settings: AppSettings
 
     private let backend: any Nd7Backend
     private let host: NSWindow
+    private let baseEffectView = NSVisualEffectView()
+    private let baseTintView = NSView()
+    private let titlebarDragStrip = TitlebarDragView()
+    private let railResizeHandle = RailResizeHandleView()
+    private let collapsedToggleButton = NSButton()
     private let paneLayout = PaneLayoutView()
     private let shown: ShownWindow
-    private var switcherView: NSView?
-    private var settingsController: SettingsWindowController?
+    private var railController: NSHostingController<SidebarView>?
+    private var railWidthConstraint: NSLayoutConstraint?
     private var paneTopConstraint: NSLayoutConstraint?
     private var paneLeadingConstraint: NSLayoutConstraint?
-    private var paneTrailingConstraint: NSLayoutConstraint?
-    private var paneBottomConstraint: NSLayoutConstraint?
-    private var sidebarItemRef: NSSplitViewItem?
-    private var sidebarCollapseObservation: NSKeyValueObservation?
+    private var switcherView: NSView?
+    private var settingsController: SettingsWindowController?
+    private var railWidth: CGFloat
+    private var isRailCollapsed: Bool
     private var lastAppliedKeybindings: AimConfig.Keybindings?
+
+    private static let minRailWidth: CGFloat = 180
+    private static let maxRailWidth: CGFloat = 380
 
     /// Whether the floating `⌘K` switcher overlay is currently on screen.
     public var isSwitcherVisible: Bool { switcherView != nil }
@@ -47,6 +51,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         self.settings = settings
         self.registry = PaneRegistry(backend: backend, factory: factory)
         self.shown = ShownWindow(id: window)
+        self.railWidth = min(
+            Self.maxRailWidth,
+            max(Self.minRailWidth, CGFloat(settings.config.window.sidebarWidth))
+        )
+        self.isRailCollapsed = !settings.config.window.sidebarVisible
 
         let initialSize = NSSize(
             width: settings.config.window.width,
@@ -60,6 +69,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         )
         host.titleVisibility = .hidden
         host.titlebarAppearsTransparent = true
+        host.isOpaque = false
+        host.backgroundColor = .clear
         host.appearance = NSAppearance(named: settings.theme.isDark ? .darkAqua : .aqua)
         host.collectionBehavior.insert(.fullScreenPrimary)
         host.minSize = NSSize(width: 640, height: 420)
@@ -72,38 +83,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         super.init(window: host)
         host.delegate = self
 
-        let split = NSSplitViewController()
-        host.contentViewController = split
-        let sidebarItem = makeSidebarItem()
-        sidebarItem.isCollapsed = !settings.config.window.sidebarVisible
-        self.sidebarItemRef = sidebarItem
-        split.addSplitViewItem(sidebarItem)
-        split.addSplitViewItem(makeContentItem())
-
-        sidebarCollapseObservation = sidebarItem.observe(\.isCollapsed, options: [.initial, .new]) {
-            [weak self] item, _ in
-            let collapsed = item.isCollapsed
-            MainActor.assumeIsolated {
-                self?.updateContentEdgeInsets(sidebarCollapsed: collapsed)
-            }
-        }
-
-        // Handing the window a content view controller shrinks it to that
-        // controller's fitting size, so the opening size is set afterwards.
+        setUpLayers()
         host.setContentSize(initialSize)
-        if !sidebarItem.isCollapsed {
-            split.splitView.setPosition(
-                CGFloat(settings.config.window.sidebarWidth),
-                ofDividerAt: 0
-            )
-        }
         host.center()
-
-        let toolbar = NSToolbar(identifier: "nd7.main")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        host.toolbar = toolbar
-        host.toolbarStyle = .unified
 
         followSettings()
         follow()
@@ -141,74 +123,63 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         window.screen?.visibleFrame ?? newFrame
     }
 
-    // MARK: - The two halves of the window
+    // MARK: - Two-layer window layout
 
-    private func makeSidebarItem() -> NSSplitViewItem {
-        let sidebar = NSHostingController(
+    private func setUpLayers() {
+        // 1. Back layer: full-window behind-window frosted vibrancy + theme tint.
+        baseEffectView.blendingMode = .behindWindow
+        baseEffectView.state = .active
+        baseEffectView.material = .underWindowBackground
+        baseEffectView.autoresizingMask = [.width, .height]
+        host.contentView = baseEffectView
+
+        baseTintView.wantsLayer = true
+        baseTintView.translatesAutoresizingMaskIntoConstraints = false
+        baseEffectView.addSubview(baseTintView)
+
+        // Invisible drag strip along the top edge of the back layer so dragging
+        // moves the window and double-clicking zooms it.
+        titlebarDragStrip.translatesAutoresizingMaskIntoConstraints = false
+        baseEffectView.addSubview(titlebarDragStrip)
+
+        // 2. Session & window list directly on the back layer (no sidebar box).
+        let rail = NSHostingController(
             rootView: SidebarView(
                 backend: backend,
                 shown: shown,
                 settings: settings,
                 select: { [weak self] window in self?.show(window) },
+                toggleRail: { [weak self] in self?.toggleSidebar(nil) },
+                toggleSwitcher: { [weak self] in self?.toggleSwitcherAction(nil) },
+                newWindow: { [weak self] in self?.newWindowAction(nil) },
+                newSession: { [weak self] in self?.newSessionAction(nil) },
                 openSettings: { [weak self] in self?.openSettingsAction(nil) }
             )
         )
-        // Prevent SwiftUI's hosting controller from pushing min/max/intrinsic
-        // constraints onto the NSWindow, and do not set preferredContentSize:
-        // NSSplitViewController turns preferredContentSize.height into a
-        // priority-501 equality constraint that locks the window's height.
-        sidebar.sizingOptions = []
+        rail.sizingOptions = []
+        rail.view.wantsLayer = true
+        rail.view.layer?.backgroundColor = NSColor.clear.cgColor
+        rail.view.translatesAutoresizingMaskIntoConstraints = false
+        self.railController = rail
+        baseEffectView.addSubview(rail.view)
 
-        let item = NSSplitViewItem(sidebarWithViewController: sidebar)
-        item.minimumThickness = 180
-        item.maximumThickness = 480
-        item.holdingPriority = .defaultLow + 1
-        item.titlebarSeparatorStyle = .none
-        return item
-    }
+        // Compact toggle button shown next to the traffic lights only while the
+        // back-layer list is collapsed.
+        collapsedToggleButton.bezelStyle = .accessoryBarAction
+        collapsedToggleButton.isBordered = false
+        collapsedToggleButton.imagePosition = .imageOnly
+        collapsedToggleButton.image = NSImage(
+            systemSymbolName: "sidebar.left",
+            accessibilityDescription: "Show Sidebar"
+        )?.withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
+        collapsedToggleButton.toolTip = "Toggle Sidebar (⌃⌘S)"
+        collapsedToggleButton.target = self
+        collapsedToggleButton.action = #selector(toggleSidebar(_:))
+        collapsedToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        baseEffectView.addSubview(collapsedToggleButton)
 
-    /// The content split item: opts into macOS 26's floating inset Liquid Glass
-    /// sidebar, while pinning the pane cards to the safe leading edge so they
-    /// slide smoothly when the sidebar collapses.
-    private func makeContentItem() -> NSSplitViewItem {
-        let item = NSSplitViewItem(viewController: makeContentViewController())
-        item.automaticallyAdjustsSafeAreaInsets = true
-        item.titlebarSeparatorStyle = .none
-        return item
-    }
-
-    /// The panes, kept clear of the floating inset sidebar by the leading safe
-    /// area while rising beside the toolbar strip at the top, as in Rex.
-    private func makeContentViewController() -> NSViewController {
-        let content = NSViewController()
-        content.view = NSView()
+        // 3. Front layer: popped-up Liquid Glass terminal windows.
         paneLayout.translatesAutoresizingMaskIntoConstraints = false
-        content.view.addSubview(paneLayout)
-
-        let safe = content.view.safeAreaLayoutGuide
-        let topConstraint = paneLayout.topAnchor.constraint(
-            equalTo: content.view.topAnchor, constant: 0
-        )
-        let leadingConstraint = paneLayout.leadingAnchor.constraint(
-            equalTo: safe.leadingAnchor, constant: 0
-        )
-        let trailingConstraint = paneLayout.trailingAnchor.constraint(
-            equalTo: content.view.trailingAnchor, constant: 0
-        )
-        let bottomConstraint = paneLayout.bottomAnchor.constraint(
-            equalTo: content.view.bottomAnchor, constant: 0
-        )
-        paneTopConstraint = topConstraint
-        paneLeadingConstraint = leadingConstraint
-        paneTrailingConstraint = trailingConstraint
-        paneBottomConstraint = bottomConstraint
-        NSLayoutConstraint.activate([
-            leadingConstraint,
-            trailingConstraint,
-            topConstraint,
-            bottomConstraint,
-        ])
-
         paneLayout.onSplit = { [weak self] block, axis in
             self?.backend.splitBlock(block, axis: axis)
         }
@@ -224,74 +195,92 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             guard let self else { return }
             self.backend.setRatio(ratio, ofSplit: split, in: self.shown.id)
         }
-        return content
-    }
+        baseEffectView.addSubview(paneLayout)
 
-    // MARK: - Toolbar
-
-    private static let switcher = NSToolbarItem.Identifier("nd7.switcher")
-    private static let adder = NSToolbarItem.Identifier("nd7.new")
-
-    public func toolbarDefaultItemIdentifiers(
-        _ toolbar: NSToolbar
-    ) -> [NSToolbarItem.Identifier] {
-        // As in Rex, everything sits over the sidebar: the toggle beside the
-        // traffic lights, the switcher and the adder at the sidebar's far edge.
-        [.toggleSidebar, .flexibleSpace, Self.switcher, Self.adder, .sidebarTrackingSeparator]
-    }
-
-    public func toolbarAllowedItemIdentifiers(
-        _ toolbar: NSToolbar
-    ) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-
-    public func toolbar(
-        _ toolbar: NSToolbar,
-        itemForItemIdentifier identifier: NSToolbarItem.Identifier,
-        willBeInsertedIntoToolbar flag: Bool
-    ) -> NSToolbarItem? {
-        switch identifier {
-        case Self.switcher:
-            let item = NSToolbarItem(itemIdentifier: identifier)
-            item.image = NSImage(
-                systemSymbolName: "command", accessibilityDescription: "Switch window"
-            )
-            item.label = "Switch"
-            item.toolTip = "Switch Window (⌘K)"
-            item.target = self
-            item.action = #selector(toggleSwitcherAction(_:))
-            return item
-
-        case Self.adder:
-            let item = NSMenuToolbarItem(itemIdentifier: identifier)
-            item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New")
-            item.label = "New"
-            item.showsIndicator = false
-            // The item opens a menu rather than sending an action, and
-            // AppKit's own validation switches off an item with no action, so
-            // this one opts out of it.
-            item.autovalidates = false
-            let menu = NSMenu()
-            menu.addItem(
-                withTitle: "New Window", action: #selector(newWindowAction(_:)), keyEquivalent: ""
-            )
-            menu.addItem(
-                withTitle: "New Session", action: #selector(newSessionAction(_:)), keyEquivalent: ""
-            )
-            for entry in menu.items {
-                entry.target = self
-            }
-            item.menu = menu
-            return item
-
-        default:
-            // The sidebar toggle and the tracking separator are AppKit's own.
-            return nil
+        // Invisible drag strip between the back-layer rail and front panes.
+        railResizeHandle.translatesAutoresizingMaskIntoConstraints = false
+        railResizeHandle.onDrag = { [weak self] x in
+            guard let self, !self.isRailCollapsed else { return }
+            let clamped = min(Self.maxRailWidth, max(Self.minRailWidth, x))
+            self.railWidth = clamped
+            self.railWidthConstraint?.constant = clamped
         }
+        baseEffectView.addSubview(railResizeHandle)
+
+        let railWidth = rail.view.widthAnchor.constraint(
+            equalToConstant: isRailCollapsed ? 0 : self.railWidth
+        )
+        let paneTop = paneLayout.topAnchor.constraint(
+            equalTo: baseEffectView.topAnchor,
+            constant: isRailCollapsed ? 30 : 6
+        )
+        let paneLeading = paneLayout.leadingAnchor.constraint(
+            equalTo: rail.view.trailingAnchor,
+            constant: isRailCollapsed ? 6 : 2
+        )
+        self.railWidthConstraint = railWidth
+        self.paneTopConstraint = paneTop
+        self.paneLeadingConstraint = paneLeading
+
+        NSLayoutConstraint.activate([
+            baseTintView.leadingAnchor.constraint(equalTo: baseEffectView.leadingAnchor),
+            baseTintView.trailingAnchor.constraint(equalTo: baseEffectView.trailingAnchor),
+            baseTintView.topAnchor.constraint(equalTo: baseEffectView.topAnchor),
+            baseTintView.bottomAnchor.constraint(equalTo: baseEffectView.bottomAnchor),
+
+            titlebarDragStrip.leadingAnchor.constraint(equalTo: baseEffectView.leadingAnchor),
+            titlebarDragStrip.trailingAnchor.constraint(equalTo: baseEffectView.trailingAnchor),
+            titlebarDragStrip.topAnchor.constraint(equalTo: baseEffectView.topAnchor),
+            titlebarDragStrip.heightAnchor.constraint(equalToConstant: 36),
+
+            rail.view.leadingAnchor.constraint(equalTo: baseEffectView.leadingAnchor),
+            rail.view.topAnchor.constraint(equalTo: baseEffectView.topAnchor),
+            rail.view.bottomAnchor.constraint(equalTo: baseEffectView.bottomAnchor),
+            railWidth,
+
+            collapsedToggleButton.leadingAnchor.constraint(
+                equalTo: baseEffectView.leadingAnchor, constant: 74
+            ),
+            collapsedToggleButton.topAnchor.constraint(
+                equalTo: baseEffectView.topAnchor, constant: 2
+            ),
+            collapsedToggleButton.widthAnchor.constraint(equalToConstant: 24),
+            collapsedToggleButton.heightAnchor.constraint(equalToConstant: 24),
+
+            paneLeading,
+            paneTop,
+            paneLayout.trailingAnchor.constraint(
+                equalTo: baseEffectView.trailingAnchor, constant: -6
+            ),
+            paneLayout.bottomAnchor.constraint(
+                equalTo: baseEffectView.bottomAnchor, constant: -6
+            ),
+
+            railResizeHandle.centerXAnchor.constraint(equalTo: rail.view.trailingAnchor),
+            railResizeHandle.topAnchor.constraint(equalTo: baseEffectView.topAnchor, constant: 38),
+            railResizeHandle.bottomAnchor.constraint(equalTo: baseEffectView.bottomAnchor),
+            railResizeHandle.widthAnchor.constraint(equalToConstant: 6),
+        ])
+
+        updateRailVisibility()
+    }
+
+    private func updateRailVisibility() {
+        railWidthConstraint?.constant = isRailCollapsed ? 0 : railWidth
+        railController?.view.isHidden = isRailCollapsed
+        railResizeHandle.isHidden = isRailCollapsed
+        collapsedToggleButton.isHidden = !isRailCollapsed
+        paneTopConstraint?.constant = isRailCollapsed ? 30 : 6
+        paneLeadingConstraint?.constant = isRailCollapsed ? 6 : 2
     }
 
     // MARK: - Window and pane actions
+
+    /// Shows or hides the back-layer session list (⌃⌘S).
+    @objc public func toggleSidebar(_ sender: Any?) {
+        isRailCollapsed.toggle()
+        updateRailVisibility()
+    }
 
     /// Opens a shell in a new window of the session the screen is already in (⌘T).
     @objc public func newWindowAction(_ sender: Any?) {
@@ -476,13 +465,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             let theme = settings.theme
             let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
             host.appearance = NSAppearance(named: appearanceName)
-            host.backgroundColor = theme.windowBackgroundNSColor
+            baseTintView.layer?.backgroundColor = theme.baseLayerTintColor.cgColor
+            collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)
             paneLayout.applyTheme(
                 theme,
                 showHeaders: settings.showPaneHeaders,
                 contentPadding: CGFloat(settings.padding)
             )
-            updateContentEdgeInsets(sidebarCollapsed: sidebarItemRef?.isCollapsed ?? false)
             registry.applyAppearance(settings.terminalAppearance)
             if let local = backend as? LocalNd7Backend {
                 local.closeOnCleanExit = settings.closeOnCleanExit
@@ -496,13 +485,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         } onChange: { [weak self] in
             Task { @MainActor in self?.followSettings() }
         }
-    }
-
-    private func updateContentEdgeInsets(sidebarCollapsed: Bool) {
-        paneTopConstraint?.constant = sidebarCollapsed ? 38 : 0
-        paneLeadingConstraint?.constant = 0
-        paneTrailingConstraint?.constant = 0
-        paneBottomConstraint?.constant = 0
     }
 
     /// Lays the shown window out and waits for the next change to the
@@ -530,7 +512,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         }
 
         // Only on a real change: writing the same id back would wake the
-        // sidebar, and this method with it, for nothing.
+        // rail, and this method with it, for nothing.
         if shown.id != target.id {
             shown.id = target.id
         }
@@ -547,5 +529,45 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         if switcherView == nil, let focused = target.focusedBlock {
             paneLayout.focus(focused)
         }
+    }
+}
+
+/// Top-edge back-layer drag strip: dragging moves the window, double-clicking
+/// zooms/maximizes it.
+@MainActor
+private final class TitlebarDragView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            window?.performZoom(nil)
+        } else {
+            window?.performDrag(with: event)
+        }
+    }
+}
+
+/// Invisible vertical drag strip between the back-layer session list and the
+/// front-layer Liquid Glass terminal windows.
+@MainActor
+private final class RailResizeHandleView: NSView {
+    var onDrag: ((CGFloat) -> Void)?
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        report(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        report(event)
+    }
+
+    private func report(_ event: NSEvent) {
+        guard let superview else { return }
+        let point = superview.convert(event.locationInWindow, from: nil)
+        onDrag?(point.x)
     }
 }

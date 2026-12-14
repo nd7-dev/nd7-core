@@ -5,8 +5,8 @@ import Nd7CoreModel
 /// Which workspace window is on screen.
 ///
 /// The window controller is the only writer, and it writes after every change
-/// to the workspace, so the sidebar's selection pill follows the panes even
-/// when a closed window hands the screen to another one.
+/// to the workspace, so the selection pill follows the panes even when a
+/// closed window hands the screen to another one.
 @Observable
 @MainActor
 final class ShownWindow {
@@ -17,7 +17,7 @@ final class ShownWindow {
     }
 }
 
-/// The symbol and tint the sidebar draws a program's icon with. Plain SF
+/// The symbol and tint the session rail draws a program's icon with. Plain SF
 /// Symbols on flat colour: nothing here imitates a vendor's mark.
 public func sidebarIcon(for program: ProgramKind) -> (symbol: String, tint: Color) {
     switch program {
@@ -29,46 +29,90 @@ public func sidebarIcon(for program: ProgramKind) -> (symbol: String, tint: Colo
     }
 }
 
-/// The sidebar: this machine, then a group per session holding a row per
-/// window. Picking a row puts that window's panes on screen.
+/// Session and window info living directly on the window's translucent back
+/// layer (no separate sidebar container or floating sidebar chrome), matching
+/// Rex's two-layer layout.
 struct SidebarView: View {
     let backend: any Nd7Backend
     let shown: ShownWindow
     let settings: AppSettings
     let select: (WindowID) -> Void
+    let toggleRail: () -> Void
+    let toggleSwitcher: () -> Void
+    let newWindow: () -> Void
+    let newSession: () -> Void
     let openSettings: () -> Void
 
     var body: some View {
         let theme = settings.theme
         VStack(spacing: 0) {
-            List(selection: selection) {
-                HStack(spacing: 8) {
-                    Image(systemName: "laptopcomputer")
-                        .font(.system(size: 13))
-                        .foregroundStyle(theme.foregroundColor.opacity(0.6))
-                        .frame(width: 18, height: 18)
-                    Text("This Mac")
+            // Top control strip aligned with the window traffic lights on the
+            // far left, living directly on the translucent base layer.
+            HStack(spacing: 4) {
+                Spacer(minLength: 70)
+                RailIconButton(
+                    symbol: "sidebar.left",
+                    help: "Toggle Sidebar (⌃⌘S)",
+                    theme: theme,
+                    action: toggleRail
+                )
+                RailIconButton(
+                    symbol: "command",
+                    help: "Switch Window (⌘K)",
+                    theme: theme,
+                    action: toggleSwitcher
+                )
+                Menu {
+                    Button("New Window", action: newWindow)
+                    Button("New Session", action: newSession)
+                } label: {
+                    Image(systemName: "plus")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(theme.foregroundColor.opacity(0.9))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.68))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
-                .selectionDisabled(true)
-                .listRowBackground(Color.clear)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("New Window or Session")
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .padding(.bottom, 6)
 
-                ForEach(backend.sessions) { session in
-                    Section {
+            // Session list directly on the back layer (transparent canvas).
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "laptopcomputer")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(theme.foregroundColor.opacity(0.55))
+                            .frame(width: 18, height: 18)
+                        Text("This Mac")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(theme.foregroundColor.opacity(0.86))
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+
+                    ForEach(backend.sessions) { session in
+                        Text(session.label)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.foregroundColor.opacity(0.42))
+                            .padding(.horizontal, 10)
+                            .padding(.top, 10)
+                            .padding(.bottom, 3)
+
                         ForEach(session.windows) { window in
                             let selected = window.id == shown.id
                             WindowRow(
                                 window: window,
                                 showBusy: settings.showBusyIndicators,
                                 theme: theme,
-                                selected: selected
-                            )
-                            .tag(window.id)
-                            .listRowBackground(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(selected ? theme.sidebarSelectionColor : Color.clear)
-                                    .padding(.horizontal, 6)
+                                selected: selected,
+                                onSelect: { select(window.id) }
                             )
                             .contextMenu {
                                 Button("New Window") {
@@ -88,76 +132,104 @@ struct SidebarView: View {
                                 }
                             }
                         }
-                    } header: {
-                        Text(session.label)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(theme.foregroundColor.opacity(0.45))
-                            .textCase(nil)
                     }
                 }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 8)
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
 
             HStack(spacing: 7) {
                 AimMarkView(size: 15, darkMode: theme.isDark)
                 Text(AimBrand.productName)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.6))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.58))
                 Spacer()
-                Button(action: openSettings) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 13))
-                        .foregroundStyle(theme.foregroundColor.opacity(0.6))
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Settings (⌘,)")
+                RailIconButton(
+                    symbol: "gearshape",
+                    help: "Settings (⌘,)",
+                    theme: theme,
+                    action: openSettings
+                )
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.vertical, 7)
         }
-        .background(theme.sidebarBackgroundColor)
-    }
-
-    /// Picking a row is a request to show that window, not a change the
-    /// sidebar makes itself: the pill moves when the controller says the
-    /// window is on screen.
-    private var selection: Binding<WindowID?> {
-        Binding(
-            get: { shown.id },
-            set: { picked in
-                if let picked { select(picked) }
-            }
-        )
+        .background(Color.clear)
     }
 }
 
-/// One window: the icon of what it runs, then its label.
+private struct RailIconButton: View {
+    let symbol: String
+    let help: String
+    let theme: AppTheme
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.92 : 0.62))
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(hovered ? theme.foregroundColor.opacity(0.08) : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(help)
+    }
+}
+
+/// One window row directly on the translucent back layer: program icon, label,
+/// and busy indicator, with a subtle glass selection capsule when active.
 private struct WindowRow: View {
     let window: Nd7CoreModel.Window
     let showBusy: Bool
     let theme: AppTheme
     let selected: Bool
+    let onSelect: () -> Void
+    @State private var hovered = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            ProgramIcon(program: program)
-            Text(window.label)
-                .font(.system(size: 13, weight: selected ? .medium : .regular))
-                .foregroundStyle(theme.foregroundColor.opacity(selected ? 0.96 : 0.78))
-                .lineLimit(1)
-            // The busy indicator lands at the trailing edge, so a long label
-            // stops short of it rather than running under it.
-            Spacer(minLength: 20)
-            if showBusy && isBusy {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.cursorColor)
-                    .symbolEffect(.variableColor.iterative)
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                ProgramIcon(program: program)
+                Text(window.label)
+                    .font(.system(size: 12.5, weight: selected ? .medium : .regular))
+                    .foregroundStyle(theme.foregroundColor.opacity(selected ? 0.96 : 0.74))
+                    .lineLimit(1)
+                Spacer(minLength: 12)
+                if showBusy && isBusy {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.cursorColor)
+                        .symbolEffect(.variableColor.iterative)
+                }
             }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        selected
+                            ? theme.sidebarSelectionColor
+                            : (hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                selected ? theme.sidebarSelectionBorderColor : Color.clear,
+                                lineWidth: 0.75
+                            )
+                    )
+            )
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
     }
 
     /// One pane working marks the whole row, as in Rex: the row stands for

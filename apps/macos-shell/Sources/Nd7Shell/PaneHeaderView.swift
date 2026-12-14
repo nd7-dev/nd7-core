@@ -348,12 +348,17 @@ public final class PaneHeaderView: NSView {
     @objc private func closePressed() { onClose?() }
 }
 
-/// One seamless terminal pane: fills its region with the terminal's own
-/// background color (no floating card border), hosting the blended pane header
-/// on top and the terminal surface inset by comfortable internal padding.
+/// One popped-up Liquid Glass terminal window floating on top of the app's
+/// translucent base layer: an `NSGlassEffectView` with rounded corners,
+/// specular rim, and elevation shadow housing the blended pane header and
+/// padded terminal surface.
 @MainActor
 final class PaneCardView: NSView {
+    private static let cornerRadius: CGFloat = 11
+
     let header = PaneHeaderView()
+    private let glassView = NSGlassEffectView()
+    private let contentContainer = NSView()
     private var terminalView: NSView?
     private var theme: AppTheme = ThemeCatalog.defaultTheme
     private var isFocusedState = false
@@ -364,8 +369,22 @@ final class PaneCardView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.masksToBounds = true
-        addSubview(header)
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowRadius = 12
+        layer?.shadowOffset = CGSize(width: 0, height: -3)
+
+        contentContainer.wantsLayer = true
+        contentContainer.layer?.cornerRadius = Self.cornerRadius
+        contentContainer.layer?.masksToBounds = true
+        contentContainer.layer?.borderWidth = 1
+        contentContainer.autoresizingMask = [.width, .height]
+        contentContainer.addSubview(header)
+
+        glassView.cornerRadius = Self.cornerRadius
+        glassView.contentView = contentContainer
+        addSubview(glassView)
+
         applyTheme(theme)
     }
 
@@ -378,7 +397,7 @@ final class PaneCardView: NSView {
         guard terminalView !== view else { return }
         terminalView?.removeFromSuperview()
         terminalView = view
-        addSubview(view)
+        contentContainer.addSubview(view)
         layOutChildren()
     }
 
@@ -389,8 +408,12 @@ final class PaneCardView: NSView {
 
     func applyTheme(_ theme: AppTheme) {
         self.theme = theme
-        layer?.backgroundColor = theme.backgroundNSColor.cgColor
+        layer?.shadowOpacity = theme.isDark ? 0.42 : 0.16
+        glassView.tintColor = theme.glassTintColor
+        contentContainer.layer?.backgroundColor = theme.backgroundNSColor
+            .withAlphaComponent(theme.isDark ? 0.90 : 0.94).cgColor
         header.applyTheme(theme)
+        updateBorderAppearance()
     }
 
     func setContentPadding(_ padding: CGFloat) {
@@ -411,7 +434,8 @@ final class PaneCardView: NSView {
     func setFocused(_ focused: Bool, showRing: Bool) {
         isFocusedState = focused
         showRingState = showRing
-        header.setEmphasized(!showRing || focused, showFocusBar: showRing && focused)
+        header.setEmphasized(!showRing || focused, showFocusBar: false)
+        updateBorderAppearance()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -419,7 +443,26 @@ final class PaneCardView: NSView {
         layOutChildren()
     }
 
+    private func updateBorderAppearance() {
+        if showRingState && isFocusedState {
+            contentContainer.layer?.borderWidth = 1.5
+            contentContainer.layer?.borderColor = theme.focusRingColor.cgColor
+        } else {
+            contentContainer.layer?.borderWidth = 1
+            contentContainer.layer?.borderColor = theme.cardBorderColor.cgColor
+        }
+    }
+
     private func layOutChildren() {
+        glassView.frame = bounds
+        contentContainer.frame = bounds
+        layer?.shadowPath = CGPath(
+            roundedRect: bounds,
+            cornerWidth: Self.cornerRadius,
+            cornerHeight: Self.cornerRadius,
+            transform: nil
+        )
+
         let headerHeight = headerVisible ? min(PaneHeaderView.height, bounds.height) : 0
         header.frame = NSRect(
             x: 0,

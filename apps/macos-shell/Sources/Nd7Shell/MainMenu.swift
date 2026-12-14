@@ -211,7 +211,7 @@ public func buildMainMenu(keybindings: AimConfig.Keybindings = .init()) -> NSMen
     addItem(
         to: viewMenu,
         title: "Hide Sidebar",
-        action: #selector(NSSplitViewController.toggleSidebar(_:)),
+        action: #selector(MainWindowController.toggleSidebar(_:)),
         command: "toggle_sidebar",
         defaultKey: "s",
         defaultModifiers: [.control, .command]

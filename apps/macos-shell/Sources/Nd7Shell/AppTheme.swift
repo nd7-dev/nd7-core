@@ -40,16 +40,26 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
 
     /// Accent border color used to frame the focused pane in a split layout.
     public var focusRingColor: NSColor {
-        cursorNSColor.withAlphaComponent(isDark ? 0.75 : 0.85)
+        cursorNSColor.withAlphaComponent(isDark ? 0.78 : 0.85)
     }
 
-    /// Subtle hairline border for split dividers and chrome seams.
+    /// Subtle specular glass rim border around popped-up terminal windows.
     public var cardBorderColor: NSColor {
-        foregroundNSColor.withAlphaComponent(isDark ? 0.11 : 0.13)
+        foregroundNSColor.withAlphaComponent(isDark ? 0.14 : 0.14)
     }
 
-    /// Blended background for the sidebar, derived from the theme's own hue so
-    /// it feels like one unified translucent surface beside the terminal.
+    /// Translucent theme tint layered over the window's behind-window frosted
+    /// vibrancy base layer so wallpaper depth shows through in the theme's hue.
+    public var baseLayerTintColor: NSColor {
+        backgroundNSColor.withAlphaComponent(isDark ? 0.62 : 0.72)
+    }
+
+    /// Translucent Liquid Glass tint for each popped-up terminal card.
+    public var glassTintColor: NSColor {
+        backgroundNSColor.withAlphaComponent(isDark ? 0.84 : 0.90)
+    }
+
+    /// Blended surface color for the Settings sidebar and secondary chrome.
     public var sidebarBackgroundNSColor: NSColor {
         let target: NSColor = isDark ? .white : .black
         return backgroundNSColor.blended(withFraction: isDark ? 0.04 : 0.035, of: target)
@@ -60,27 +70,31 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
         Color(nsColor: sidebarBackgroundNSColor)
     }
 
-    /// Window canvas background matches the terminal background directly so
-    /// there is no visible darker base layer behind panes.
+    /// Base window background for opaque secondary windows (e.g. Settings).
     public var windowBackgroundNSColor: NSColor {
         backgroundNSColor
     }
 
-    /// Selection pill color in the sidebar and switcher, harmonized with the theme.
+    /// Translucent selection capsule for the active window row on the back layer.
     public var sidebarSelectionColor: Color {
-        let blended = selectionNSColor.blended(withFraction: 0.35, of: backgroundNSColor)
-            ?? selectionNSColor
-        return Color(nsColor: blended)
+        let base = foregroundNSColor.withAlphaComponent(isDark ? 0.11 : 0.09)
+        let accented = selectionNSColor.withAlphaComponent(isDark ? 0.28 : 0.22)
+        return Color(nsColor: base.blended(withFraction: 0.45, of: accented) ?? base)
     }
 
-    /// Seamless pane header background: matches the terminal canvas directly.
+    /// Subtle specular hairline around the selected back-layer row pill.
+    public var sidebarSelectionBorderColor: Color {
+        foregroundColor.opacity(isDark ? 0.12 : 0.10)
+    }
+
+    /// Seamless pane header background: matches the glass terminal card.
     public var headerTintColor: NSColor {
         .clear
     }
 
     /// Ultra-subtle hairline separating the pane header from the terminal canvas.
     public var headerDividerColor: NSColor {
-        foregroundNSColor.withAlphaComponent(isDark ? 0.045 : 0.06)
+        foregroundNSColor.withAlphaComponent(isDark ? 0.06 : 0.07)
     }
 
     /// Returns a copy with explicit `[colors]` overrides from `config.toml`
