@@ -8,7 +8,23 @@ let package = Package(
         .executable(name: "Nd7App", targets: ["Nd7App"]),
     ],
     targets: [
-        .target(name: "Nd7TerminalSurface"),
+        // Built by scripts/build-macos-xcframework.sh, outside the package.
+        .binaryTarget(
+            name: "CNd7Render",
+            path: "../../build/Nd7Render.xcframework"
+        ),
+        .target(
+            name: "Nd7TerminalSurface",
+            dependencies: ["CNd7Render"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("Metal"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("IOKit"),
+            ]
+        ),
         .target(name: "Nd7CoreModel"),
         .target(
             name: "Nd7Shell",
@@ -17,7 +33,7 @@ let package = Package(
         .executableTarget(name: "Nd7App", dependencies: ["Nd7Shell", "Nd7TerminalSurface"]),
         .testTarget(
             name: "Nd7ShellTests",
-            dependencies: ["Nd7TerminalSurface", "Nd7CoreModel", "Nd7Shell"]
+            dependencies: ["CNd7Render", "Nd7TerminalSurface", "Nd7CoreModel", "Nd7Shell"]
         ),
     ]
 )
