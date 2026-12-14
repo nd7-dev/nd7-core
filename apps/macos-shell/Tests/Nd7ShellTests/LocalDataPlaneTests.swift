@@ -14,10 +14,34 @@ struct LocalDataPlaneTests {
         var text: String { String(decoding: data, as: UTF8.self) }
     }
 
+    /// A clock the test winds itself, so output can be stamped a second and
+    /// a half apart without the test waiting that long.
+    private final class TestClock {
+        var now = Date()
+    }
+
+    /// Holds the work the backend wants run once a block falls quiet, until
+    /// the test asks for it.
+    private final class Quiet {
+        var work: (@Sendable @MainActor () -> Void)?
+
+        @MainActor func run() {
+            let pending = work
+            work = nil
+            pending?()
+        }
+    }
+
+    /// Nothing runs the quiet work unless a test says what to do with it, so
+    /// no stray timer outlives a test that is not about activity.
     private func backendWithOneBlock(
-        workingDirectory: String = "/tmp"
+        workingDirectory: String = "/tmp",
+        now: @escaping () -> Date = Date.init,
+        afterDelay: @escaping @MainActor (
+            TimeInterval, @escaping @Sendable @MainActor () -> Void
+        ) -> Void = { _, _ in }
     ) -> (LocalNd7Backend, BlockID) {
-        let backend = LocalNd7Backend(shellPath: "/bin/sh")
+        let backend = LocalNd7Backend(now: now, shellPath: "/bin/sh", afterDelay: afterDelay)
         backend.createSession(
             label: "Caffeine", workingDirectory: workingDirectory, program: .shell
         )
@@ -183,6 +207,148 @@ struct LocalDataPlaneTests {
         backend.resizeBlock(block, to: GridSize(columns: 80, rows: 24))
 
         #expect(backend.auditEntries.count == before)
+    }
+
+    // MARK: - Working or waiting
+
+    /// What the workspace says the block is doing.
+    private func activity(of block: BlockID, in backend: LocalNd7Backend) -> ActivityState? {
+        backend.sessions.first?.windows.first?.blocks[block]?.activity
+    }
+
+    /// A shell prints a prompt as it starts, which marks its block busy.
+    /// Winds the clock past the quiet period and runs the work waiting on
+    /// it, so the test proper begins with an idle block.
+    private func settle(
+        _ backend: LocalNd7Backend, _ block: BlockID, clock: TestClock, quiet: Quiet
+    ) async {
+        await waitFor("the starting shell to print") {
+            self.activity(of: block, in: backend) == .busy
+        }
+        clock.now += 2
+        quiet.run()
+    }
+
+    /// Raised when the workspace changes.
+    @MainActor private final class Flag {
+        var raised = false
+    }
+
+    @Test func marksABlockBusyWhenItsShellPrintsOnItsOwn() async {
+        let clock = TestClock()
+        let quiet = Quiet()
+        let (backend, block) = backendWithOneBlock(
+            now: { clock.now }, afterDelay: { _, work in quiet.work = work }
+        )
+        let output = subscribe(backend, to: block)
+        defer { backend.closeBlock(block) }
+        await settle(backend, block, clock: clock, quiet: quiet)
+
+        let echoed = output.data.count
+        backend.sendInput(Data("sleep 0.4; echo hi\n".utf8), to: block)
+        await waitFor("the terminal to echo the command") { output.data.count > echoed }
+
+        // The echo came back on the same tick as the keystrokes, so it left
+        // the block alone; what the shell prints half a second later does
+        // not.
+        #expect(activity(of: block, in: backend) == .idle)
+        clock.now += 1
+        await waitFor("the block to go busy") {
+            self.activity(of: block, in: backend) == .busy
+        }
+    }
+
+    @Test func leavesABlockIdleWhileTheTerminalOnlyEchoesTyping() async {
+        let clock = TestClock()
+        let quiet = Quiet()
+        let (backend, block) = backendWithOneBlock(
+            now: { clock.now }, afterDelay: { _, work in quiet.work = work }
+        )
+        let output = subscribe(backend, to: block)
+        defer { backend.closeBlock(block) }
+        await settle(backend, block, clock: clock, quiet: quiet)
+
+        let before = output.data.count
+        backend.sendInput(Data("x".utf8), to: block)
+        await waitFor("the terminal to echo the keystroke") { output.data.count > before }
+
+        #expect(activity(of: block, in: backend) == .idle)
+    }
+
+    @Test func putsABlockBackToIdleOnceTheQuietPeriodHasPassed() async {
+        let clock = TestClock()
+        let quiet = Quiet()
+        let (backend, block) = backendWithOneBlock(
+            now: { clock.now }, afterDelay: { _, work in quiet.work = work }
+        )
+        subscribe(backend, to: block)
+        defer { backend.closeBlock(block) }
+
+        // The prompt the shell prints as it starts is the output under test.
+        await settle(backend, block, clock: clock, quiet: quiet)
+
+        #expect(activity(of: block, in: backend) == .idle)
+    }
+
+    @Test func leavesAnExitedBlockExited() async {
+        let clock = TestClock()
+        let quiet = Quiet()
+        let (backend, block) = backendWithOneBlock(
+            now: { clock.now }, afterDelay: { _, work in quiet.work = work }
+        )
+        let output = subscribe(backend, to: block)
+        defer { backend.closeBlock(block) }
+        await settle(backend, block, clock: clock, quiet: quiet)
+
+        let echoed = output.data.count
+        backend.sendInput(Data("sleep 0.4; echo bye; exit 7\n".utf8), to: block)
+        await waitFor("the terminal to echo the command") { output.data.count > echoed }
+        clock.now += 1
+        await waitFor("the shell to exit") {
+            self.activity(of: block, in: backend) == .exited(code: 7)
+        }
+
+        // `bye` marked the block busy, so work is waiting on the clock.
+        #expect(quiet.work != nil)
+        clock.now += 2
+        quiet.run()
+
+        #expect(activity(of: block, in: backend) == .exited(code: 7))
+    }
+
+    @Test func leavesTheWorkspaceAloneWhileABlockStaysBusy() async {
+        let clock = TestClock()
+        let quiet = Quiet()
+        let (backend, block) = backendWithOneBlock(
+            now: { clock.now }, afterDelay: { _, work in quiet.work = work }
+        )
+        let output = subscribe(backend, to: block)
+        defer { backend.closeBlock(block) }
+        await settle(backend, block, clock: clock, quiet: quiet)
+
+        var seen = output.data.count
+        backend.sendInput(Data("sleep 0.4; echo one\n".utf8), to: block)
+        await waitFor("the terminal to echo the command") { output.data.count > seen }
+        clock.now += 1
+        await waitFor("the block to go busy") {
+            self.activity(of: block, in: backend) == .busy
+        }
+
+        let changed = Flag()
+        withObservationTracking {
+            _ = backend.sessions
+        } onChange: {
+            MainActor.assumeIsolated { changed.raised = true }
+        }
+
+        seen = output.data.count
+        backend.sendInput(Data("sleep 0.4; echo two\n".utf8), to: block)
+        await waitFor("the terminal to echo the second command") { output.data.count > seen }
+        seen = output.data.count
+        clock.now += 1
+        await waitFor("the shell to print again") { output.data.count > seen }
+
+        #expect(changed.raised == false)
     }
 
     @Test func seedsTheSessionsFromTheScreenshot() throws {

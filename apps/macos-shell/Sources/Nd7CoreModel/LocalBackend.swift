@@ -16,15 +16,34 @@ public final class LocalNd7Backend: Nd7Backend {
 
     private let now: () -> Date
     private let shell: String
+    private let afterDelay: @MainActor (
+        TimeInterval, @escaping @Sendable @MainActor () -> Void
+    ) -> Void
 
     /// - Parameters:
-    ///   - now: the clock audit entries are stamped from. Tests hand in a
-    ///     clock they control.
+    ///   - now: the clock audit entries are stamped from, and the one a
+    ///     block's output is timed against. Tests hand in a clock they
+    ///     control.
     ///   - shellPath: the program every block runs. Nil is the user's login
     ///     shell; tests hand in one that suits them.
-    public init(now: @escaping () -> Date = Date.init, shellPath: String? = nil) {
+    ///   - afterDelay: runs the work it is handed once the delay has passed.
+    ///     The default waits on the main queue; a test hands in one that
+    ///     keeps the work until it is ready for it, so no test waits out a
+    ///     real second and a half.
+    public init(
+        now: @escaping () -> Date = Date.init,
+        shellPath: String? = nil,
+        afterDelay: @escaping @MainActor (
+            TimeInterval, @escaping @Sendable @MainActor () -> Void
+        ) -> Void = { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated(work)
+            }
+        }
+    ) {
         self.now = now
         self.shell = shellPath ?? Self.loginShell()
+        self.afterDelay = afterDelay
     }
 
     /// The user's login shell, as the password database holds it, falling
@@ -110,6 +129,8 @@ public final class LocalNd7Backend: Nd7Backend {
 
         record(.apiCall, ["method": "close_block", "block": block.rawValue])
         ptys.removeValue(forKey: block)?.stop()
+        lastInput.removeValue(forKey: block)
+        lastOutput.removeValue(forKey: block)
 
         if let remaining = window(at: place).closing(block) {
             sessions[place.session].windows[place.window] = remaining
@@ -173,6 +194,7 @@ public final class LocalNd7Backend: Nd7Backend {
     public private(set) var grids: [BlockID: GridSize] = [:]
 
     public func sendInput(_ data: Data, to block: BlockID) {
+        lastInput[block] = now()
         ptys[block]?.write(data)
     }
 
@@ -227,7 +249,10 @@ public final class LocalNd7Backend: Nd7Backend {
         if case .exited = subject.activity { return }
 
         let pty = PtyProcess()
-        pty.onOutput = { [weak self] data in self?.emit(data, from: block) }
+        pty.onOutput = { [weak self] data in
+            self?.noteOutput(from: block)
+            self?.emit(data, from: block)
+        }
         pty.onExit = { [weak self] code in self?.shellExited(block, code: code) }
         ptys[block] = pty
         do {
@@ -255,6 +280,55 @@ public final class LocalNd7Backend: Nd7Backend {
         ptys[block] = nil
         guard let place = place(ofBlock: block) else { return }
         update(at: place) { $0.blocks[block]?.activity = .exited(code: code) }
+    }
+
+    // MARK: - Working or waiting
+
+    /// How long a block must print nothing before it counts as idle again.
+    private static let quietPeriod: TimeInterval = 1.5
+
+    /// Output this soon after a keystroke is the terminal echoing it back,
+    /// which is the user working rather than the shell.
+    private static let echoPeriod: TimeInterval = 0.3
+
+    @ObservationIgnored private var lastInput: [BlockID: Date] = [:]
+    @ObservationIgnored private var lastOutput: [BlockID: Date] = [:]
+
+    /// A block is busy while its shell prints on its own. Only the two
+    /// transitions touch the workspace: output that merely keeps a busy block
+    /// busy writes nothing, so a chatty shell does not wake the views chunk
+    /// by chunk.
+    private func noteOutput(from block: BlockID) {
+        let at = now()
+        if let typed = lastInput[block], at.timeIntervalSince(typed) < Self.echoPeriod {
+            return
+        }
+        lastOutput[block] = at
+
+        guard let place = place(ofBlock: block),
+              window(at: place).blocks[block]?.activity == .idle
+        else { return }
+        update(at: place) { $0.blocks[block]?.activity = .busy }
+        waitForQuiet(block, Self.quietPeriod)
+    }
+
+    /// Puts a busy block back to idle once the quiet period has passed with
+    /// nothing printed, and waits out whatever is left of it otherwise. A
+    /// block whose shell has gone in the meantime is left exited.
+    private func waitForQuiet(_ block: BlockID, _ delay: TimeInterval) {
+        afterDelay(delay) { [weak self] in
+            guard let self,
+                  let place = place(ofBlock: block),
+                  window(at: place).blocks[block]?.activity == .busy
+            else { return }
+
+            let quiet = now().timeIntervalSince(lastOutput[block] ?? .distantPast)
+            if quiet < Self.quietPeriod {
+                waitForQuiet(block, Self.quietPeriod - quiet)
+            } else {
+                update(at: place) { $0.blocks[block]?.activity = .idle }
+            }
+        }
     }
 
     // MARK: - Sample data
