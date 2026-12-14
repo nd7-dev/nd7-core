@@ -22,7 +22,6 @@ use nd7_proto::{
 #[derive(Debug, Clone)]
 pub struct ResolvedTarget {
     pub session: SessionView,
-    #[allow(dead_code)]
     pub window: WindowView,
     pub block: BlockView,
 }
