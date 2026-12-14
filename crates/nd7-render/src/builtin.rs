@@ -48,7 +48,10 @@ pub fn builtin_glyph(cp: u32, metrics: CellMetrics, atlas: &mut GlyphAtlas) -> O
     if !is_builtin(cp) {
         return None;
     }
+    let cw = metrics.width_px.round().clamp(1.0, 255.0) as u16;
+    let ch = metrics.height_px.round().clamp(1.0, 255.0) as u16;
     let key = GlyphKey {
+        engine_id: (cw << 8) | ch,
         font_idx: BUILTIN_FONT_IDX,
         glyph_id: cp as u16,
         size_q: (metrics.font_size_px * 4.0).round().clamp(16.0, 65000.0) as u16,

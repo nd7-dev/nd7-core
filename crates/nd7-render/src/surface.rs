@@ -1,6 +1,7 @@
 //! High-level terminal rendering [`Surface`] tying together `nd7term::Terminal`,
 //! `RenderState`, `SelectionGesture`, `FontEngine`, `GlyphAtlas`, `Scene`, and `GpuRenderer`.
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nd7term::clipboard::{ClipboardReadRequest, ClipboardWriteReply, ClipboardWriteRequest};
@@ -18,8 +19,8 @@ use nd7term::selection::{
 use nd7term::size_report::Size as SizeReportSize;
 use nd7term::{Config, Mode, RenderDirty, RenderState, Rgb, ScreenId, ScrollViewport, Terminal};
 
-use crate::atlas::GlyphAtlas;
-use crate::font::FontEngine;
+use crate::context::RenderContext;
+use crate::font::{CellMetrics, FontEngine};
 use crate::gpu::GpuRenderer;
 use crate::scene::{CursorCell, Scene, cursor_cell};
 
@@ -208,12 +209,16 @@ impl Effects for HostEffects<'_> {
     }
 }
 
-/// Complete terminal surface owning VT state, fonts, glyph atlas, scene, and GPU renderer.
+/// Complete terminal surface owning VT state, scene, and per-pane GPU target while
+/// sharing GPU device, queue, pipelines, glyph atlas, and font cache via [`RenderContext`].
 pub struct Surface {
+    context: Arc<RenderContext>,
+    fonts: Arc<Mutex<FontEngine>>,
+    font_family: Option<String>,
+    font_size_pt: f32,
+    metrics: CellMetrics,
     terminal: Terminal,
     render_state: RenderState,
-    fonts: FontEngine,
-    atlas: GlyphAtlas,
     scene: Scene,
     gpu: Option<GpuRenderer>,
     host: Box<dyn SurfaceHost>,
@@ -233,7 +238,7 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// Create a surface bound to a macOS `CAMetalLayer`.
+    /// Create a surface bound to a macOS `CAMetalLayer` with a private [`RenderContext`].
     ///
     /// # Safety
     /// `layer` must be a valid, non-null `CAMetalLayer*` that outlives this [`Surface`].
@@ -243,18 +248,52 @@ impl Surface {
         config: SurfaceConfig,
         host: Box<dyn SurfaceHost>,
     ) -> Result<Self, String> {
-        let mut atlas = GlyphAtlas::new();
-        let gpu = unsafe {
-            GpuRenderer::new_metal_layer(layer, config.width_px, config.height_px, &mut atlas)?
-        };
-        Ok(Self::from_parts(config, atlas, Some(gpu), host))
+        let context = RenderContext::new();
+        // SAFETY: Forwarded from caller's `CAMetalLayer*` invariant.
+        unsafe { Self::new_metal_shared(context, layer, config, host) }
     }
 
-    /// Create a headless surface (attempts offscreen GPU, falls back to CPU-only if no adapter).
+    /// Create a surface bound to a macOS `CAMetalLayer` sharing `context`'s GPU device,
+    /// queue, pipelines, glyph atlas, and font cache.
+    ///
+    /// # Safety
+    /// `layer` must be a valid, non-null `CAMetalLayer*` that outlives this [`Surface`].
+    #[cfg(target_os = "macos")]
+    pub unsafe fn new_metal_shared(
+        context: Arc<RenderContext>,
+        layer: *mut core::ffi::c_void,
+        config: SurfaceConfig,
+        host: Box<dyn SurfaceHost>,
+    ) -> Result<Self, String> {
+        let gpu_ctx = context
+            .gpu()
+            .cloned()
+            .ok_or_else(|| "no compatible Metal GPU adapter found".to_owned())?;
+        // SAFETY: Caller guarantees `layer` is a live `CAMetalLayer*` for the surface's lifetime.
+        let gpu = unsafe {
+            GpuRenderer::new_metal_layer_shared(gpu_ctx, layer, config.width_px, config.height_px)?
+        };
+        Ok(Self::from_parts(context, config, Some(gpu), host))
+    }
+
+    /// Create a headless surface with a private [`RenderContext`] (attempts offscreen GPU,
+    /// falls back to CPU-only if no adapter).
     pub fn new_headless(config: SurfaceConfig, host: Box<dyn SurfaceHost>) -> Self {
-        let mut atlas = GlyphAtlas::new();
-        let gpu = GpuRenderer::new_offscreen(config.width_px, config.height_px, &mut atlas).ok();
-        Self::from_parts(config, atlas, gpu, host)
+        let context = RenderContext::new();
+        Self::new_headless_shared(context, config, host)
+    }
+
+    /// Create a headless surface sharing `context`'s GPU device, queue, pipelines,
+    /// glyph atlas, and font cache.
+    pub fn new_headless_shared(
+        context: Arc<RenderContext>,
+        config: SurfaceConfig,
+        host: Box<dyn SurfaceHost>,
+    ) -> Self {
+        let gpu = context.gpu().map(|g| {
+            GpuRenderer::new_offscreen_shared(Arc::clone(g), config.width_px, config.height_px)
+        });
+        Self::from_parts(context, config, gpu, host)
     }
 
     /// Headless surface whose renderer times each frame on the GPU, readable
@@ -264,28 +303,42 @@ impl Surface {
     /// resolve and a buffer copy to every frame. Everything it draws, and the
     /// order it draws it in, is unchanged.
     pub fn new_headless_timed(config: SurfaceConfig, host: Box<dyn SurfaceHost>) -> Self {
-        let mut atlas = GlyphAtlas::new();
-        let gpu =
-            GpuRenderer::new_offscreen_timed(config.width_px, config.height_px, &mut atlas).ok();
-        Self::from_parts(config, atlas, gpu, host)
+        let context = RenderContext::new_timed();
+        Self::new_headless_timed_shared(context, config, host)
+    }
+
+    /// Create a timestamp-queried headless surface sharing `context` (must come from
+    /// [`RenderContext::new_timed`]).
+    pub fn new_headless_timed_shared(
+        context: Arc<RenderContext>,
+        config: SurfaceConfig,
+        host: Box<dyn SurfaceHost>,
+    ) -> Self {
+        let gpu = context.gpu().and_then(|g| {
+            GpuRenderer::new_offscreen_timed_shared(
+                Arc::clone(g),
+                config.width_px,
+                config.height_px,
+            )
+            .ok()
+        });
+        Self::from_parts(context, config, gpu, host)
     }
 
     fn from_parts(
+        context: Arc<RenderContext>,
         config: SurfaceConfig,
-        atlas: GlyphAtlas,
         gpu: Option<GpuRenderer>,
         host: Box<dyn SurfaceHost>,
     ) -> Self {
         let scale = config.scale_factor.clamp(0.5, 4.0);
-        let fonts = FontEngine::new(config.font_size_pt, scale, config.font_family.as_deref());
+        let font_size_pt = config.font_size_pt.clamp(6.0, 96.0);
+        let font_family = config.font_family.filter(|s| !s.is_empty());
+        let fonts = context.font_engine(font_family.as_deref(), font_size_pt, scale);
+        let metrics = fonts.lock().unwrap_or_else(|e| e.into_inner()).metrics();
         let pad = (DEFAULT_PADDING_PT * scale).round();
         let padding_px = (pad, pad);
-        let grid = compute_grid_size(
-            config.width_px,
-            config.height_px,
-            padding_px,
-            fonts.metrics(),
-        );
+        let grid = compute_grid_size(config.width_px, config.height_px, padding_px, metrics);
 
         let mut term = Terminal::new(Config::new(grid.cols, grid.rows));
         // DEC mode 2027 stores a whole grapheme cluster in one cell. Without it an
@@ -309,10 +362,13 @@ impl Surface {
         let mut mouse_encoder = MouseEncoder::new();
         mouse_encoder.set_track_last_cell(true);
         let mut surface = Self {
+            context,
+            fonts,
+            font_family,
+            font_size_pt,
+            metrics,
             terminal: term,
             render_state: RenderState::new(),
-            fonts,
-            atlas,
             scene: Scene::new(),
             gpu,
             host,
@@ -336,7 +392,7 @@ impl Surface {
 
     /// Return current grid dimensions and physical cell pixel size.
     pub fn cell_grid_size(&self) -> CellGridSize {
-        let m = self.fonts.metrics();
+        let m = self.metrics;
         CellGridSize {
             cols: self.terminal.cols(),
             rows: self.terminal.rows(),
@@ -350,7 +406,7 @@ impl Surface {
     ///
     /// The position holds whether or not the cursor is visible.
     pub fn cursor_rect(&self) -> Option<(CursorCell, bool)> {
-        let cell = cursor_cell(&self.render_state, self.fonts.metrics(), self.padding_px)?;
+        let cell = cursor_cell(&self.render_state, self.metrics, self.padding_px)?;
         Some((cell, self.render_state.cursor().visible))
     }
 
@@ -378,7 +434,10 @@ impl Surface {
 
     /// Paths and byte sizes of the font files in use, for test fingerprints.
     pub fn font_files(&self) -> Vec<(std::path::PathBuf, u64)> {
-        self.fonts.active_font_files()
+        self.fonts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_font_files()
     }
 
     /// Wait for submitted GPU work (useful in offscreen benchmarks).
@@ -416,9 +475,14 @@ impl Surface {
         let scale = scale_factor.clamp(0.5, 4.0);
         if (scale - self.scale_factor).abs() > f32::EPSILON {
             self.scale_factor = scale;
-            let pt = self.fonts.metrics().font_size_pt;
-            self.fonts.set_size(pt, scale);
-            self.atlas.clear();
+            self.fonts =
+                self.context
+                    .font_engine(self.font_family.as_deref(), self.font_size_pt, scale);
+            self.metrics = self
+                .fonts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .metrics();
             let pad = (DEFAULT_PADDING_PT * scale).round();
             self.padding_px = (pad, pad);
         }
@@ -430,21 +494,24 @@ impl Surface {
         self.apply_grid_resize()
     }
 
-    /// Update font size in logical points, clearing the glyph atlas and resizing the grid.
+    /// Update font size in logical points, resizing the grid without disturbing other panes
+    /// sharing the same [`RenderContext`].
     pub fn set_font_size(&mut self, font_size_pt: f32) -> CellGridSize {
         let pt = font_size_pt.clamp(6.0, 96.0);
-        self.fonts.set_size(pt, self.scale_factor);
-        self.atlas.clear();
+        self.font_size_pt = pt;
+        self.fonts = self
+            .context
+            .font_engine(self.font_family.as_deref(), pt, self.scale_factor);
+        self.metrics = self
+            .fonts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .metrics();
         self.apply_grid_resize()
     }
 
     fn apply_grid_resize(&mut self) -> CellGridSize {
-        let grid = compute_grid_size(
-            self.width_px,
-            self.height_px,
-            self.padding_px,
-            self.fonts.metrics(),
-        );
+        let grid = compute_grid_size(self.width_px, self.height_px, self.padding_px, self.metrics);
         let size = SizeReportSize {
             rows: grid.rows,
             columns: grid.cols,
@@ -479,29 +546,40 @@ impl Surface {
         }
 
         let t0 = Instant::now();
-        self.scene.build(
-            &self.render_state,
-            &mut self.fonts,
-            &mut self.atlas,
-            self.focused,
-            self.padding_px,
-        );
-        let t1 = Instant::now();
+        let atlas_glyphs = {
+            let mut fonts = self.fonts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut atlas = self
+                .context
+                .atlas()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fonts.sync_atlas(&atlas);
+            self.scene.build(
+                &self.render_state,
+                &mut fonts,
+                &mut atlas,
+                self.focused,
+                self.padding_px,
+            );
+            drop(fonts);
+            let t1 = Instant::now();
+            self.stats.last_build_us = (t1 - t0).as_micros() as u64;
 
-        if let Some(gpu) = &mut self.gpu {
-            gpu.render(&self.scene, &mut self.atlas)?;
-        }
-        let t2 = Instant::now();
+            if let Some(gpu) = &mut self.gpu {
+                gpu.render(&self.scene, &mut atlas)?;
+            }
+            let t2 = Instant::now();
+            self.stats.last_gpu_us = (t2 - t1).as_micros() as u64;
+            atlas.len() as u32
+        };
 
         self.render_state.clean();
         self.force_redraw = false;
 
-        self.stats.last_build_us = (t1 - t0).as_micros() as u64;
-        self.stats.last_gpu_us = (t2 - t1).as_micros() as u64;
         self.stats.frames_rendered += 1;
         self.stats.rects_drawn = self.scene.rects.len() as u32;
         self.stats.glyphs_drawn = self.scene.glyphs.len() as u32;
-        self.stats.atlas_glyphs = self.atlas.len() as u32;
+        self.stats.atlas_glyphs = atlas_glyphs;
         Ok(true)
     }
 
@@ -598,7 +676,7 @@ impl Surface {
                         pin,
                         xpos: logical_xpos,
                         ypos: f64::from(event.pos.y),
-                        max_distance: f64::from(self.fonts.metrics().width_px),
+                        max_distance: f64::from(self.metrics.width_px),
                         repeat_interval_ns: MULTI_CLICK_INTERVAL_NS,
                         word_boundary_codepoints: DEFAULT_WORD_BOUNDARIES,
                         behaviors: DEFAULT_GESTURE_BEHAVIORS,
@@ -755,7 +833,7 @@ impl Surface {
     }
 
     fn sync_mouse_encoder_geometry(&mut self) {
-        let m = self.fonts.metrics();
+        let m = self.metrics;
         let pad_x = self.padding_px.0.round() as u32;
         let pad_y = self.padding_px.1.round() as u32;
         let _ = self.mouse_encoder.set_size(MouseEncoderSize {
@@ -771,7 +849,7 @@ impl Surface {
     }
 
     fn gesture_geometry(&self) -> GestureGeometry {
-        let m = self.fonts.metrics();
+        let m = self.metrics;
         GestureGeometry {
             columns: u32::from(self.terminal.cols()),
             cell_width: m.width_px.round().max(1.0) as u32,
@@ -786,7 +864,7 @@ impl Surface {
         if cols == 0 || rows == 0 {
             return None;
         }
-        let m = self.fonts.metrics();
+        let m = self.metrics;
         let tx = (pos.x - self.padding_px.0).max(0.0);
         let ty = (pos.y - self.padding_px.1).max(0.0);
         let vis_col = ((tx / m.width_px) as u16).min(cols - 1);
@@ -930,7 +1008,7 @@ mod tests {
         surface.feed("\u{627}\u{62F}\u{631}".as_bytes());
         assert!(surface.render(true).unwrap());
 
-        let m = surface.fonts.metrics();
+        let m = surface.metrics;
         let (pad_x, pad_y) = surface.padding_px();
         let col_pos = |vis_col: u16, frac: f32| MousePosition {
             x: pad_x + (f32::from(vis_col) + frac) * m.width_px,
@@ -959,5 +1037,65 @@ mod tests {
 
         // Copy must stay in logical order ("اد"), not reversed visual order.
         assert_eq!(surface.selection_text().as_deref(), Some("\u{627}\u{62F}"));
+    }
+
+    #[test]
+    fn shared_context_deduplicates_gpu_fonts_and_atlas_and_isolates_zoom() {
+        let ctx = RenderContext::new();
+        let cfg = SurfaceConfig {
+            width_px: 640,
+            height_px: 320,
+            scale_factor: 2.0,
+            font_size_pt: 13.0,
+            ..Default::default()
+        };
+
+        let mut p1 =
+            Surface::new_headless_shared(Arc::clone(&ctx), cfg.clone(), Box::new(NullHost));
+        let mut p2 =
+            Surface::new_headless_shared(Arc::clone(&ctx), cfg.clone(), Box::new(NullHost));
+
+        // Same (family, size, scale) must share the exact same FontEngine instance.
+        assert!(Arc::ptr_eq(&p1.fonts, &p2.fonts));
+        assert_eq!(ctx.cached_font_engines(), 1);
+
+        // Both panes must share the exact same GpuContext when a GPU is available.
+        if let (Some(g1), Some(g2)) = (&p1.gpu, &p2.gpu) {
+            assert!(Arc::ptr_eq(g1.shared_context(), g2.shared_context()));
+        }
+
+        // Render mixed script in pane 1, then render the exact same content in pane 2:
+        // pane 2 reuses the shared atlas without growing it, and readback matches standalone.
+        let sample = "Hello مَرْحَبًا 日本語 🦀";
+        p1.feed(sample.as_bytes());
+        assert!(p1.render(true).unwrap());
+        let atlas_after_p1 = ctx.atlas_glyph_count();
+        assert!(atlas_after_p1 > 0);
+
+        p2.feed(sample.as_bytes());
+        assert!(p2.render(true).unwrap());
+        assert_eq!(ctx.atlas_glyph_count(), atlas_after_p1);
+
+        // Compare pixel output against a fresh standalone surface.
+        let mut standalone = Surface::new_headless(cfg, Box::new(NullHost));
+        standalone.feed(sample.as_bytes());
+        assert!(standalone.render(true).unwrap());
+        if let (Some(px_shared), Some(px_solo)) = (p2.readback(), standalone.readback()) {
+            assert_eq!(
+                px_shared, px_solo,
+                "shared pane pixels must match standalone"
+            );
+        }
+
+        // Zooming pane 1 must not alter pane 2's font metrics or render output.
+        let p2_grid_before = p2.cell_grid_size();
+        let p1_grid_after = p1.set_font_size(18.0);
+        assert!(p1_grid_after.cell_height_px > p2_grid_before.cell_height_px);
+        assert_eq!(p2.cell_grid_size(), p2_grid_before);
+        assert!(!Arc::ptr_eq(&p1.fonts, &p2.fonts));
+        assert_eq!(ctx.cached_font_engines(), 2);
+
+        assert!(p1.render(true).unwrap());
+        assert!(p2.render(true).unwrap());
     }
 }

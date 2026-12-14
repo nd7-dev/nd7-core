@@ -41,6 +41,11 @@ typedef enum Nd7MouseButton {
 } Nd7MouseButton;
 
 /**
+ * Opaque shared rendering context handle (GPU device, queue, pipelines, atlas, fonts).
+ */
+typedef struct Nd7RenderContext Nd7RenderContext;
+
+/**
  * Opaque terminal rendering surface handle.
  */
 typedef struct Nd7Surface Nd7Surface;
@@ -229,6 +234,49 @@ extern "C" {
  * Return the null-terminated `nd7-render` version string.
  */
 const char *nd7_render_version(void);
+
+/**
+ * Create a shared rendering context (one GPU device, queue, pipelines, glyph atlas,
+ * and font cache) to be passed to `nd7_surface_new_metal_shared` or
+ * `nd7_surface_new_headless_shared`.
+ *
+ * The handle is reference-counted internally; freeing it before its child surfaces
+ * is safe.
+ */
+struct Nd7RenderContext *nd7_render_context_new(void);
+
+/**
+ * Destroy a shared rendering context created by `nd7_render_context_new`.
+ *
+ * # Safety
+ * `ctx` must be `NULL` or a pointer returned by `nd7_render_context_new` and not yet freed.
+ */
+void nd7_render_context_free(struct Nd7RenderContext *ctx);
+
+/**
+ * Create a surface bound to a macOS `CAMetalLayer*` sharing `ctx`'s GPU device,
+ * queue, pipelines, glyph atlas, and font cache.
+ * If `ctx` is `NULL`, falls back to a private rendering context.
+ *
+ * # Safety
+ * `ctx` must be `NULL` or valid; `metal_layer` must be a live `CAMetalLayer*`
+ * that outlives the returned handle.
+ */
+struct Nd7Surface *nd7_surface_new_metal_shared(const struct Nd7RenderContext *ctx,
+                                                void *metal_layer,
+                                                const struct Nd7SurfaceConfig *config,
+                                                const struct Nd7Callbacks *callbacks);
+
+/**
+ * Create a headless surface sharing `ctx`'s GPU device, queue, pipelines, glyph atlas,
+ * and font cache. If `ctx` is `NULL`, falls back to a private rendering context.
+ *
+ * # Safety
+ * `ctx`, `config`, and `callbacks` may be `NULL`; if non-null they must point to valid structs.
+ */
+struct Nd7Surface *nd7_surface_new_headless_shared(const struct Nd7RenderContext *ctx,
+                                                   const struct Nd7SurfaceConfig *config,
+                                                   const struct Nd7Callbacks *callbacks);
 
 /**
  * Create a surface bound to a macOS `CAMetalLayer*`.
