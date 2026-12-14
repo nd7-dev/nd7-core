@@ -27,3 +27,11 @@ wgpu = "24"
 
 [build-dependencies]
 cbindgen = "0.28"
+
+[dev-dependencies]
+png = "0.18.1"
+
+# Custom harness: the golden suite reports expected failures itself.
+[[test]]
+name = "golden"
+harness = false

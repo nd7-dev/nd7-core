@@ -337,6 +337,23 @@ impl Surface {
         &self.terminal
     }
 
+    /// Physical-pixel padding between the surface edge and the top-left cell.
+    pub fn padding_px(&self) -> (f32, f32) {
+        self.padding_px
+    }
+
+    /// Read back the last rendered frame of a headless surface as `(width, height, BGRA8)`.
+    ///
+    /// Returns `None` when the surface draws to a window layer or has no GPU adapter.
+    pub fn readback(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.gpu.as_ref()?.readback_offscreen()
+    }
+
+    /// Paths and byte sizes of the font files in use, for test fingerprints.
+    pub fn font_files(&self) -> Vec<(std::path::PathBuf, u64)> {
+        self.fonts.active_font_files()
+    }
+
     /// Wait for submitted GPU work (useful in offscreen benchmarks).
     pub fn wait_gpu_idle(&self) {
         if let Some(gpu) = &self.gpu {

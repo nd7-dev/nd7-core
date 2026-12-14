@@ -680,8 +680,9 @@ impl GpuRenderer {
         self.device.poll(wgpu::Maintain::Wait);
     }
 
-    /// Read back offscreen BGRA pixels (tests only).
-    #[cfg(test)]
+    /// Read back the offscreen target as tightly packed BGRA8 rows.
+    ///
+    /// Returns `None` when this renderer draws to a window surface instead.
     pub fn readback_offscreen(&self) -> Option<(u32, u32, Vec<u8>)> {
         let GpuTarget::Offscreen {
             texture,

@@ -265,6 +265,36 @@ impl FontEngine {
         self.fonts.len()
     }
 
+    /// Paths and byte sizes of the font files the engine has chosen as a primary
+    /// or fallback face, sorted by path.
+    ///
+    /// Rendered pixels depend on these files, so the golden-image harness records
+    /// them to tell one machine's references from another's. Faces merely examined
+    /// during a fallback scan are left out: they never reach the rasterizer.
+    pub fn active_font_files(&self) -> Vec<(std::path::PathBuf, u64)> {
+        let chosen: Vec<u16> = self
+            .primary
+            .iter()
+            .filter_map(|&(idx, _)| idx)
+            .chain(self.fallbacks.iter().copied())
+            .collect();
+        let mut out: Vec<_> = self
+            .id_to_font
+            .iter()
+            .filter(|(_, idx)| chosen.contains(idx))
+            .filter_map(|(id, _)| match &self.db.face(*id)?.source {
+                fontdb::Source::File(path) => {
+                    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    Some((path.clone(), len))
+                }
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Update font size / DPI scale and invalidate glyph lookup caches.
     pub fn set_size(&mut self, font_size_pt: f32, scale_factor: f32) {
         self.recompute_metrics(font_size_pt, scale_factor);
