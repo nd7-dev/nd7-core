@@ -142,6 +142,47 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         _ = nd7_surface_render_force(surface)
     }
 
+    // MARK: - Keyboard input
+
+    public override var acceptsFirstResponder: Bool { true }
+
+    /// The one place that decides what text a key carries. An input method
+    /// belongs in front of it, for keys that make text; control and navigation
+    /// keys go straight to the encoder.
+    public override func keyDown(with event: NSEvent) {
+        send(event, action: event.isARepeat ? Nd7KeyAction_Repeat : Nd7KeyAction_Press,
+             text: event.characters ?? "")
+    }
+
+    /// Hands the key to `nd7-render`, which encodes it and gives the bytes
+    /// back through `write_pty`, and so to the delegate.
+    private func send(_ event: NSEvent, action: Nd7KeyAction, text: String) {
+        guard let surface else { return }
+
+        let mods = KeyMapping.modifiers(from: event.modifierFlags)
+        // With Ctrl held, pass no text: nd7term encodes the control sequence
+        // itself, rather than taking the raw control character the layout made.
+        let typed = (mods & KeyMapping.modCtrl) == 0 ? text : ""
+        let bytes = Array(typed.utf8)
+        let consumed: UInt16 = (!bytes.isEmpty && (mods & KeyMapping.modShift) != 0)
+            ? KeyMapping.modShift
+            : 0
+
+        bytes.withUnsafeBufferPointer { buffer in
+            var keyEvent = Nd7KeyEvent(
+                action: action,
+                key: KeyMapping.physicalKey(from: event.keyCode),
+                mods: mods,
+                consumed_mods: consumed,
+                composing: false,
+                utf8: buffer.baseAddress,
+                utf8_len: UInt(buffer.count),
+                unshifted_codepoint: KeyMapping.unshiftedCodepoint(from: event)
+            )
+            _ = nd7_surface_key(surface, &keyEvent)
+        }
+    }
+
     // MARK: - AppKit geometry
 
     public override func setFrameSize(_ newSize: NSSize) {
