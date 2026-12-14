@@ -1,0 +1,695 @@
+//! PTY spawning, F2 Seatbelt block confinement, `nd7term` screen/scrollback
+//! state, and zero-copy `Bytes` output fan-out for a single block.
+
+use std::{
+    ffi::c_int,
+    fs::File,
+    io::{self, Write},
+    os::unix::{
+        io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI32, Ordering},
+    },
+    thread,
+};
+
+use bytes::Bytes;
+use nd7_core::agent_config;
+use nd7_proto::{id::BlockId, methods::CaptureFormat};
+use nd7term::{
+    Config as TermConfig, Event as TermEvent, Terminal,
+    formatter::{Format, FormatterOptions, extras, format_terminal},
+};
+use tokio::sync::{broadcast, watch};
+
+/// Default server-side scrollback cap in lines (per F1 specification).
+pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+/// Default initial PTY width.
+pub const DEFAULT_COLS: u16 = 80;
+/// Default initial PTY height.
+pub const DEFAULT_ROWS: u16 = 24;
+/// PTY read buffer size tuned for batched streaming with minimal syscalls.
+const PTY_READ_BUF_BYTES: usize = 64 * 1024;
+/// Broadcast channel capacity (number of batched chunks per attached subscriber).
+const OUTPUT_CHANNEL_CAP: usize = 256;
+
+/// Live exit state published to `block.wait` waiters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitState {
+    pub exited: bool,
+    pub exit_code: Option<i32>,
+}
+
+/// Parameters for spawning a block's root process inside a PTY.
+pub struct SpawnSpec {
+    pub block_id: BlockId,
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    pub cols: u16,
+    pub rows: u16,
+    pub sandboxed: bool,
+    pub home: PathBuf,
+    pub owner_sock: PathBuf,
+    pub block_sock: PathBuf,
+    pub token: String,
+    pub nd7_bin: PathBuf,
+}
+
+/// Callback invoked when the block's root process exits (after PTY output has drained).
+pub type OnExitCallback = Box<dyn FnOnce(BlockId, Option<i32>) + Send + 'static>;
+
+/// Owns a block's live PTY master, child PID, `nd7term::Terminal` screen state,
+/// output broadcast channel, and exit watcher.
+pub struct BlockRuntime {
+    master_write: Mutex<File>,
+    master_fd: RawFd,
+    pid: u32,
+    terminal: Arc<Mutex<Terminal>>,
+    title: Arc<Mutex<Option<String>>>,
+    output_tx: broadcast::Sender<Bytes>,
+    exit_rx: watch::Receiver<ExitState>,
+    /// Resolved argv actually launched (for `BlockView`).
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    pub sandboxed: bool,
+}
+
+impl BlockRuntime {
+    /// Spawns a new PTY-backed block process (confined under the ADR-0013
+    /// Seatbelt block profile on macOS unless `spec.sandboxed == false`).
+    pub fn spawn(spec: SpawnSpec, on_exit: OnExitCallback) -> io::Result<Self> {
+        let cols = spec.cols.max(1);
+        let rows = spec.rows.max(1);
+
+        let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
+        let stdin_fd = dup_inheritable(slave_fd.as_raw_fd())?;
+        let stdout_fd = dup_inheritable(slave_fd.as_raw_fd())?;
+        let stderr_fd = dup_inheritable(slave_fd.as_raw_fd())?;
+
+        let (program, args, display_argv) = resolve_spawn_argv(&spec)?;
+
+        let mut cmd = build_command(&program, &spec)?;
+        cmd.args(&args)
+            .current_dir(&spec.cwd)
+            .stdin(Stdio::from(stdin_fd))
+            .stdout(Stdio::from(stdout_fd))
+            .stderr(Stdio::from(stderr_fd))
+            .env("TERM", "xterm-256color")
+            .env("ND7_BLOCK", spec.block_id.to_string())
+            .env("ND7_SERVER", &spec.block_sock)
+            .env("ND7_TOKEN", &spec.token);
+
+        // Create a new session and acquire the slave PTY (fd 0) as the
+        // controlling terminal in the child process before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                #[allow(clippy::unnecessary_cast)]
+                if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+
+        // Drop the parent's copy of the slave PTY so the master sees EOF when
+        // all child processes close it.
+        drop(slave_fd);
+
+        let master_raw = master_fd.as_raw_fd();
+        set_nonblocking(master_raw)?;
+
+        // Duplicate master for independent writing without blocking the reader thread.
+        let master_read_fd = dup_cloexec(master_raw)?;
+        let master_write_file = File::from(master_fd);
+
+        let mut term = Terminal::new(TermConfig::new(cols, rows));
+        term.set_scrollback_max_lines(Some(DEFAULT_SCROLLBACK_LINES));
+        let terminal = Arc::new(Mutex::new(term));
+        let title = Arc::new(Mutex::new(None));
+
+        let (output_tx, _) = broadcast::channel::<Bytes>(OUTPUT_CHANNEL_CAP);
+        let (exit_tx, exit_rx) = watch::channel(ExitState {
+            exited: false,
+            exit_code: None,
+        });
+
+        // Self-pipe so the child waiter wakes the PTY reader thread cleanly on exit.
+        let (notify_r, notify_w) = open_pipe_cloexec()?;
+        let exit_code_slot = Arc::new(AtomicI32::new(i32::MIN));
+
+        // Thread 1: wait for root child process exit.
+        let exit_slot_waiter = Arc::clone(&exit_code_slot);
+        thread::Builder::new()
+            .name(format!("nd7d-wait-{pid}"))
+            .spawn(move || {
+                let code = match child.wait() {
+                    Ok(status) => status
+                        .code()
+                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+                    Err(_) => -1,
+                };
+                exit_slot_waiter.store(code, Ordering::Release);
+                let byte = [1u8];
+                let _ = unsafe { libc::write(notify_w.as_raw_fd(), byte.as_ptr().cast(), 1) };
+                drop(notify_w);
+            })?;
+
+        // Thread 2: batched PTY reader -> nd7term -> zero-copy Bytes broadcast.
+        let term_reader = Arc::clone(&terminal);
+        let title_reader = Arc::clone(&title);
+        let output_tx_reader = output_tx.clone();
+        let reply_fd = dup_cloexec(master_raw)?;
+        let block_id = spec.block_id;
+        thread::Builder::new()
+            .name(format!("nd7d-pty-{pid}"))
+            .spawn(move || {
+                pty_reader_loop(
+                    block_id,
+                    master_read_fd,
+                    reply_fd,
+                    notify_r,
+                    exit_code_slot,
+                    term_reader,
+                    title_reader,
+                    output_tx_reader,
+                    exit_tx,
+                    on_exit,
+                );
+            })?;
+
+        Ok(Self {
+            master_write: Mutex::new(master_write_file),
+            master_fd: master_raw,
+            pid,
+            terminal,
+            title,
+            output_tx,
+            exit_rx,
+            argv: display_argv,
+            cwd: spec.cwd,
+            sandboxed: spec.sandboxed,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn exit_state(&self) -> ExitState {
+        *self.exit_rx.borrow()
+    }
+
+    pub fn exit_watcher(&self) -> watch::Receiver<ExitState> {
+        self.exit_rx.clone()
+    }
+
+    pub fn subscribe_output(&self) -> broadcast::Receiver<Bytes> {
+        self.output_tx.subscribe()
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.title.lock().ok().and_then(|t| t.clone())
+    }
+
+    pub fn dims(&self) -> (u16, u16) {
+        let term = self.terminal.lock().expect("terminal lock poisoned");
+        (term.cols(), term.rows())
+    }
+
+    /// Writes raw bytes directly to the master PTY.
+    pub fn write_raw(&self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let mut file = self.master_write.lock().expect("pty write lock poisoned");
+        write_all_nonblocking(&mut file, bytes)?;
+        Ok(bytes.len())
+    }
+
+    /// Encodes a paste payload honoring the terminal's bracketed-paste mode.
+    pub fn encode_paste(&self, text: &str) -> Vec<u8> {
+        let term = self.terminal.lock().expect("terminal lock poisoned");
+        term.encode_paste(text.as_bytes())
+    }
+
+    /// Encodes a named key honoring the terminal's live keyboard modes.
+    pub fn encode_key(&self, key_name: &str) -> Result<Vec<u8>, String> {
+        let term = self.terminal.lock().expect("terminal lock poisoned");
+        crate::keys::encode_key_name(&term, key_name)
+    }
+
+    /// Resizes both the kernel PTY (`TIOCSWINSZ`) and `nd7term::Terminal`.
+    pub fn resize(&self, cols: u16, rows: u16, cell_px: Option<(u32, u32)>) -> io::Result<()> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let (xpixel, ypixel) = match cell_px {
+            Some((cw, ch)) => (
+                (u32::from(cols).saturating_mul(cw)).min(u32::from(u16::MAX)) as u16,
+                (u32::from(rows).saturating_mul(ch)).min(u32::from(u16::MAX)) as u16,
+            ),
+            None => (0, 0),
+        };
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: xpixel,
+            ws_ypixel: ypixel,
+        };
+        let _guard = self.master_write.lock().expect("pty write lock poisoned");
+        #[allow(clippy::unnecessary_cast)]
+        let rc = unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ as libc::c_ulong, &ws) };
+        if rc == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut term = self.terminal.lock().expect("terminal lock poisoned");
+        let _ = term.resize(cols, rows, cell_px);
+        Ok(())
+    }
+
+    /// Captures scrollback + active screen in `text` or `vt` format.
+    pub fn capture(&self, format: CaptureFormat, trim: bool, unwrap: bool) -> (String, u16, u16) {
+        let term = self.terminal.lock().expect("terminal lock poisoned");
+        let cols = term.cols();
+        let rows = term.rows();
+        let content = match format {
+            CaptureFormat::Text => term.format_text(trim, unwrap),
+            CaptureFormat::Vt => {
+                let opts = FormatterOptions {
+                    emit: Format::Vt,
+                    trim,
+                    unwrap,
+                    extras: extras::DEFAULT,
+                    ..FormatterOptions::default()
+                };
+                let bytes = format_terminal(&term, &opts);
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into())
+            }
+        };
+        (content, cols, rows)
+    }
+
+    /// Generates a full `0x04` VT replay snapshot for newly attached clients.
+    pub fn snapshot_vt(&self) -> Vec<u8> {
+        let term = self.terminal.lock().expect("terminal lock poisoned");
+        term.snapshot_vt()
+    }
+
+    /// Terminates the block's process group cleanly (`SIGTERM`, then `SIGKILL` if needed).
+    pub fn terminate(&self) {
+        if self.exit_state().exited {
+            return;
+        }
+        let pgid = self.pid as libc::pid_t;
+        if pgid > 1 {
+            // Send SIGHUP + SIGTERM to the entire PTY session process group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGHUP);
+                libc::kill(-pgid, libc::SIGTERM);
+                libc::kill(pgid, libc::SIGTERM);
+            }
+            for _ in 0..10 {
+                if self.exit_state().exited {
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if !self.exit_state().exited {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                    libc::kill(pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BlockRuntime {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pty_reader_loop(
+    block_id: BlockId,
+    master_fd: OwnedFd,
+    reply_fd: OwnedFd,
+    notify_r: OwnedFd,
+    exit_code_slot: Arc<AtomicI32>,
+    terminal: Arc<Mutex<Terminal>>,
+    title: Arc<Mutex<Option<String>>>,
+    output_tx: broadcast::Sender<Bytes>,
+    exit_tx: watch::Sender<ExitState>,
+    on_exit: OnExitCallback,
+) {
+    let mut buf = vec![0u8; PTY_READ_BUF_BYTES];
+    let mut child_exited = false;
+    let mut signaled = false;
+    let mut on_exit = Some(on_exit);
+    let mut reply_file = File::from(reply_fd);
+
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd: master_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if child_exited {
+                    -1
+                } else {
+                    notify_r.as_raw_fd()
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        // Once the root process has exited, use a short timeout to drain any
+        // remaining bytes in the kernel PTY buffer before signaling waiters.
+        let timeout_ms: c_int = if child_exited && !signaled { 20 } else { -1 };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        if !child_exited && (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+            let mut drain = [0u8; 8];
+            let _ = unsafe { libc::read(notify_r.as_raw_fd(), drain.as_mut_ptr().cast(), 8) };
+            child_exited = true;
+        }
+
+        let mut eof = false;
+        if (fds[0].revents & libc::POLLIN) != 0 {
+            // Drain all immediately ready bytes in a tight loop to coalesce bursts.
+            loop {
+                let n = unsafe {
+                    libc::read(master_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                };
+                if n > 0 {
+                    let chunk = Bytes::copy_from_slice(&buf[..n as usize]);
+                    let mut pty_replies = Vec::new();
+                    {
+                        let mut term = terminal.lock().expect("terminal lock poisoned");
+                        let events = term.feed_events(&chunk);
+                        for ev in events {
+                            match ev {
+                                TermEvent::TitleChanged(new_title) => {
+                                    if let Ok(mut t) = title.lock() {
+                                        *t = Some(new_title);
+                                    }
+                                }
+                                TermEvent::WritePty(bytes) => {
+                                    pty_replies.extend_from_slice(&bytes);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !pty_replies.is_empty() {
+                        let _ = write_all_nonblocking(&mut reply_file, &pty_replies);
+                    }
+                    let _ = output_tx.send(chunk);
+                } else if n == 0 {
+                    eof = true;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    // EIO on Linux/macOS indicates the slave side closed.
+                    eof = true;
+                    break;
+                }
+            }
+        } else if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            eof = true;
+        }
+
+        // Notify waiters once root child has exited and either PTY hit EOF or
+        // the post-exit drain timeout expired with no more readable bytes.
+        if !signaled && child_exited && (eof || rc == 0) {
+            signaled = true;
+            let raw = exit_code_slot.load(Ordering::Acquire);
+            let code = (raw != i32::MIN).then_some(raw);
+            let _ = exit_tx.send(ExitState {
+                exited: true,
+                exit_code: code,
+            });
+            if let Some(cb) = on_exit.take() {
+                cb(block_id, code);
+            }
+        }
+
+        if eof {
+            break;
+        }
+    }
+
+    // If the PTY hit EOF before the waiter thread finished, wait briefly for the exit code.
+    if !signaled {
+        let mut drain = [0u8; 8];
+        let _ = unsafe { libc::read(notify_r.as_raw_fd(), drain.as_mut_ptr().cast(), 8) };
+        let raw = exit_code_slot.load(Ordering::Acquire);
+        let code = (raw != i32::MIN).then_some(raw);
+        let _ = exit_tx.send(ExitState {
+            exited: true,
+            exit_code: code,
+        });
+        if let Some(cb) = on_exit.take() {
+            cb(block_id, code);
+        }
+    }
+}
+
+fn resolve_spawn_argv(spec: &SpawnSpec) -> io::Result<(String, Vec<String>, Vec<String>)> {
+    if spec.argv.is_empty() {
+        let shell = nd7_core::session::login_shell()?;
+        let program = shell.to_string_lossy().into_owned();
+        let args = vec!["-l".to_owned()];
+        let display = vec![program.clone(), "-l".to_owned()];
+        return Ok((program, args, display));
+    }
+
+    let program = spec.argv[0].clone();
+    let user_args = &spec.argv[1..];
+    let final_args = match agent_config::agent_of(&program) {
+        Some(agent) => agent_config::apply_agent_args(agent, &spec.home, &spec.nd7_bin, user_args),
+        None => user_args.to_vec(),
+    };
+    let mut display = Vec::with_capacity(1 + final_args.len());
+    display.push(program.clone());
+    display.extend(final_args.iter().cloned());
+    Ok((program, final_args, display))
+}
+
+#[cfg(target_os = "macos")]
+fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<Command> {
+    if !spec.sandboxed {
+        return Ok(Command::new(program));
+    }
+    let nd7_dir = canonical_or_join(&spec.home.join(".nd7"));
+    let owner_sock = canonical_or_join(&spec.owner_sock);
+    let profile = nd7_core::policy::render_block_profile_paths(&nd7_dir, &owner_sock);
+    Ok(nd7_core::sandbox::spawn_with_profile(
+        &profile,
+        program,
+        &[],
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_command(program: &str, _spec: &SpawnSpec) -> io::Result<Command> {
+    Ok(Command::new(program))
+}
+
+/// Resolves symlinks on existing prefixes (e.g. `/var` -> `/private/var` on macOS)
+/// even when the leaf entry itself does not yet exist.
+fn canonical_or_join(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = parent.canonicalize() {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn open_pty_pair(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut master: c_int = -1;
+    let mut slave: c_int = -1;
+    let mut ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ws,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let master_fd = unsafe { OwnedFd::from_raw_fd(master) };
+    let slave_fd = unsafe { OwnedFd::from_raw_fd(slave) };
+    set_cloexec(master_fd.as_raw_fd())?;
+    set_cloexec(slave_fd.as_raw_fd())?;
+    Ok((master_fd, slave_fd))
+}
+
+fn open_pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    set_cloexec(r.as_raw_fd())?;
+    set_cloexec(w.as_raw_fd())?;
+    Ok((r, w))
+}
+
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn dup_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if new_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
+}
+
+fn dup_inheritable(fd: RawFd) -> io::Result<OwnedFd> {
+    let new_fd = unsafe { libc::dup(fd) };
+    if new_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
+}
+
+fn write_all_nonblocking(file: &mut File, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        match file.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write to PTY",
+                ));
+            }
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd: file.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+                if rc < 0 {
+                    let pe = io::Error::last_os_error();
+                    if pe.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(pe);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_claude_argv_with_agent_flags() {
+        let dir = std::env::temp_dir().join(format!("nd7d-pty-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let spec = SpawnSpec {
+            block_id: BlockId::new_v7(),
+            argv: vec![
+                "/nowhere/claude".to_owned(),
+                "-p".to_owned(),
+                "hi".to_owned(),
+            ],
+            cwd: dir.clone(),
+            cols: 80,
+            rows: 24,
+            sandboxed: true,
+            home: dir.clone(),
+            owner_sock: dir.join("owner.sock"),
+            block_sock: dir.join("nd7d.sock"),
+            token: "00".repeat(32),
+            nd7_bin: dir.join("nd7"),
+        };
+        let (prog, args, _) = resolve_spawn_argv(&spec).unwrap();
+        assert_eq!(prog, "/nowhere/claude");
+        assert!(args.contains(&"--settings".to_owned()));
+        assert!(args.contains(&"--append-system-prompt".to_owned()));
+        assert!(args.ends_with(&["-p".to_owned(), "hi".to_owned()]));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
