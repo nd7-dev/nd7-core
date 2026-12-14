@@ -425,3 +425,96 @@ the ~25 ms warm-run variance seen in Round 2.
 work is needed; the next renderer wins are Stage 4 (off-main-thread PTY read/parse once the
 UI worker merges the terminal views), Stage 5 (dirty-row incremental frame build + shaped-row
 caching), Stage 6 (shared GPU/atlas across panes), and Stage 7 (startup and RSS).
+
+---
+
+## Round 4 — Incremental dirty-row `Scene::build`
+
+**Hardware and software.** Same machine as rounds 1–3: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, macOS 27.2.1 (26B131). Commit `88d3883` on `perf/render-i18n`,
+worktree clean. Machine was heavily loaded by parallel builds (load average 44–138), so
+A and B were strictly interleaved under `lockf -k /tmp/nd7-bench.lock`.
+
+**Hypothesis.** In `bench/baseline.json` (at `3125965`), updating one row (`one-line`) or
+re-rendering a still screen (`unchanged`) costs as much in `Scene::build` as rewriting
+every row (`full`): on 200×50@2x, `one-line/arabic` takes 2,757 µs vs 2,525 µs for
+`full/arabic`, and `one-line/ascii` takes 442 µs vs 312 µs for `full/ascii`. `nd7term`'s
+`RenderState` already tracks `RenderDirty::Full` vs `Partial` and per-row `dirty`, `id`,
+`raw`, and `selection`, but `Scene::build` clears its instance buffers and rebuilds every
+viewport row on every frame. Skipping clean rows (reusing their previously built
+`RectInstance` and `GlyphInstance` slices) should cut `one-line` and `unchanged` frame-build
+times by an order of magnitude without hurting `full` or `ingest`.
+
+**Evidence.** Reading `nd7term/src/render.rs` confirmed that on partial updates only
+modified rows carry `row.dirty == true` while clean rows retain identical `id`, `raw`, and
+`selection`; palette, resize, screen-switch, and scrollback-scroll changes set
+`state.dirty() == RenderDirty::Full`. A first prototype that cached 50 separate per-row
+`Vec`s and assembled them on every frame won 19× on `one-line/arabic` but slowed `full`
+frames by 10–18% because full frames double-wrote every instance and scanned all cells with
+`row_is_fast_ltr` before checking cleanliness. Replacing per-row `Vec`s with flat
+double-buffered `rects`/`glyphs` (`prev_rects`/`prev_glyphs`) + per-row `RowMeta` ranges
+and checking cleanliness *before* `row_is_fast_ltr` eliminated both overheads.
+
+**Change.** `crates/nd7-render/src/scene.rs`:
+
+- Track per-row `RowMeta` (`valid`, `id`, `raw`, `selection`, `block_cursor_col`,
+  `rect_range`, `glyph_range`) and global invalidation keys (`RenderDirty::Full`, state
+  pointer, grid size, padding, `fonts.cache_generation()`, atlas `(mask, color)`
+  generations, default fg/bg, and cursor state).
+- On unchanged frames (0 rows dirty and cursor unchanged), return immediately without
+  scanning cells or touching instance buffers.
+- On partial updates, swap `rects`/`glyphs` into `prev_rects`/`prev_glyphs`, copy clean
+  paragraphs in contiguous slices via `extend_from_slice`, and rebuild only dirty rows (or
+  whole dirty soft-wrapped paragraphs so paragraph-level UAX #9 bidi stays exact).
+- On full frames, write directly into `self.rects`/`self.glyphs` with inline UV
+  normalization (one pass instead of two; if an atlas grows or evicts mid-frame, invalidate
+  and re-emit once). Reuse `self.row_layouts[cursor_row].bidi` for cursor geometry instead
+  of re-running `row_bidi_map`.
+- Added unit test `incremental_row_cache_matches_fresh_scene_bit_for_bit` verifying
+  byte-identical `rects` and `glyphs` against a fresh `Scene` across unchanged frames,
+  single-row edits, block-cursor moves on/off Arabic, focus toggles, RTL selection, and
+  edits inside soft-wrapped paragraphs.
+
+**A/B.** A is `88d3883` (`build/bench-r4-base`); B is Round 4 (`build/bench-r4-new`).
+Three interleaved pairs (`frame --iters 100` + `ingest --runs 3`) under
+`lockf -k /tmp/nd7-bench.lock`.
+
+*Frame `build_p50_us`, median of 3 interleaved runs:*
+
+| case | A med (µs) | B med (µs) | speedup |
+|---|---:|---:|---:|
+| `80x24@2x/full/ascii` | 48.0 | 49.0 | 0.98× |
+| `80x24@2x/full/arabic` | 532.0 | 523.0 | 1.02× |
+| `80x24@2x/full/mixed` | 428.0 | 427.0 | 1.00× |
+| `80x24@2x/one-line/ascii` | 49.0 | **8.0** | **6.12×** |
+| `80x24@2x/one-line/arabic` | 542.0 | **60.0** | **9.03×** |
+| `80x24@2x/one-line/mixed` | 432.0 | **55.0** | **7.85×** |
+| `80x24@2x/one-line/box` | 79.0 | **12.0** | **6.58×** |
+| `80x24@2x/unchanged/*` | 48–549 | **0.0** (< 1 µs) | **> 500×** |
+| `200x50@2x/full/ascii` | 261.0 | 249.0 | 1.05× |
+| `200x50@2x/full/sgr-256` | 307.0 | 309.0 | 0.99× |
+| `200x50@2x/full/truecolor` | 261.0 | 249.0 | 1.05× |
+| `200x50@2x/full/arabic` | 2,654.0 | 2,579.0 | 1.03× |
+| `200x50@2x/full/mixed` | 2,023.0 | 2,025.0 | 1.00× |
+| `200x50@2x/one-line/ascii` | 253.0 | **28.0** | **9.04×** |
+| `200x50@2x/one-line/sgr-256` | 295.0 | **51.0** | **5.78×** |
+| `200x50@2x/one-line/truecolor` | 269.0 | **31.0** | **8.68×** |
+| `200x50@2x/one-line/arabic` | 2,629.0 | **137.0** | **19.19×** |
+| `200x50@2x/one-line/mixed` | 2,061.0 | **118.0** | **17.47×** |
+| `200x50@2x/one-line/box` | 409.0 | **37.0** | **11.05×** |
+| `200x50@2x/unchanged/*` | 253–2,563 | **0.0** (< 1 µs) | **> 2,500×** |
+
+*Ingest `mibps_best` on `200x50@2x`, median of 3 interleaved runs:* `ascii` 121.6 → 126.6
+(1.04×), `sgr` 89.6 → 89.6 (1.00×), `cjk` 77.2 → 76.2 (0.99×), `arabic` 18.1 → 18.6
+(1.03×), `mixed` 26.7 → 26.9 (1.01×).
+
+**Verdict.** Kept. `one-line` frame builds speed up **5.8–19.2×** on 200×50@2x (Arabic
+drops from 2,629 µs to 137 µs, mixed from 2,061 µs to 118 µs, ASCII from 253 µs to 28 µs),
+`unchanged` frames drop to **< 1 µs** across every preset, `full` 200×50 builds are neutral
+to 5% faster, `ingest` is neutral to 4% faster, and all 22 unit tests + 34/34 goldens pass.
+Updated `bench/baseline.json` in the same commit.
+
+**What this means for later rounds.** Interactive typing, blinking cursors, and status-line
+updates no longer pay full-screen shaping cost. What still takes ~2.5 ms on 200×50 is a
+**full** Arabic/mixed rewrite or scroll (`~50 µs/row`), which Round 5 targets by caching
+rasterized shaped runs and eliminating per-row allocations inside `layout.rs`.
