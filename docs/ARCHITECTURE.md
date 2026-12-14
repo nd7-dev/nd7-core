@@ -120,7 +120,9 @@ $XDG_STATE_HOME/nd7/                 (default ~/.local/state/nd7)
 ~/.nd7/                              unwritable by any sandboxed session
 ├── aliases.sh                       shell aliases installed by `nd7 init`
 ├── sessions/<pid>/                  per-session sandbox directory (record.json, policy.sb, ssh.sock, open.sock)
-└── run/nd7d.sock                    (F1) mode 0600 daemon socket under 0700 dir
+└── run/                             (F1) mode 0700, holding two mode 0600 sockets
+    ├── owner.sock                   owner principal; a confined block's connect() gets EPERM
+    └── nd7d.sock                    block principals, authenticated by ND7_TOKEN + descendant pid
 ```
 
 ---
@@ -187,9 +189,9 @@ Per ADR-0009, ADR-0010, and ADR-0011, `nd7` owns its entire terminal and renderi
 
 Detailed in [docs/rex/first-five.md](rex/first-five.md):
 
-- **F1 (`nd7d` + `nd7-proto`):** persistent daemon on `~/.nd7/run/nd7d.sock` owning PTYs, typed UUIDv7 `session → window → tiled split tree → block` state, `libnd7term` server-side terminal state (`block.capture`, `0x04` attach replay), length-prefixed JSON control plane (`help.all` JSON Schema), and ticket-authenticated binary data plane.
-- **F2 (Per-block Seatbelt sandbox):** every block spawns under `Policy::render_floor()` with its own `~/.nd7/sessions/<pid>/`, per-block `ssh.sock` and `open.sock`, and live `nd7 allow`/`deny --block <id>`.
+- **F1 (`nd7d` + `nd7-proto`):** persistent daemon on `~/.nd7/run/owner.sock` and `~/.nd7/run/nd7d.sock` owning PTYs, typed UUIDv7 `session → window → tiled split tree → block` state, `libnd7term` server-side terminal state (`block.capture`, `0x04` attach replay), length-prefixed JSON control plane (`help.all` JSON Schema), and a binary data plane joined by a `data.attach` frame on a second connection to the same socket (ADR-0012).
+- **F2 (Per-block Seatbelt sandbox):** every block spawns under `(allow default)` plus a deny on connecting to `~/.nd7/run/owner.sock` and a deny on writes under `~/.nd7` (ADR-0013). The per-block floor (`Policy::render_floor()`), its own `~/.nd7/sessions/<pid>/`, per-block `ssh.sock` and `open.sock`, and live `nd7 allow`/`deny --block <id>` wait until the sandbox tightens.
 - **F3 (Agent & human CLI):** `nd7 new|ls|spawn|split|send|send-key|capture|wait|kill|events|api|server|grant` over blocking `nd7-proto`.
-- **F4 (Scoped principals & server audit):** `getpeereid` + `LOCAL_PEERPID` / `LOCAL_PEERTOKEN` + `sandbox_check` (Spike S3) separates unconfined owner principals from confined block principals presenting `ND7_TOKEN`; enforces creator ownership, capability grants, no-widening spawn invariant, and hash-chained `server:nd7d` audit frames.
+- **F4 (Scoped principals & server audit):** the socket a client reaches separates owner principals (`owner.sock`, which the kernel keeps confined processes out of) from block principals (`nd7d.sock`, presenting `ND7_TOKEN` and a pid descending from the block's root), both checked against `getpeereid` for the daemon's own UID (ADR-0012); enforces creator ownership, capability grants, no-widening spawn invariant, and hash-chained `server:nd7d` audit frames.
 - **F5 (macOS attach client):** wires `apps/macos/` + `nd7-render` into `nd7d` with session sidebar, tabs, splits, live layout updates, reattach snapshots, and sandbox badges.
 - **F6 (Interactive permission requests):** built-in `nd7 mcp` stdio server allowing sandboxed agents to request scoped (`once`, `ttl`, `session`) access surfaced via native macOS Notifications, the F5 app, and CLI, recorded in the BLAKE3 audit chain.
