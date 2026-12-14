@@ -197,14 +197,33 @@ struct MainWindowControllerTests {
         defer { shell.stop() }
         let window = try #require(shell.controller.window)
 
+        window.orderFront(nil)
+        window.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        window.layoutIfNeeded()
+
         #expect(window.collectionBehavior.contains(.fullScreenPrimary))
         let fallback = NSRect(x: 0, y: 0, width: 800, height: 600)
         let standard = shell.controller.windowWillUseStandardFrame(window, defaultFrame: fallback)
         #expect(standard.width >= 640)
         #expect(standard.height >= 420)
 
-        window.setContentSize(NSSize(width: 1400, height: 960))
+        // Resize larger than the default 1120x700 in both dimensions.
+        window.setFrame(NSRect(x: 0, y: 0, width: 1400, height: 960), display: true)
+        window.layoutIfNeeded()
         #expect(abs(window.frame.width - 1400) < 2)
         #expect(abs(window.frame.height - 960) < 2)
+
+        // Resize smaller in both dimensions.
+        window.setFrame(NSRect(x: 0, y: 0, width: 900, height: 520), display: true)
+        window.layoutIfNeeded()
+        #expect(abs(window.frame.width - 900) < 2)
+        #expect(abs(window.frame.height - 520) < 2)
+
+        // Zooming expands to the full visible screen frame vertically as well.
+        window.zoom(nil)
+        window.layoutIfNeeded()
+        #expect(abs(window.frame.width - standard.width) < 4)
+        #expect(abs(window.frame.height - standard.height) < 4)
     }
 }

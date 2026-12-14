@@ -91,6 +91,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         // Handing the window a content view controller shrinks it to that
         // controller's fitting size, so the opening size is set afterwards.
         host.setContentSize(initialSize)
+        if !sidebarItem.isCollapsed {
+            split.splitView.setPosition(
+                CGFloat(settings.config.window.sidebarWidth),
+                ofDividerAt: 0
+            )
+        }
         host.center()
 
         let toolbar = NSToolbar(identifier: "nd7.main")
@@ -148,16 +154,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             )
         )
         // Prevent SwiftUI's hosting controller from pushing min/max/intrinsic
-        // constraints onto the NSWindow and locking vertical resizing or zoom.
+        // constraints onto the NSWindow, and do not set preferredContentSize:
+        // NSSplitViewController turns preferredContentSize.height into a
+        // priority-501 equality constraint that locks the window's height.
         sidebar.sizingOptions = []
-        sidebar.preferredContentSize = NSSize(
-            width: settings.config.window.sidebarWidth,
-            height: settings.config.window.height
-        )
 
         let item = NSSplitViewItem(sidebarWithViewController: sidebar)
         item.minimumThickness = 180
         item.maximumThickness = 480
+        item.holdingPriority = .defaultLow + 1
         item.titlebarSeparatorStyle = .none
         return item
     }
