@@ -12,7 +12,6 @@ public final class AimConfigWatcher {
 
     private var source: (any DispatchSourceFileSystemObject)?
     private var debounceWork: DispatchWorkItem?
-    private let queue = DispatchQueue(label: "dev.nd7.aim.config.watch", qos: .utility)
 
     public init(
         configURL: URL,
@@ -35,13 +34,11 @@ public final class AimConfigWatcher {
         let dispatchSource = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .rename, .delete, .attrib, .extend, .link],
-            queue: queue
+            queue: .main
         )
         dispatchSource.setEventHandler { @Sendable [weak self] in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.scheduleNotify()
-                }
+            MainActor.assumeIsolated {
+                self?.scheduleNotify()
             }
         }
         dispatchSource.setCancelHandler { @Sendable in

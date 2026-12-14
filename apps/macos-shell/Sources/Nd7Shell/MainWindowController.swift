@@ -465,6 +465,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             let theme = settings.theme
             let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
             host.appearance = NSAppearance(named: appearanceName)
+            host.backgroundColor = theme.windowBackgroundNSColor
             let pad = CGFloat(settings.padding)
             paneLayout.applyTheme(theme, showHeaders: settings.showPaneHeaders, gap: pad)
             updateContentEdgeInsets(sidebarCollapsed: sidebarItemRef?.isCollapsed ?? false)

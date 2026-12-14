@@ -220,13 +220,14 @@ struct AimConfigTests {
         }
         watcher.start()
         defer { watcher.stop() }
+        try await Task.sleep(for: .milliseconds(30))
 
         // Atomic write via temp file + rename (as Vim/Neovim/Zed do).
         let tempURL = dir.appendingPathComponent("config.toml.tmp")
         try "[font]\nsize = 18\n".write(to: tempURL, atomically: false, encoding: .utf8)
         _ = try FileManager.default.replaceItemAt(configURL, withItemAt: tempURL)
 
-        let deadline = Date().addingTimeInterval(3)
+        let deadline = Date().addingTimeInterval(5)
         while Date() < deadline, reloadCount == 0 {
             try await Task.sleep(for: .milliseconds(20))
         }

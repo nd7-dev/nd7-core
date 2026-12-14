@@ -39,50 +39,76 @@ struct SidebarView: View {
     let openSettings: () -> Void
 
     var body: some View {
+        let theme = settings.theme
         VStack(spacing: 0) {
             List(selection: selection) {
                 HStack(spacing: 8) {
                     Image(systemName: "laptopcomputer")
                         .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.foregroundColor.opacity(0.6))
                         .frame(width: 18, height: 18)
                     Text("This Mac")
                         .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.9))
                 }
                 .selectionDisabled(true)
+                .listRowBackground(Color.clear)
+
                 ForEach(backend.sessions) { session in
                     Section {
                         ForEach(session.windows) { window in
-                            WindowRow(window: window, showBusy: settings.showBusyIndicators)
-                                .tag(window.id)
-                                .contextMenu {
-                                    Button("Close Window", role: .destructive) {
-                                        for block in window.layout.leaves {
-                                            backend.closeBlock(block)
-                                        }
+                            let selected = window.id == shown.id
+                            WindowRow(
+                                window: window,
+                                showBusy: settings.showBusyIndicators,
+                                theme: theme,
+                                selected: selected
+                            )
+                            .tag(window.id)
+                            .listRowBackground(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(selected ? theme.sidebarSelectionColor : Color.clear)
+                                    .padding(.horizontal, 6)
+                            )
+                            .contextMenu {
+                                Button("New Window") {
+                                    if let id = backend.newWindow(
+                                        in: session.id,
+                                        label: "Shell",
+                                        workingDirectory: NSHomeDirectory(),
+                                        program: .shell
+                                    ) {
+                                        select(id)
                                     }
                                 }
+                                Button("Close Window", role: .destructive) {
+                                    for block in window.layout.leaves {
+                                        backend.closeBlock(block)
+                                    }
+                                }
+                            }
                         }
                     } header: {
                         Text(session.label)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.foregroundColor.opacity(0.45))
                             .textCase(nil)
                     }
                 }
             }
             .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
 
             HStack(spacing: 7) {
-                AimMarkView(size: 15, darkMode: settings.theme.isDark)
+                AimMarkView(size: 15, darkMode: theme.isDark)
                 Text(AimBrand.productName)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.foregroundColor.opacity(0.6))
                 Spacer()
                 Button(action: openSettings) {
                     Image(systemName: "gearshape")
                         .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.foregroundColor.opacity(0.6))
                         .frame(width: 26, height: 24)
                         .contentShape(Rectangle())
                 }
@@ -92,6 +118,7 @@ struct SidebarView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
         }
+        .background(theme.sidebarBackgroundColor)
     }
 
     /// Picking a row is a request to show that window, not a change the
@@ -111,12 +138,15 @@ struct SidebarView: View {
 private struct WindowRow: View {
     let window: Nd7CoreModel.Window
     let showBusy: Bool
+    let theme: AppTheme
+    let selected: Bool
 
     var body: some View {
         HStack(spacing: 8) {
             ProgramIcon(program: program)
             Text(window.label)
-                .font(.system(size: 13))
+                .font(.system(size: 13, weight: selected ? .medium : .regular))
+                .foregroundStyle(theme.foregroundColor.opacity(selected ? 0.96 : 0.78))
                 .lineLimit(1)
             // The busy indicator lands at the trailing edge, so a long label
             // stops short of it rather than running under it.
@@ -124,7 +154,7 @@ private struct WindowRow: View {
             if showBusy && isBusy {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.cursorColor)
                     .symbolEffect(.variableColor.iterative)
             }
         }

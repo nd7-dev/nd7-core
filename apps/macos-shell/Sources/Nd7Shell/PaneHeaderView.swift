@@ -95,10 +95,13 @@ public final class PaneHeaderView: NSView {
     )
     private let hairline = NSView()
 
+    private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
+    private var emphasized = true
+
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.03).cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
 
         setUpViews()
     }
@@ -154,12 +157,27 @@ public final class PaneHeaderView: NSView {
     }
 
     func setEmphasized(_ emphasized: Bool) {
-        titleField.textColor = emphasized ? .labelColor : .secondaryLabelColor
+        self.emphasized = emphasized
+        updateForegroundColors()
     }
 
     func applyTheme(_ theme: AppTheme) {
+        activeTheme = theme
         layer?.backgroundColor = theme.headerTintColor.cgColor
         hairline.layer?.backgroundColor = theme.headerDividerColor.cgColor
+        updateForegroundColors()
+    }
+
+    private func updateForegroundColors() {
+        let fg = activeTheme.foregroundNSColor
+        titleField.textColor = fg.withAlphaComponent(emphasized ? 0.88 : 0.52)
+        directoryField.textColor = fg.withAlphaComponent(emphasized ? 0.48 : 0.34)
+        iconView.contentTintColor = fg.withAlphaComponent(emphasized ? 0.62 : 0.40)
+        let controlTint = fg.withAlphaComponent(0.46)
+        splitRightButton.contentTintColor = controlTint
+        splitDownButton.contentTintColor = controlTint
+        zoomButton.contentTintColor = controlTint
+        closeButton.contentTintColor = controlTint
     }
 
     private func setUpViews() {

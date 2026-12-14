@@ -45,23 +45,43 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
 
     /// Subtle hairline border for unfocused pane cards.
     public var cardBorderColor: NSColor {
-        isDark
-            ? NSColor.white.withAlphaComponent(0.11)
-            : NSColor.black.withAlphaComponent(0.12)
+        foregroundNSColor.withAlphaComponent(isDark ? 0.10 : 0.12)
     }
 
-    /// Subtle tint for the pane header strip.
+    /// Blended background for the window frame and sidebar, derived from the
+    /// theme's own hue so the sidebar harmonizes with the terminal canvas.
+    public var sidebarBackgroundNSColor: NSColor {
+        let target: NSColor = isDark ? .white : .black
+        return backgroundNSColor.blended(withFraction: isDark ? 0.045 : 0.035, of: target)
+            ?? backgroundNSColor
+    }
+
+    public var sidebarBackgroundColor: Color {
+        Color(nsColor: sidebarBackgroundNSColor)
+    }
+
+    /// Subtle elevated background for the window container behind split cards.
+    public var windowBackgroundNSColor: NSColor {
+        let target: NSColor = isDark ? .black : .black
+        return backgroundNSColor.blended(withFraction: isDark ? 0.18 : 0.06, of: target)
+            ?? backgroundNSColor
+    }
+
+    /// Selection pill color in the sidebar and switcher, harmonized with the theme.
+    public var sidebarSelectionColor: Color {
+        let blended = selectionNSColor.blended(withFraction: 0.35, of: backgroundNSColor)
+            ?? selectionNSColor
+        return Color(nsColor: blended)
+    }
+
+    /// Seamless pane header background: matches the terminal canvas directly.
     public var headerTintColor: NSColor {
-        isDark
-            ? NSColor.white.withAlphaComponent(0.035)
-            : NSColor.black.withAlphaComponent(0.035)
+        .clear
     }
 
-    /// Hairline dividing the pane header from the terminal canvas.
+    /// Ultra-subtle hairline separating the pane header from the terminal canvas.
     public var headerDividerColor: NSColor {
-        isDark
-            ? NSColor.white.withAlphaComponent(0.08)
-            : NSColor.black.withAlphaComponent(0.08)
+        foregroundNSColor.withAlphaComponent(isDark ? 0.045 : 0.06)
     }
 
     /// Returns a copy with explicit `[colors]` overrides from `config.toml`

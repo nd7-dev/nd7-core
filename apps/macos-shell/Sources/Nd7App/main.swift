@@ -47,7 +47,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let backend = LocalNd7Backend(shellPath: settings.config.terminal.shell)
         backend.closeOnCleanExit = settings.closeOnCleanExit
-        backend.seedSampleWorkspace()
+        if arguments.contains("--seed-demo") {
+            backend.seedSampleWorkspace()
+        } else {
+            let session = backend.createSession(
+                label: "Session 1",
+                workingDirectory: NSHomeDirectory(),
+                program: .shell
+            )
+            if let firstWindow = backend.sessions.first(where: { $0.id == session })?.windows.first {
+                backend.setLabel("Shell", forWindow: firstWindow.id)
+            }
+        }
 
         let scrollbackBytes = UInt(max(1024, settings.config.terminal.scrollbackLines) * 1024)
         let factory = Nd7RenderSurfaceFactory(

@@ -101,6 +101,7 @@ public final class SettingsWindowController: NSWindowController {
         withObservationTracking {
             let appearanceName: NSAppearance.Name = settings.theme.isDark ? .darkAqua : .aqua
             window?.appearance = NSAppearance(named: appearanceName)
+            window?.backgroundColor = settings.theme.windowBackgroundNSColor
         } onChange: { [weak self] in
             Task { @MainActor in self?.followAppearance() }
         }
@@ -149,7 +150,9 @@ private struct SettingsRootView: View {
                     .tag(section)
                 }
                 .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
             }
+            .background(settings.theme.sidebarBackgroundColor)
             .navigationSplitViewColumnWidth(min: 195, ideal: 215, max: 250)
         } detail: {
             ScrollView {
