@@ -27,6 +27,7 @@ final class PtyProcess {
     ) throws {
         var master: Int32 = -1
         var slave: Int32 = -1
+        var slaveNameBuf = [CChar](repeating: 0, count: 256)
         var ws = winsize(
             ws_row: rows,
             ws_col: cols,
@@ -34,16 +35,17 @@ final class PtyProcess {
             ws_ypixel: pixelHeight
         )
 
-        guard openpty(&master, &slave, nil, nil, &ws) == 0 else {
+        guard openpty(&master, &slave, &slaveNameBuf, nil, &ws) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
+        let slavePath = String(cString: slaveNameBuf)
 
-        // Prevent master fd from leaking into child processes.
+        // Prevent master/slave fds from leaking across exec.
         _ = fcntl(master, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(slave, F_SETFD, FD_CLOEXEC)
 
-        // Prepare C argv/envp BEFORE fork (async-signal-safe).
         let argvStrings = [executable] + arguments
-        let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        var cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
 
         var envMap = ProcessInfo.processInfo.environment
         envMap["TERM"] = "xterm-256color"
@@ -53,43 +55,42 @@ final class PtyProcess {
             envMap["LANG"] = "en_US.UTF-8"
         }
         let envStrings = envMap.map { "\($0.key)=\($0.value)" }
-        let cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        var cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
 
-        let pid = fork()
-        if pid < 0 {
-            let err = errno
-            close(master)
-            close(slave)
+        defer {
             cArgv.forEach { if let p = $0 { free(p) } }
             cEnvp.forEach { if let p = $0 { free(p) } }
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
 
-        if pid == 0 {
-            // Child process: become session leader and attach slave as controlling TTY.
-            close(master)
-            _ = setsid()
-            _ = ioctl(slave, UInt(TIOCSCTTY), 0)
-            dup2(slave, STDIN_FILENO)
-            dup2(slave, STDOUT_FILENO)
-            dup2(slave, STDERR_FILENO)
-            if slave > STDERR_FILENO {
-                close(slave)
-            }
-            // Reset default signal handlers inherited from GUI parent.
-            signal(SIGPIPE, SIG_DFL)
-            signal(SIGINT, SIG_DFL)
-            signal(SIGQUIT, SIG_DFL)
-            signal(SIGCHLD, SIG_DFL)
+        // Configure posix_spawn: new session (setsid) + open slave TTY on fd 0/1/2
+        // without O_NOCTTY so the kernel assigns it as the child's controlling TTY.
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, slavePath, O_RDWR, 0)
+        posix_spawn_file_actions_adddup2(&fileActions, STDIN_FILENO, STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, STDIN_FILENO, STDERR_FILENO)
 
-            execve(executable, cArgv, cEnvp)
-            _exit(127)
-        }
+        var spawnAttr: posix_spawnattr_t?
+        posix_spawnattr_init(&spawnAttr)
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+        let spawnFlags: Int16 = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF)
+        posix_spawnattr_setflags(&spawnAttr, spawnFlags)
+        var defaultSigs = sigset_t()
+        sigemptyset(&defaultSigs)
+        sigaddset(&defaultSigs, SIGPIPE)
+        sigaddset(&defaultSigs, SIGINT)
+        sigaddset(&defaultSigs, SIGQUIT)
+        sigaddset(&defaultSigs, SIGCHLD)
+        posix_spawnattr_setsigdefault(&spawnAttr, &defaultSigs)
 
-        // Parent process.
+        var pid: pid_t = -1
+        let rc = posix_spawn(&pid, executable, &fileActions, &spawnAttr, &cArgv, &cEnvp)
         close(slave)
-        cArgv.forEach { if let p = $0 { free(p) } }
-        cEnvp.forEach { if let p = $0 { free(p) } }
+        if rc != 0 {
+            close(master)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(rc))
+        }
 
         // Put master fd in non-blocking mode for DispatchSourceRead.
         let flags = fcntl(master, F_GETFL)
