@@ -615,3 +615,87 @@ still spend ~35 µs/row on `200x50` even with 100% run-cache hits. The remaining
 per-row UAX #9 bidi (`BidiInfo::new`), `build_paragraph_buffer`, itemization (`strong_script_of`
 + `select_font_for_char`), and `build_shaped_row` emission in `scene.rs` — the target for
 Round 6.
+
+---
+
+## Round 6 — Replace per-cell `srgb_channel_to_linear` `powf(2.4)` with a 256-entry `const` LUT
+
+**Hardware and software.** Same machine as rounds 1–5: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, macOS 27.2.1 (26B131). Commit `196388e` on `perf/render-i18n`,
+worktree clean. Machine load average during the 3-pair A/B was 49–131 (parallel builds
+running on the host), and 25–36 during the follow-up `ingest --runs 5` pair; all runs
+serialized under `lockf -k /tmp/nd7-bench.lock`.
+
+**Hypothesis.** Inspecting the compiled `Scene::build` assembly in `build/bench-r5-new` via
+`otool -tv` revealed **33 inlined `_powf` call sites** originating from
+`srgb_channel_to_linear(u8)` (`((s + 0.055) / 1.055).powf(2.4)`). On a 200×50 frame, every
+emitted glyph and non-default background rect calls `_powf` three times (30,000–38,000 calls
+per frame, even for default foreground ASCII). Replacing the runtime `powf(2.4)` with a
+precomputed `const SRGB_TO_LINEAR: [f32; 256]` lookup table should eliminate all 33 `_powf`
+calls and sharply reduce `Scene::build` time across every preset (ASCII, SGR, truecolor, box,
+Arabic, and mixed).
+
+**Change.** `crates/nd7-render/src/scene.rs`:
+
+- Replaced `srgb_channel_to_linear`'s runtime `powf(2.4)` calculation with a 256-entry
+  `const SRGB_TO_LINEAR: [f32; 256]` lookup table (0 `_powf` call sites remain in
+  `Scene::build`, confirmed via `otool -tv`).
+- Added unit test `srgb_lut_matches_powf_formula` verifying all 256 byte entries match the
+  IEC 61966-2-1 formula within `1e-6`.
+
+**A/B.** A is `196388e` (`build/bench-r6-base`); B is Round 6 (`build/bench-r6-new`).
+Three interleaved pairs (`frame --iters 100` + `ingest --runs 3`) under
+`lockf -k /tmp/nd7-bench.lock`, plus one follow-up `ingest --runs 5` A/B pair at lower load.
+
+*Frame `build_p50_us`, median of 3 interleaved runs:*
+
+| case | A med (µs) | B med (µs) | speedup |
+|---|---:|---:|---:|
+| `80x24@2x/full/ascii` | 50.0 | **20.0** | **2.50× (-60.0%)** |
+| `80x24@2x/full/sgr-256` | 64.0 | **26.0** | **2.46× (-59.4%)** |
+| `80x24@2x/full/truecolor` | 51.0 | **22.0** | **2.32× (-56.9%)** |
+| `80x24@2x/full/box` | 97.0 | **79.0** | **1.23× (-18.6%)** |
+| `80x24@2x/full/arabic` | 402.0 | **346.0** | **1.16× (-13.9%)** |
+| `80x24@2x/full/mixed` | 344.0 | **330.0** | **1.04× (-4.1%)** |
+| `80x24@2x/one-line/ascii` | 13.0 | **9.0** | **1.44× (-30.8%)** |
+| `80x24@2x/one-line/sgr-256` | 18.0 | **10.0** | **1.80× (-44.4%)** |
+| `80x24@2x/one-line/truecolor` | 13.0 | **8.0** | **1.62× (-38.5%)** |
+| `200x50@2x/full/ascii` | 255.0 | **100.0** | **2.55× (-60.8%)** |
+| `200x50@2x/full/sgr-256` | 323.0 | **123.0** | **2.63× (-61.9%)** |
+| `200x50@2x/full/truecolor` | 250.0 | **97.0** | **2.58× (-61.2%)** |
+| `200x50@2x/full/box` | 492.0 | **394.0** | **1.25× (-19.9%)** |
+| `200x50@2x/full/arabic` | 1,780.0 | **1,566.0** | **1.14× (-12.0%)** |
+| `200x50@2x/full/mixed` | 1,605.0 | **1,384.0** | **1.16× (-13.8%)** |
+| `200x50@2x/one-line/ascii` | 31.0 | **24.0** | **1.29× (-22.6%)** |
+| `200x50@2x/one-line/sgr-256` | 52.0 | **43.0** | **1.21× (-17.3%)** |
+| `200x50@2x/one-line/truecolor` | 34.0 | **26.0** | **1.31× (-23.5%)** |
+| `200x50@2x/one-line/mixed` | 111.0 | **97.0** | **1.14× (-12.6%)** |
+
+*Ingest `mibps_best` (`--runs 5` A/B confirmation at load 25–36; `build_share_pct` also fell on
+all 3 pairs of the main A/B, e.g. `200x50@2x/ascii` 85.2% → 79.0%, `sgr` 76.3% → 67.3%):*
+
+| case | A MiB/s (build %) | B MiB/s (build %) | delta |
+|---|---:|---:|---:|
+| `80x24@2x/ascii` | 218.3 (92.2%) | **262.7 (90.4%)** | **+20.3%** |
+| `80x24@2x/sgr` | 108.0 (66.9%) | **138.2 (64.7%)** | **+28.0%** |
+| `80x24@2x/cjk` | 69.9 (88.9%) | **138.8 (88.4%)** | **+98.6%** |
+| `80x24@2x/arabic` | 22.4 (24.6%) | **24.4 (21.9%)** | **+8.9%** |
+| `80x24@2x/mixed` | 30.1 (31.4%) | **41.0 (33.2%)** | **+36.2%** |
+| `200x50@2x/ascii` | 66.5 (83.3%) | **88.3 (80.0%)** | **+32.8%** |
+| `200x50@2x/sgr` | 74.4 (79.4%) | **97.3 (70.5%)** | **+30.8%** |
+| `200x50@2x/cjk` | 49.1 (90.4%) | **51.4 (89.8%)** | **+4.7%** |
+| `200x50@2x/arabic` | 19.9 (40.3%) | **20.3 (38.6%)** | **+2.0%** |
+| `200x50@2x/mixed` | 26.1 (54.1%) | **29.7 (52.0%)** | **+13.8%** |
+
+**Verdict.** Kept. A single 256-entry `const` table sped up full ASCII, SGR-256, and truecolor
+frame builds by **2.3–2.6×** (`200x50@2x/full/ascii` is now **100 µs** for 10,000 cells, i.e.
+10 ns/cell!), cut `full/box` by **20%**, cut `full/arabic` and `full/mixed` by another
+**12–14%**, and improved all 10 ingest presets. All 23 unit tests and 34/34 Metal goldens pass
+(`0 known broken`, pixel-identical). Updated `bench/baseline.json` in the same commit.
+
+**What this means for later rounds.** `Scene::build` for 200×50 ASCII/SGR/truecolor is now
+~100–123 µs (well under 0.15 ms, ~1.5% of a 120 Hz frame budget). What still takes ~1.4–1.6 ms
+on `200x50@2x/full/arabic` and `full/mixed` is inside `layout_paragraph` (per-row UAX #9
+`BidiInfo::new` + `visual_runs` allocations, `UnicodeScript::script`, and itemization) — the
+target for Round 7 if we want to close the remaining gap between complex-script and ASCII full
+rewrites.
