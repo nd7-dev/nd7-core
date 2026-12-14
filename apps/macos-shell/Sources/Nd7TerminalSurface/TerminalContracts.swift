@@ -43,6 +43,9 @@ public struct TerminalAppearance {
     /// Whether the cursor blinks.
     public var cursorBlink: Bool
 
+    /// Whether completing a mouse selection copies text automatically.
+    public var copyOnSelect: Bool
+
     public init(
         font: NSFont,
         foreground: NSColor,
@@ -51,7 +54,8 @@ public struct TerminalAppearance {
         selectionColor: NSColor,
         palette: [NSColor] = [],
         cursorStyle: TerminalCursorStyle = .block,
-        cursorBlink: Bool = false
+        cursorBlink: Bool = false,
+        copyOnSelect: Bool = false
     ) {
         self.font = font
         self.foreground = foreground
@@ -61,6 +65,7 @@ public struct TerminalAppearance {
         self.palette = palette
         self.cursorStyle = cursorStyle
         self.cursorBlink = cursorBlink
+        self.copyOnSelect = copyOnSelect
     }
 
     /// Encodes the appearance's colors and cursor shape as standard xterm OSC

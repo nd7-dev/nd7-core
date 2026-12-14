@@ -41,11 +41,16 @@ public final class PaneLayoutView: NSView {
     private var cards: [BlockID: PaneCardView] = [:]
     private var dividerViews: [SplitID: SplitDividerView] = [:]
 
-    /// Applies the active theme and header visibility to all visible pane cards
-    /// and split divider highlights.
-    public func applyTheme(_ theme: AppTheme, showHeaders: Bool) {
+    /// The space between two panes, and half of it around the edge.
+    private var gap: CGFloat = 2
+
+    /// Applies the active theme, header visibility, and split gap to all
+    /// visible pane cards and split divider highlights.
+    public func applyTheme(_ theme: AppTheme, showHeaders: Bool, gap: CGFloat = 2) {
         self.theme = theme
         self.showHeaders = showHeaders
+        let gapChanged = self.gap != gap
+        self.gap = max(0, gap)
         for card in cards.values {
             card.applyTheme(theme)
             card.setHeaderVisible(showHeaders)
@@ -53,10 +58,10 @@ public final class PaneLayoutView: NSView {
         for divider in dividerViews.values {
             divider.setAccentColor(theme.focusRingColor)
         }
+        if gapChanged {
+            layOutPanes()
+        }
     }
-
-    /// The space between two panes, and half of it around the edge.
-    private static let gap: CGFloat = 2
 
     /// Minimum hit width/height of a draggable divider strip.
     private static let dividerHitThickness: CGFloat = 8
@@ -182,7 +187,7 @@ public final class PaneLayoutView: NSView {
     private func layOutPanes() {
         guard let layout else { return }
         let active = Self.effectiveLayout(of: layout, zoomed: zoomedBlock)
-        let frames = Self.paneFrames(of: active, in: bounds, gap: Self.gap)
+        let frames = Self.paneFrames(of: active, in: bounds, gap: gap)
 
         for (block, card) in cards {
             if let frame = frames[block] {

@@ -59,11 +59,13 @@ struct MainWindowControllerTests {
         backend.newWindow(in: session, label: "Rayan", workingDirectory: "/tmp", program: .shell)
         let suite = "dev.nd7.tests.window.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
+        let missingConfig = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("aim-win-test-\(UUID().uuidString)/config.toml")
         let controller = MainWindowController(
             backend: backend,
             showing: backend.sessions[0].windows[0].id,
             factory: FakeSurfaceFactory(),
-            settings: AppSettings(defaults: defaults)
+            settings: AppSettings(defaults: defaults, configURL: missingConfig, watchConfig: false)
         )
         return Shell(backend: backend, controller: controller)
     }

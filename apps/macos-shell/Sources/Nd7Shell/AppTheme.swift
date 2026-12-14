@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 
+import Nd7CoreModel
 import Nd7TerminalSurface
 
 /// Light or dark window appearance paired with a theme.
@@ -63,13 +64,31 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
             : NSColor.black.withAlphaComponent(0.08)
     }
 
+    /// Returns a copy with explicit `[colors]` overrides from `config.toml`
+    /// applied on top of this preset.
+    public func applying(overrides: AimConfig.Colors) -> AppTheme {
+        AppTheme(
+            id: id,
+            name: name,
+            appearance: appearance,
+            background: overrides.background ?? background,
+            foreground: overrides.foreground ?? foreground,
+            cursor: overrides.cursor ?? cursor,
+            cursorText: cursorText,
+            selectionBackground: overrides.selectionBackground ?? selectionBackground,
+            selectionForeground: selectionForeground,
+            ansi: overrides.palette ?? ansi
+        )
+    }
+
     /// Builds a `TerminalAppearance` combining this theme's palette with user
-    /// typography and cursor preferences.
+    /// typography, cursor, and interaction preferences.
     public func terminalAppearance(
         fontSize: Double,
         fontFamily: String,
         cursorStyle: TerminalCursorStyle,
-        cursorBlink: Bool
+        cursorBlink: Bool,
+        copyOnSelect: Bool = false
     ) -> TerminalAppearance {
         let size = CGFloat(fontSize)
         let font = NSFont(name: fontFamily, size: size)
@@ -82,7 +101,8 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
             selectionColor: selectionNSColor,
             palette: ansiNSColors,
             cursorStyle: cursorStyle,
-            cursorBlink: cursorBlink
+            cursorBlink: cursorBlink,
+            copyOnSelect: copyOnSelect
         )
     }
 }
@@ -97,20 +117,57 @@ public func parseHexColor(_ hex: String) -> NSColor? {
     return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
 }
 
-/// Loads and indexes the bundled Rex theme catalog.
+/// Loads and indexes Aim's built-in brand presets plus the bundled Rex theme catalog.
 public enum ThemeCatalog {
-    public static let defaultThemeID = "ink-meridian"
+    public static let defaultThemeID = "aim-dark"
 
-    /// All built-in themes in display order.
+    /// Aim's official dark and light brand themes (`#0D0E10` / `#F2F2EE` / `#24A148`).
+    public static let aimDark = AppTheme(
+        id: "aim-dark",
+        name: "Aim Dark",
+        appearance: .dark,
+        background: "#0D0E10",
+        foreground: "#F2F2EE",
+        cursor: "#24A148",
+        cursorText: "#0D0E10",
+        selectionBackground: "#1F3B29",
+        selectionForeground: "#F2F2EE",
+        ansi: [
+            "#181A1F", "#E06C75", "#24A148", "#E5C07B",
+            "#61AFEF", "#C678DD", "#56B6C2", "#D8D8D2",
+            "#5C6370", "#F08A92", "#42BE65", "#F2D399",
+            "#83A8F2", "#D69AE8", "#78CED8", "#F2F2EE",
+        ]
+    )
+
+    public static let aimLight = AppTheme(
+        id: "aim-light",
+        name: "Aim Light",
+        appearance: .light,
+        background: "#F5F5F2",
+        foreground: "#0D0E10",
+        cursor: "#1E8E3E",
+        cursorText: "#F5F5F2",
+        selectionBackground: "#CFEAD6",
+        selectionForeground: "#0D0E10",
+        ansi: [
+            "#0D0E10", "#C73E3A", "#1E8E3E", "#9A6700",
+            "#1F6FEB", "#8250DF", "#1B7C83", "#D0D7DE",
+            "#57606A", "#DA3633", "#24A148", "#BF8700",
+            "#388BFD", "#A475F9", "#3192AA", "#FFFFFF",
+        ]
+    )
+
+    /// All built-in themes: Aim Dark, Aim Light, and all 41 bundled Rex themes.
     public static let all: [AppTheme] = {
-        guard let url = Bundle.module.url(forResource: "themes", withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([AppTheme].self, from: data),
-              !decoded.isEmpty
-        else {
-            return [fallbackTheme]
+        var themes = [aimDark, aimLight]
+        if let url = Bundle.module.url(forResource: "themes", withExtension: "json"),
+           let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode([AppTheme].self, from: data)
+        {
+            themes.append(contentsOf: decoded)
         }
-        return decoded
+        return themes
     }()
 
     /// Looks up a theme by id, falling back to `defaultTheme`.
@@ -118,25 +175,5 @@ public enum ThemeCatalog {
         all.first { $0.id == id } ?? defaultTheme
     }
 
-    public static var defaultTheme: AppTheme {
-        all.first { $0.id == defaultThemeID } ?? all[0]
-    }
-
-    private static let fallbackTheme = AppTheme(
-        id: "ink-meridian",
-        name: "Ink Meridian",
-        appearance: .dark,
-        background: "#101623",
-        foreground: "#ccd6ea",
-        cursor: "#83a8f2",
-        cursorText: "#101623",
-        selectionBackground: "#26365a",
-        selectionForeground: "#e6eeff",
-        ansi: [
-            "#1a2336", "#e06c75", "#7ec699", "#e5c07b",
-            "#61afef", "#c678dd", "#56b6c2", "#abb2bf",
-            "#5c677d", "#f08a92", "#98d8b0", "#f2d399",
-            "#83a8f2", "#d69ae8", "#78ced8", "#e6eeff",
-        ]
-    )
+    public static var defaultTheme: AppTheme { aimDark }
 }

@@ -73,7 +73,11 @@ struct SidebarView: View {
             }
             .listStyle(.sidebar)
 
-            HStack {
+            HStack(spacing: 7) {
+                AimMarkView(size: 15, darkMode: settings.theme.isDark)
+                Text(AimBrand.productName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button(action: openSettings) {
                     Image(systemName: "gearshape")
@@ -85,7 +89,7 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
                 .help("Settings (⌘,)")
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
         }
     }

@@ -2,10 +2,11 @@ import AppKit
 import Foundation
 import Observation
 
+import Nd7CoreModel
 import Nd7TerminalSurface
 
-/// User preferences for ND7's macOS shell, persisted in `UserDefaults` and
-/// observed live by windows, panes, and the Settings window.
+/// Live preferences for Aim, backed by `~/.config/aim/config.toml` (with live
+/// directory-watcher reload) and `UserDefaults` for interactive UI adjustments.
 @Observable
 @MainActor
 public final class AppSettings {
@@ -14,24 +15,37 @@ public final class AppSettings {
     public static let defaultFontSize: Double = 13
 
     private enum Keys {
-        static let themeID = "nd7.settings.themeID"
-        static let fontFamily = "nd7.settings.fontFamily"
-        static let fontSize = "nd7.settings.fontSize"
-        static let cursorStyle = "nd7.settings.cursorStyle"
-        static let cursorBlink = "nd7.settings.cursorBlink"
-        static let showBusyIndicators = "nd7.settings.showBusyIndicators"
-        static let showPaneHeaders = "nd7.settings.showPaneHeaders"
-        static let closeOnCleanExit = "nd7.settings.closeOnCleanExit"
+        static let themeID = "aim.settings.themeID"
+        static let fontFamily = "aim.settings.fontFamily"
+        static let fontSize = "aim.settings.fontSize"
+        static let cursorStyle = "aim.settings.cursorStyle"
+        static let cursorBlink = "aim.settings.cursorBlink"
+        static let showBusyIndicators = "aim.settings.showBusyIndicators"
+        static let showPaneHeaders = "aim.settings.showPaneHeaders"
+        static let closeOnCleanExit = "aim.settings.closeOnCleanExit"
     }
+
+    public let configURL: URL
+    public private(set) var config: AimConfig
+    public private(set) var configWarnings: [String] = []
+    public private(set) var configFileExisted: Bool = false
 
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var watcher: AimConfigWatcher?
+    @ObservationIgnored private var isApplyingConfig = false
 
     public var themeID: String {
-        didSet { defaults.set(themeID, forKey: Keys.themeID) }
+        didSet {
+            if !isApplyingConfig { defaults.set(themeID, forKey: Keys.themeID) }
+        }
     }
 
+    public var colorOverrides: AimConfig.Colors
+
     public var fontFamily: String {
-        didSet { defaults.set(fontFamily, forKey: Keys.fontFamily) }
+        didSet {
+            if !isApplyingConfig { defaults.set(fontFamily, forKey: Keys.fontFamily) }
+        }
     }
 
     public var fontSize: Double {
@@ -41,16 +55,28 @@ public final class AppSettings {
                 fontSize = clamped
                 return
             }
-            defaults.set(fontSize, forKey: Keys.fontSize)
+            if !isApplyingConfig { defaults.set(fontSize, forKey: Keys.fontSize) }
         }
     }
 
+    public var lineHeight: Double
+    public var padding: Double
+    public var opacity: Double
+    public var quitOnLastWindowClose: Bool
+    public var copyOnSelect: Bool
+    public var optionAsAlt: AimOptionAsAlt
+    public var keybindings: AimConfig.Keybindings
+
     public var cursorStyle: TerminalCursorStyle {
-        didSet { defaults.set(cursorStyle.rawValue, forKey: Keys.cursorStyle) }
+        didSet {
+            if !isApplyingConfig { defaults.set(cursorStyle.rawValue, forKey: Keys.cursorStyle) }
+        }
     }
 
     public var cursorBlink: Bool {
-        didSet { defaults.set(cursorBlink, forKey: Keys.cursorBlink) }
+        didSet {
+            if !isApplyingConfig { defaults.set(cursorBlink, forKey: Keys.cursorBlink) }
+        }
     }
 
     public var showBusyIndicators: Bool {
@@ -65,26 +91,69 @@ public final class AppSettings {
         didSet { defaults.set(closeOnCleanExit, forKey: Keys.closeOnCleanExit) }
     }
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(
+        defaults: UserDefaults = .standard,
+        configURL: URL = AimConfig.resolvePath(),
+        watchConfig: Bool = false
+    ) {
         self.defaults = defaults
-        self.themeID = defaults.string(forKey: Keys.themeID) ?? ThemeCatalog.defaultThemeID
-        self.fontFamily = defaults.string(forKey: Keys.fontFamily) ?? "SF Mono"
-        let storedSize = defaults.double(forKey: Keys.fontSize)
-        self.fontSize = storedSize > 0 ? Self.clampFontSize(storedSize) : Self.defaultFontSize
-        if let rawCursor = defaults.string(forKey: Keys.cursorStyle),
-           let parsed = TerminalCursorStyle(rawValue: rawCursor) {
-            self.cursorStyle = parsed
+        self.configURL = configURL
+
+        let loaded = AimConfig.load(from: configURL)
+        self.config = loaded.config
+        self.configWarnings = loaded.warnings
+        self.configFileExisted = loaded.fileExisted
+        Self.logWarnings(loaded.warnings)
+
+        if loaded.fileExisted {
+            self.themeID = loaded.config.colors.preset
+            self.colorOverrides = loaded.config.colors
+            self.fontFamily = loaded.config.font.family
+            self.fontSize = Self.clampFontSize(loaded.config.font.size)
+            self.cursorStyle = Self.cursorStyle(from: loaded.config.terminal.cursorStyle)
+            self.cursorBlink = loaded.config.terminal.cursorBlink
         } else {
-            self.cursorStyle = .block
+            self.themeID = defaults.string(forKey: Keys.themeID) ?? ThemeCatalog.defaultThemeID
+            self.colorOverrides = AimConfig.Colors(preset: ThemeCatalog.defaultThemeID)
+            self.fontFamily = defaults.string(forKey: Keys.fontFamily) ?? loaded.config.font.family
+            let storedSize = defaults.double(forKey: Keys.fontSize)
+            self.fontSize = storedSize > 0
+                ? Self.clampFontSize(storedSize)
+                : Self.clampFontSize(loaded.config.font.size)
+            if let rawCursor = defaults.string(forKey: Keys.cursorStyle),
+               let parsed = TerminalCursorStyle(rawValue: rawCursor) {
+                self.cursorStyle = parsed
+            } else {
+                self.cursorStyle = Self.cursorStyle(from: loaded.config.terminal.cursorStyle)
+            }
+            self.cursorBlink = defaults.object(forKey: Keys.cursorBlink) as? Bool
+                ?? loaded.config.terminal.cursorBlink
         }
-        self.cursorBlink = defaults.object(forKey: Keys.cursorBlink) as? Bool ?? false
+
+        self.lineHeight = loaded.config.font.lineHeight
+        self.padding = loaded.config.window.padding
+        self.opacity = loaded.config.window.opacity
+        self.quitOnLastWindowClose = loaded.config.window.quitOnLastWindowClose
+        self.copyOnSelect = loaded.config.terminal.copyOnSelect
+        self.optionAsAlt = loaded.config.terminal.optionAsAlt
+        self.keybindings = loaded.config.keybindings
+
         self.showBusyIndicators = defaults.object(forKey: Keys.showBusyIndicators) as? Bool ?? true
         self.showPaneHeaders = defaults.object(forKey: Keys.showPaneHeaders) as? Bool ?? true
         self.closeOnCleanExit = defaults.object(forKey: Keys.closeOnCleanExit) as? Bool ?? true
+
+        if watchConfig {
+            startWatchingConfig()
+        }
     }
 
     public var theme: AppTheme {
-        ThemeCatalog.theme(id: themeID)
+        let base = ThemeCatalog.theme(id: themeID)
+        // Apply explicit color overrides only when using the config's preset.
+        if themeID == colorOverrides.preset {
+            return base.applying(overrides: colorOverrides)
+        }
+        return base
     }
 
     public var terminalAppearance: TerminalAppearance {
@@ -92,8 +161,78 @@ public final class AppSettings {
             fontSize: fontSize,
             fontFamily: fontFamily,
             cursorStyle: cursorStyle,
-            cursorBlink: cursorBlink
+            cursorBlink: cursorBlink,
+            copyOnSelect: copyOnSelect
         )
+    }
+
+    /// Starts watching `configURL`'s parent directory for live reloads.
+    public func startWatchingConfig() {
+        let watcher = AimConfigWatcher(configURL: configURL) { [weak self] in
+            self?.reloadConfig()
+        }
+        self.watcher = watcher
+        watcher.start()
+    }
+
+    /// Stops watching `config.toml`.
+    public func stopWatchingConfig() {
+        watcher?.stop()
+        watcher = nil
+    }
+
+    /// Reloads `config.toml` from disk, preserving the previous valid config on
+    /// syntax errors and applying every updated knob live.
+    @discardableResult
+    public func reloadConfig() -> AimConfigLoadResult {
+        let result = AimConfig.load(from: configURL, fallback: config)
+        configWarnings = result.warnings
+        configFileExisted = result.fileExisted
+        Self.logWarnings(result.warnings)
+        guard result.succeeded else { return result }
+
+        config = result.config
+        if result.fileExisted {
+            isApplyingConfig = true
+            themeID = result.config.colors.preset
+            colorOverrides = result.config.colors
+            fontFamily = result.config.font.family
+            fontSize = Self.clampFontSize(result.config.font.size)
+            lineHeight = result.config.font.lineHeight
+            padding = result.config.window.padding
+            opacity = result.config.window.opacity
+            quitOnLastWindowClose = result.config.window.quitOnLastWindowClose
+            cursorStyle = Self.cursorStyle(from: result.config.terminal.cursorStyle)
+            cursorBlink = result.config.terminal.cursorBlink
+            copyOnSelect = result.config.terminal.copyOnSelect
+            optionAsAlt = result.config.terminal.optionAsAlt
+            keybindings = result.config.keybindings
+            isApplyingConfig = false
+        }
+        return result
+    }
+
+    /// Ensures `~/.config/aim/config.toml` exists with the commented default
+    /// template and restarts the watcher if the parent directory was just created.
+    public func ensureConfigFileExists() {
+        do {
+            let created = try AimConfig.ensureTemplateExists(at: configURL)
+            if created {
+                configFileExisted = true
+                watcher?.start()
+            }
+        } catch {
+            let message = "aim config: could not create \(configURL.path): \(error.localizedDescription)"
+            configWarnings = [message]
+            fputs(message + "\n", stderr)
+        }
+    }
+
+    /// Creates the default template if missing and opens `config.toml` in the
+    /// user's default editor.
+    public func openConfigInEditor() {
+        ensureConfigFileExists()
+        NSWorkspace.shared.open(configURL)
     }
 
     public func increaseFontSize() {
@@ -105,15 +244,22 @@ public final class AppSettings {
     }
 
     public func resetFontSize() {
-        fontSize = Self.defaultFontSize
+        fontSize = Self.clampFontSize(config.font.size)
     }
 
     public func resetToDefaults() {
         themeID = ThemeCatalog.defaultThemeID
+        colorOverrides = AimConfig.Colors(preset: ThemeCatalog.defaultThemeID)
         fontFamily = "SF Mono"
         fontSize = Self.defaultFontSize
+        lineHeight = 1.15
+        padding = 2
+        opacity = 1.0
+        quitOnLastWindowClose = true
         cursorStyle = .block
         cursorBlink = false
+        copyOnSelect = false
+        optionAsAlt = .none
         showBusyIndicators = true
         showPaneHeaders = true
         closeOnCleanExit = true
@@ -131,7 +277,21 @@ public final class AppSettings {
         return unique.sorted()
     }
 
+    private static func cursorStyle(from style: AimCursorStyle) -> TerminalCursorStyle {
+        switch style {
+        case .block: .block
+        case .bar: .bar
+        case .underline: .underline
+        }
+    }
+
     private static func clampFontSize(_ value: Double) -> Double {
         min(maxFontSize, max(minFontSize, value.rounded()))
+    }
+
+    private static func logWarnings(_ warnings: [String]) {
+        for warning in warnings {
+            fputs(warning + "\n", stderr)
+        }
     }
 }

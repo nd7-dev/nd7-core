@@ -76,7 +76,7 @@ public final class SettingsWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        window.title = "Settings"
+        window.title = "\(AimBrand.productName) Settings"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.minSize = NSSize(width: 680, height: 480)
@@ -189,6 +189,38 @@ private struct GeneralSettingsPane: View {
     @Bindable var settings: AppSettings
 
     var body: some View {
+        SettingsCard(title: "Configuration File") {
+            HStack(alignment: .center, spacing: 10) {
+                AimMarkView(size: 20, darkMode: settings.theme.isDark)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(abbreviateHomePath(settings.configURL.path))
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("Live-reloads automatically on save (or press ⇧⌘R).")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Reload") {
+                    settings.reloadConfig()
+                }
+                Button("Open config.toml…") {
+                    settings.openConfigInEditor()
+                }
+            }
+            if !settings.configWarnings.isEmpty {
+                Divider().opacity(0.25)
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(settings.configWarnings, id: \.self) { warning in
+                        Text(warning)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+        }
+
         SettingsCard(title: "Shell Lifecycle") {
             SettingsToggleRow(
                 title: "Close pane on clean exit",
@@ -202,7 +234,7 @@ private struct GeneralSettingsPane: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Reset all preferences")
                         .font(.system(size: 13, weight: .medium))
-                    Text("Restores Ink Meridian theme, 13 pt font size, block cursor, and default chrome options.")
+                    Text("Restores Aim Dark theme, 13 pt font size, block cursor, and default chrome options.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
@@ -282,7 +314,7 @@ private struct ThemesSettingsPane: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                    TextField("Filter \(ThemeCatalog.all.count) Rex themes…", text: $search)
+                    TextField("Filter \(ThemeCatalog.all.count) themes…", text: $search)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                 }
@@ -543,6 +575,8 @@ private struct ShortcutsSettingsPane: View {
         ("Toggle Sidebar", "⌃⌘S"),
         ("Bigger / Smaller / Reset Font", "⌘+ / ⌘- / ⌘0"),
         ("Settings", "⌘,"),
+        ("Open config.toml", "⇧⌘,"),
+        ("Reload Config", "⇧⌘R"),
         ("Enter Full Screen", "⌃⌘F"),
     ]
 

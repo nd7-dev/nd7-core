@@ -130,6 +130,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     private var overlayForeground: NSColor = .textColor
     private var overlayBackground: NSColor = .textBackgroundColor
 
+    /// Whether completing a left-drag selection copies text to the clipboard.
+    private var copyOnSelect = false
+
+    /// Initial surface configuration from `AimConfig` (applied when creating the
+    /// native surface).
+    private let initialFontFamily: String?
+    private let initialOptionAsAlt: Int32
+    private let initialScrollbackBytes: UInt
+
     /// The text an input method is composing, empty when none is in flight.
     private var markedText = ""
 
@@ -151,9 +160,17 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public init(
         frame frameRect: NSRect,
+        fontFamily: String? = nil,
+        fontSize: CGFloat = 13,
+        optionAsAlt: Int32 = 0,
+        scrollbackBytes: UInt = 10 * 1024 * 1024,
         onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)?
     ) {
+        self.initialFontFamily = fontFamily
+        self.initialOptionAsAlt = optionAsAlt
+        self.initialScrollbackBytes = scrollbackBytes
         super.init(frame: frameRect)
+        self.fontSize = fontSize
         metalLayer.onPresented = onFrameOnScreen
         wantsLayer = true
         layerContentsRedrawPolicy = .duringViewResize
@@ -195,8 +212,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             scale_factor: Float(scale),
             font_size_pt: Float(fontSize),
             font_family: nil,
-            scrollback_bytes: 10 * 1024 * 1024,
-            option_as_alt: 0
+            scrollback_bytes: initialScrollbackBytes,
+            option_as_alt: initialOptionAsAlt
         )
         var callbacks = Nd7Callbacks(
             user_data: Unmanaged.passUnretained(self).toOpaque(),
@@ -264,7 +281,16 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         )
 
         let layerPointer = Unmanaged.passUnretained(metalLayer).toOpaque()
-        guard let created = nd7_surface_new_metal(layerPointer, &config, &callbacks) else {
+        let created: OpaquePointer?
+        if let family = initialFontFamily, !family.isEmpty {
+            created = family.withCString { cFamily in
+                config.font_family = cFamily
+                return nd7_surface_new_metal(layerPointer, &config, &callbacks)
+            }
+        } else {
+            created = nd7_surface_new_metal(layerPointer, &config, &callbacks)
+        }
+        guard let created else {
             fputs("nd7-render: no Metal surface; this pane stays blank\n", stderr)
             return
         }
@@ -306,10 +332,12 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     /// Applies the active font size, terminal color palette (via xterm OSC
-    /// 10/11/12/4), cursor shape (via DECSCUSR), and IME overlay colors.
+    /// 10/11/12/4), cursor shape (via DECSCUSR), copy-on-select, and IME
+    /// overlay colors.
     public func applyAppearance(_ appearance: TerminalAppearance) {
         guard let surface else { return }
         fontSize = appearance.font.pointSize
+        copyOnSelect = appearance.copyOnSelect
         overlayForeground = appearance.foreground
         overlayBackground = appearance.background
         markedTextOverlay?.backgroundColor = overlayBackground
@@ -414,6 +442,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func mouseUp(with event: NSEvent) {
         sendMouse(event, action: Nd7MouseAction_Release, button: Nd7MouseButton_Left)
+        if copyOnSelect {
+            copy(nil)
+        }
     }
 
     public override func mouseMoved(with event: NSEvent) {
@@ -860,11 +891,33 @@ extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
 
 /// Makes the `nd7-render` surfaces the shell puts in its panes.
 public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
-    public init() {}
+    public var fontFamily: String?
+    public var fontSize: CGFloat
+    public var optionAsAlt: Int32
+    public var scrollbackBytes: UInt
+
+    public init(
+        fontFamily: String? = nil,
+        fontSize: CGFloat = 13,
+        optionAsAlt: Int32 = 0,
+        scrollbackBytes: UInt = 10 * 1024 * 1024
+    ) {
+        self.fontFamily = fontFamily
+        self.fontSize = fontSize
+        self.optionAsAlt = optionAsAlt
+        self.scrollbackBytes = scrollbackBytes
+    }
 
     /// The surface only draws, so neither the block nor its directory reaches
     /// it: the backend runs the block's process and feeds the output in.
     public func makeSurface(blockID: String, workingDirectory: String) -> any TerminalSurface {
-        Nd7RenderSurface(frame: NSRect(x: 0, y: 0, width: 800, height: 480))
+        Nd7RenderSurface(
+            frame: NSRect(x: 0, y: 0, width: 800, height: 480),
+            fontFamily: fontFamily,
+            fontSize: fontSize,
+            optionAsAlt: optionAsAlt,
+            scrollbackBytes: scrollbackBytes,
+            onFrameOnScreen: nil
+        )
     }
 }

@@ -27,7 +27,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
     private var switcherView: NSView?
     private var settingsController: SettingsWindowController?
     private var paneTopConstraint: NSLayoutConstraint?
+    private var paneLeadingConstraint: NSLayoutConstraint?
+    private var paneTrailingConstraint: NSLayoutConstraint?
+    private var paneBottomConstraint: NSLayoutConstraint?
+    private var sidebarItemRef: NSSplitViewItem?
     private var sidebarCollapseObservation: NSKeyValueObservation?
+    private var lastAppliedKeybindings: AimConfig.Keybindings?
 
     /// Whether the floating `⌘K` switcher overlay is currently on screen.
     public var isSwitcherVisible: Bool { switcherView != nil }
@@ -43,15 +48,19 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         self.registry = PaneRegistry(backend: backend, factory: factory)
         self.shown = ShownWindow(id: window)
 
+        let initialSize = NSSize(
+            width: settings.config.window.width,
+            height: settings.config.window.height
+        )
         let host = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
+            contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         host.titleVisibility = .hidden
         host.titlebarAppearsTransparent = true
-        host.appearance = NSAppearance(named: .darkAqua)
+        host.appearance = NSAppearance(named: settings.theme.isDark ? .darkAqua : .aqua)
         host.collectionBehavior.insert(.fullScreenPrimary)
         host.minSize = NSSize(width: 640, height: 420)
         self.host = host
@@ -62,6 +71,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         let split = NSSplitViewController()
         host.contentViewController = split
         let sidebarItem = makeSidebarItem()
+        sidebarItem.isCollapsed = !settings.config.window.sidebarVisible
+        self.sidebarItemRef = sidebarItem
         split.addSplitViewItem(sidebarItem)
         split.addSplitViewItem(makeContentItem())
 
@@ -69,13 +80,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             [weak self] item, _ in
             let collapsed = item.isCollapsed
             MainActor.assumeIsolated {
-                self?.paneTopConstraint?.constant = collapsed ? 40 : 3
+                self?.updateContentEdgeInsets(sidebarCollapsed: collapsed)
             }
         }
 
         // Handing the window a content view controller shrinks it to that
         // controller's fitting size, so the opening size is set afterwards.
-        host.setContentSize(NSSize(width: 1100, height: 700))
+        host.setContentSize(initialSize)
         host.center()
 
         let toolbar = NSToolbar(identifier: "nd7.main")
@@ -132,11 +143,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
                 openSettings: { [weak self] in self?.openSettingsAction(nil) }
             )
         )
-        sidebar.preferredContentSize = NSSize(width: 240, height: 700)
+        sidebar.preferredContentSize = NSSize(
+            width: settings.config.window.sidebarWidth,
+            height: settings.config.window.height
+        )
 
         let item = NSSplitViewItem(sidebarWithViewController: sidebar)
-        item.minimumThickness = 200
-        item.maximumThickness = 340
+        item.minimumThickness = 180
+        item.maximumThickness = 480
         item.titlebarSeparatorStyle = .none
         return item
     }
@@ -160,15 +174,28 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         content.view.addSubview(paneLayout)
 
         let safe = content.view.safeAreaLayoutGuide
+        let pad = CGFloat(settings.padding)
         let topConstraint = paneLayout.topAnchor.constraint(
-            equalTo: content.view.topAnchor, constant: 3
+            equalTo: content.view.topAnchor, constant: max(2, pad + 1)
+        )
+        let leadingConstraint = paneLayout.leadingAnchor.constraint(
+            equalTo: safe.leadingAnchor, constant: pad
+        )
+        let trailingConstraint = paneLayout.trailingAnchor.constraint(
+            equalTo: content.view.trailingAnchor, constant: -max(2, pad + 1)
+        )
+        let bottomConstraint = paneLayout.bottomAnchor.constraint(
+            equalTo: content.view.bottomAnchor, constant: -max(2, pad + 1)
         )
         paneTopConstraint = topConstraint
+        paneLeadingConstraint = leadingConstraint
+        paneTrailingConstraint = trailingConstraint
+        paneBottomConstraint = bottomConstraint
         NSLayoutConstraint.activate([
-            paneLayout.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 2),
-            paneLayout.trailingAnchor.constraint(equalTo: content.view.trailingAnchor, constant: -3),
+            leadingConstraint,
+            trailingConstraint,
             topConstraint,
-            paneLayout.bottomAnchor.constraint(equalTo: content.view.bottomAnchor, constant: -3),
+            bottomConstraint,
         ])
 
         paneLayout.onSplit = { [weak self] block, axis in
@@ -333,12 +360,45 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         }
     }
 
-    /// Opens and focuses the Settings window (`⌘,`).
+    /// Opens and focuses the Settings window (`⌘,`), creating the commented
+    /// default `~/.config/aim/config.toml` template if it does not yet exist.
     @objc public func openSettingsAction(_ sender: Any?) {
+        settings.ensureConfigFileExists()
         let controller = settingsController ?? SettingsWindowController(settings: settings)
         settingsController = controller
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Creates `~/.config/aim/config.toml` if missing and opens it in the
+    /// user's default editor (`⇧⌘,`).
+    @objc public func openConfigFileAction(_ sender: Any?) {
+        settings.openConfigInEditor()
+    }
+
+    /// Reloads `~/.config/aim/config.toml` immediately (`⇧⌘R`).
+    @objc public func reloadConfigAction(_ sender: Any?) {
+        settings.reloadConfig()
+    }
+
+    /// Shows the Aim About panel with brand mark and version details.
+    @objc public func showAboutAction(_ sender: Any?) {
+        let credits = NSAttributedString(
+            string: "\(AimBrand.subtitle)\n\(AimBrand.tagline)\n\(AimBrand.domain) · by ND7",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        )
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [
+            .applicationName: AimBrand.productName,
+            .applicationVersion: "0.1.0",
+            .credits: credits,
+        ]
+        if let icon = AimBrand.applicationIcon() {
+            options[.applicationIcon] = icon
+        }
+        NSApp.orderFrontStandardAboutPanel(options: options)
     }
 
     /// Increases terminal font size (`⌘+`).
@@ -398,21 +458,37 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
 
     // MARK: - Following settings and workspace
 
-    /// Applies theme, typography, cursor, and lifecycle preferences live
-    /// whenever `AppSettings` changes.
+    /// Applies theme, typography, padding, cursor, keybinding, and lifecycle
+    /// preferences live whenever `AppSettings` or `config.toml` changes.
     private func followSettings() {
         withObservationTracking {
             let theme = settings.theme
             let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
             host.appearance = NSAppearance(named: appearanceName)
-            paneLayout.applyTheme(theme, showHeaders: settings.showPaneHeaders)
+            let pad = CGFloat(settings.padding)
+            paneLayout.applyTheme(theme, showHeaders: settings.showPaneHeaders, gap: pad)
+            updateContentEdgeInsets(sidebarCollapsed: sidebarItemRef?.isCollapsed ?? false)
             registry.applyAppearance(settings.terminalAppearance)
             if let local = backend as? LocalNd7Backend {
                 local.closeOnCleanExit = settings.closeOnCleanExit
             }
+            if lastAppliedKeybindings != settings.keybindings {
+                lastAppliedKeybindings = settings.keybindings
+                if NSApp.mainMenu != nil {
+                    NSApp.mainMenu = buildMainMenu(keybindings: settings.keybindings)
+                }
+            }
         } onChange: { [weak self] in
             Task { @MainActor in self?.followSettings() }
         }
+    }
+
+    private func updateContentEdgeInsets(sidebarCollapsed: Bool) {
+        let pad = CGFloat(settings.padding)
+        paneTopConstraint?.constant = sidebarCollapsed ? 40 : max(2, pad + 1)
+        paneLeadingConstraint?.constant = pad
+        paneTrailingConstraint?.constant = -max(2, pad + 1)
+        paneBottomConstraint?.constant = -max(2, pad + 1)
     }
 
     /// Lays the shown window out and waits for the next change to the
