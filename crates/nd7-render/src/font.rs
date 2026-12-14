@@ -1015,6 +1015,11 @@ impl FontEngine {
             .is_some_and(|f| f.is_color_emoji)
     }
 
+    #[inline]
+    pub(crate) fn primary_font_idx(&self, style: FontStyle) -> Option<u16> {
+        self.primary[style.index()].0
+    }
+
     pub(crate) fn rasterize_shaped_glyph(
         &mut self,
         font_idx: u16,
