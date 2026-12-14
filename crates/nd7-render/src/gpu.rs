@@ -377,7 +377,7 @@ impl GpuContext {
             return (rp.clone(), gp.clone());
         }
 
-        let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+        let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
 
         let rect_layout = self
             .device
@@ -578,7 +578,13 @@ impl GpuRenderer {
             .alpha_modes
             .iter()
             .copied()
-            .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
+            .find(|m| *m == wgpu::CompositeAlphaMode::PreMultiplied)
+            .or_else(|| {
+                caps.alpha_modes
+                    .iter()
+                    .copied()
+                    .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
+            })
             .unwrap_or(caps.alpha_modes[0]);
 
         // On macOS Metal, `PresentMode::Immediate` sets `CAMetalLayer.displaySyncEnabled = false`,

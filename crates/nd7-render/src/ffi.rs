@@ -329,6 +329,7 @@ fn parse_config(cfg: *const Nd7SurfaceConfig) -> SurfaceConfig {
             c.scrollback_bytes
         },
         option_as_alt: OptionAsAlt::from_i32(c.option_as_alt).unwrap_or(OptionAsAlt::False),
+        background_opacity: 1.0,
     }
 }
 
@@ -568,6 +569,27 @@ pub unsafe extern "C" fn nd7_surface_resize(
     // SAFETY: Pointer validated above.
     let s = unsafe { &mut *surface };
     s.inner.resize(width_px, height_px, scale_factor).into()
+}
+
+/// Set the default terminal background opacity (`0.0` = fully transparent,
+/// `1.0` = fully opaque; non-finite values default to `1.0`).
+///
+/// Explicit SGR cell backgrounds, cursor, selection, and foreground glyphs
+/// remain crisp and opaque over the premultiplied translucent background.
+///
+/// # Safety
+/// `surface` must be valid (or `NULL`, which is a no-op).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_set_background_opacity(
+    surface: *mut Nd7Surface,
+    opacity: f32,
+) {
+    if surface.is_null() {
+        return;
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &mut *surface };
+    s.inner.set_background_opacity(opacity);
 }
 
 /// Query the current terminal grid dimensions and cell pixel size.
@@ -1042,6 +1064,10 @@ mod tests {
             let st2 = nd7_surface_stats(s2);
             assert!(st1.atlas_glyphs > 0);
             assert_eq!(st1.atlas_glyphs, st2.atlas_glyphs);
+
+            nd7_surface_set_background_opacity(ptr::null_mut(), 0.5);
+            nd7_surface_set_background_opacity(s1, 0.65);
+            assert!(nd7_surface_render(s1));
 
             nd7_surface_free(s1);
             nd7_surface_free(s2);

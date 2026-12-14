@@ -343,6 +343,18 @@ struct Nd7CellSize nd7_surface_resize(struct Nd7Surface *surface,
                                       float scale_factor);
 
 /**
+ * Set the default terminal background opacity (`0.0` = fully transparent,
+ * `1.0` = fully opaque; non-finite values default to `1.0`).
+ *
+ * Explicit SGR cell backgrounds, cursor, selection, and foreground glyphs
+ * remain crisp and opaque over the premultiplied translucent background.
+ *
+ * # Safety
+ * `surface` must be valid (or `NULL`, which is a no-op).
+ */
+void nd7_surface_set_background_opacity(struct Nd7Surface *surface, float opacity);
+
+/**
  * Query the current terminal grid dimensions and cell pixel size.
  *
  * # Safety

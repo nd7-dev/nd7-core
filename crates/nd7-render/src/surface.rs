@@ -45,6 +45,8 @@ pub struct SurfaceConfig {
     pub font_family: Option<String>,
     pub scrollback_bytes: usize,
     pub option_as_alt: OptionAsAlt,
+    /// Default terminal background opacity (`0.0` = transparent, `1.0` = opaque).
+    pub background_opacity: f32,
 }
 
 impl Default for SurfaceConfig {
@@ -57,7 +59,17 @@ impl Default for SurfaceConfig {
             font_family: None,
             scrollback_bytes: 10 * 1024 * 1024,
             option_as_alt: OptionAsAlt::False,
+            background_opacity: 1.0,
         }
+    }
+}
+
+#[inline]
+fn clamp_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
     }
 }
 
@@ -229,6 +241,7 @@ pub struct Surface {
     scale_factor: f32,
     padding_px: (f32, f32),
     focused: bool,
+    background_opacity: f32,
     render_held: bool,
     force_redraw: bool,
     option_as_alt: OptionAsAlt,
@@ -359,6 +372,10 @@ impl Surface {
             Some((grid.cell_width_px, grid.cell_height_px)),
         );
 
+        let background_opacity = clamp_opacity(config.background_opacity);
+        let mut scene = Scene::new();
+        scene.set_background_opacity(background_opacity);
+
         let mut mouse_encoder = MouseEncoder::new();
         mouse_encoder.set_track_last_cell(true);
         let mut surface = Self {
@@ -369,7 +386,7 @@ impl Surface {
             metrics,
             terminal: term,
             render_state: RenderState::new(),
-            scene: Scene::new(),
+            scene,
             gpu,
             host,
             mouse_encoder,
@@ -379,6 +396,7 @@ impl Surface {
             scale_factor: scale,
             padding_px,
             focused: true,
+            background_opacity,
             render_held: false,
             force_redraw: true,
             option_as_alt: config.option_as_alt,
@@ -408,6 +426,24 @@ impl Surface {
     pub fn cursor_rect(&self) -> Option<(CursorCell, bool)> {
         let cell = cursor_cell(&self.render_state, self.metrics, self.padding_px)?;
         Some((cell, self.render_state.cursor().visible))
+    }
+
+    /// Return current default background opacity in `0.0..=1.0`.
+    #[inline]
+    pub fn background_opacity(&self) -> f32 {
+        self.background_opacity
+    }
+
+    /// Update default terminal background opacity (`0.0` = transparent, `1.0` = opaque;
+    /// non-finite values default to `1.0`). Explicit SGR cell backgrounds, cursor,
+    /// selection, and foreground glyphs remain crisp and opaque.
+    pub fn set_background_opacity(&mut self, opacity: f32) {
+        let clamped = clamp_opacity(opacity);
+        if (clamped - self.background_opacity).abs() > f32::EPSILON {
+            self.background_opacity = clamped;
+            self.scene.set_background_opacity(clamped);
+            self.force_redraw = true;
+        }
     }
 
     /// Return latest frame timing and primitive statistics.
@@ -1097,5 +1133,101 @@ mod tests {
 
         assert!(p1.render(true).unwrap());
         assert!(p2.render(true).unwrap());
+    }
+
+    #[test]
+    fn translucent_background_emits_premultiplied_alpha_and_crisp_opaque_foreground() {
+        let cfg = SurfaceConfig {
+            width_px: 320,
+            height_px: 160,
+            scale_factor: 2.0,
+            font_size_pt: 13.0,
+            ..Default::default()
+        };
+        let mut surface = Surface::new_headless(cfg, Box::new(NullHost));
+        assert_eq!(surface.background_opacity(), 1.0);
+
+        // Non-finite values stay safely opaque; out-of-range values clamp to [0, 1].
+        surface.set_background_opacity(f32::NAN);
+        assert_eq!(surface.background_opacity(), 1.0);
+        surface.set_background_opacity(-0.5);
+        assert_eq!(surface.background_opacity(), 0.0);
+        surface.set_background_opacity(0.5);
+        assert_eq!(surface.background_opacity(), 0.5);
+
+        // Row 0: crisp bright foreground glyphs ("MMMM") + explicit red SGR background ("  ").
+        // Row 3+: untouched default background (must be premultiplied translucent at alpha ~0.5).
+        surface.feed(b"\x1b[?25l\x1b[1;1HMMMM \x1b[41m  \x1b[0m");
+        assert!(surface.render(true).unwrap());
+
+        let Some((w, h, pixels)) = surface.readback() else {
+            // Headless CI without GPU adapter skips readback.
+            return;
+        };
+        let px_at = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * w + x) * 4) as usize;
+            [
+                pixels[off],
+                pixels[off + 1],
+                pixels[off + 2],
+                pixels[off + 3],
+            ]
+        };
+
+        // 1. Default background near the bottom-right corner must have alpha ~128 (< 255)
+        //    and premultiplied BGRA channels (each color channel <= alpha).
+        let bg = px_at(w - 10, h - 10);
+        assert!(
+            (120..=135).contains(&bg[3]),
+            "expected translucent default bg alpha ~128 at opacity=0.5, got BGRA={bg:?}"
+        );
+        assert!(
+            bg[0] <= bg[3] && bg[1] <= bg[3] && bg[2] <= bg[3],
+            "default bg must be premultiplied (RGB <= A), got BGRA={bg:?}"
+        );
+
+        // 2. Foreground glyphs in row 0 cols 0..4 must contain crisp, opaque pixels (alpha >= 245)
+        //    with bright foreground luminance.
+        let m = surface.metrics;
+        let (pad_x, pad_y) = surface.padding_px();
+        let gx0 = pad_x as u32;
+        let gy0 = pad_y as u32;
+        let gw = (m.width_px * 4.0) as u32;
+        let gh = m.height_px as u32;
+        let mut opaque_bright_glyph_px = 0usize;
+        for y in gy0..(gy0 + gh).min(h) {
+            for x in gx0..(gx0 + gw).min(w) {
+                let p = px_at(x, y);
+                if p[3] >= 245 && p[2] >= 200 && p[1] >= 200 && p[0] >= 200 {
+                    opaque_bright_glyph_px += 1;
+                }
+            }
+        }
+        assert!(
+            opaque_bright_glyph_px > 50,
+            "expected crisp opaque foreground glyph pixels over translucent bg, got {opaque_bright_glyph_px}"
+        );
+
+        // 3. Explicit SGR red background (col 5..7, row 0) must stay fully opaque (alpha == 255).
+        let sgr_x = (pad_x + 5.5 * m.width_px) as u32;
+        let sgr_y = (pad_y + 0.5 * m.height_px) as u32;
+        let sgr_px = px_at(sgr_x, sgr_y);
+        assert_eq!(
+            sgr_px[3], 255,
+            "explicit SGR background must remain fully opaque, got BGRA={sgr_px:?}"
+        );
+        assert!(
+            sgr_px[2] > sgr_px[0] && sgr_px[2] > sgr_px[1],
+            "explicit SGR red background should remain red, got BGRA={sgr_px:?}"
+        );
+
+        // 4. Setting opacity back to 1.0 must restore full alpha=255 everywhere.
+        surface.set_background_opacity(1.0);
+        assert!(surface.render(false).unwrap());
+        let (_, _, opaque_px) = surface.readback().unwrap();
+        assert!(
+            opaque_px.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "opacity=1.0 must keep alpha=255 on every pixel"
+        );
     }
 }
