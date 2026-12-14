@@ -18,14 +18,25 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     /// The native surface. Every use but `deinit` runs on the main actor with
     /// the rest of the view, and `deinit` runs when nothing else holds the view.
-    private nonisolated(unsafe) var surface: OpaquePointer?
+    nonisolated(unsafe) var surface: OpaquePointer?
 
     /// The grid the native surface last reported, so the delegate hears about
     /// a resize only when the cell counts really change.
     private var grid = Nd7CellSize(cols: 0, rows: 0, cell_width_px: 0, cell_height_px: 0)
 
-    private var renderScheduled = false
-    private var lastRenderTime: UInt64 = 0
+    /// Output has been fed but not drawn, so the next display-link tick owes
+    /// a frame.
+    private var needsRender = false
+
+    /// When the last render began, the point the pacing gate measures from.
+    private var lastRenderStart: UInt64 = 0
+
+    /// Paces renders while output is arriving. See `scheduleRender()`.
+    private var renderLink: CADisplayLink?
+
+    /// One refresh of the view's display in nanoseconds: the shortest gap
+    /// between two renders.
+    private var refreshIntervalNs: UInt64 = 8_333_333
 
     /// The size the surface draws cells at. The composition overlay matches it.
     private var fontSize: CGFloat = 13
@@ -421,7 +432,23 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        updateRefreshInterval()
         resizeToBounds()
+    }
+
+    /// The display link belongs to the window the view has left, and it holds
+    /// the view alive while it exists, so a closed pane frees its surface only
+    /// once the link is gone. A later chunk of output makes a new one for
+    /// whichever window the view has joined.
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateRefreshInterval()
+        renderLink?.invalidate()
+        renderLink = nil
+        if needsRender {
+            needsRender = false
+            renderFrame()
+        }
     }
 
     private func resizeToBounds() {
@@ -448,28 +475,60 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     // MARK: - Rendering
 
-    /// Presents straight away when the surface has been quiet, so a keystroke
-    /// echoes with nothing added to it, and coalesces chunks that arrive within
-    /// 2 ms, so heavy output does not cost a frame per chunk.
+    /// Decides when the bytes just fed reach the screen.
+    ///
+    /// A render blocks until the compositor hands back a drawable, which can
+    /// take a whole refresh, so rendering every chunk of output pins the main
+    /// thread to the refresh rate and leaves the rest of the output queueing
+    /// behind it. Render on the spot only when nothing is already waiting and
+    /// a refresh has passed since the last render began: that is the idle
+    /// case, where a drawable is free and a keystroke must not wait to echo.
+    /// Otherwise the display link draws the frame, at most one per refresh.
     private func scheduleRender() {
-        guard let surface, !renderScheduled else { return }
-
-        let now = DispatchTime.now().uptimeNanoseconds
-        if now &- lastRenderTime >= 2_000_000 {
-            lastRenderTime = now
-            _ = nd7_surface_render(surface)
+        // Off screen there is no refresh to pace against, and a display link
+        // needs the view in a window.
+        guard window != nil else {
+            renderFrame()
             return
         }
 
-        renderScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, let surface = self.surface else { return }
-                self.renderScheduled = false
-                self.lastRenderTime = DispatchTime.now().uptimeNanoseconds
-                _ = nd7_surface_render(surface)
-            }
+        let sinceLastRender = DispatchTime.now().uptimeNanoseconds &- lastRenderStart
+        if !needsRender, sinceLastRender >= refreshIntervalNs {
+            renderFrame()
+            return
         }
+
+        needsRender = true
+        if renderLink == nil {
+            let link = displayLink(target: self, selector: #selector(renderLinkFired))
+            link.add(to: .main, forMode: .common)
+            renderLink = link
+        }
+    }
+
+    /// A tick with nothing to draw ends the burst. The link holds the view, so
+    /// it lives only while output is arriving.
+    @objc private func renderLinkFired() {
+        guard needsRender else {
+            renderLink?.invalidate()
+            renderLink = nil
+            return
+        }
+        needsRender = false
+        renderFrame()
+    }
+
+    private func renderFrame() {
+        guard let surface else { return }
+        lastRenderStart = DispatchTime.now().uptimeNanoseconds
+        _ = nd7_surface_render(surface)
+    }
+
+    private func updateRefreshInterval() {
+        let hz = window?.screen?.maximumFramesPerSecond
+            ?? NSScreen.main?.maximumFramesPerSecond
+            ?? 60
+        refreshIntervalNs = UInt64(1_000_000_000 / max(1, hz))
     }
 }
 

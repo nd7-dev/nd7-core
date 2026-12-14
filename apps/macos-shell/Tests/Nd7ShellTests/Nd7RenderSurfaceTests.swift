@@ -1,4 +1,5 @@
 import AppKit
+import CNd7Render
 import Foundation
 import Testing
 
@@ -136,6 +137,43 @@ struct Nd7RenderSurfaceTests {
         surface.mouseDown(with: click)
 
         #expect(recorder.clicks == 1)
+    }
+
+    /// A pane in a window draws the first chunk after a quiet spell at once,
+    /// so typing echoes without waiting, and leaves a burst behind it to the
+    /// display link instead of spending a frame on every chunk.
+    @Test func drawsAnIdleChunkAtOnceAndPacesABurstBehindIt() async throws {
+        let (surface, _) = surfaceAndRecorder()
+        let window = NSWindow(
+            contentRect: surface.frame,
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = surface
+        surface.feed(Data("warm\r\n".utf8))
+        // The surface counts as idle once a refresh has passed since its last
+        // render, and 40 ms outlasts one on any display.
+        try await Task.sleep(for: .milliseconds(40))
+
+        let framesBeforeIdleChunk = framesRendered(of: surface)
+        surface.feed(Data("idle\r\n".utf8))
+        let framesAfterIdleChunk = framesRendered(of: surface)
+        // Chunks a few milliseconds apart, as a burst of output arrives: each
+        // one is a turn of the main queue of its own, so nothing but the
+        // pacing keeps them from costing a frame each.
+        for line in 0..<20 {
+            surface.feed(Data("burst \(line)\r\n".utf8))
+            try await Task.sleep(for: .milliseconds(3))
+        }
+
+        #expect(framesAfterIdleChunk > framesBeforeIdleChunk)
+        #expect(framesRendered(of: surface) - framesAfterIdleChunk < 8)
+    }
+
+    private func framesRendered(of surface: Nd7RenderSurface) -> UInt64 {
+        guard let handle = surface.surface else { return 0 }
+        return nd7_surface_stats(handle).frames_rendered
     }
 
     /// A pasteboard of this test's own: the general one belongs to the user.
