@@ -627,22 +627,37 @@ extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
         return window.convertToScreen(convert(anchor, to: nil))
     }
 
-    /// The cell a composition is shown on: the pane's bottom-left one.
+    /// The cell a composition is shown on: the one the last frame drew the
+    /// cursor in. The overlay and the input method's candidate window both
+    /// read this rectangle, so they stay together.
     ///
-    /// The cursor's cell is the right place, but the renderer's C ABI has no
-    /// call that reports where the cursor is, and reading it out of the output
-    /// stream would be a guess. The overlay and the input method's candidate
-    /// window both read this rectangle, so a cursor query can move the two of
-    /// them together once the ABI offers one.
+    /// The renderer measures in physical pixels down from the top-left corner
+    /// of the drawable; the view measures in points up from its bottom-left,
+    /// as a view that does not flip its coordinates does.
+    ///
+    /// A cursor scrolled out of the viewport has no cell, and the pane's
+    /// bottom-left one stands in. A cursor the program has hidden keeps its
+    /// place: a full-screen program hides it and still composes where it is.
     private func compositionAnchor() -> NSRect {
         guard let surface else { return .zero }
-        let cell = nd7_surface_cell_size(surface)
         let scale = currentScale()
+        let cursor = nd7_surface_cursor_rect(surface)
+        guard cursor.in_viewport else {
+            let cell = nd7_surface_cell_size(surface)
+            return NSRect(
+                x: 0,
+                y: 0,
+                width: CGFloat(cell.cell_width_px) / scale,
+                height: CGFloat(cell.cell_height_px) / scale
+            )
+        }
+
+        let height = CGFloat(cursor.height_px) / scale
         return NSRect(
-            x: 0,
-            y: 0,
-            width: CGFloat(cell.cell_width_px) / scale,
-            height: CGFloat(cell.cell_height_px) / scale
+            x: CGFloat(cursor.x_px) / scale,
+            y: bounds.height - CGFloat(cursor.y_px) / scale - height,
+            width: CGFloat(cursor.width_px) / scale,
+            height: height
         )
     }
 
