@@ -76,7 +76,8 @@ One unmerged remote branch exists: `origin/control-ssh-connections-with-an-allow
 
 - Adds `toml` to `Cargo.toml` and introduces `src/config.rs`, a strict TOML parser (`#[serde(deny_unknown_fields)]`) for `~/.nd7/config.toml` and `~/.nd7/sessions/<pid>/config.toml`.
 - Currently defines `[ssh] hosts = [...]` as the start of host-allowlist filtering for the ssh-agent proxy. Not yet wired into `ssh_proxy.rs`.
-- `libnd7term` repository started at `~/code/nd7/libnd7term` (local git, files staged; the first commit awaits the owner's identity and signature; no remote); an `agy` agent in the local Rex session `libnd7term` is proposing the plan for spike S1 (ADR-0010).
+- `libnd7term` (`https://github.com/nd7-dev/libnd7term`, pinned at `7e4fa6b`): complete non-kitty `libghostty-vt` 1.1.0 parity (972/972 tests, pure safe Rust API).
+- Spike S2 (`crates/nd7-render` + `apps/macos/` local Swift/AppKit terminal MVP): complete on `spike/s2-rendering`; measured 0.455 ms p50 keystroke-to-present latency on `CAMetalLayer` ([Spike S2 report](spikes/2026-12-14-S2-rendering.md), [ADR-0011](DECISIONS.md)).
 
 ## Known limits
 
@@ -103,7 +104,7 @@ Use the `Makefile` targets (run from a plain terminal, outside `nd7 run`):
 - `make e2e` — `nd7_exec` and `nd7_exec_e2e` against a scratch `~/.nd7`.
 - `make install` — `cargo install --locked --path .`.
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all-targets --features test-seams -- -D warnings`, and `cargo test --features test-seams` on `ubuntu-latest` and `macos-latest`.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all-targets --features test-seams -- -D warnings`, `cargo clippy -p nd7-render --all-targets -- -D warnings`, `cargo test --features test-seams`, and `cargo test -p nd7-render` on `ubuntu-latest` and `macos-latest`.
 
 ## New direction
 
