@@ -3,6 +3,7 @@
 //! Used by native clients (`apps/macos/` on macOS, future native shell on Linux);
 //! never linked into `nd7d` (ADR-0009).
 
+pub mod atlas;
 pub mod ffi;
 
 /// Crate version exposed to native clients.
