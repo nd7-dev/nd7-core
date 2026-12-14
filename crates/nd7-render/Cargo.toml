@@ -1,0 +1,23 @@
+[package]
+name = "nd7-render"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "GPU terminal renderer, font stack, and C ABI over libnd7term for nd7 clients"
+repository = "https://github.com/nd7-dev/nd7-core"
+homepage = "https://nd7.dev"
+
+[lib]
+name = "nd7_render"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+fontdb = "0.23"
+nd7term = { git = "https://github.com/nd7-dev/libnd7term", rev = "7e4fa6b" }
+pollster = "0.4"
+swash = "0.2"
+wgpu = "24"
+
+[build-dependencies]
+cbindgen = "0.28"

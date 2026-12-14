@@ -1,0 +1,4 @@
+module CNd7Render {
+    header "nd7_render.h"
+    export *
+}

@@ -1,2 +1,5 @@
 /target
+/build
 .worktrees/
+apps/macos/.build
+apps/macos/.swiftpm
