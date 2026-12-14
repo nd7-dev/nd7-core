@@ -140,4 +140,42 @@ struct TextInputTests {
 
         #expect(recorder.text == "ش")
     }
+
+    /// While an IME composition is active, Option shortcuts do not hijack keys
+    /// or leak Meta sequences ahead of the composed text.
+    @Test func doesNotHijackOptionShortcutsMidIMEComposition() throws {
+        let surface = Nd7RenderSurface(
+            frame: NSRect(x: 0, y: 0, width: 400, height: 240),
+            optionAsAlt: KeyMapping.optionAsAltBoth,
+            onFrameOnScreen: nil
+        )
+        let recorder = Recorder()
+        surface.delegate = recorder
+
+        surface.setMarkedText(
+            "かん",
+            selectedRange: NSRange(location: 2, length: 0),
+            replacementRange: noRange
+        )
+        let leftOpt = NSEvent.ModifierFlags(
+            rawValue: NSEvent.ModifierFlags.option.rawValue | KeyMapping.deviceLeftAltMask
+        )
+        let optLeft = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: leftOpt,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "\u{F702}",
+                charactersIgnoringModifiers: "\u{F702}",
+                isARepeat: false,
+                keyCode: 123
+            )
+        )
+        surface.keyDown(with: optLeft)
+        #expect(recorder.input.isEmpty)
+        #expect(surface.hasMarkedText())
+    }
 }

@@ -225,7 +225,13 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             font_size_pt: Float(fontSize),
             font_family: nil,
             scrollback_bytes: initialScrollbackBytes,
-            option_as_alt: initialOptionAsAlt
+            // Left/right Option filtering runs per-event in `keyDown(with:)`
+            // using `NX_DEVICELALTKEYMASK`/`NX_DEVICERALTKEYMASK`; when enabled
+            // for either side, enable Meta encoding in `nd7term` and mark
+            // non-Alt Option text as consuming `modAlt`.
+            option_as_alt: initialOptionAsAlt != KeyMapping.optionAsAltNone
+                ? KeyMapping.optionAsAltBoth
+                : KeyMapping.optionAsAltNone
         )
         var callbacks = Nd7Callbacks(
             user_data: Unmanaged.passUnretained(self).toOpaque(),
@@ -381,13 +387,56 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override var acceptsFirstResponder: Bool { true }
 
+    /// Claims standard macOS line-editing `Cmd` shortcuts (`Cmd+Left`,
+    /// `Cmd+Right`, `Cmd+Backspace`, `Cmd+ForwardDelete`) before AppKit falls
+    /// through with a system beep, while leaving `Cmd+Opt+Arrows` and menu
+    /// shortcuts completely untouched.
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self,
+              markedText.isEmpty,
+              event.type == .keyDown,
+              let bytes = KeyMapping.macOSEditingBytes(
+                  keyCode: event.keyCode, flags: event.modifierFlags
+              )
+        else {
+            return super.performKeyEquivalent(with: event)
+        }
+        delegate?.surface(self, didProduceInput: Data(bytes))
+        return true
+    }
+
     /// Keys the user holds Ctrl or Cmd with go straight to the encoder, which
-    /// keeps Ctrl-C an interrupt. The rest go through the input system, so a
-    /// dead key, an Arabic layout or a full input method all get their turn
-    /// before the terminal sees anything.
+    /// keeps Ctrl-C an interrupt. Standard macOS line/word editing shortcuts
+    /// emit their expected terminal sequences directly, and Option-modified
+    /// keys matching `option_as_alt` bypass `interpretKeyEvents` to emit real
+    /// Emacs Meta sequences (`ESC <key>`) instead of macOS symbols. Everything
+    /// else goes through the input system, so dead keys, Arabic layouts, and
+    /// full input methods all get their turn before the terminal sees anything.
     public override func keyDown(with event: NSEvent) {
+        if markedText.isEmpty,
+           let bytes = KeyMapping.macOSEditingBytes(
+               keyCode: event.keyCode, flags: event.modifierFlags
+           )
+        {
+            delegate?.surface(self, didProduceInput: Data(bytes))
+            return
+        }
+
         if event.modifierFlags.contains(.control) || event.modifierFlags.contains(.command) {
             send(event, text: event.characters ?? "")
+            return
+        }
+
+        if markedText.isEmpty,
+           KeyMapping.shouldTreatOptionAsAlt(
+               flags: event.modifierFlags, optionAsAlt: initialOptionAsAlt
+           )
+        {
+            send(
+                event,
+                text: event.charactersIgnoringModifiers ?? "",
+                optionAsAltActive: true
+            )
             return
         }
 
@@ -405,7 +454,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Hands a key the user pressed to the encoder, carrying `text` as what it
     /// typed. The text is not always the event's own: an input method may have
     /// turned the key into something else.
-    private func send(_ event: NSEvent, text: String) {
+    private func send(_ event: NSEvent, text: String, optionAsAltActive: Bool = false) {
         let mods = KeyMapping.modifiers(from: event.modifierFlags)
         // With Ctrl held, pass no text: nd7term encodes the control sequence
         // itself, rather than taking the raw control character the layout made.
@@ -414,7 +463,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             key: KeyMapping.physicalKey(from: event.keyCode),
             mods: mods,
             text: (mods & KeyMapping.modCtrl) == 0 ? text : "",
-            unshiftedCodepoint: KeyMapping.unshiftedCodepoint(from: event)
+            unshiftedCodepoint: KeyMapping.unshiftedCodepoint(from: event),
+            optionAsAltActive: optionAsAltActive
         )
     }
 
@@ -425,14 +475,20 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         key: Int32,
         mods: UInt16,
         text: String,
-        unshiftedCodepoint: UInt32
+        unshiftedCodepoint: UInt32,
+        optionAsAltActive: Bool = false
     ) {
         guard let surface else { return }
 
         let bytes = Array(text.utf8)
-        let consumed: UInt16 = (!bytes.isEmpty && (mods & KeyMapping.modShift) != 0)
+        var consumed: UInt16 = (!bytes.isEmpty && (mods & KeyMapping.modShift) != 0)
             ? KeyMapping.modShift
             : 0
+        // When Option produced composed macOS text (not Option-as-Alt), mark
+        // `modAlt` as consumed so `nd7term` emits the composed text verbatim.
+        if !bytes.isEmpty && !optionAsAltActive && (mods & KeyMapping.modAlt) != 0 {
+            consumed |= KeyMapping.modAlt
+        }
 
         bytes.withUnsafeBufferPointer { buffer in
             var keyEvent = Nd7KeyEvent(

@@ -107,7 +107,7 @@ public struct AimConfig: Equatable, Sendable {
             cursorStyle: AimCursorStyle = .block,
             cursorBlink: Bool = false,
             copyOnSelect: Bool = false,
-            optionAsAlt: AimOptionAsAlt = .none
+            optionAsAlt: AimOptionAsAlt = .left
         ) {
             self.shell = shell
             self.scrollbackLines = scrollbackLines
@@ -377,7 +377,7 @@ extension AimConfig {
     cursor_style = "block"   # "block" | "bar" | "underline"
     cursor_blink = false
     copy_on_select = false
-    option_as_alt = "none"   # "none" | "left" | "right" | "both"
+    option_as_alt = "left"   # "left" (default) | "right" | "both" | "none"
 
     [keybindings]
     # Optional shortcut overrides (e.g. "cmd+t", "cmd+shift+d", "ctrl+cmd+s"):

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
 import Testing
 
@@ -29,9 +30,15 @@ struct KeyInputTests {
     private func bytes(
         keyCode: UInt16,
         characters: String,
-        modifiers: NSEvent.ModifierFlags = []
-    ) -> String {
-        let surface = Nd7RenderSurface(frame: NSRect(x: 0, y: 0, width: 400, height: 240))
+        charactersIgnoringModifiers: String? = nil,
+        modifiers: NSEvent.ModifierFlags = [],
+        optionAsAlt: Int32 = 0
+    ) -> Data {
+        let surface = Nd7RenderSurface(
+            frame: NSRect(x: 0, y: 0, width: 400, height: 240),
+            optionAsAlt: optionAsAlt,
+            onFrameOnScreen: nil
+        )
         let recorder = Recorder()
         surface.delegate = recorder
 
@@ -43,16 +50,43 @@ struct KeyInputTests {
             windowNumber: 0,
             context: nil,
             characters: characters,
-            charactersIgnoringModifiers: characters,
+            charactersIgnoringModifiers: charactersIgnoringModifiers ?? characters,
             isARepeat: false,
             keyCode: keyCode
         ) else {
             Issue.record("AppKit refused to make the key event")
-            return ""
+            return Data()
         }
         surface.keyDown(with: event)
 
-        return recorder.text
+        return recorder.input
+    }
+
+    private func text(
+        keyCode: UInt16,
+        characters: String,
+        charactersIgnoringModifiers: String? = nil,
+        modifiers: NSEvent.ModifierFlags = [],
+        optionAsAlt: Int32 = 0
+    ) -> String {
+        String(
+            decoding: bytes(
+                keyCode: keyCode,
+                characters: characters,
+                charactersIgnoringModifiers: charactersIgnoringModifiers,
+                modifiers: modifiers,
+                optionAsAlt: optionAsAlt
+            ),
+            as: UTF8.self
+        )
+    }
+
+    private var leftOption: NSEvent.ModifierFlags {
+        NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | KeyMapping.deviceLeftAltMask)
+    }
+
+    private var rightOption: NSEvent.ModifierFlags {
+        NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | KeyMapping.deviceRightAltMask)
     }
 
     // MARK: - The mapping on its own
@@ -73,21 +107,234 @@ struct KeyInputTests {
         )
     }
 
+    @Test func distinguishesLeftAndRightOptionAsAltModes() {
+        #expect(!KeyMapping.shouldTreatOptionAsAlt(flags: leftOption, optionAsAlt: KeyMapping.optionAsAltNone))
+        #expect(!KeyMapping.shouldTreatOptionAsAlt(flags: rightOption, optionAsAlt: KeyMapping.optionAsAltNone))
+
+        #expect(KeyMapping.shouldTreatOptionAsAlt(flags: leftOption, optionAsAlt: KeyMapping.optionAsAltBoth))
+        #expect(KeyMapping.shouldTreatOptionAsAlt(flags: rightOption, optionAsAlt: KeyMapping.optionAsAltBoth))
+
+        #expect(KeyMapping.shouldTreatOptionAsAlt(flags: leftOption, optionAsAlt: KeyMapping.optionAsAltLeft))
+        #expect(!KeyMapping.shouldTreatOptionAsAlt(flags: rightOption, optionAsAlt: KeyMapping.optionAsAltLeft))
+
+        #expect(!KeyMapping.shouldTreatOptionAsAlt(flags: leftOption, optionAsAlt: KeyMapping.optionAsAltRight))
+        #expect(KeyMapping.shouldTreatOptionAsAlt(flags: rightOption, optionAsAlt: KeyMapping.optionAsAltRight))
+
+        #expect(!KeyMapping.shouldTreatOptionAsAlt(flags: [], optionAsAlt: KeyMapping.optionAsAltBoth))
+    }
+
+    @Test func leavesCmdOptArrowsAndOtherModifierCombosUntouchedForPaneFocus() {
+        #expect(KeyMapping.macOSEditingBytes(keyCode: UInt16(kVK_LeftArrow), flags: [.command, .option]) == nil)
+        #expect(KeyMapping.macOSEditingBytes(keyCode: UInt16(kVK_RightArrow), flags: [.command, .option]) == nil)
+        #expect(KeyMapping.macOSEditingBytes(keyCode: UInt16(kVK_LeftArrow), flags: [.command, .shift]) == nil)
+        #expect(KeyMapping.macOSEditingBytes(keyCode: UInt16(kVK_LeftArrow), flags: [.command, .control]) == nil)
+        #expect(KeyMapping.macOSEditingBytes(keyCode: UInt16(kVK_LeftArrow), flags: [.option, .shift]) == nil)
+        #expect(KeyMapping.macOSEditingBytes(keyCode: UInt16(kVK_Delete), flags: [.command, .option]) == nil)
+    }
+
     // MARK: - Keys through the surface
 
     @Test func sendsALetterAsItself() {
-        #expect(bytes(keyCode: 0, characters: "a") == "a")
+        #expect(text(keyCode: 0, characters: "a") == "a")
     }
 
     @Test func sendsReturnAsACarriageReturn() {
-        #expect(bytes(keyCode: 36, characters: "\r") == "\r")
+        #expect(text(keyCode: 36, characters: "\r") == "\r")
     }
 
     @Test func sendsTheLeftArrowAsItsEscapeSequence() {
-        #expect(bytes(keyCode: 123, characters: "\u{F702}") == "\u{1B}[D")
+        #expect(text(keyCode: 123, characters: "\u{F702}") == "\u{1B}[D")
     }
 
     @Test func sendsControlCAsTheInterruptByte() {
-        #expect(bytes(keyCode: 8, characters: "\u{03}", modifiers: [.control]) == "\u{03}")
+        #expect(text(keyCode: 8, characters: "\u{03}", modifiers: [.control]) == "\u{03}")
+    }
+
+    // MARK: - macOS line & word editing shortcuts
+
+    @Test func mapsMacOSLineEditingCommandShortcuts() {
+        #expect(
+            bytes(keyCode: UInt16(kVK_LeftArrow), characters: "\u{F702}", modifiers: [.command])
+                == Data([0x01])
+        )
+        #expect(
+            bytes(keyCode: UInt16(kVK_RightArrow), characters: "\u{F703}", modifiers: [.command])
+                == Data([0x05])
+        )
+        #expect(
+            bytes(keyCode: UInt16(kVK_Delete), characters: "\u{7F}", modifiers: [.command])
+                == Data([0x15])
+        )
+        #expect(
+            bytes(keyCode: UInt16(kVK_ForwardDelete), characters: "\u{F728}", modifiers: [.command])
+                == Data([0x0B])
+        )
+    }
+
+    @Test func mapsMacOSWordEditingOptionShortcutsEvenWhenOptionAsAltIsNone() {
+        #expect(
+            bytes(keyCode: UInt16(kVK_LeftArrow), characters: "\u{F702}", modifiers: leftOption, optionAsAlt: 0)
+                == Data([0x1B, 0x62])
+        )
+        #expect(
+            bytes(keyCode: UInt16(kVK_RightArrow), characters: "\u{F703}", modifiers: leftOption, optionAsAlt: 0)
+                == Data([0x1B, 0x66])
+        )
+        #expect(
+            bytes(keyCode: UInt16(kVK_Delete), characters: "\u{7F}", modifiers: leftOption, optionAsAlt: 0)
+                == Data([0x1B, 0x7F])
+        )
+        #expect(
+            bytes(keyCode: UInt16(kVK_ForwardDelete), characters: "\u{F728}", modifiers: leftOption, optionAsAlt: 0)
+                == Data([0x1B, 0x64])
+        )
+    }
+
+    @Test func performKeyEquivalentClaimsCmdLineEditingWithoutStealingCmdOptArrows() throws {
+        let surface = Nd7RenderSurface(frame: NSRect(x: 0, y: 0, width: 400, height: 240))
+        let recorder = Recorder()
+        surface.delegate = recorder
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = surface
+        #expect(window.makeFirstResponder(surface))
+
+        let cmdLeft = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\u{F702}",
+                charactersIgnoringModifiers: "\u{F702}",
+                isARepeat: false,
+                keyCode: UInt16(kVK_LeftArrow)
+            )
+        )
+        #expect(surface.performKeyEquivalent(with: cmdLeft))
+        #expect(recorder.input == Data([0x01]))
+
+        let cmdOptLeft = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .option],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\u{F702}",
+                charactersIgnoringModifiers: "\u{F702}",
+                isARepeat: false,
+                keyCode: UInt16(kVK_LeftArrow)
+            )
+        )
+        #expect(!surface.performKeyEquivalent(with: cmdOptLeft))
+        #expect(recorder.input == Data([0x01]))
+    }
+
+    // MARK: - Option-as-Alt Emacs Meta encoding
+
+    @Test func optionAsAltLeftSendsMetaForLeftOptionAndSymbolForRightOption() {
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_B),
+                characters: "∫",
+                charactersIgnoringModifiers: "b",
+                modifiers: leftOption,
+                optionAsAlt: KeyMapping.optionAsAltLeft
+            ) == "\u{1B}b"
+        )
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_F),
+                characters: "ƒ",
+                charactersIgnoringModifiers: "f",
+                modifiers: leftOption,
+                optionAsAlt: KeyMapping.optionAsAltLeft
+            ) == "\u{1B}f"
+        )
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_D),
+                characters: "∂",
+                charactersIgnoringModifiers: "d",
+                modifiers: leftOption,
+                optionAsAlt: KeyMapping.optionAsAltLeft
+            ) == "\u{1B}d"
+        )
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_Period),
+                characters: "≥",
+                charactersIgnoringModifiers: ".",
+                modifiers: leftOption,
+                optionAsAlt: KeyMapping.optionAsAltLeft
+            ) == "\u{1B}."
+        )
+        // Right Option stays native macOS symbol composition when option_as_alt = left.
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_B),
+                characters: "∫",
+                charactersIgnoringModifiers: "b",
+                modifiers: rightOption,
+                optionAsAlt: KeyMapping.optionAsAltLeft
+            ) == "∫"
+        )
+    }
+
+    @Test func optionAsAltRightBothAndNoneRespectConfiguredSide() {
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_B),
+                characters: "∫",
+                charactersIgnoringModifiers: "b",
+                modifiers: rightOption,
+                optionAsAlt: KeyMapping.optionAsAltRight
+            ) == "\u{1B}b"
+        )
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_B),
+                characters: "∫",
+                charactersIgnoringModifiers: "b",
+                modifiers: leftOption,
+                optionAsAlt: KeyMapping.optionAsAltRight
+            ) == "∫"
+        )
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_B),
+                characters: "∫",
+                charactersIgnoringModifiers: "b",
+                modifiers: leftOption,
+                optionAsAlt: KeyMapping.optionAsAltBoth
+            ) == "\u{1B}b"
+        )
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_B),
+                characters: "∫",
+                charactersIgnoringModifiers: "b",
+                modifiers: rightOption,
+                optionAsAlt: KeyMapping.optionAsAltBoth
+            ) == "\u{1B}b"
+        )
+        #expect(
+            text(
+                keyCode: UInt16(kVK_ANSI_B),
+                characters: "∫",
+                charactersIgnoringModifiers: "b",
+                modifiers: leftOption,
+                optionAsAlt: KeyMapping.optionAsAltNone
+            ) == "∫"
+        )
     }
 }

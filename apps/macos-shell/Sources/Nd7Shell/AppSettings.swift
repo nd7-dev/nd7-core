@@ -275,7 +275,7 @@ public final class AppSettings {
         cursorStyle = .block
         cursorBlink = false
         copyOnSelect = false
-        optionAsAlt = .none
+        optionAsAlt = .left
         showBusyIndicators = true
         showPaneHeaders = true
         closeOnCleanExit = true
