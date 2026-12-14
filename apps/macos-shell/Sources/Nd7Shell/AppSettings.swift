@@ -355,7 +355,9 @@ public final class AppSettings {
     public static func availableMonospaceFamilies() -> [String] {
         let manager = NSFontManager.shared
         let families = manager.availableFontFamilies.filter { family in
-            guard let font = NSFont(name: family, size: 13) else { return false }
+            let font = manager.font(withFamily: family, traits: [], weight: 5, size: 13)
+                ?? NSFont(name: family, size: 13)
+            guard let font else { return false }
             return font.isFixedPitch || manager.traits(of: font).contains(.fixedPitchFontMask)
         }
         var unique = Set(families)

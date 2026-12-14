@@ -17,6 +17,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     public let settings: AppSettings
 
     private let backend: any Nd7Backend
+    private let factory: any TerminalSurfaceFactory
     private let host: AimWindow
     private let rootView = NSView()
     private let baseEffectView = NSVisualEffectView()
@@ -57,6 +58,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         settings: AppSettings = AppSettings()
     ) {
         self.backend = backend
+        self.factory = factory
         self.settings = settings
         self.registry = PaneRegistry(backend: backend, factory: factory)
         self.shown = ShownWindow(id: window)
@@ -1474,6 +1476,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 backgroundOpacity: settings.opacity
             )
             registry.applyAppearance(settings.terminalAppearance)
+            if let renderFactory = factory as? Nd7RenderSurfaceFactory {
+                renderFactory.fontFamily = settings.fontFamily == "SF Mono" ? nil : settings.fontFamily
+                renderFactory.fontSize = CGFloat(settings.fontSize)
+                renderFactory.optionAsAlt = settings.optionAsAlt.renderCode
+                renderFactory.macosEditingShortcuts = settings.macosEditingShortcuts
+                renderFactory.backgroundOpacity = settings.opacity
+            }
             if let local = backend as? LocalNd7Backend {
                 local.closeOnCleanExit = settings.closeOnCleanExit
             } else if let daemon = backend as? Nd7dBackend {

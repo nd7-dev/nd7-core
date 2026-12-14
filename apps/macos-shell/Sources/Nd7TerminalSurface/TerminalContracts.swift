@@ -22,6 +22,10 @@ public struct TerminalAppearance {
     /// The monospaced font to draw cells with.
     public var font: NSFont
 
+    /// Optional explicit font family name passed straight to `nd7-render`
+    /// (`nil` or `"SF Mono"` uses default system monospace).
+    public var fontFamily: String?
+
     /// The default text color.
     public var foreground: NSColor
 
@@ -58,6 +62,7 @@ public struct TerminalAppearance {
 
     public init(
         font: NSFont,
+        fontFamily: String? = nil,
         foreground: NSColor,
         background: NSColor,
         cursorColor: NSColor,
@@ -71,6 +76,7 @@ public struct TerminalAppearance {
         backgroundOpacity: Double = 1.0
     ) {
         self.font = font
+        self.fontFamily = fontFamily
         self.foreground = foreground
         self.background = background
         self.cursorColor = cursorColor

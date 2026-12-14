@@ -164,9 +164,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Live background opacity (`0.0` = transparent .. `1.0` = opaque).
     public private(set) var backgroundOpacity: Double
 
-    /// Initial surface configuration from `AimConfig` (applied when creating the
-    /// native surface).
-    private let initialFontFamily: String?
+    /// Live font family applied to the native surface (`nil` = default monospace).
+    private var currentFontFamily: String?
     private let initialScrollbackBytes: UInt
 
     /// The text an input method is composing, empty when none is in flight.
@@ -200,7 +199,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)?
     ) {
         self.sharedContext = sharedContext
-        self.initialFontFamily = fontFamily
+        self.currentFontFamily = Self.normalizeFontFamily(fontFamily)
         self.optionAsAlt = optionAsAlt
         self.macosEditingShortcuts = macosEditingShortcuts
         self.backgroundOpacity = Self.clampOpacity(backgroundOpacity)
@@ -216,6 +215,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     public static func clampOpacity(_ value: Double) -> Double {
         guard value.isFinite else { return 1.0 }
         return min(1.0, max(0.0, value))
+    }
+
+    private static func normalizeFontFamily(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != "SF Mono"
+        else { return nil }
+        return trimmed
     }
 
     public override convenience init(frame frameRect: NSRect) {
@@ -356,7 +363,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         let layerPointer = Unmanaged.passUnretained(metalLayer).toOpaque()
         let sharedPtr = sharedContext?.pointer
         let created: OpaquePointer?
-        if let family = initialFontFamily, !family.isEmpty {
+        if let family = currentFontFamily, !family.isEmpty {
             created = family.withCString { cFamily in
                 config.font_family = cFamily
                 if let sharedPtr {
@@ -428,6 +435,20 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         overlayForeground = appearance.foreground
         overlayBackground = appearance.background
         markedTextOverlay?.backgroundColor = overlayBackground
+
+        let nextFamily = Self.normalizeFontFamily(appearance.fontFamily)
+        if nextFamily != currentFontFamily {
+            currentFontFamily = nextFamily
+            let updatedGrid: Nd7CellSize
+            if let nextFamily {
+                updatedGrid = nextFamily.withCString { cFamily in
+                    nd7_surface_set_font_family(surface, cFamily)
+                }
+            } else {
+                updatedGrid = nd7_surface_set_font_family(surface, nil)
+            }
+            publish(updatedGrid)
+        }
 
         publish(nd7_surface_set_font_size(surface, Float(fontSize)))
 
@@ -531,13 +552,18 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// turned the key into something else.
     private func send(_ event: NSEvent, text: String, optionAsAltActive: Bool = false) {
         let mods = KeyMapping.modifiers(from: event.modifierFlags)
+        let cleanText = (mods & KeyMapping.modCtrl) == 0
+            ? KeyMapping.sanitizedText(text)
+            : ""
         // With Ctrl held, pass no text: nd7term encodes the control sequence
         // itself, rather than taking the raw control character the layout made.
+        // Function-key PUA sentinels (U+F700..U+F8FF) are also stripped so
+        // arrows and nav keys encode properly under Kitty keyboard protocol.
         send(
             action: event.isARepeat ? Nd7KeyAction_Repeat : Nd7KeyAction_Press,
             key: KeyMapping.physicalKey(from: event.keyCode),
             mods: mods,
-            text: (mods & KeyMapping.modCtrl) == 0 ? text : "",
+            text: cleanText,
             unshiftedCodepoint: KeyMapping.unshiftedCodepoint(from: event),
             optionAsAltActive: optionAsAltActive
         )
@@ -911,11 +937,13 @@ extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
 
     /// How AppKit reports Return, Tab, Escape, Backspace and the arrows. The
     /// key itself goes to the encoder, which knows what each one means to a
-    /// terminal; the selector does not.
+    /// terminal; the selector does not. Passing empty text prevents macOS
+    /// function-key PUA characters (`U+F700..U+F8FF`) from bypassing Kitty
+    /// keyboard protocol encoding.
     public override func doCommand(by selector: Selector) {
         keyWasInterpreted = true
         guard let event = keyInFlight else { return }
-        send(event, text: event.characters ?? "")
+        send(event, text: "")
     }
 
     public func setMarkedText(

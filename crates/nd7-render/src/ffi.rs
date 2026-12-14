@@ -654,6 +654,34 @@ pub unsafe extern "C" fn nd7_surface_set_font_size(
     s.inner.set_font_size(font_size_pt).into()
 }
 
+/// Update the primary font family (`NULL` or empty string restores default
+/// system monospace) and return the updated grid geometry.
+///
+/// # Safety
+/// `surface` must be valid; if `font_family` is non-null, it must be a
+/// null-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_set_font_family(
+    surface: *mut Nd7Surface,
+    font_family: *const c_char,
+) -> Nd7CellSize {
+    if surface.is_null() {
+        return Nd7CellSize::default();
+    }
+    let family = if font_family.is_null() {
+        None
+    } else {
+        // SAFETY: Caller promises null-terminated UTF-8 C string when non-null.
+        unsafe { CStr::from_ptr(font_family) }
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+    };
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &mut *surface };
+    s.inner.set_font_family(family).into()
+}
+
 /// Deliver a keyboard event; encoded VT bytes are forwarded via `callbacks.write_pty`.
 ///
 /// # Safety

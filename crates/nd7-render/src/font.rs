@@ -179,7 +179,9 @@ type FallbackFastSlot = (u64, Option<(u16, bool)>);
 pub struct FontEngine {
     db: Database,
     fallbacks_loaded: bool,
+    nerd_fallbacks_loaded: bool,
     system_fonts_loaded: bool,
+    db_fallback_ids: Option<Vec<ID>>,
     fonts: Vec<LoadedFont>,
     /// Font index for each of `[Regular, Bold, Italic, BoldItalic]`, plus whether
     /// bold must be synthesized by the rasterizer.
@@ -304,7 +306,9 @@ impl FontEngine {
         let mut engine = Self {
             db: Database::new(),
             fallbacks_loaded: false,
+            nerd_fallbacks_loaded: false,
             system_fonts_loaded: false,
+            db_fallback_ids: None,
             fonts: Vec::new(),
             primary: [(None, false); 4],
             fallbacks: Vec::new(),
@@ -458,18 +462,21 @@ impl FontEngine {
     }
 
     fn resolve_primary(&mut self) {
-        // Choose primary family name.
+        // Choose primary family name (exact first, then normalized family / PostScript match).
         let mut chosen_family: Option<String> = None;
-        if let Some(ref req) = self.requested_family
-            && self
+        if let Some(ref req) = self.requested_family {
+            if self
                 .db
                 .query(&Query {
                     families: &[Family::Name(req)],
                     ..Query::default()
                 })
                 .is_some()
-        {
-            chosen_family = Some(req.clone());
+            {
+                chosen_family = Some(req.clone());
+            } else if let Some(matched) = self.find_matching_family(req) {
+                chosen_family = Some(matched);
+            }
         }
         if chosen_family.is_none() {
             for &name in PREFERRED_MONO_FAMILIES {
@@ -524,6 +531,168 @@ impl FontEngine {
                 self.primary[style.index()] = (idx, synth_bold);
             }
         }
+    }
+
+    /// Resolves a user-specified font family name even when spacing, hyphens,
+    /// underscores, or PostScript naming differs from the OpenType family name
+    /// (e.g. `"JetBrainsMono NerdFontMono"` -> `"JetBrainsMono Nerd Font Mono"`).
+    fn find_matching_family(&self, requested: &str) -> Option<String> {
+        let norm_req = normalize_font_name(requested);
+        if norm_req.is_empty() {
+            return None;
+        }
+        let norm_req_no_regular = norm_req.strip_suffix("regular").unwrap_or(&norm_req);
+
+        let mut best: Option<(u8, u32, String)> = None;
+        for face in self.db.faces() {
+            let Some((canonical, _)) = face.families.first() else {
+                continue;
+            };
+            let italic_pen = u32::from(face.style != DbStyle::Normal);
+            let weight_pen = face.weight.0.abs_diff(Weight::NORMAL.0) as u32;
+            let style_score = italic_pen * 10_000 + weight_pen;
+
+            let rank = if face
+                .families
+                .iter()
+                .any(|(name, _)| normalize_font_name(name) == norm_req)
+            {
+                Some(0u8)
+            } else if !face.post_script_name.is_empty()
+                && normalize_font_name(&face.post_script_name) == norm_req
+            {
+                Some(1u8)
+            } else if norm_req_no_regular != norm_req
+                && face
+                    .families
+                    .iter()
+                    .any(|(name, _)| normalize_font_name(name) == norm_req_no_regular)
+            {
+                Some(2u8)
+            } else if !face.post_script_name.is_empty()
+                && normalize_font_name(&face.post_script_name)
+                    .strip_suffix("regular")
+                    .is_some_and(|ps| ps == norm_req_no_regular)
+            {
+                Some(3u8)
+            } else {
+                None
+            };
+
+            if let Some(rank) = rank {
+                let replace = match &best {
+                    None => true,
+                    Some((best_rank, best_style, _)) => {
+                        (rank, style_score) < (*best_rank, *best_style)
+                    }
+                };
+                if replace {
+                    best = Some((rank, style_score, canonical.clone()));
+                }
+            }
+        }
+        best.map(|(_, _, name)| name)
+    }
+
+    /// Loads top installed Nerd Font fallback faces so Nerd Font icons render
+    /// even when the user's primary font is `SF Mono`, `Menlo`, or an older v2
+    /// Nerd Font missing newer v3 PUA ranges.
+    fn ensure_nerd_fallbacks_loaded(&mut self) {
+        if self.nerd_fallbacks_loaded {
+            return;
+        }
+        self.nerd_fallbacks_loaded = true;
+        self.ensure_system_fonts_loaded();
+
+        let mut per_family: HashMap<String, (u8, u32, ID)> = HashMap::new();
+        for face in self.db.faces() {
+            let Some((family, _)) = face.families.first() else {
+                continue;
+            };
+            if !is_nerd_font_family(family) {
+                continue;
+            }
+            let lower = family.to_ascii_lowercase();
+            let tier = if lower.contains("symbols") && lower.contains("mono") {
+                0u8
+            } else if lower.contains("symbols") {
+                1u8
+            } else if lower.contains("mono") || lower.ends_with(" nfm") {
+                2u8
+            } else if !lower.contains("propo") {
+                3u8
+            } else {
+                4u8
+            };
+            let style_score = u32::from(face.style != DbStyle::Normal) * 10_000
+                + face.weight.0.abs_diff(Weight::NORMAL.0) as u32;
+            let entry = per_family
+                .entry(family.clone())
+                .or_insert((tier, style_score, face.id));
+            if (tier, style_score) < (entry.0, entry.1) {
+                *entry = (tier, style_score, face.id);
+            }
+        }
+
+        let mut ranked: Vec<(u8, u32, String, ID)> = per_family
+            .into_iter()
+            .map(|(name, (tier, style_score, id))| (tier, style_score, name, id))
+            .collect();
+        ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+
+        // Load up to 3 distinct Nerd Font families (e.g. Symbols Nerd Font +
+        // recent Mono Nerd Fonts covering both v2 and v3 icon codepoints).
+        let mut loaded = 0usize;
+        for (_, _, _, id) in ranked {
+            if let Some(idx) = self.load_face_by_id(id, false) {
+                if !self.fallbacks.contains(&idx) {
+                    self.fallbacks.push(idx);
+                }
+                loaded += 1;
+                if loaded >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Builds a deduplicated, prioritized list of system fallback faces (one
+    /// best upright regular face per family: Nerd Fonts first, then monospace,
+    /// then remaining system faces).
+    fn ensure_db_fallback_ids(&mut self) {
+        if self.db_fallback_ids.is_some() {
+            return;
+        }
+        self.ensure_system_fonts_loaded();
+
+        let mut per_family: HashMap<String, (u8, u32, ID)> = HashMap::new();
+        for face in self.db.faces() {
+            let Some((family, _)) = face.families.first() else {
+                continue;
+            };
+            let tier = if is_nerd_font_family(family) {
+                0u8
+            } else if face.monospaced {
+                1u8
+            } else {
+                2u8
+            };
+            let style_score = u32::from(face.style != DbStyle::Normal) * 10_000
+                + face.weight.0.abs_diff(Weight::NORMAL.0) as u32;
+            let entry = per_family
+                .entry(family.clone())
+                .or_insert((tier, style_score, face.id));
+            if (tier, style_score) < (entry.0, entry.1) {
+                *entry = (tier, style_score, face.id);
+            }
+        }
+
+        let mut ranked: Vec<(u8, u32, String, ID)> = per_family
+            .into_iter()
+            .map(|(name, (tier, style_score, id))| (tier, style_score, name, id))
+            .collect();
+        ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        self.db_fallback_ids = Some(ranked.into_iter().map(|(_, _, _, id)| id).collect());
     }
 
     fn load_face_by_id(&mut self, id: ID, is_color_emoji: bool) -> Option<u16> {
@@ -826,25 +995,46 @@ impl FontEngine {
             }
         }
 
-        // Lazy full system font scan if we haven't done it yet.
-        if !self.system_fonts_loaded {
-            self.ensure_system_fonts_loaded();
-            // Search newly loaded faces for one that covers `ch`.
-            let candidate_ids: Vec<ID> = self.db.faces().map(|f| f.id).collect();
-            for id in candidate_ids {
-                if self.id_to_font.contains_key(&id) {
-                    continue;
+        // Fast targeted Nerd Font fallback for PUA / power-symbol icons.
+        if is_nerd_font_codepoint(ch) && !self.nerd_fallbacks_loaded {
+            let prev_len = self.fallbacks.len();
+            self.ensure_nerd_fallbacks_loaded();
+            for &idx in &self.fallbacks[prev_len..] {
+                if self.fonts[usize::from(idx)].has_glyph(ch) {
+                    let synth_bold =
+                        style.is_bold() && !self.fonts[usize::from(idx)].is_color_emoji;
+                    return Some((idx, synth_bold));
                 }
-                let is_emoji = self
-                    .db
-                    .face(id)
-                    .is_some_and(|f| f.families.iter().any(|(n, _)| n.contains("Emoji")));
-                if let Some(idx) = self.load_face_by_id(id, is_emoji)
-                    && self.fonts[usize::from(idx)].has_glyph(ch)
-                {
-                    self.fallbacks.push(idx);
+            }
+        }
+
+        // Lazy full system font fallback scan (runs even if `load_system_fonts`
+        // was already triggered at startup by a custom `requested_family`).
+        self.ensure_db_fallback_ids();
+        let candidate_count = self.db_fallback_ids.as_ref().map_or(0, Vec::len);
+        for i in 0..candidate_count {
+            let id = self.db_fallback_ids.as_ref().unwrap()[i];
+            if let Some(&idx) = self.id_to_font.get(&id) {
+                if self.fonts[usize::from(idx)].has_glyph(ch) {
+                    if !self.fallbacks.contains(&idx) {
+                        self.fallbacks.push(idx);
+                    }
+                    let is_emoji = self.fonts[usize::from(idx)].is_color_emoji;
                     return Some((idx, style.is_bold() && !is_emoji));
                 }
+                continue;
+            }
+            let is_emoji = self
+                .db
+                .face(id)
+                .is_some_and(|f| f.families.iter().any(|(n, _)| n.contains("Emoji")));
+            if let Some(idx) = self.load_face_by_id(id, is_emoji)
+                && self.fonts[usize::from(idx)].has_glyph(ch)
+            {
+                if !self.fallbacks.contains(&idx) {
+                    self.fallbacks.push(idx);
+                }
+                return Some((idx, style.is_bold() && !is_emoji));
             }
         }
 
@@ -994,6 +1184,33 @@ impl FontEngine {
     }
 }
 
+pub(crate) fn normalize_font_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+pub(crate) fn is_nerd_font_family(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("nerd")
+        || lower.ends_with(" nf")
+        || lower.ends_with(" nfm")
+        || lower.ends_with(" nfp")
+        || lower.contains(" nf ")
+        || lower.contains(" nfm ")
+        || lower.contains(" nfp ")
+}
+
+pub(crate) fn is_nerd_font_codepoint(ch: char) -> bool {
+    let cp = ch as u32;
+    (0xE000..=0xF8FF).contains(&cp)
+        || (0xF0000..=0xFFFFD).contains(&cp)
+        || (0x100000..=0x10FFFD).contains(&cp)
+        || (0x23FB..=0x23FE).contains(&cp)
+        || cp == 0x2B58
+}
+
 pub(crate) fn is_likely_emoji(text: &str) -> bool {
     if text.contains('\u{FE0F}') || text.contains('\u{200D}') {
         return true;
@@ -1075,5 +1292,54 @@ mod tests {
         assert!(!glyphs.is_empty(), "expected crab emoji to shape");
         assert_eq!(glyphs[0].cached.kind, AtlasKind::Color);
         assert!(glyphs[0].cached.width > 0 && glyphs[0].cached.height > 0);
+    }
+
+    #[test]
+    fn normalizes_family_names_and_detects_nerd_fonts() {
+        assert_eq!(
+            normalize_font_name("JetBrainsMono NerdFontMono"),
+            normalize_font_name("JetBrainsMono Nerd Font Mono")
+        );
+        assert_eq!(
+            normalize_font_name("Hack-Nerd_Font"),
+            normalize_font_name("Hack Nerd Font")
+        );
+        assert!(is_nerd_font_family("JetBrainsMono Nerd Font Mono"));
+        assert!(is_nerd_font_family("JetBrainsMono NF"));
+        assert!(!is_nerd_font_family("SF Mono"));
+        assert!(is_nerd_font_codepoint('\u{E0A0}'));
+        assert!(is_nerd_font_codepoint('\u{F07B}'));
+        assert!(is_nerd_font_codepoint('\u{F0214}'));
+        assert!(!is_nerd_font_codepoint('A'));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolves_spacing_variant_family_and_falls_back_to_installed_nerd_fonts() {
+        // Requesting a spacing-insensitive family name like `"SFMono"` resolves SF Mono.
+        let mut sf_engine = FontEngine::new(14.0, 2.0, Some("SFMono"));
+        let mut atlas = GlyphAtlas::new();
+        let g = sf_engine.rasterize_ascii(b'A', FontStyle::Regular, &mut atlas);
+        assert!(g.width > 0 && g.height > 0);
+
+        // If any Nerd Font is installed on this host, fallback must locate and
+        // rasterize Nerd Font PUA glyphs even when primary is SF Mono and even
+        // though `system_fonts_loaded` was already set by `requested_family`.
+        let has_any_nerd_font = sf_engine
+            .db
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| is_nerd_font_family(n)));
+        if has_any_nerd_font {
+            let branch = sf_engine.shape_cluster("\u{E0A0}", FontStyle::Regular, false, &mut atlas);
+            assert!(
+                !branch.is_empty() && branch[0].cached.width > 0,
+                "expected Nerd Font git branch glyph U+E0A0 to rasterize via fallback"
+            );
+            let folder = sf_engine.shape_cluster("\u{F07B}", FontStyle::Regular, false, &mut atlas);
+            assert!(
+                !folder.is_empty() && folder[0].cached.width > 0,
+                "expected Nerd Font folder glyph U+F07B to rasterize via fallback"
+            );
+        }
     }
 }

@@ -127,10 +127,14 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
         backgroundOpacity: Double = 1.0
     ) -> TerminalAppearance {
         let size = CGFloat(fontSize)
-        let font = NSFont(name: fontFamily, size: size)
+        let font = NSFontManager.shared.font(
+            withFamily: fontFamily, traits: [], weight: 5, size: size
+        )
+            ?? NSFont(name: fontFamily, size: size)
             ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
         return TerminalAppearance(
             font: font,
+            fontFamily: fontFamily,
             foreground: foregroundNSColor,
             background: backgroundNSColor,
             cursorColor: cursorNSColor,

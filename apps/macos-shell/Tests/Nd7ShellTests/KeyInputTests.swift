@@ -479,4 +479,87 @@ struct KeyInputTests {
         surface.keyDown(with: optB)
         #expect(recorder.text == "∫")
     }
+
+    // MARK: - Kitty keyboard protocol & DECCKM arrow/navigation keys
+
+    @Test func kittyKeyboardProtocolEncodesArrowsAndNavigationKeysWithoutLeakingPUASentinels() throws {
+        let surface = Nd7RenderSurface(
+            frame: NSRect(x: 0, y: 0, width: 400, height: 240),
+            onFrameOnScreen: nil
+        )
+        let recorder = Recorder()
+        surface.delegate = recorder
+
+        // Enable Kitty keyboard protocol DISAMBIGUATE (exact mode used by Claude Code / Ink).
+        surface.feed(Data("\u{1B}[>1u".utf8))
+
+        func press(
+            _ keyCode: Int,
+            characters: String,
+            modifiers: NSEvent.ModifierFlags = [.function, .numericPad]
+        ) throws -> String {
+            recorder.input.removeAll()
+            let event = try #require(
+                NSEvent.keyEvent(
+                    with: .keyDown,
+                    location: .zero,
+                    modifierFlags: modifiers,
+                    timestamp: 0,
+                    windowNumber: 0,
+                    context: nil,
+                    characters: characters,
+                    charactersIgnoringModifiers: characters,
+                    isARepeat: false,
+                    keyCode: UInt16(keyCode)
+                )
+            )
+            surface.keyDown(with: event)
+            return recorder.text
+        }
+
+        // Unmodified arrows and nav keys MUST emit standard CSI sequences,
+        // never raw macOS Private Use Area function-key scalars (U+F700..U+F8FF).
+        #expect(try press(kVK_DownArrow, characters: "\u{F701}") == "\u{1B}[B")
+        #expect(try press(kVK_UpArrow, characters: "\u{F700}") == "\u{1B}[A")
+        #expect(try press(kVK_LeftArrow, characters: "\u{F702}") == "\u{1B}[D")
+        #expect(try press(kVK_RightArrow, characters: "\u{F703}") == "\u{1B}[C")
+        #expect(try press(kVK_Home, characters: "\u{F729}") == "\u{1B}[H")
+        #expect(try press(kVK_End, characters: "\u{F72B}") == "\u{1B}[F")
+        #expect(try press(kVK_PageUp, characters: "\u{F72C}") == "\u{1B}[5~")
+        #expect(try press(kVK_PageDown, characters: "\u{F72D}") == "\u{1B}[6~")
+        #expect(try press(kVK_ForwardDelete, characters: "\u{F728}") == "\u{1B}[3~")
+        #expect(try press(kVK_Return, characters: "\r", modifiers: []) == "\r")
+        #expect(try press(kVK_Return, characters: "\r", modifiers: [.shift]) == "\u{1B}[13;2u")
+        #expect(try press(kVK_Escape, characters: "\u{1B}", modifiers: []) == "\u{1B}[27u")
+        #expect(try press(kVK_Delete, characters: "\u{7F}", modifiers: []) == "\u{7F}")
+    }
+
+    @Test func applicationCursorKeysModeEncodesArrowsWithSS3() throws {
+        let surface = Nd7RenderSurface(
+            frame: NSRect(x: 0, y: 0, width: 400, height: 240),
+            onFrameOnScreen: nil
+        )
+        let recorder = Recorder()
+        surface.delegate = recorder
+
+        // Enable DECCKM (Application Cursor Keys).
+        surface.feed(Data("\u{1B}[?1h".utf8))
+
+        let down = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.function, .numericPad],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "\u{F701}",
+                charactersIgnoringModifiers: "\u{F701}",
+                isARepeat: false,
+                keyCode: UInt16(kVK_DownArrow)
+            )
+        )
+        surface.keyDown(with: down)
+        #expect(recorder.text == "\u{1B}OB")
+    }
 }

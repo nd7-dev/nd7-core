@@ -203,9 +203,34 @@ enum KeyMapping {
         }
     }
 
+    /// Returns `true` for Apple's Private Use Area function-key sentinels
+    /// (`NSUpArrowFunctionKey` `U+F700` .. `NSModeSwitchFunctionKey` `U+F8FF`)
+    /// that AppKit puts in `NSEvent.characters` for arrows, nav keys, and F-keys.
+    ///
+    /// Those scalars are NOT printable text: forwarding them as `utf8` causes
+    /// Kitty keyboard protocol (`DISAMBIGUATE`) to emit raw UTF-8 PUA bytes
+    /// instead of `CSI B` / `CSI A` / etc.
+    static func isFunctionKeyScalar(_ scalar: UnicodeScalar) -> Bool {
+        (0xF700...0xF8FF).contains(scalar.value)
+    }
+
+    /// Strips AppKit function-key sentinel text (`U+F700...U+F8FF`) so command
+    /// and navigation keys encode from their physical `Key` instead of raw PUA
+    /// bytes.
+    static func sanitizedText(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        if text.unicodeScalars.allSatisfy(isFunctionKeyScalar) {
+            return ""
+        }
+        return text
+    }
+
     static func unshiftedCodepoint(from event: NSEvent) -> UInt32 {
         guard let chars = event.charactersIgnoringModifiers,
-              let first = chars.unicodeScalars.first
+              let first = chars.unicodeScalars.first,
+              !isFunctionKeyScalar(first),
+              first.value >= 0x20,
+              first.value != 0x7F
         else {
             return 0
         }

@@ -546,6 +546,30 @@ impl Surface {
         self.apply_grid_resize()
     }
 
+    /// Update the primary font family (`None` or empty string restores default monospace),
+    /// resizing the grid to match the new font's cell metrics.
+    pub fn set_font_family(&mut self, font_family: Option<&str>) -> CellGridSize {
+        let next = font_family
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.font_family == next {
+            return self.cell_grid_size();
+        }
+        self.font_family = next;
+        self.fonts = self.context.font_engine(
+            self.font_family.as_deref(),
+            self.font_size_pt,
+            self.scale_factor,
+        );
+        self.metrics = self
+            .fonts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .metrics();
+        self.apply_grid_resize()
+    }
+
     fn apply_grid_resize(&mut self) -> CellGridSize {
         let grid = compute_grid_size(self.width_px, self.height_px, self.padding_px, self.metrics);
         let size = SizeReportSize {

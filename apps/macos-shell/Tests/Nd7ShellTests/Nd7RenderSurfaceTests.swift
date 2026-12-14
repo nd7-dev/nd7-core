@@ -239,4 +239,35 @@ struct Nd7RenderSurfaceTests {
         #expect(surface.backgroundOpacity == 1.0)
         #expect(surface.layer?.isOpaque == true)
     }
+
+    @Test func switchesFontFamilyLiveAndRendersNerdFontIcons() {
+        let (surface, _) = surfaceAndRecorder()
+        surface.resize(pixelSize: CGSize(width: 1600, height: 960), scale: 2)
+
+        let nerdAppearance = TerminalAppearance(
+            font: NSFont.monospacedSystemFont(ofSize: 16, weight: .regular),
+            fontFamily: "JetBrainsMono NerdFontMono",
+            foreground: .white,
+            background: .black,
+            cursorColor: .green,
+            selectionColor: .gray
+        )
+        surface.applyAppearance(nerdAppearance)
+        surface.feed(Data("\u{E0A0} main \u{F07B} aim\r\n".utf8))
+        surface.renderForced()
+        #expect(framesRendered(of: surface) >= 1)
+        #expect(surface.gridSize.columns > 0 && surface.gridSize.rows > 0)
+
+        var menlo = nerdAppearance
+        menlo.fontFamily = "Menlo"
+        surface.applyAppearance(menlo)
+        surface.renderForced()
+        #expect(surface.gridSize.columns > 0 && surface.gridSize.rows > 0)
+
+        var system = nerdAppearance
+        system.fontFamily = "SF Mono"
+        surface.applyAppearance(system)
+        surface.renderForced()
+        #expect(surface.gridSize.columns > 0 && surface.gridSize.rows > 0)
+    }
 }

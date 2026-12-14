@@ -384,6 +384,16 @@ struct Nd7CursorRect nd7_surface_cursor_rect(const struct Nd7Surface *surface);
 struct Nd7CellSize nd7_surface_set_font_size(struct Nd7Surface *surface, float font_size_pt);
 
 /**
+ * Update the primary font family (`NULL` or empty string restores default
+ * system monospace) and return the updated grid geometry.
+ *
+ * # Safety
+ * `surface` must be valid; if `font_family` is non-null, it must be a
+ * null-terminated UTF-8 C string.
+ */
+struct Nd7CellSize nd7_surface_set_font_family(struct Nd7Surface *surface, const char *font_family);
+
+/**
  * Deliver a keyboard event; encoded VT bytes are forwarded via `callbacks.write_pty`.
  *
  * # Safety
