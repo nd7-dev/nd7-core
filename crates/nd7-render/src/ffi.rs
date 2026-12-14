@@ -89,6 +89,29 @@ impl From<CellGridSize> for Nd7CellSize {
     }
 }
 
+/// Cursor placement returned by `nd7_surface_cursor_rect`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Nd7CursorRect {
+    /// `false` when the cursor is scrolled out of view or nothing has rendered yet;
+    /// every other field is then `0`.
+    pub in_viewport: bool,
+    /// DECTCEM cursor visibility. The position stays valid when this is `false`.
+    pub visible: bool,
+    /// Visual column, where the cursor is drawn.
+    pub col: u16,
+    /// Viewport row, counted from the top of the viewport.
+    pub row: u16,
+    /// Left edge of the cell in physical pixels.
+    pub x_px: f32,
+    /// Top edge of the cell in physical pixels.
+    pub y_px: f32,
+    /// Cell width in physical pixels, doubled over a wide character.
+    pub width_px: f32,
+    /// Cell height in physical pixels.
+    pub height_px: f32,
+}
+
 /// Key event action matching `nd7term::input::key::KeyAction`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,6 +488,37 @@ pub unsafe extern "C" fn nd7_surface_cell_size(surface: *const Nd7Surface) -> Nd
     s.inner.cell_grid_size().into()
 }
 
+/// Query where the cursor sits, as of the last rendered frame.
+///
+/// Pixels are physical pixels in the surface's coordinate space, origin at the top-left of
+/// the drawable and padding included, the same units as `Nd7SurfaceConfig.width_px`. The rect
+/// covers the whole cell, or both cells of a wide character, whatever shape the cursor takes.
+/// A `NULL` surface returns a zeroed struct.
+///
+/// # Safety
+/// `surface` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_cursor_rect(surface: *const Nd7Surface) -> Nd7CursorRect {
+    if surface.is_null() {
+        return Nd7CursorRect::default();
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &*surface };
+    let Some((cell, visible)) = s.inner.cursor_rect() else {
+        return Nd7CursorRect::default();
+    };
+    Nd7CursorRect {
+        in_viewport: true,
+        visible,
+        col: cell.col,
+        row: cell.row,
+        x_px: cell.x_px,
+        y_px: cell.y_px,
+        width_px: cell.width_px,
+        height_px: cell.height_px,
+    }
+}
+
 /// Update font size in logical points and return the updated grid geometry.
 ///
 /// # Safety
@@ -779,6 +833,82 @@ mod tests {
             let sel_ptr2 = nd7_surface_selection_text(surf, &mut sel_len);
             assert!(sel_ptr2.is_null());
             assert_eq!(sel_len, 0);
+
+            nd7_surface_free(surf);
+        }
+    }
+
+    #[test]
+    fn c_abi_cursor_rect_reports_the_drawn_cell() {
+        let cfg = Nd7SurfaceConfig {
+            width_px: 800,
+            height_px: 600,
+            scale_factor: 2.0,
+            font_size_pt: 13.0,
+            font_family: ptr::null(),
+            scrollback_bytes: 1024 * 1024,
+            option_as_alt: 0,
+        };
+        let pad = (crate::surface::DEFAULT_PADDING_PT * cfg.scale_factor).round();
+
+        unsafe {
+            assert_eq!(
+                nd7_surface_cursor_rect(ptr::null()),
+                Nd7CursorRect::default()
+            );
+
+            let surf = nd7_surface_new_headless(&cfg, ptr::null());
+            assert!(!surf.is_null());
+
+            // Nothing rendered yet.
+            assert!(!nd7_surface_cursor_rect(surf).in_viewport);
+
+            let size = nd7_surface_cell_size(surf);
+            let cw = size.cell_width_px as f32;
+            let ch = size.cell_height_px as f32;
+
+            let input = b"ab";
+            assert!(nd7_surface_feed(surf, input.as_ptr(), input.len()));
+            nd7_surface_render_force(surf);
+            let rect = nd7_surface_cursor_rect(surf);
+            assert_eq!(
+                rect,
+                Nd7CursorRect {
+                    in_viewport: true,
+                    visible: true,
+                    col: 2,
+                    row: 0,
+                    x_px: pad + 2.0 * cw,
+                    y_px: pad,
+                    width_px: cw,
+                    height_px: ch,
+                }
+            );
+
+            // DECTCEM hide keeps the position.
+            let hide = b"\x1b[?25l";
+            assert!(nd7_surface_feed(surf, hide.as_ptr(), hide.len()));
+            nd7_surface_render_force(surf);
+            let hidden = nd7_surface_cursor_rect(surf);
+            assert!(hidden.in_viewport && !hidden.visible);
+            assert_eq!((hidden.col, hidden.x_px), (2, pad + 2.0 * cw));
+
+            let show = b"\x1b[?25h\r\n\r\n\r\n";
+            assert!(nd7_surface_feed(surf, show.as_ptr(), show.len()));
+            nd7_surface_render_force(surf);
+            let row3 = nd7_surface_cursor_rect(surf);
+            assert!(row3.visible);
+            assert_eq!((row3.col, row3.row, row3.y_px), (0, 3, pad + 3.0 * ch));
+
+            // A wide character under the cursor covers two cells.
+            let wide = "日\x1b[2D".as_bytes();
+            assert!(nd7_surface_feed(surf, wide.as_ptr(), wide.len()));
+            nd7_surface_render_force(surf);
+            let wide_rect = nd7_surface_cursor_rect(surf);
+            assert_eq!(
+                (wide_rect.col, wide_rect.row, wide_rect.width_px),
+                (0, 3, 2.0 * cw)
+            );
 
             nd7_surface_free(surf);
         }
