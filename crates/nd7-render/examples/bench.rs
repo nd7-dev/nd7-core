@@ -5,8 +5,8 @@
 //! cargo run -p nd7-render --release --example bench -- compare base.json new.json
 //! ```
 //!
-//! Groups: `ingest`, `frame`, `startup`, `idle`, `scrollback`. With no group
-//! the suite runs all of them. `--runs N` sets the ingest repeat count
+//! Groups: `ingest`, `frame`, `startup`, `idle`, `scrollback`, `panes`. With no
+//! group the suite runs all of them. `--runs N` sets the ingest repeat count
 //! (default 5), `--iters N` the measured frame-group iterations (default 200).
 //!
 //! Every surface starts with DEC mode 2027 (grapheme clustering) enabled, so
@@ -776,6 +776,167 @@ fn run_scrollback(metrics: &mut Metrics) {
     metrics.insert("scrollback/feed_100k_lines_ms".to_owned(), feed_ms);
 }
 
+// --- panes (multi-pane scaling, memory per extra pane, 9 streaming + 1 typing) ---
+
+fn pane_surface_config(cols: u16, rows: u16, scale: f32) -> SurfaceConfig {
+    let metrics = FontEngine::new(FONT_SIZE_PT, scale, None).metrics();
+    let pad = (PADDING_PT * scale).round();
+    let cw = metrics.width_px.round().max(1.0);
+    let ch = metrics.height_px.round().max(1.0);
+    SurfaceConfig {
+        width_px: (f32::from(cols) * cw + pad * 2.0) as u32,
+        height_px: (f32::from(rows) * ch + pad * 2.0) as u32,
+        scale_factor: scale,
+        font_size_pt: FONT_SIZE_PT,
+        ..Default::default()
+    }
+}
+
+fn run_panes(metrics: &mut Metrics, iters: usize) {
+    const STREAMING_PANES: usize = 9;
+    const TOTAL_PANES: usize = STREAMING_PANES + 1;
+    const COLS: u16 = 80;
+    const ROWS: u16 = 24;
+    const SCALE: f32 = 2.0;
+    const TICK_CHUNK_BYTES: usize = 2048;
+    const WARMUP_TICKS: usize = 20;
+    let measured_ticks = iters.max(1);
+    let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+
+    let cfg = pane_surface_config(COLS, ROWS, SCALE);
+    let warm_line = "ls -la مَرْحَبًا 日本語 🦀\r\n";
+
+    // 1. Create pane 0 and warm its initial frame + fallback fonts.
+    let mut panes: Vec<Surface> = Vec::with_capacity(TOTAL_PANES);
+    let mut p0 = Surface::new_headless(cfg.clone(), Box::new(NullHost));
+    p0.feed(MODE_2027);
+    p0.feed(warm_line.as_bytes());
+    assert!(p0.render(true).expect("pane 0 warmup render failed"));
+    p0.wait_gpu_idle();
+    panes.push(p0);
+    let rss_1 = mib(rss_bytes());
+
+    // 2. Time creating 9 additional panes and measure incremental RSS per pane.
+    let t_create = Instant::now();
+    for i in 1..TOTAL_PANES {
+        let mut p = Surface::new_headless(cfg.clone(), Box::new(NullHost));
+        p.feed(MODE_2027);
+        p.feed(format!("pane {i}: {warm_line}").as_bytes());
+        assert!(p.render(true).expect("pane warmup render failed"));
+        panes.push(p);
+    }
+    if let Some(last) = panes.last() {
+        last.wait_gpu_idle();
+    }
+    let create_9_ms = t_create.elapsed().as_secs_f64() * 1e3;
+    let rss_10 = mib(rss_bytes());
+    let rss_per_extra = (rss_10 - rss_1).max(0.0) / STREAMING_PANES as f64;
+
+    // 3. Idle cost across 9 clean background panes.
+    for pane in &mut panes[..STREAMING_PANES] {
+        let _ = pane.render(false).expect("idle settle failed");
+    }
+    const IDLE_TICKS: usize = 1_000;
+    let t_idle = Instant::now();
+    for tick in 0..IDLE_TICKS {
+        for (pi, pane) in panes[..STREAMING_PANES].iter_mut().enumerate() {
+            let drew = pane.render(false).expect("idle pane render failed");
+            assert!(
+                !drew,
+                "idle pane {pi} unexpectedly redrew on tick {tick} (frames={})",
+                pane.stats().frames_rendered
+            );
+        }
+    }
+    let idle_9_ns = t_idle.elapsed().as_nanos() as f64 / IDLE_TICKS as f64;
+
+    // 4. 9 panes streaming (3 ASCII, 3 SGR, 3 mixed-script) while typing in pane 10.
+    let stream_bytes = (WARMUP_TICKS + measured_ticks + 2) * TICK_CHUNK_BYTES;
+    let ascii_stream = corpus("ascii", stream_bytes);
+    let sgr_stream = corpus("sgr", stream_bytes);
+    let mixed_stream = corpus("mixed", stream_bytes);
+    let streams: [&[u8]; 3] = [&ascii_stream, &sgr_stream, &mixed_stream];
+
+    let mut tick_us = Vec::with_capacity(measured_ticks);
+    let mut focus_us = Vec::with_capacity(measured_ticks);
+
+    for tick in 0..(WARMUP_TICKS + measured_ticks) {
+        let off = tick * TICK_CHUNK_BYTES;
+        let t_tick = Instant::now();
+        for (i, pane) in panes[..STREAMING_PANES].iter_mut().enumerate() {
+            let src = streams[i % streams.len()];
+            pane.feed(&src[off..off + TICK_CHUNK_BYTES]);
+            let _ = pane.render(false).expect("streaming pane render failed");
+        }
+
+        let t_focus = Instant::now();
+        let focused = &mut panes[STREAMING_PANES];
+        let ch = b'a' + (tick % 26) as u8;
+        if tick > 0 && tick % 72 == 0 {
+            focused.feed(b"\r\n");
+        }
+        focused.feed(&[ch]);
+        let _ = focused.render(false).expect("focused pane render failed");
+        let f_us = t_focus.elapsed().as_secs_f64() * 1e6;
+        let total_us = t_tick.elapsed().as_secs_f64() * 1e6;
+
+        if tick >= WARMUP_TICKS {
+            tick_us.push(total_us);
+            focus_us.push(f_us);
+        }
+    }
+    for pane in &panes {
+        pane.wait_gpu_idle();
+    }
+
+    let tick_sorted = sorted(tick_us);
+    let focus_sorted = sorted(focus_us);
+    let tick_p50 = percentile(&tick_sorted, 0.50);
+    let tick_p95 = percentile(&tick_sorted, 0.95);
+    let focus_p50 = percentile(&focus_sorted, 0.50);
+    let focus_p95 = percentile(&focus_sorted, 0.95);
+    let over_8ms = tick_sorted.iter().filter(|&&v| v > 8_333.0).count() as f64
+        / tick_sorted.len() as f64
+        * 100.0;
+
+    println!(
+        "== panes == {TOTAL_PANES} panes ({COLS}x{ROWS}@{SCALE:.0}x): {STREAMING_PANES} streaming \
+         ({TICK_CHUNK_BYTES} B/tick each) + typing in pane {TOTAL_PANES}, {measured_ticks} ticks"
+    );
+    println!("{:<42} | {:>12}", "metric", "value");
+    println!("{:<42} | {create_9_ms:>9.1} ms", "create 9 extra panes");
+    println!("{:<42} | {rss_1:>8.1} MiB", "RSS after 1 pane");
+    println!("{:<42} | {rss_10:>8.1} MiB", "RSS after 10 panes");
+    println!(
+        "{:<42} | {rss_per_extra:>8.2} MiB",
+        "RSS per extra pane (target < 5 MiB)"
+    );
+    println!("{:<42} | {idle_9_ns:>9.1} ns", "idle 9 panes render(false)");
+    println!(
+        "{:<42} | {tick_p50:>9.1} us (p95 {tick_p95:.1} us)",
+        "9 streaming + 1 focused tick"
+    );
+    println!(
+        "{:<42} | {focus_p50:>9.1} us (p95 {focus_p95:.1} us)",
+        "focused pane keystroke render"
+    );
+    println!(
+        "{:<42} | {over_8ms:>10.1}%\n",
+        "ticks over 8.33 ms (120 Hz budget)"
+    );
+
+    metrics.insert("panes/create_9_extra_ms".to_owned(), create_9_ms);
+    metrics.insert("panes/rss_1_pane_mib".to_owned(), rss_1);
+    metrics.insert("panes/rss_10_panes_mib".to_owned(), rss_10);
+    metrics.insert("panes/rss_per_extra_pane_mib".to_owned(), rss_per_extra);
+    metrics.insert("panes/idle_9_panes_ns".to_owned(), idle_9_ns);
+    metrics.insert("panes/stream9_tick_p50_us".to_owned(), tick_p50);
+    metrics.insert("panes/stream9_tick_p95_us".to_owned(), tick_p95);
+    metrics.insert("panes/focused_pane_p50_us".to_owned(), focus_p50);
+    metrics.insert("panes/focused_pane_p95_us".to_owned(), focus_p95);
+    metrics.insert("panes/stream9_over_8ms_pct".to_owned(), over_8ms);
+}
+
 // --- JSON and compare -------------------------------------------------------
 
 fn write_json(path: &str, metrics: &Metrics) {
@@ -814,6 +975,9 @@ fn metric_polarity(key: &str) -> MetricPolarity {
         || key.ends_with("/build_share_pct")
         || key.ends_with("/frames")
         || key.ends_with("_p95_us")
+        || key.ends_with("_over_8ms_pct")
+        || key == "panes/rss_1_pane_mib"
+        || key == "panes/rss_10_panes_mib"
     {
         MetricPolarity::Diagnostic
     } else {
@@ -991,9 +1155,9 @@ fn main() {
     assert!(
         matches!(
             group,
-            "all" | "ingest" | "frame" | "startup" | "idle" | "scrollback"
+            "all" | "ingest" | "frame" | "startup" | "idle" | "scrollback" | "panes"
         ),
-        "unknown group {group}; expected ingest, frame, startup, idle, scrollback or none"
+        "unknown group {group}; expected ingest, frame, startup, idle, scrollback, panes or none"
     );
 
     let selected = |name: &str| group == "all" || group == name;
@@ -1014,6 +1178,9 @@ fn main() {
     }
     if selected("scrollback") {
         run_scrollback(&mut metrics);
+    }
+    if selected("panes") {
+        run_panes(&mut metrics, iters);
     }
     if let Some(path) = json {
         write_json(path, &metrics);
