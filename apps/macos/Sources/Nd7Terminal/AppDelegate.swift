@@ -227,8 +227,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stats: Nd7FrameStats
     ) {
         let sortedLat = latenciesUs.sorted()
-        let sortedBuild = buildUs.map(Double.init).sorted()
-        let sortedGpu = gpuUs.map(Double.init).sorted()
+        let sortedBuild = buildUs.map { Double($0) }.sorted()
+        let sortedGpu = gpuUs.map { Double($0) }.sorted()
         let p50Ms = percentile(sortedLat, 0.50) / 1000.0
         let p95Ms = percentile(sortedLat, 0.95) / 1000.0
         let p99Ms = percentile(sortedLat, 0.99) / 1000.0
@@ -254,6 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("  gpu_render_present_p50_us : \(f1(gpuP50)) us")
         print("  gpu_render_present_p95_us : \(f1(gpuP95)) us")
         print("  final_atlas_glyphs        : \(stats.atlas_glyphs)")
+        print("  last_frame_stats_raw      : frames=\(stats.frames_rendered) rects=\(stats.rects_drawn) glyphs=\(stats.glyphs_drawn) build_us=\(stats.last_build_us) gpu_us=\(stats.last_gpu_us)")
         fflush(stdout)
     }
 }
