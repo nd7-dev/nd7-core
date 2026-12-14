@@ -1,0 +1,693 @@
+import Darwin
+import Foundation
+
+/// Errors raised by `nd7d` Unix socket framing, RPC calls, or autostart.
+public enum Nd7dWireError: Error, LocalizedError, Equatable, Sendable {
+    case socketPathTooLong(String)
+    case connectFailed(Int32, String)
+    case eof
+    case ioError(Int32, String)
+    case frameTooLarge(Int)
+    case invalidData(String)
+    case rpcError(code: String, message: String)
+    case autostartFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .socketPathTooLong(path):
+            "Unix socket path exceeds 104-byte SUN_LEN limit: \(path)"
+        case let .connectFailed(code, path):
+            "Failed to connect to \(path) (errno \(code): \(String(cString: strerror(code))))"
+        case .eof:
+            "Unexpected EOF on nd7d socket"
+        case let .ioError(code, op):
+            "nd7d socket \(op) failed (errno \(code): \(String(cString: strerror(code))))"
+        case let .frameTooLarge(size):
+            "nd7d frame size \(size) exceeds protocol limit"
+        case let .invalidData(reason):
+            "Invalid nd7d wire frame: \(reason)"
+        case let .rpcError(code, message):
+            "nd7d RPC error (\(code)): \(message)"
+        case let .autostartFailed(reason):
+            "Failed to start nd7d: \(reason)"
+        }
+    }
+}
+
+/// Binary data-plane frame types (`crates/nd7-proto/src/data.rs`).
+public enum Nd7dDataFrameType: UInt8, Equatable, Sendable {
+    /// Server → client: raw PTY output bytes.
+    case ptyOutput = 0x01
+    /// Client → server: raw terminal input bytes.
+    case input = 0x02
+    /// Client → server: terminal grid resize (`cols`, `rows`, optional cell pixels).
+    case resize = 0x03
+    /// Server → client: initial VT replay snapshot sent immediately after `data.attach`.
+    case vtSnapshot = 0x04
+}
+
+/// Payload for a `0x03` (`resize`) binary data-plane frame.
+public struct Nd7dResizePayload: Equatable, Sendable {
+    public var cols: UInt16
+    public var rows: UInt16
+    public var cellWidthPx: UInt16?
+    public var cellHeightPx: UInt16?
+
+    public init(
+        cols: UInt16,
+        rows: UInt16,
+        cellWidthPx: UInt16? = nil,
+        cellHeightPx: UInt16? = nil
+    ) {
+        self.cols = cols
+        self.rows = rows
+        self.cellWidthPx = cellWidthPx
+        self.cellHeightPx = cellHeightPx
+    }
+
+    /// Encodes as 4 bytes (`cols`, `rows`) or 8 bytes (+ pixel cell dims), big-endian.
+    public func encode() -> Data {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(cellWidthPx != nil && cellHeightPx != nil ? 8 : 4)
+        appendUInt16BE(cols, to: &bytes)
+        appendUInt16BE(rows, to: &bytes)
+        if let cw = cellWidthPx, let ch = cellHeightPx {
+            appendUInt16BE(cw, to: &bytes)
+            appendUInt16BE(ch, to: &bytes)
+        }
+        return Data(bytes)
+    }
+
+    /// Decodes a 4-byte or 8-byte big-endian resize payload.
+    public static func decode(_ data: Data) throws -> Nd7dResizePayload {
+        let bytes = Array(data)
+        switch bytes.count {
+        case 4:
+            return Nd7dResizePayload(
+                cols: readUInt16BE(bytes[0], bytes[1]),
+                rows: readUInt16BE(bytes[2], bytes[3])
+            )
+        case 8:
+            return Nd7dResizePayload(
+                cols: readUInt16BE(bytes[0], bytes[1]),
+                rows: readUInt16BE(bytes[2], bytes[3]),
+                cellWidthPx: readUInt16BE(bytes[4], bytes[5]),
+                cellHeightPx: readUInt16BE(bytes[6], bytes[7])
+            )
+        default:
+            throw Nd7dWireError.invalidData(
+                "invalid resize payload length \(bytes.count) (expected 4 or 8)"
+            )
+        }
+    }
+}
+
+/// Pure-Swift framing and Unix domain socket helpers matching `crates/nd7-proto`.
+public enum Nd7dWire {
+    /// Maximum control-plane JSON payload (16 MiB).
+    public static let maxControlFrameBytes = 16 * 1024 * 1024
+    /// Maximum binary data-plane payload (32 MiB).
+    public static let maxDataFrameBytes = 32 * 1024 * 1024
+
+    // MARK: - Control framing (u32 BE length + UTF-8 JSON)
+
+    public static func encodeControlFrame(_ payload: Data) throws -> Data {
+        guard payload.count <= maxControlFrameBytes else {
+            throw Nd7dWireError.frameTooLarge(payload.count)
+        }
+        var out = Data(capacity: 4 + payload.count)
+        var lenBE = UInt32(payload.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { out.append(contentsOf: $0) }
+        out.append(payload)
+        return out
+    }
+
+    public static func decodeControlFrame(from buffer: Data, offset: inout Int) throws -> Data {
+        guard offset + 4 <= buffer.count else {
+            throw Nd7dWireError.eof
+        }
+        let len = Int(readUInt32BE(buffer, at: offset))
+        guard len <= maxControlFrameBytes else {
+            throw Nd7dWireError.frameTooLarge(len)
+        }
+        let bodyStart = offset + 4
+        let bodyEnd = bodyStart + len
+        guard bodyEnd <= buffer.count else {
+            throw Nd7dWireError.eof
+        }
+        offset = bodyEnd
+        return Data(buffer[bodyStart..<bodyEnd])
+    }
+
+    // MARK: - Binary data framing (u32 BE (1 + payload.count) + u8 type + payload)
+
+    public static func encodeDataFrame(type: Nd7dDataFrameType, payload: Data) throws -> Data {
+        guard payload.count <= maxDataFrameBytes else {
+            throw Nd7dWireError.frameTooLarge(payload.count)
+        }
+        var out = Data(capacity: 5 + payload.count)
+        var totalBE = UInt32(payload.count + 1).bigEndian
+        withUnsafeBytes(of: &totalBE) { out.append(contentsOf: $0) }
+        out.append(type.rawValue)
+        out.append(payload)
+        return out
+    }
+
+    public static func decodeDataFrame(
+        from buffer: Data, offset: inout Int
+    ) throws -> (type: Nd7dDataFrameType, payload: Data) {
+        guard offset + 4 <= buffer.count else {
+            throw Nd7dWireError.eof
+        }
+        let totalLen = Int(readUInt32BE(buffer, at: offset))
+        guard totalLen >= 1 else {
+            throw Nd7dWireError.invalidData("data frame length must be >= 1")
+        }
+        let payloadLen = totalLen - 1
+        guard payloadLen <= maxDataFrameBytes else {
+            throw Nd7dWireError.frameTooLarge(payloadLen)
+        }
+        let typeOffset = offset + 4
+        let bodyStart = typeOffset + 1
+        let bodyEnd = bodyStart + payloadLen
+        guard bodyEnd <= buffer.count else {
+            throw Nd7dWireError.eof
+        }
+        let rawType = buffer[buffer.index(buffer.startIndex, offsetBy: typeOffset)]
+        guard let frameType = Nd7dDataFrameType(rawValue: rawType) else {
+            throw Nd7dWireError.invalidData("unknown data frame type 0x\(String(rawType, radix: 16))")
+        }
+        offset = bodyEnd
+        return (frameType, Data(buffer[bodyStart..<bodyEnd]))
+    }
+
+    // MARK: - POSIX Unix domain socket I/O
+
+    /// Connects a blocking `AF_UNIX` stream socket to `path`, with `SO_NOSIGPIPE`
+    /// and `FD_CLOEXEC` enabled.
+    public static func connectUnixSocket(path: String) throws -> Int32 {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let utf8 = Array(path.utf8)
+        guard utf8.count < maxLen else {
+            throw Nd7dWireError.socketPathTooLong(path)
+        }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw Nd7dWireError.ioError(errno, "socket")
+        }
+
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(
+            fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size)
+        )
+
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, byte) in utf8.enumerated() {
+                raw[i] = byte
+            }
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw Nd7dWireError.connectFailed(err, path)
+        }
+        return fd
+    }
+
+    /// Writes every byte of `data` to `fd`, retrying `EINTR`.
+    public static func writeAll(fd: Int32, data: Data) throws {
+        guard !data.isEmpty else { return }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < data.count {
+                let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0, errno == EINTR {
+                    continue
+                } else {
+                    throw Nd7dWireError.ioError(errno, "write")
+                }
+            }
+        }
+    }
+
+    /// Reads exactly `count` bytes from `fd`, retrying `EINTR`.
+    public static func readExact(fd: Int32, count: Int) throws -> Data {
+        guard count > 0 else { return Data() }
+        var data = Data(count: count)
+        try data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var total = 0
+            while total < count {
+                let n = Darwin.read(fd, base.advanced(by: total), count - total)
+                if n > 0 {
+                    total += n
+                } else if n == 0 {
+                    throw Nd7dWireError.eof
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    throw Nd7dWireError.ioError(errno, "read")
+                }
+            }
+        }
+        return data
+    }
+
+    public static func writeControlFrame(fd: Int32, payload: Data) throws {
+        let frame = try encodeControlFrame(payload)
+        try writeAll(fd: fd, data: frame)
+    }
+
+    public static func readControlFrame(fd: Int32) throws -> Data {
+        let header = try readExact(fd: fd, count: 4)
+        let len = Int(readUInt32BE(header, at: 0))
+        guard len <= maxControlFrameBytes else {
+            throw Nd7dWireError.frameTooLarge(len)
+        }
+        return try readExact(fd: fd, count: len)
+    }
+
+    public static func writeDataFrame(
+        fd: Int32, type: Nd7dDataFrameType, payload: Data
+    ) throws {
+        let frame = try encodeDataFrame(type: type, payload: payload)
+        try writeAll(fd: fd, data: frame)
+    }
+
+    public static func readDataFrame(
+        fd: Int32
+    ) throws -> (type: Nd7dDataFrameType, payload: Data) {
+        let header = try readExact(fd: fd, count: 5)
+        let totalLen = Int(readUInt32BE(header, at: 0))
+        guard totalLen >= 1 else {
+            throw Nd7dWireError.invalidData("data frame length must be >= 1")
+        }
+        let payloadLen = totalLen - 1
+        guard payloadLen <= maxDataFrameBytes else {
+            throw Nd7dWireError.frameTooLarge(payloadLen)
+        }
+        let rawType = header[header.index(header.startIndex, offsetBy: 4)]
+        guard let frameType = Nd7dDataFrameType(rawValue: rawType) else {
+            throw Nd7dWireError.invalidData("unknown data frame type 0x\(String(rawType, radix: 16))")
+        }
+        let payload = try readExact(fd: fd, count: payloadLen)
+        return (frameType, payload)
+    }
+}
+
+private func appendUInt16BE(_ value: UInt16, to bytes: inout [UInt8]) {
+    bytes.append(UInt8((value >> 8) & 0xFF))
+    bytes.append(UInt8(value & 0xFF))
+}
+
+private func readUInt16BE(_ hi: UInt8, _ lo: UInt8) -> UInt16 {
+    (UInt16(hi) << 8) | UInt16(lo)
+}
+
+private func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+    let i0 = data.index(data.startIndex, offsetBy: offset)
+    let b0 = UInt32(data[i0])
+    let b1 = UInt32(data[data.index(after: i0)])
+    let b2 = UInt32(data[data.index(i0, offsetBy: 2)])
+    let b3 = UInt32(data[data.index(i0, offsetBy: 3)])
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+// MARK: - Control JSON wire models (`crates/nd7-proto/src/{control,layout,methods}.rs`)
+
+public struct Nd7dEmptyParams: Encodable, Sendable {
+    public init() {}
+}
+
+public struct Nd7dRpcRequest<Params: Encodable>: Encodable {
+    public let id: UInt64
+    public let method: String
+    public let params: Params
+
+    public init(id: UInt64, method: String, params: Params) {
+        self.id = id
+        self.method = method
+        self.params = params
+    }
+}
+
+public struct Nd7dRpcError: Decodable, Equatable, Sendable {
+    public let code: String
+    public let message: String
+}
+
+public struct Nd7dRpcResponse<Result: Decodable>: Decodable {
+    public let id: UInt64
+    public let result: Result?
+    public let error: Nd7dRpcError?
+}
+
+public struct Nd7dEventPayload: Decodable, Equatable, Sendable {
+    public let session: String?
+    public let window: String?
+    public let block: String?
+    public let split: String?
+    public let revision: UInt64?
+    public let exitCode: Int32?
+
+    enum CodingKeys: String, CodingKey {
+        case session
+        case window
+        case block
+        case split
+        case revision
+        case exitCode = "exit_code"
+    }
+}
+
+public struct Nd7dEventFrame: Decodable, Equatable, Sendable {
+    public let seq: UInt64
+    public let event: String
+    public let payload: Nd7dEventPayload
+}
+
+public struct Nd7dServerVersionResult: Decodable, Equatable, Sendable {
+    public let version: String
+    public let protocolVersion: UInt32
+    public let pid: UInt32
+    public let auditSessionId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case protocolVersion = "protocol_version"
+        case pid
+        case auditSessionId = "audit_session_id"
+    }
+}
+
+public struct Nd7dSessionSummary: Decodable, Equatable, Sendable {
+    public let id: String
+    public let label: String?
+    public let revision: UInt64
+    public let windowCount: Int
+    public let blockCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case revision
+        case windowCount = "window_count"
+        case blockCount = "block_count"
+    }
+}
+
+public struct Nd7dSessionListResult: Decodable, Equatable, Sendable {
+    public let sessions: [Nd7dSessionSummary]
+}
+
+public indirect enum Nd7dLayoutNode: Decodable, Equatable, Sendable {
+    case leaf(block: String)
+    case split(id: String, direction: String, ratio: Double, first: Nd7dLayoutNode, second: Nd7dLayoutNode)
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case block
+        case id
+        case direction
+        case ratio
+        case first
+        case second
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "leaf":
+            let block = try c.decode(String.self, forKey: .block)
+            self = .leaf(block: block)
+        case "split":
+            let id = try c.decode(String.self, forKey: .id)
+            let direction = try c.decode(String.self, forKey: .direction)
+            let ratio = try c.decode(Double.self, forKey: .ratio)
+            let first = try c.decode(Nd7dLayoutNode.self, forKey: .first)
+            let second = try c.decode(Nd7dLayoutNode.self, forKey: .second)
+            self = .split(id: id, direction: direction, ratio: ratio, first: first, second: second)
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind, in: c, debugDescription: "unknown layout node kind \(kind)"
+            )
+        }
+    }
+
+    public func toSplitNode() -> SplitNode {
+        switch self {
+        case let .leaf(block):
+            return .leaf(BlockID(rawValue: block))
+        case let .split(id, direction, ratio, first, second):
+            let axis: SplitAxis = direction == "vertical" ? .vertical : .horizontal
+            return .split(
+                id: SplitID(rawValue: id),
+                axis: axis,
+                ratio: ratio,
+                first: first.toSplitNode(),
+                second: second.toSplitNode()
+            )
+        }
+    }
+}
+
+public struct Nd7dBlockView: Decodable, Equatable, Sendable {
+    public let id: String
+    public let label: String?
+    public let cwd: String
+    public let argv: [String]
+    public let pid: UInt32?
+    public let alive: Bool
+    public let exitCode: Int32?
+    public let sandboxed: Bool
+    public let cols: UInt16
+    public let rows: UInt16
+    public let title: String?
+    public let creator: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case cwd
+        case argv
+        case pid
+        case alive
+        case exitCode = "exit_code"
+        case sandboxed
+        case cols
+        case rows
+        case title
+        case creator
+    }
+
+    public func toBlock(existing: Block? = nil) -> Block {
+        let blockID = BlockID(rawValue: id)
+        let resolvedLabel: String
+        if let label, !label.isEmpty {
+            resolvedLabel = label
+        } else if let title, !title.isEmpty {
+            resolvedLabel = title
+        } else if let existingLabel = existing?.label, !existingLabel.isEmpty {
+            resolvedLabel = existingLabel
+        } else if let exe = argv.first, !exe.isEmpty {
+            resolvedLabel = URL(fileURLWithPath: exe).lastPathComponent
+        } else {
+            resolvedLabel = "Shell"
+        }
+
+        let activity: ActivityState
+        if !alive {
+            activity = .exited(code: exitCode ?? 0)
+        } else if let existing, case .busy = existing.activity {
+            activity = .busy
+        } else {
+            activity = .idle
+        }
+
+        let program = Self.inferProgram(argv: argv)
+        let workingDir = existing?.workingDirectory.isEmpty == false && existing?.workingDirectory != cwd
+            ? existing!.workingDirectory
+            : cwd
+
+        return Block(
+            id: blockID,
+            label: resolvedLabel,
+            workingDirectory: workingDir,
+            program: program,
+            activity: activity,
+            sandbox: SandboxState(sandboxed: sandboxed, projectRoot: cwd),
+            creator: creator.map(BlockID.init(rawValue:))
+        )
+    }
+
+    private static func inferProgram(argv: [String]) -> ProgramKind {
+        let joined = argv.joined(separator: " ").lowercased()
+        if joined.contains("claude") { return .claude }
+        if joined.contains("codex") { return .codex }
+        if joined.contains("gemini") { return .gemini }
+        if joined.contains("antigravity") { return .antigravity }
+        return .shell
+    }
+}
+
+public struct Nd7dWindowView: Decodable, Equatable, Sendable {
+    public let id: String
+    public let label: String?
+    public let index: Int
+    public let layout: Nd7dLayoutNode
+    public let focusedBlock: String
+    public let zoomedBlock: String?
+    public let blocks: [Nd7dBlockView]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case index
+        case layout
+        case focusedBlock = "focused_block"
+        case zoomedBlock = "zoomed_block"
+        case blocks
+    }
+
+    public func toWindow(existing: Window? = nil) -> Window {
+        let windowID = WindowID(rawValue: id)
+        let blockMap: [BlockID: Block] = blocks.reduce(into: [:]) { map, view in
+            let bid = BlockID(rawValue: view.id)
+            map[bid] = view.toBlock(existing: existing?.blocks[bid])
+        }
+        let resolvedLabel: String
+        if let label, !label.isEmpty {
+            resolvedLabel = label
+        } else if let existingLabel = existing?.label, !existingLabel.isEmpty {
+            resolvedLabel = existingLabel
+        } else {
+            resolvedLabel = "Shell"
+        }
+        return Window(
+            id: windowID,
+            label: resolvedLabel,
+            layout: layout.toSplitNode(),
+            blocks: blockMap,
+            focusedBlock: BlockID(rawValue: focusedBlock),
+            zoomedBlock: zoomedBlock.map(BlockID.init(rawValue:))
+        )
+    }
+}
+
+public struct Nd7dSessionView: Decodable, Equatable, Sendable {
+    public let id: String
+    public let label: String?
+    public let revision: UInt64
+    public let activeWindow: String
+    public let windows: [Nd7dWindowView]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case revision
+        case activeWindow = "active_window"
+        case windows
+    }
+
+    public func toSession(existing: Session? = nil, fallbackIndex: Int = 1) -> Session {
+        let existingWindows: [WindowID: Window] = (existing?.windows ?? []).reduce(into: [:]) {
+            $0[$1.id] = $1
+        }
+        let mappedWindows = windows
+            .sorted { $0.index < $1.index }
+            .map { $0.toWindow(existing: existingWindows[WindowID(rawValue: $0.id)]) }
+        let resolvedLabel: String
+        if let label, !label.isEmpty {
+            resolvedLabel = label
+        } else if let existingLabel = existing?.label, !existingLabel.isEmpty {
+            resolvedLabel = existingLabel
+        } else {
+            resolvedLabel = "Session \(fallbackIndex)"
+        }
+        return Session(
+            id: SessionID(rawValue: id),
+            label: resolvedLabel,
+            windows: mappedWindows
+        )
+    }
+}
+
+public struct Nd7dSessionCreateResult: Decodable, Equatable, Sendable {
+    public let session: Nd7dSessionView
+    public let windowId: String
+    public let blockId: String
+
+    enum CodingKeys: String, CodingKey {
+        case session
+        case windowId = "window_id"
+        case blockId = "block_id"
+    }
+}
+
+public struct Nd7dSessionNewWindowResult: Decodable, Equatable, Sendable {
+    public let session: Nd7dSessionView
+    public let windowId: String
+    public let blockId: String
+
+    enum CodingKeys: String, CodingKey {
+        case session
+        case windowId = "window_id"
+        case blockId = "block_id"
+    }
+}
+
+public struct Nd7dSessionNewSplitResult: Decodable, Equatable, Sendable {
+    public let session: Nd7dSessionView
+    public let windowId: String
+    public let splitId: String
+    public let blockId: String
+
+    enum CodingKeys: String, CodingKey {
+        case session
+        case windowId = "window_id"
+        case splitId = "split_id"
+        case blockId = "block_id"
+    }
+}
+
+public struct Nd7dBlockCloseResult: Decodable, Equatable, Sendable {
+    public let session: Nd7dSessionView?
+    public let sessionDestroyed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case session
+        case sessionDestroyed = "session_destroyed"
+    }
+}
+
+public struct Nd7dSessionAttachResult: Decodable, Equatable, Sendable {
+    public let subscribed: Bool
+    public let currentSeq: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case subscribed
+        case currentSeq = "current_seq"
+    }
+}
+
+public struct Nd7dDataAttachResult: Decodable, Equatable, Sendable {
+    public let block: String
+    public let cols: UInt16
+    public let rows: UInt16
+}

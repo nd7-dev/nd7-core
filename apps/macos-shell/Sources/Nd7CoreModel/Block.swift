@@ -21,6 +21,7 @@ public struct Block: Identifiable, Hashable, Sendable {
     public var workingDirectory: String
     public var program: ProgramKind
     public var activity: ActivityState
+    public var sandbox: SandboxState
 
     /// The block that spawned this one, when an agent did. F4 hangs the
     /// block's default permissions on this.
@@ -32,6 +33,7 @@ public struct Block: Identifiable, Hashable, Sendable {
         workingDirectory: String,
         program: ProgramKind = .shell,
         activity: ActivityState = .idle,
+        sandbox: SandboxState? = nil,
         creator: BlockID? = nil
     ) {
         self.id = id
@@ -39,6 +41,7 @@ public struct Block: Identifiable, Hashable, Sendable {
         self.workingDirectory = workingDirectory
         self.program = program
         self.activity = activity
+        self.sandbox = sandbox ?? SandboxState(sandboxed: false, projectRoot: workingDirectory)
         self.creator = creator
     }
 }
