@@ -9,6 +9,12 @@ public func buildMainMenu() -> NSMenu {
     let appItem = NSMenuItem()
     let appMenu = NSMenu()
     appMenu.addItem(
+        withTitle: "Settings…",
+        action: #selector(MainWindowController.openSettingsAction(_:)),
+        keyEquivalent: ","
+    )
+    appMenu.addItem(.separator())
+    appMenu.addItem(
         withTitle: "Quit nd7",
         action: #selector(NSApplication.terminate(_:)),
         keyEquivalent: "q"
@@ -90,6 +96,23 @@ public func buildMainMenu() -> NSMenu {
     zoomItem.keyEquivalentModifierMask = [.shift, .command]
     viewMenu.addItem(.separator())
 
+    viewMenu.addItem(
+        withTitle: "Bigger",
+        action: #selector(MainWindowController.increaseFontSizeAction(_:)),
+        keyEquivalent: "+"
+    )
+    viewMenu.addItem(
+        withTitle: "Smaller",
+        action: #selector(MainWindowController.decreaseFontSizeAction(_:)),
+        keyEquivalent: "-"
+    )
+    viewMenu.addItem(
+        withTitle: "Actual Size",
+        action: #selector(MainWindowController.resetFontSizeAction(_:)),
+        keyEquivalent: "0"
+    )
+    viewMenu.addItem(.separator())
+
     for (title, key, action) in [
         (
             "Focus Pane Left",
@@ -115,8 +138,30 @@ public func buildMainMenu() -> NSMenu {
         let item = viewMenu.addItem(withTitle: title, action: action, keyEquivalent: key)
         item.keyEquivalentModifierMask = [.option, .command]
     }
+    viewMenu.addItem(.separator())
+    let fullScreenItem = viewMenu.addItem(
+        withTitle: "Enter Full Screen",
+        action: #selector(NSWindow.toggleFullScreen(_:)),
+        keyEquivalent: "f"
+    )
+    fullScreenItem.keyEquivalentModifierMask = [.control, .command]
     viewItem.submenu = viewMenu
     mainMenu.addItem(viewItem)
+
+    let windowItem = NSMenuItem()
+    let windowMenu = NSMenu(title: "Window")
+    windowMenu.addItem(
+        withTitle: "Minimize",
+        action: #selector(NSWindow.performMiniaturize(_:)),
+        keyEquivalent: "m"
+    )
+    windowMenu.addItem(
+        withTitle: "Zoom",
+        action: #selector(NSWindow.performZoom(_:)),
+        keyEquivalent: ""
+    )
+    windowItem.submenu = windowMenu
+    mainMenu.addItem(windowItem)
 
     return mainMenu
 }

@@ -52,6 +52,11 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
         }
     }
 
+    /// Applies a new terminal look (theme colors, font size, cursor style).
+    public func applyAppearance(_ appearance: TerminalAppearance) {
+        surface.applyAppearance(appearance)
+    }
+
     /// Stops listening to the block. Whoever made the pane calls this: the
     /// subscription belongs to the main actor and `deinit` does not run on it,
     /// so the pane cannot let go of it on its own.

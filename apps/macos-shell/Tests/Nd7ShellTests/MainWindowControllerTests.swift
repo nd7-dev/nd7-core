@@ -57,10 +57,13 @@ struct MainWindowControllerTests {
             label: "Caffeine", workingDirectory: "/tmp", program: .shell
         )
         backend.newWindow(in: session, label: "Rayan", workingDirectory: "/tmp", program: .shell)
+        let suite = "dev.nd7.tests.window.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
         let controller = MainWindowController(
             backend: backend,
             showing: backend.sessions[0].windows[0].id,
-            factory: FakeSurfaceFactory()
+            factory: FakeSurfaceFactory(),
+            settings: AppSettings(defaults: defaults)
         )
         return Shell(backend: backend, controller: controller)
     }
@@ -165,6 +168,8 @@ struct MainWindowControllerTests {
         #expect(has(key: "d", modifiers: [.shift, .command], action: #selector(MainWindowController.splitDownAction(_:))))
         #expect(has(key: "w", modifiers: [.command], action: #selector(MainWindowController.closePaneAction(_:))))
         #expect(has(key: "k", modifiers: [.command], action: #selector(MainWindowController.toggleSwitcherAction(_:))))
+        #expect(has(key: ",", modifiers: [.command], action: #selector(MainWindowController.openSettingsAction(_:))))
+        #expect(has(key: "+", modifiers: [.command], action: #selector(MainWindowController.increaseFontSizeAction(_:))))
         #expect(has(key: "\r", modifiers: [.shift, .command], action: #selector(MainWindowController.toggleZoomAction(_:))))
         #expect(has(
             key: String(UnicodeScalar(NSEvent.SpecialKey.leftArrow.rawValue)!),
@@ -183,5 +188,17 @@ struct MainWindowControllerTests {
 
         shell.controller.toggleSwitcherAction(nil)
         #expect(!shell.controller.isSwitcherVisible)
+    }
+
+    @Test func supportsFullscreenAndMaximizesToVisibleScreen() throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let window = try #require(shell.controller.window)
+
+        #expect(window.collectionBehavior.contains(.fullScreenPrimary))
+        let fallback = NSRect(x: 0, y: 0, width: 800, height: 600)
+        let standard = shell.controller.windowWillUseStandardFrame(window, defaultFrame: fallback)
+        #expect(standard.width >= 640)
+        #expect(standard.height >= 420)
     }
 }

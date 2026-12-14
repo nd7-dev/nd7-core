@@ -35,12 +35,28 @@ public final class PaneLayoutView: NSView {
     private var layout: SplitNode?
     private var zoomedBlock: BlockID?
     private var focusedBlock: BlockID?
+    private var theme: AppTheme = ThemeCatalog.defaultTheme
+    private var showHeaders: Bool = true
     private var panes: [BlockID: TerminalPaneController] = [:]
     private var cards: [BlockID: PaneCardView] = [:]
     private var dividerViews: [SplitID: SplitDividerView] = [:]
 
+    /// Applies the active theme and header visibility to all visible pane cards
+    /// and split divider highlights.
+    public func applyTheme(_ theme: AppTheme, showHeaders: Bool) {
+        self.theme = theme
+        self.showHeaders = showHeaders
+        for card in cards.values {
+            card.applyTheme(theme)
+            card.setHeaderVisible(showHeaders)
+        }
+        for divider in dividerViews.values {
+            divider.setAccentColor(theme.focusRingColor)
+        }
+    }
+
     /// The space between two panes, and half of it around the edge.
-    private static let gap: CGFloat = 6
+    private static let gap: CGFloat = 2
 
     /// Minimum hit width/height of a draggable divider strip.
     private static let dividerHitThickness: CGFloat = 8
@@ -153,6 +169,8 @@ public final class PaneLayoutView: NSView {
 
     private func makeCard(for block: BlockID) -> PaneCardView {
         let card = PaneCardView()
+        card.applyTheme(theme)
+        card.setHeaderVisible(showHeaders)
         card.header.onClick = { [weak self] in self?.focus(block) }
         card.header.onSplit = { [weak self] axis in self?.onSplit?(block, axis) }
         card.header.onToggleZoom = { [weak self] in self?.onToggleZoom?(block) }
@@ -193,6 +211,7 @@ public final class PaneLayoutView: NSView {
 
     private func makeDividerView(for divider: SplitDivider) -> SplitDividerView {
         let view = SplitDividerView(divider: divider)
+        view.setAccentColor(theme.focusRingColor)
         view.onDrag = { [weak self] splitID, point, axis, parentRect in
             let nextRatio = Self.ratio(for: point, along: axis, in: parentRect)
             self?.onResizeSplit?(splitID, nextRatio)
@@ -325,6 +344,10 @@ private final class SplitDividerView: NSView {
             window?.invalidateCursorRects(for: self)
         }
         layOutIndicator()
+    }
+
+    func setAccentColor(_ color: NSColor) {
+        indicator.layer?.backgroundColor = color.cgColor
     }
 
     override func setFrameSize(_ newSize: NSSize) {

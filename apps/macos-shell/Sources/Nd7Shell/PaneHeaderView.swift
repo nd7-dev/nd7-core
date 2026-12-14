@@ -46,12 +46,20 @@ public func sandboxBadge(sandboxed: Bool) -> SandboxBadgeContent {
     }
 }
 
+/// Text shown in the pane header when a process ends with a non-zero status.
+public func exitedBadgeTitle(for activity: ActivityState) -> String? {
+    if case let .exited(code) = activity {
+        return "exited (\(code))"
+    }
+    return nil
+}
+
 /// The top bar of a single terminal pane: program icon, block title,
 /// home-abbreviated working directory, the two-state sandbox badge, and dim
 /// split / zoom / close controls.
 @MainActor
 public final class PaneHeaderView: NSView {
-    public static let height: CGFloat = 28
+    public static let height: CGFloat = 26
 
     public var onClick: (() -> Void)?
     public var onSplit: ((SplitAxis) -> Void)?
@@ -61,6 +69,7 @@ public final class PaneHeaderView: NSView {
     private let iconView = NSImageView()
     private let titleField = NSTextField(labelWithString: "")
     private let directoryField = NSTextField(labelWithString: "")
+    private let exitedBadge = NSTextField(labelWithString: "")
     private let badgeGlass = NSGlassEffectView()
     private let badgeIcon = NSImageView()
     private let badgeLabel = NSTextField(labelWithString: "")
@@ -110,6 +119,13 @@ public final class PaneHeaderView: NSView {
         titleField.stringValue = block.label
         directoryField.stringValue = abbreviateHomePath(block.workingDirectory)
 
+        if let exited = exitedBadgeTitle(for: block.activity) {
+            exitedBadge.stringValue = " \(exited) "
+            exitedBadge.isHidden = false
+        } else {
+            exitedBadge.isHidden = true
+        }
+
         let badge = sandboxBadge(sandboxed: isSandboxed)
         badgeLabel.stringValue = badge.title
         badgeIcon.image = NSImage(
@@ -139,6 +155,11 @@ public final class PaneHeaderView: NSView {
 
     func setEmphasized(_ emphasized: Bool) {
         titleField.textColor = emphasized ? .labelColor : .secondaryLabelColor
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        layer?.backgroundColor = theme.headerTintColor.cgColor
+        hairline.layer?.backgroundColor = theme.headerDividerColor.cgColor
     }
 
     private func setUpViews() {
@@ -214,7 +235,16 @@ public final class PaneHeaderView: NSView {
         leftStack.spacing = 6
         leftStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let rightStack = NSStackView(views: [badgeGlass, controls])
+        exitedBadge.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        exitedBadge.textColor = .systemRed
+        exitedBadge.wantsLayer = true
+        exitedBadge.layer?.cornerRadius = 4
+        exitedBadge.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.16).cgColor
+        exitedBadge.isHidden = true
+        exitedBadge.setContentHuggingPriority(.required, for: .horizontal)
+        exitedBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let rightStack = NSStackView(views: [exitedBadge, badgeGlass, controls])
         rightStack.orientation = .horizontal
         rightStack.alignment = .centerY
         rightStack.spacing = 8
@@ -276,20 +306,20 @@ public final class PaneHeaderView: NSView {
 final class PaneCardView: NSView {
     let header = PaneHeaderView()
     private var terminalView: NSView?
+    private var theme: AppTheme = ThemeCatalog.defaultTheme
+    private var isFocusedState = false
+    private var showRingState = false
+    private var headerVisible = true
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
-        layer?.backgroundColor = NSColor(
-            srgbRed: 0x11 / 255.0, green: 0x13 / 255.0, blue: 0x18 / 255.0, alpha: 0.96
-        ).cgColor
-
         addSubview(header)
+        applyTheme(theme)
     }
 
     @available(*, unavailable)
@@ -310,14 +340,24 @@ final class PaneCardView: NSView {
         terminalView = nil
     }
 
+    func applyTheme(_ theme: AppTheme) {
+        self.theme = theme
+        layer?.backgroundColor = theme.backgroundNSColor.cgColor
+        header.applyTheme(theme)
+        updateBorder()
+    }
+
+    func setHeaderVisible(_ visible: Bool) {
+        guard headerVisible != visible else { return }
+        headerVisible = visible
+        header.isHidden = !visible
+        layOutChildren()
+    }
+
     func setFocused(_ focused: Bool, showRing: Bool) {
-        if showRing && focused {
-            layer?.borderWidth = 1.5
-            layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
-        } else {
-            layer?.borderWidth = 1
-            layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
-        }
+        isFocusedState = focused
+        showRingState = showRing
+        updateBorder()
         header.setEmphasized(!showRing || focused)
     }
 
@@ -326,8 +366,18 @@ final class PaneCardView: NSView {
         layOutChildren()
     }
 
+    private func updateBorder() {
+        if showRingState && isFocusedState {
+            layer?.borderWidth = 1.5
+            layer?.borderColor = theme.focusRingColor.cgColor
+        } else {
+            layer?.borderWidth = 1
+            layer?.borderColor = theme.cardBorderColor.cgColor
+        }
+    }
+
     private func layOutChildren() {
-        let headerHeight = min(PaneHeaderView.height, bounds.height)
+        let headerHeight = headerVisible ? min(PaneHeaderView.height, bounds.height) : 0
         header.frame = NSRect(
             x: 0,
             y: bounds.height - headerHeight,

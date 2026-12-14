@@ -28,7 +28,8 @@ let package = Package(
         .target(name: "Nd7CoreModel"),
         .target(
             name: "Nd7Shell",
-            dependencies: ["Nd7TerminalSurface", "Nd7CoreModel"]
+            dependencies: ["Nd7TerminalSurface", "Nd7CoreModel"],
+            resources: [.process("Resources")]
         ),
         .executableTarget(
             name: "Nd7App",

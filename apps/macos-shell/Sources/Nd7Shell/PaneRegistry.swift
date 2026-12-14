@@ -13,6 +13,7 @@ public final class PaneRegistry {
 
     private let backend: any Nd7Backend
     private let factory: any TerminalSurfaceFactory
+    private var appearance: TerminalAppearance?
 
     public init(backend: any Nd7Backend, factory: any TerminalSurfaceFactory) {
         self.backend = backend
@@ -23,8 +24,19 @@ public final class PaneRegistry {
     public func pane(for block: BlockID) -> TerminalPaneController {
         if let pane = panes[block] { return pane }
         let pane = TerminalPaneController(backend: backend, block: block, factory: factory)
+        if let appearance {
+            pane.applyAppearance(appearance)
+        }
         panes[block] = pane
         return pane
+    }
+
+    /// Updates the appearance of every live pane and remembers it for future panes.
+    public func applyAppearance(_ appearance: TerminalAppearance) {
+        self.appearance = appearance
+        for pane in panes.values {
+            pane.applyAppearance(appearance)
+        }
     }
 
     /// Closes the panes of the blocks the workspace no longer holds.

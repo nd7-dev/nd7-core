@@ -34,41 +34,60 @@ public func sidebarIcon(for program: ProgramKind) -> (symbol: String, tint: Colo
 struct SidebarView: View {
     let backend: any Nd7Backend
     let shown: ShownWindow
+    let settings: AppSettings
     let select: (WindowID) -> Void
+    let openSettings: () -> Void
 
     var body: some View {
-        List(selection: selection) {
-            HStack(spacing: 8) {
-                Image(systemName: "laptopcomputer")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18, height: 18)
-                Text("This Mac")
-                    .font(.system(size: 13, weight: .medium))
-            }
-            .selectionDisabled(true)
-            ForEach(backend.sessions) { session in
-                Section {
-                    ForEach(session.windows) { window in
-                        WindowRow(window: window)
-                            .tag(window.id)
-                            .contextMenu {
-                                Button("Close Window", role: .destructive) {
-                                    for block in window.layout.leaves {
-                                        backend.closeBlock(block)
+        VStack(spacing: 0) {
+            List(selection: selection) {
+                HStack(spacing: 8) {
+                    Image(systemName: "laptopcomputer")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                    Text("This Mac")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .selectionDisabled(true)
+                ForEach(backend.sessions) { session in
+                    Section {
+                        ForEach(session.windows) { window in
+                            WindowRow(window: window, showBusy: settings.showBusyIndicators)
+                                .tag(window.id)
+                                .contextMenu {
+                                    Button("Close Window", role: .destructive) {
+                                        for block in window.layout.leaves {
+                                            backend.closeBlock(block)
+                                        }
                                     }
                                 }
-                            }
+                        }
+                    } header: {
+                        Text(session.label)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .textCase(nil)
                     }
-                } header: {
-                    Text(session.label)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .textCase(nil)
                 }
             }
+            .listStyle(.sidebar)
+
+            HStack {
+                Spacer()
+                Button(action: openSettings) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Settings (⌘,)")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
         }
-        .listStyle(.sidebar)
     }
 
     /// Picking a row is a request to show that window, not a change the
@@ -87,6 +106,7 @@ struct SidebarView: View {
 /// One window: the icon of what it runs, then its label.
 private struct WindowRow: View {
     let window: Nd7CoreModel.Window
+    let showBusy: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -97,7 +117,7 @@ private struct WindowRow: View {
             // The busy indicator lands at the trailing edge, so a long label
             // stops short of it rather than running under it.
             Spacer(minLength: 20)
-            if isBusy {
+            if showBusy && isBusy {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)

@@ -125,6 +125,11 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// The size the surface draws cells at. The composition overlay matches it.
     private var fontSize: CGFloat = 13
 
+    /// Colors used by the marked-text composition overlay, kept in sync with
+    /// the active theme.
+    private var overlayForeground: NSColor = .textColor
+    private var overlayBackground: NSColor = .textBackgroundColor
+
     /// The text an input method is composing, empty when none is in flight.
     private var markedText = ""
 
@@ -300,15 +305,22 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         scheduleRender()
     }
 
-    /// Applies the part of the look the renderer takes: the font size.
-    ///
-    /// The font family is fixed when the surface is made, and the colors come
-    /// from the terminal's own palette, so `nd7-render` has nothing to set them
-    /// with.
+    /// Applies the active font size, terminal color palette (via xterm OSC
+    /// 10/11/12/4), cursor shape (via DECSCUSR), and IME overlay colors.
     public func applyAppearance(_ appearance: TerminalAppearance) {
         guard let surface else { return }
         fontSize = appearance.font.pointSize
+        overlayForeground = appearance.foreground
+        overlayBackground = appearance.background
+        markedTextOverlay?.backgroundColor = overlayBackground
+
         publish(nd7_surface_set_font_size(surface, Float(fontSize)))
+
+        let sequence = appearance.vtSequence()
+        sequence.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            _ = nd7_surface_feed(surface, base, UInt(sequence.count))
+        }
         _ = nd7_surface_render_force(surface)
     }
 
@@ -820,10 +832,11 @@ extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
             string: markedText,
             attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
-                .foregroundColor: NSColor.textColor,
+                .foregroundColor: overlayForeground,
                 .underlineStyle: NSUnderlineStyle.single.rawValue,
             ]
         )
+        overlay.backgroundColor = overlayBackground
         overlay.sizeToFit()
         overlay.setFrameOrigin(compositionAnchor().origin)
     }
@@ -831,7 +844,7 @@ extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
     private func makeMarkedTextOverlay() -> NSTextField {
         let overlay = NSTextField(labelWithString: "")
         overlay.drawsBackground = true
-        overlay.backgroundColor = .textBackgroundColor
+        overlay.backgroundColor = overlayBackground
         addSubview(overlay)
         markedTextOverlay = overlay
         return overlay

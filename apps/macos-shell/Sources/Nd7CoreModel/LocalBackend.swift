@@ -17,6 +17,11 @@ public final class LocalNd7Backend: Nd7Backend {
     /// Local shells run directly on the host without `nd7d`'s sandbox.
     public var isSandboxed: Bool { false }
 
+    /// When `true`, a shell that exits cleanly (`code == 0`, e.g. `exit` or
+    /// `⌃D`) closes its pane automatically. Non-zero exits stay open so error
+    /// output remains readable.
+    @ObservationIgnored public var closeOnCleanExit: Bool = true
+
     private let now: () -> Date
     private let shell: String
     private let afterDelay: @MainActor (
@@ -279,11 +284,16 @@ public final class LocalNd7Backend: Nd7Backend {
         return exists && isDirectory.boolValue ? path : NSHomeDirectory()
     }
 
-    /// A shell that ends leaves its block behind, so what it printed stays on
-    /// screen and the user can read why it went.
+    /// A clean exit (`code == 0`, e.g. typing `exit` or `⌃D`) closes the block
+    /// automatically. A non-zero exit leaves the block behind with its status
+    /// code so the user can read why it failed.
     private func shellExited(_ block: BlockID, code: Int32) {
         ptys[block] = nil
         guard let place = place(ofBlock: block) else { return }
+        if code == 0, closeOnCleanExit {
+            closeBlock(block)
+            return
+        }
         update(at: place) { $0.blocks[block]?.activity = .exited(code: code) }
     }
 

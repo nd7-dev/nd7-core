@@ -160,6 +160,17 @@ struct LocalDataPlaneTests {
         #expect(kill(pid, 0) == -1)
     }
 
+    @Test func aShellThatExitsCleanlyClosesItsBlock() async {
+        let (backend, block) = backendWithOneBlock()
+        subscribe(backend, to: block)
+
+        backend.sendInput(Data("exit 0\n".utf8), to: block)
+
+        await waitFor("the block to close on clean exit") {
+            backend.sessions.isEmpty
+        }
+    }
+
     @Test func aShellThatExitsLeavesItsCodeOnTheBlock() async {
         let (backend, block) = backendWithOneBlock()
         subscribe(backend, to: block)

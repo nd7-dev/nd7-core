@@ -16,11 +16,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
     /// The panes of every block the window has shown.
     public let registry: PaneRegistry
 
+    /// User preferences observed live by the window, sidebar, panes, and
+    /// Settings window.
+    public let settings: AppSettings
+
     private let backend: any Nd7Backend
     private let host: NSWindow
     private let paneLayout = PaneLayoutView()
     private let shown: ShownWindow
     private var switcherView: NSView?
+    private var settingsController: SettingsWindowController?
     private var paneTopConstraint: NSLayoutConstraint?
     private var sidebarCollapseObservation: NSKeyValueObservation?
 
@@ -28,9 +33,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
     public var isSwitcherVisible: Bool { switcherView != nil }
 
     public init(
-        backend: any Nd7Backend, showing window: WindowID, factory: any TerminalSurfaceFactory
+        backend: any Nd7Backend,
+        showing window: WindowID,
+        factory: any TerminalSurfaceFactory,
+        settings: AppSettings = AppSettings()
     ) {
         self.backend = backend
+        self.settings = settings
         self.registry = PaneRegistry(backend: backend, factory: factory)
         self.shown = ShownWindow(id: window)
 
@@ -43,6 +52,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         host.titleVisibility = .hidden
         host.titlebarAppearsTransparent = true
         host.appearance = NSAppearance(named: .darkAqua)
+        host.collectionBehavior.insert(.fullScreenPrimary)
+        host.minSize = NSSize(width: 640, height: 420)
         self.host = host
 
         super.init(window: host)
@@ -58,7 +69,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             [weak self] item, _ in
             let collapsed = item.isCollapsed
             MainActor.assumeIsolated {
-                self?.paneTopConstraint?.constant = collapsed ? 44 : 8
+                self?.paneTopConstraint?.constant = collapsed ? 40 : 3
             }
         }
 
@@ -73,6 +84,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         host.toolbar = toolbar
         host.toolbarStyle = .unified
 
+        followSettings()
         follow()
     }
 
@@ -102,6 +114,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         registry.closeAll()
     }
 
+    public func windowWillUseStandardFrame(
+        _ window: NSWindow, defaultFrame newFrame: NSRect
+    ) -> NSRect {
+        window.screen?.visibleFrame ?? newFrame
+    }
+
     // MARK: - The two halves of the window
 
     private func makeSidebarItem() -> NSSplitViewItem {
@@ -109,7 +127,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             rootView: SidebarView(
                 backend: backend,
                 shown: shown,
-                select: { [weak self] window in self?.show(window) }
+                settings: settings,
+                select: { [weak self] window in self?.show(window) },
+                openSettings: { [weak self] in self?.openSettingsAction(nil) }
             )
         )
         sidebar.preferredContentSize = NSSize(width: 240, height: 700)
@@ -141,14 +161,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
 
         let safe = content.view.safeAreaLayoutGuide
         let topConstraint = paneLayout.topAnchor.constraint(
-            equalTo: content.view.topAnchor, constant: 8
+            equalTo: content.view.topAnchor, constant: 3
         )
         paneTopConstraint = topConstraint
         NSLayoutConstraint.activate([
-            paneLayout.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 6),
-            paneLayout.trailingAnchor.constraint(equalTo: content.view.trailingAnchor, constant: -8),
+            paneLayout.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 2),
+            paneLayout.trailingAnchor.constraint(equalTo: content.view.trailingAnchor, constant: -3),
             topConstraint,
-            paneLayout.bottomAnchor.constraint(equalTo: content.view.bottomAnchor, constant: -8),
+            paneLayout.bottomAnchor.constraint(equalTo: content.view.bottomAnchor, constant: -3),
         ])
 
         paneLayout.onSplit = { [weak self] block, axis in
@@ -313,6 +333,29 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         }
     }
 
+    /// Opens and focuses the Settings window (`⌘,`).
+    @objc public func openSettingsAction(_ sender: Any?) {
+        let controller = settingsController ?? SettingsWindowController(settings: settings)
+        settingsController = controller
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Increases terminal font size (`⌘+`).
+    @objc public func increaseFontSizeAction(_ sender: Any?) {
+        settings.increaseFontSize()
+    }
+
+    /// Decreases terminal font size (`⌘-`).
+    @objc public func decreaseFontSizeAction(_ sender: Any?) {
+        settings.decreaseFontSize()
+    }
+
+    /// Resets terminal font size to the default (`⌘0`).
+    @objc public func resetFontSizeAction(_ sender: Any?) {
+        settings.resetFontSize()
+    }
+
     private func presentSwitcher() {
         guard switcherView == nil, let container = host.contentView else { return }
         let overlay = NSHostingView(
@@ -353,7 +396,24 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         return window.focusedBlock ?? window.layout.leaves.first
     }
 
-    // MARK: - Following the workspace
+    // MARK: - Following settings and workspace
+
+    /// Applies theme, typography, cursor, and lifecycle preferences live
+    /// whenever `AppSettings` changes.
+    private func followSettings() {
+        withObservationTracking {
+            let theme = settings.theme
+            let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
+            host.appearance = NSAppearance(named: appearanceName)
+            paneLayout.applyTheme(theme, showHeaders: settings.showPaneHeaders)
+            registry.applyAppearance(settings.terminalAppearance)
+            if let local = backend as? LocalNd7Backend {
+                local.closeOnCleanExit = settings.closeOnCleanExit
+            }
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followSettings() }
+        }
+    }
 
     /// Lays the shown window out and waits for the next change to the
     /// workspace, which brings us back here. Every change — a split, a closed

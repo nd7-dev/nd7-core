@@ -1,5 +1,21 @@
 import AppKit
 
+/// Cursor shape rendered by a terminal surface.
+public enum TerminalCursorStyle: String, CaseIterable, Codable, Sendable {
+    case block
+    case underline
+    case bar
+
+    /// DECSCUSR parameter for `CSI Ps SP q`.
+    public func decscusrCode(blinking: Bool) -> Int {
+        switch self {
+        case .block: blinking ? 1 : 2
+        case .underline: blinking ? 3 : 4
+        case .bar: blinking ? 5 : 6
+        }
+    }
+}
+
 /// How a terminal surface should look. The shell supplies it; the engine
 /// decides how to honour it.
 public struct TerminalAppearance {
@@ -18,18 +34,63 @@ public struct TerminalAppearance {
     /// The color behind selected text.
     public var selectionColor: NSColor
 
+    /// Optional 16-color ANSI palette (indices 0...15).
+    public var palette: [NSColor]
+
+    /// Cursor shape (`block`, `underline`, or `bar`).
+    public var cursorStyle: TerminalCursorStyle
+
+    /// Whether the cursor blinks.
+    public var cursorBlink: Bool
+
     public init(
         font: NSFont,
         foreground: NSColor,
         background: NSColor,
         cursorColor: NSColor,
-        selectionColor: NSColor
+        selectionColor: NSColor,
+        palette: [NSColor] = [],
+        cursorStyle: TerminalCursorStyle = .block,
+        cursorBlink: Bool = false
     ) {
         self.font = font
         self.foreground = foreground
         self.background = background
         self.cursorColor = cursorColor
         self.selectionColor = selectionColor
+        self.palette = palette
+        self.cursorStyle = cursorStyle
+        self.cursorBlink = cursorBlink
+    }
+
+    /// Encodes the appearance's colors and cursor shape as standard xterm OSC
+    /// and DECSCUSR sequences (`OSC 10/11/12`, `OSC 4;0..15`, `CSI Ps SP q`).
+    public func vtSequence() -> Data {
+        var seq = ""
+        if let fg = Self.hexString(foreground) {
+            seq += "\u{1B}]10;\(fg)\u{1B}\\"
+        }
+        if let bg = Self.hexString(background) {
+            seq += "\u{1B}]11;\(bg)\u{1B}\\"
+        }
+        if let cur = Self.hexString(cursorColor) {
+            seq += "\u{1B}]12;\(cur)\u{1B}\\"
+        }
+        for (index, color) in palette.prefix(16).enumerated() {
+            if let hex = Self.hexString(color) {
+                seq += "\u{1B}]4;\(index);\(hex)\u{1B}\\"
+            }
+        }
+        seq += "\u{1B}[\(cursorStyle.decscusrCode(blinking: cursorBlink)) q"
+        return Data(seq.utf8)
+    }
+
+    private static func hexString(_ color: NSColor) -> String? {
+        guard let rgb = color.usingColorSpace(.sRGB) else { return nil }
+        let r = Int((min(1, max(0, rgb.redComponent)) * 255).rounded())
+        let g = Int((min(1, max(0, rgb.greenComponent)) * 255).rounded())
+        let b = Int((min(1, max(0, rgb.blueComponent)) * 255).rounded())
+        return String(format: "#%02x%02x%02x", r, g, b)
     }
 }
 

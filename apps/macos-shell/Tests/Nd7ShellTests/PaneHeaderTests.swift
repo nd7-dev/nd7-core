@@ -26,4 +26,10 @@ struct PaneHeaderTests {
         #expect(unsandboxed.title == "unsandboxed (--no-sandbox)")
         #expect(unsandboxed.isWarning)
     }
+
+    @Test func formatsExitedStatusOnlyWhenExited() {
+        #expect(exitedBadgeTitle(for: .idle) == nil)
+        #expect(exitedBadgeTitle(for: .busy) == nil)
+        #expect(exitedBadgeTitle(for: .exited(code: 7)) == "exited (7)")
+    }
 }
