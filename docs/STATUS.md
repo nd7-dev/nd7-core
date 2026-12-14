@@ -1,8 +1,8 @@
 # Status of nd7-core
 
-Snapshot at commit `b44d42d` (2026-10-09, 141 commits on `main`).
+Snapshot on `main` (2026-12-14, after merging Spike S2 / ADR-0011).
 
-`nd7-core` is a Rust crate (`nd7_core`, edition 2024, MIT) that gives AI coding agents — Claude Code and Codex CLI — a kernel sandbox and a tamper-evident audit log. It is pre-alpha and macOS-first: recording and vault shipping run on macOS and Linux, while kernel sandboxing is macOS Seatbelt only.
+`nd7-core` is a Cargo workspace (`nd7_core` + `crates/nd7-render`, edition 2024, MIT) paired with a native Swift/AppKit macOS terminal MVP (`apps/macos/`). It gives AI coding agents — Claude Code and Codex CLI — a kernel sandbox and tamper-evident audit log, and now includes the GPU terminal renderer and macOS shell on top of [`libnd7term`](https://github.com/nd7-dev/libnd7term). Recording, vault shipping, and `nd7-render` build and test on macOS and Linux; kernel sandboxing and the native GUI client are macOS-first.
 
 ## Binaries and commands
 
@@ -61,6 +61,16 @@ Modules: `src/policy.rs`, `src/session.rs`, `src/sandbox.rs`, `src/hook_prefix.r
   - **Open broker (`src/open_proxy.rs`):** puts an `open` shim first on `PATH` that calls `nd7 open`, talking to `<session>/open.sock` (reachable from the floor only). Opens a single `https://` URL anywhere or `http://` to `localhost`/`127.0.0.1` via `/usr/bin/open` outside the sandbox; refuses everything else; logs verdicts to `<state>/open.log`.
   - **GPG stand-in (`src/bin/nd7.rs`, [Spike F](spikes/2026-09-23-F-gpg-agent.md)):** launches `gpg-agent`, creates a temporary `GNUPGHOME` symlinking `pubring.kbx`, `gpg.conf` and `S.gpg-agent -> ~/.gnupg/S.gpg-agent.extra` (the restricted socket, blocking key export, loopback pinentry and agent control), and copies `trustdb.gpg` so gpg does not die on Seatbelt's `EPERM`.
 
+### 4. Terminal renderer & native macOS MVP (`crates/nd7-render`, `apps/macos/`)
+
+Modules: `crates/nd7-render/src/` (`atlas.rs`, `font.rs`, `scene.rs`, `shader.wgsl`, `gpu.rs`, `surface.rs`, `ffi.rs`), `scripts/build-macos-xcframework.sh`, `apps/macos/Sources/Nd7Terminal/` (`main.swift`, `AppDelegate.swift`, `TerminalView.swift`, `PtyProcess.swift`, `KeyMapping.swift`). Design: [DECISIONS.md](DECISIONS.md) (ADR-0009..0011), [docs/rex/libnd7term.md](rex/libnd7term.md), [Spike S2](spikes/2026-12-14-S2-rendering.md).
+
+- Consumes `nd7term` pinned to `https://github.com/nd7-dev/libnd7term` (`7e4fa6b`, 100% non-kitty `libghostty-vt` 1.1.0 parity, 972/972 tests).
+- `wgpu` GPU renderer (`metal` + `wgsl` on macOS attaching directly to `CAMetalLayer`; Vulkan on Linux; offscreen target for tests/benchmarks) drawing 2 instanced calls/frame (`RectInstance` + `GlyphInstance`).
+- Portable `swash` + `fontdb` + `memmap2` font stack with O(1) ASCII cache and lazy `mmap` fallback loading for Apple/Noto Color Emoji, symbols, and CJK into dual dynamic shelf-packed atlases (`R8Unorm` + `Rgba8UnormSrgb`).
+- Minimal opaque C ABI (`Nd7Surface*`, `cbindgen` header + `module.modulemap`) packaged into `build/Nd7Render.xcframework`; OSC 52 clipboard reads denied by default.
+- Native Swift/AppKit local terminal MVP (`apps/macos/`) spawning `/bin/zsh -l` via `openpty` + `posix_spawn` (`POSIX_SPAWN_SETSID`). Measured **0.455 ms p50** keystroke-to-present latency (target < 10 ms), 1.54 ms 80×24 SGR frame, 75.4 MB RSS, 7.0 MB executable.
+
 ## Milestones ([PHASE-1.md](PHASE-1.md))
 
 - **Done:** M0 (schema & frame format), M1 (one event in/out), M3 (Phase 1 event kinds), M4 (BLAKE3 hash chain, flock, head repair, verify), M6 (latency benchmarks & error exit codes), M7 (size check & verbatim content policy, ADR-0006).
@@ -77,7 +87,8 @@ One unmerged remote branch exists: `origin/control-ssh-connections-with-an-allow
 - Adds `toml` to `Cargo.toml` and introduces `src/config.rs`, a strict TOML parser (`#[serde(deny_unknown_fields)]`) for `~/.nd7/config.toml` and `~/.nd7/sessions/<pid>/config.toml`.
 - Currently defines `[ssh] hosts = [...]` as the start of host-allowlist filtering for the ssh-agent proxy. Not yet wired into `ssh_proxy.rs`.
 - `libnd7term` (`https://github.com/nd7-dev/libnd7term`, pinned at `7e4fa6b`): complete non-kitty `libghostty-vt` 1.1.0 parity (972/972 tests, pure safe Rust API).
-- Spike S2 (`crates/nd7-render` + `apps/macos/` local Swift/AppKit terminal MVP): complete on `spike/s2-rendering`; measured 0.455 ms p50 keystroke-to-present latency on `CAMetalLayer` ([Spike S2 report](spikes/2026-12-14-S2-rendering.md), [ADR-0011](DECISIONS.md)).
+- Spike S2 (`crates/nd7-render` + `apps/macos/` local Swift/AppKit terminal MVP): merged to `main`; measured 0.455 ms p50 keystroke-to-present latency on `CAMetalLayer` ([Spike S2 report](spikes/2026-12-14-S2-rendering.md), [ADR-0011](DECISIONS.md)).
+- Next up: Spike S3 (macOS peer identity) and `nd7d` + `nd7-proto` (F1–F4), then wiring `apps/macos/` into `nd7d` (F5) and interactive permission requests via `nd7 mcp` (F6).
 
 ## Known limits
 
@@ -90,8 +101,6 @@ One unmerged remote branch exists: `origin/control-ssh-connections-with-an-allow
 
 ## Doc drift to fix later
 
-- `README.md` layout section omits `open_proxy.rs`, `ssh_proxy.rs`, `ssh_agent.rs`, and the gpg stand-in.
-- `docs/ARCHITECTURE.md` still describes `nd7 show` and `nd7 sessions`, which were dropped with M5.
 - `src/bin/nd7.rs` module doc comment still says `` `sessions` and `show` arrive with milestone M5 ``.
 
 ## How to build and test
