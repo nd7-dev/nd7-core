@@ -194,6 +194,18 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func makeBackingLayer() -> CALayer { metalLayer }
 
+    /// Normalizes an OSC 7 payload (either a `file://host/path` URI or a raw
+    /// POSIX path) into a clean local directory path.
+    public static func normalizeWorkingDirectory(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("file://"), let url = URL(string: trimmed) {
+            let path = url.path
+            return path.isEmpty ? nil : path
+        }
+        return trimmed.hasPrefix("/") ? trimmed : nil
+    }
+
     // MARK: - Native surface
 
     private func createSurface() {
@@ -240,7 +252,20 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                     surface.delegate?.surface(surface, didChangeTitle: title)
                 }
             },
-            pwd_changed: nil,
+            pwd_changed: { userData, utf8, length in
+                guard let userData, let utf8, length > 0 else { return }
+                MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    let raw = String(
+                        decoding: UnsafeBufferPointer(start: utf8, count: Int(length)),
+                        as: UTF8.self
+                    )
+                    if let path = Nd7RenderSurface.normalizeWorkingDirectory(raw) {
+                        surface.delegate?.surface(surface, didChangeWorkingDirectory: path)
+                    }
+                }
+            },
             bell: { userData in
                 guard let userData else { return }
                 MainActor.assumeIsolated {

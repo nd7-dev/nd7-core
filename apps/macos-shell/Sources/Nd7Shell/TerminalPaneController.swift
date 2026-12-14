@@ -81,6 +81,10 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
         backend.setLabel(title, forBlock: block)
     }
 
+    public func surface(_ surface: any TerminalSurface, didChangeWorkingDirectory path: String) {
+        backend.setWorkingDirectory(path, forBlock: block)
+    }
+
     public func surfaceDidRingBell(_ surface: any TerminalSurface) {
         NSSound.beep()
     }

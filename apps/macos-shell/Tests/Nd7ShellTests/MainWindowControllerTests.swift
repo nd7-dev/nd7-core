@@ -226,4 +226,43 @@ struct MainWindowControllerTests {
         #expect(abs(window.frame.width - standard.width) < 4)
         #expect(abs(window.frame.height - standard.height) < 4)
     }
+
+    @Test func splitsNewWindowsAndNewSessionsInheritWorkingDirectory() throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+
+        let targetDir = "/private/var/tmp"
+        let firstBlock = shell.block(inWindow: 0)
+        shell.backend.setWorkingDirectory(targetDir, forBlock: firstBlock)
+
+        // Split inherits the source pane's live working directory.
+        shell.controller.splitRightAction(nil)
+        let splitBlock = try #require(shell.windows[0].focusedBlock)
+        #expect(splitBlock != firstBlock)
+        #expect(shell.windows[0].blocks[splitBlock]?.workingDirectory == targetDir)
+
+        // New window inherits the active pane's working directory.
+        let beforeWindows = shell.backend.sessions[0].windows.count
+        shell.controller.newWindowAction(nil)
+        #expect(shell.backend.sessions[0].windows.count == beforeWindows + 1)
+        let createdWindow = try #require(shell.backend.sessions[0].windows.last)
+        let createdWindowBlock = try #require(createdWindow.layout.leaves.first)
+        #expect(createdWindow.blocks[createdWindowBlock]?.workingDirectory == targetDir)
+
+        // New session inherits the active pane's working directory.
+        let beforeSessions = shell.backend.sessions.count
+        shell.controller.newSessionAction(nil)
+        #expect(shell.backend.sessions.count == beforeSessions + 1)
+        let createdSession = try #require(shell.backend.sessions.last)
+        let createdSessionBlock = try #require(createdSession.windows.first?.layout.leaves.first)
+        #expect(createdSession.windows.first?.blocks[createdSessionBlock]?.workingDirectory == targetDir)
+
+        // OSC 7 file:// URI normalization.
+        #expect(
+            Nd7RenderSurface.normalizeWorkingDirectory("file://MacBook.local/Users/ahmed/My%20Code")
+                == "/Users/ahmed/My Code"
+        )
+        #expect(Nd7RenderSurface.normalizeWorkingDirectory("/tmp/work") == "/tmp/work")
+        #expect(Nd7RenderSurface.normalizeWorkingDirectory("relative/path") == nil)
+    }
 }

@@ -145,6 +145,23 @@ public final class PtyProcess {
         waitpid(pid, &status, 0)
     }
 
+    /// Queries the live working directory of the child process via macOS
+    /// `proc_pidinfo(PROC_PIDVNODEPATHINFO)`. Returns `nil` when no process is
+    /// running or the path cannot be read.
+    public var currentWorkingDirectory: String? {
+        guard childPid > 0 else { return nil }
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        let written = proc_pidinfo(childPid, PROC_PIDVNODEPATHINFO, 0, &info, size)
+        guard written == size else { return nil }
+        return withUnsafePointer(to: info.pvi_cdir.vip_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
+                let path = String(cString: cStr)
+                return path.isEmpty ? nil : path
+            }
+        }
+    }
+
     private func windowSize(_ grid: GridSize) -> winsize {
         winsize(
             ws_row: UInt16(clamping: grid.rows),

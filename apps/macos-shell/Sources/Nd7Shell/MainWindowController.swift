@@ -292,7 +292,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         updateRailVisibility()
     }
 
-    /// Opens a shell in a new window of the session the screen is already in (⌘T).
+    /// Opens a shell in a new window of the session the screen is already in (⌘T),
+    /// inheriting the active pane's working directory.
     @objc public func newWindowAction(_ sender: Any?) {
         guard let session = backend.sessions.first(
             where: { $0.windows.contains { $0.id == shown.id } }
@@ -300,17 +301,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         let window = backend.newWindow(
             in: session.id,
             label: "Shell",
-            workingDirectory: NSHomeDirectory(),
+            workingDirectory: currentWorkingDirectory(),
             program: .shell
         )
         if let window { show(window) }
     }
 
-    /// Opens a shell in a session of its own (⇧⌘N).
+    /// Opens a shell in a session of its own (⇧⌘N), inheriting the active
+    /// pane's working directory.
     @objc public func newSessionAction(_ sender: Any?) {
         let session = backend.createSession(
             label: Self.nextSessionLabel(taken: backend.sessions.map(\.label)),
-            workingDirectory: NSHomeDirectory(),
+            workingDirectory: currentWorkingDirectory(),
             program: .shell
         )
         if let window = backend.sessions.first(where: { $0.id == session })?.windows.first {
@@ -1205,11 +1207,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func currentWorkingDirectory() -> String {
         guard let window = currentWindow(),
-              let blockID = window.focusedBlock ?? window.layout.leaves.first,
-              let dir = window.blocks[blockID]?.workingDirectory,
-              !dir.isEmpty
+              let blockID = window.focusedBlock ?? window.layout.leaves.first
         else { return NSHomeDirectory() }
-        return dir
+        if let local = backend as? LocalNd7Backend,
+           let live = local.liveWorkingDirectory(forBlock: blockID) {
+            return live
+        }
+        if let dir = window.blocks[blockID]?.workingDirectory, !dir.isEmpty {
+            return dir
+        }
+        return NSHomeDirectory()
     }
 
     private func currentFocusedBlock() -> BlockID? {

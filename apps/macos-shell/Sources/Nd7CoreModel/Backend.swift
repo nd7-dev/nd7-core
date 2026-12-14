@@ -74,6 +74,9 @@ public protocol Nd7Backend: AnyObject {
     /// Renames a block, which is how a terminal's title reaches the UI.
     func setLabel(_ label: String, forBlock block: BlockID)
 
+    /// Updates a block's live working directory (from OSC 7 or process lookup).
+    func setWorkingDirectory(_ path: String, forBlock block: BlockID)
+
     /// Moves the focus to a block.
     func focusBlock(_ block: BlockID)
 
