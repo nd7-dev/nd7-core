@@ -200,6 +200,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 destroySession: { [weak self] session in
                     self?.requestDestroySession(session)
                 },
+                onFinishEditing: { [weak self] in
+                    self?.refocusCurrentTerminal()
+                },
                 openSettings: { [weak self] in self?.openSettingsAction(nil) }
             )
         )
@@ -370,7 +373,17 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             isRailCollapsed = false
             updateRailVisibility()
         }
+        if let railView = railController?.view {
+            host.makeFirstResponder(railView)
+        }
         railEditing.beginRenaming(session: session)
+    }
+
+    private func refocusCurrentTerminal() {
+        guard switcherView == nil, quickActionsView == nil, railEditing.target == nil,
+              let focused = currentFocusedBlock()
+        else { return }
+        paneLayout.focus(focused)
     }
 
     /// Splits the focused pane side by side (⌘D).
@@ -505,6 +518,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             rootView: WindowSwitcherOverlay(
                 backend: backend,
                 shown: shown,
+                settings: settings,
                 onSelect: { [weak self] window in
                     self?.dismissSwitcher()
                     self?.show(window)
@@ -523,6 +537,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
         switcherView = overlay
+        host.makeFirstResponder(overlay)
     }
 
     private func dismissSwitcher(refocusTerminal: Bool = true) {

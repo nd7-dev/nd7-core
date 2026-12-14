@@ -217,4 +217,28 @@ struct QuickActionsTests {
         #expect(customItem?.keyEquivalent == "p")
         #expect(customItem?.keyEquivalentModifierMask == [.control, .shift])
     }
+
+    @Test func openingOverlaysAndSessionRenameResignTerminalFocus() throws {
+        let (controller, backend, _) = makeController()
+        defer { stop(controller, backend) }
+        let window = try #require(controller.window)
+        let block = try #require(backend.sessions.first?.windows.first?.focusedBlock)
+        let terminalView = controller.registry.pane(for: block).view
+
+        // Quick Actions claims focus away from the terminal view.
+        controller.toggleQuickActionsAction(nil)
+        #expect(controller.isQuickActionsVisible)
+        #expect(window.firstResponder !== terminalView)
+        controller.toggleQuickActionsAction(nil)
+
+        // Window Switcher (⌘K) also claims focus away from the terminal view.
+        controller.toggleSwitcherAction(nil)
+        #expect(controller.isSwitcherVisible)
+        #expect(window.firstResponder !== terminalView)
+        controller.toggleSwitcherAction(nil)
+
+        // Inline Rename Session (⇧⌘E) also claims focus away from the terminal view.
+        controller.renameSessionAction(nil)
+        #expect(window.firstResponder !== terminalView)
+    }
 }

@@ -326,10 +326,10 @@ struct QuickActionsOverlay: View {
                     .foregroundStyle(theme.cursorColor)
             }
 
-            QuickActionsTextField(
+            FocusableTextField(
                 text: isRenameMode ? $renameDraft : $query,
                 placeholder: headerPlaceholder,
-                fontSize: isRenameMode ? 15 : 14.5,
+                font: .systemFont(ofSize: isRenameMode ? 15 : 14.5),
                 textColor: theme.foregroundNSColor,
                 focusToken: focusToken,
                 selectAllOnFocus: selectAllOnFocus,
@@ -779,137 +779,5 @@ private struct SwatchIcon: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
         )
-    }
-}
-
-/// AppKit-backed single-line input for `QuickActionsOverlay` that reliably
-/// claims `NSWindow.firstResponder` on mount and mode transitions (such as
-/// clicking "Rename Current Window…" or "Rename Current Session…"), optionally
-/// selecting the existing text so typing replaces it immediately.
-private struct QuickActionsTextField: NSViewRepresentable {
-    @Binding var text: String
-    let placeholder: String
-    let fontSize: CGFloat
-    let textColor: NSColor
-    let focusToken: Int
-    let selectAllOnFocus: Bool
-    let interceptArrows: Bool
-    let onMoveUp: () -> Void
-    let onMoveDown: () -> Void
-    let onSubmit: () -> Void
-    let onEscape: () -> Void
-
-    final class FocusableTextField: NSTextField {
-        var onAttachToWindow: (() -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if window != nil {
-                onAttachToWindow?()
-            }
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, NSTextFieldDelegate {
-        var parent: QuickActionsTextField
-        var lastHandledFocusToken: Int = -1
-
-        init(_ parent: QuickActionsTextField) {
-            self.parent = parent
-        }
-
-        func controlTextDidChange(_ obj: Notification) {
-            guard let field = obj.object as? NSTextField else { return }
-            if parent.text != field.stringValue {
-                parent.text = field.stringValue
-            }
-        }
-
-        func control(
-            _ control: NSControl,
-            textView: NSTextView,
-            doCommandBy commandSelector: Selector
-        ) -> Bool {
-            switch commandSelector {
-            case #selector(NSResponder.moveUp(_:)):
-                guard parent.interceptArrows else { return false }
-                parent.onMoveUp()
-                return true
-            case #selector(NSResponder.moveDown(_:)):
-                guard parent.interceptArrows else { return false }
-                parent.onMoveDown()
-                return true
-            case #selector(NSResponder.insertNewline(_:)):
-                parent.onSubmit()
-                return true
-            case #selector(NSResponder.cancelOperation(_:)):
-                parent.onEscape()
-                return true
-            default:
-                return false
-            }
-        }
-
-        func claimFocus(on field: NSTextField, selectAll: Bool) {
-            DispatchQueue.main.async {
-                guard let window = field.window else { return }
-                if window.firstResponder !== field.currentEditor() {
-                    window.makeFirstResponder(field)
-                }
-                if selectAll {
-                    field.currentEditor()?.selectAll(nil)
-                }
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    func makeNSView(context: Context) -> FocusableTextField {
-        let field = FocusableTextField()
-        field.isEditable = true
-        field.isSelectable = true
-        field.isBordered = false
-        field.isBezeled = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.lineBreakMode = .byTruncatingTail
-        field.usesSingleLineMode = true
-        field.cell?.isScrollable = true
-        field.cell?.wraps = false
-        field.delegate = context.coordinator
-        field.stringValue = text
-        field.placeholderString = placeholder
-        field.font = .systemFont(ofSize: fontSize)
-        field.textColor = textColor
-        field.onAttachToWindow = { [weak field, weak coordinator = context.coordinator] in
-            guard let field, let coordinator else { return }
-            coordinator.lastHandledFocusToken = coordinator.parent.focusToken
-            coordinator.claimFocus(on: field, selectAll: coordinator.parent.selectAllOnFocus)
-        }
-        return field
-    }
-
-    func updateNSView(_ field: FocusableTextField, context: Context) {
-        context.coordinator.parent = self
-        if field.stringValue != text {
-            field.stringValue = text
-        }
-        if field.placeholderString != placeholder {
-            field.placeholderString = placeholder
-        }
-        let targetFont = NSFont.systemFont(ofSize: fontSize)
-        if field.font != targetFont {
-            field.font = targetFont
-        }
-        field.textColor = textColor
-
-        if context.coordinator.lastHandledFocusToken != focusToken {
-            context.coordinator.lastHandledFocusToken = focusToken
-            context.coordinator.claimFocus(on: field, selectAll: selectAllOnFocus)
-        }
     }
 }

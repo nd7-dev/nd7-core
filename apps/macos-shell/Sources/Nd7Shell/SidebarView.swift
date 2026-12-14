@@ -28,15 +28,18 @@ final class RailEditingState {
 
     var target: Target?
     var draft: String = ""
+    var focusToken: Int = 0
 
     func beginRenaming(session: Session) {
         draft = session.label
         target = .session(session.id)
+        focusToken += 1
     }
 
     func beginRenaming(window: Nd7CoreModel.Window) {
         draft = window.label
         target = .window(window.id)
+        focusToken += 1
     }
 
     func cancel() {
@@ -77,6 +80,7 @@ struct SidebarView: View {
     let duplicateWindow: (SessionID, Nd7CoreModel.Window) -> Void
     let closeWindow: (WindowID, SessionID) -> Void
     let destroySession: (Session) -> Void
+    let onFinishEditing: () -> Void
     let openSettings: () -> Void
 
     var body: some View {
@@ -150,6 +154,7 @@ struct SidebarView: View {
                             onCommitRename: { newLabel in
                                 renameSession(session.id, newLabel)
                             },
+                            onFinishEditing: onFinishEditing,
                             onDestroy: { destroySession(session) }
                         )
 
@@ -166,6 +171,7 @@ struct SidebarView: View {
                                     onCommitRename: { newLabel in
                                         renameWindow(window.id, newLabel)
                                     },
+                                    onFinishEditing: onFinishEditing,
                                     onClose: { closeWindow(window.id, session.id) }
                                 )
                                 .contextMenu {
@@ -225,10 +231,10 @@ private struct SessionHeaderRow: View {
     let onToggleFold: () -> Void
     let onNewWindow: () -> Void
     let onCommitRename: (String) -> Void
+    let onFinishEditing: () -> Void
     let onDestroy: () -> Void
 
     @State private var hovered = false
-    @FocusState private var renameFocused: Bool
 
     private var isEditing: Bool {
         editing.target == .session(session.id)
@@ -250,23 +256,26 @@ private struct SessionHeaderRow: View {
                 .frame(width: 11, height: 11)
 
             if isEditing {
-                TextField("Session name", text: $editing.draft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.95))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(theme.foregroundColor.opacity(0.12))
-                    )
-                    .focused($renameFocused)
-                    .onAppear { renameFocused = true }
-                    .onSubmit { commitRename() }
-                    .onExitCommand { editing.cancel() }
-                    .onChange(of: renameFocused) { _, focused in
-                        if !focused && isEditing { commitRename() }
-                    }
+                FocusableTextField(
+                    text: $editing.draft,
+                    placeholder: "Session name",
+                    font: .systemFont(ofSize: 11, weight: .medium),
+                    textColor: theme.foregroundNSColor.withAlphaComponent(0.95),
+                    focusToken: editing.focusToken,
+                    selectAllOnFocus: true,
+                    interceptArrows: false,
+                    commitOnBlur: true,
+                    onSubmit: { commitRename() },
+                    onEscape: { cancelRename() },
+                    onBlur: { commitRename() }
+                )
+                .frame(height: 17)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(theme.foregroundColor.opacity(0.12))
+                )
             } else {
                 Text(session.label)
                     .font(.system(size: 11, weight: .medium))
@@ -332,11 +341,19 @@ private struct SessionHeaderRow: View {
     }
 
     private func commitRename() {
+        guard isEditing else { return }
         let trimmed = editing.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         editing.cancel()
         if !trimmed.isEmpty && trimmed != session.label {
             onCommitRename(trimmed)
         }
+        onFinishEditing()
+    }
+
+    private func cancelRename() {
+        guard isEditing else { return }
+        editing.cancel()
+        onFinishEditing()
     }
 }
 
@@ -375,10 +392,10 @@ private struct WindowRow: View {
     @Bindable var editing: RailEditingState
     let onSelect: () -> Void
     let onCommitRename: (String) -> Void
+    let onFinishEditing: () -> Void
     let onClose: () -> Void
 
     @State private var hovered = false
-    @FocusState private var renameFocused: Bool
 
     private var isEditing: Bool {
         editing.target == .window(window.id)
@@ -388,23 +405,26 @@ private struct WindowRow: View {
         HStack(spacing: 8) {
             ProgramIcon(program: program)
             if isEditing {
-                TextField("Window name", text: $editing.draft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.96))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(theme.foregroundColor.opacity(0.12))
-                    )
-                    .focused($renameFocused)
-                    .onAppear { renameFocused = true }
-                    .onSubmit { commitRename() }
-                    .onExitCommand { editing.cancel() }
-                    .onChange(of: renameFocused) { _, focused in
-                        if !focused && isEditing { commitRename() }
-                    }
+                FocusableTextField(
+                    text: $editing.draft,
+                    placeholder: "Window name",
+                    font: .systemFont(ofSize: 12.5, weight: .medium),
+                    textColor: theme.foregroundNSColor.withAlphaComponent(0.96),
+                    focusToken: editing.focusToken,
+                    selectAllOnFocus: true,
+                    interceptArrows: false,
+                    commitOnBlur: true,
+                    onSubmit: { commitRename() },
+                    onEscape: { cancelRename() },
+                    onBlur: { commitRename() }
+                )
+                .frame(height: 18)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(theme.foregroundColor.opacity(0.12))
+                )
             } else {
                 Text(window.label)
                     .font(.system(size: 12.5, weight: selected ? .medium : .regular))
@@ -460,11 +480,19 @@ private struct WindowRow: View {
     }
 
     private func commitRename() {
+        guard isEditing else { return }
         let trimmed = editing.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         editing.cancel()
         if !trimmed.isEmpty && trimmed != window.label {
             onCommitRename(trimmed)
         }
+        onFinishEditing()
+    }
+
+    private func cancelRename() {
+        guard isEditing else { return }
+        editing.cancel()
+        onFinishEditing()
     }
 
     /// One pane working marks the whole row, as in Rex: the row stands for
