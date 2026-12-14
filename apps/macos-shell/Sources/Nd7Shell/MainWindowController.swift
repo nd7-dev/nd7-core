@@ -370,13 +370,53 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         updateRailVisibility()
     }
 
-    private func updateRailVisibility() {
-        railWidthConstraint?.constant = isRailCollapsed ? 0 : railWidth
+    private func updateRailVisibility(animated: Bool = false) {
+        let targetWidth: CGFloat = isRailCollapsed ? 0 : railWidth
+        let targetPaneTop: CGFloat = isRailCollapsed ? 30 : 6
+        let targetPaneLeading: CGFloat = isRailCollapsed ? 6 : 2
+
+        if animated && settings.animationStyle.isEnabled && host.isVisible {
+            let duration = 0.18 * settings.animationStyle.durationMultiplier
+            let collapsing = isRailCollapsed
+            if !collapsing {
+                railController?.view.isHidden = false
+                railController?.view.alphaValue = 0
+                railResizeHandle.isHidden = false
+            } else {
+                collapsedToggleButton.isHidden = false
+                collapsedToggleButton.alphaValue = 0
+            }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = duration
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                context.allowsImplicitAnimation = true
+                railWidthConstraint?.animator().constant = targetWidth
+                paneTopConstraint?.animator().constant = targetPaneTop
+                paneLeadingConstraint?.animator().constant = targetPaneLeading
+                railController?.view.animator().alphaValue = collapsing ? 0 : 1
+                collapsedToggleButton.animator().alphaValue = collapsing ? 1 : 0
+                rootView.layoutSubtreeIfNeeded()
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.railController?.view.isHidden = self.isRailCollapsed
+                    self.railResizeHandle.isHidden = self.isRailCollapsed
+                    self.collapsedToggleButton.isHidden = !self.isRailCollapsed
+                    self.updateBaseTintMask()
+                }
+            })
+            updateBaseTintMask()
+            return
+        }
+
+        railWidthConstraint?.constant = targetWidth
         railController?.view.isHidden = isRailCollapsed
+        railController?.view.alphaValue = isRailCollapsed ? 0 : 1
         railResizeHandle.isHidden = isRailCollapsed
         collapsedToggleButton.isHidden = !isRailCollapsed
-        paneTopConstraint?.constant = isRailCollapsed ? 30 : 6
-        paneLeadingConstraint?.constant = isRailCollapsed ? 6 : 2
+        collapsedToggleButton.alphaValue = isRailCollapsed ? 1 : 0
+        paneTopConstraint?.constant = targetPaneTop
+        paneLeadingConstraint?.constant = targetPaneLeading
         rootView.layoutSubtreeIfNeeded()
         updateBaseTintMask()
     }
@@ -386,7 +426,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Shows or hides the back-layer session list (⌃⌘S).
     @objc public func toggleSidebar(_ sender: Any?) {
         isRailCollapsed.toggle()
-        updateRailVisibility()
+        updateRailVisibility(animated: true)
     }
 
     /// Opens a shell in a new window of the session the screen is already in (⌘T),
@@ -578,11 +618,62 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
         switcherView = overlay
+        animateOverlayIn(overlay)
+    }
+
+    private func animateOverlayIn(_ overlay: NSView) {
+        guard settings.animationStyle.isEnabled, host.isVisible else { return }
+        overlay.wantsLayer = true
+        overlay.layoutSubtreeIfNeeded()
+        guard let layer = overlay.layer else { return }
+        let duration = 0.15 * settings.animationStyle.durationMultiplier
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+
+        let opacityAnim = CABasicAnimation(keyPath: "opacity")
+        opacityAnim.fromValue = Float(0)
+        opacityAnim.toValue = Float(1)
+        opacityAnim.duration = duration
+        opacityAnim.timingFunction = timing
+        layer.add(opacityAnim, forKey: "aimOverlayFadeIn")
+
+        let bounds = layer.bounds
+        let cx = bounds.midX
+        let cy = bounds.midY
+        var start = CATransform3DIdentity
+        start = CATransform3DTranslate(start, cx, cy, 0)
+        start = CATransform3DScale(start, 0.97, 0.97, 1)
+        start = CATransform3DTranslate(start, -cx, -cy + 6, 0)
+
+        let scaleAnim = CABasicAnimation(keyPath: "transform")
+        scaleAnim.fromValue = NSValue(caTransform3D: start)
+        scaleAnim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        scaleAnim.duration = duration
+        scaleAnim.timingFunction = timing
+        layer.add(scaleAnim, forKey: "aimOverlayPopIn")
+    }
+
+    private func removeOverlay(_ overlay: NSView?) {
+        guard let overlay else { return }
+        guard settings.animationStyle.isEnabled, host.isVisible else {
+            overlay.removeFromSuperview()
+            return
+        }
+        let duration = 0.10 * settings.animationStyle.durationMultiplier
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            overlay.animator().alphaValue = 0
+        }, completionHandler: {
+            Task { @MainActor in
+                overlay.removeFromSuperview()
+            }
+        })
     }
 
     private func dismissSwitcher(refocusTerminal: Bool = true) {
-        switcherView?.removeFromSuperview()
+        let overlay = switcherView
         switcherView = nil
+        removeOverlay(overlay)
         if refocusTerminal, let focused = currentFocusedBlock() {
             paneLayout.focus(focused)
         }
@@ -622,11 +713,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
         quickActionsView = overlay
+        animateOverlayIn(overlay)
     }
 
     private func dismissQuickActions(refocusTerminal: Bool = true) {
-        quickActionsView?.removeFromSuperview()
+        let overlay = quickActionsView
         quickActionsView = nil
+        removeOverlay(overlay)
         if refocusTerminal, let focused = currentFocusedBlock() {
             paneLayout.focus(focused)
         }
@@ -1566,6 +1659,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             _ = settings.blurRadius
             applyWindowBackdrop()
             collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)
+            paneLayout.animationStyle = settings.animationStyle
             paneLayout.applyTheme(
                 theme,
                 showHeaders: settings.showPaneHeaders,

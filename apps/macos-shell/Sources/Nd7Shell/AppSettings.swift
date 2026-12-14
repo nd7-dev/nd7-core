@@ -27,6 +27,7 @@ public final class AppSettings {
         static let opacity = "aim.settings.opacity"
         static let backgroundBlur = "aim.settings.backgroundBlur"
         static let blurRadius = "aim.settings.blurRadius"
+        static let animationStyle = "aim.settings.animationStyle"
         static let foldedSessionIDs = "aim.settings.foldedSessionIDs"
     }
 
@@ -125,6 +126,14 @@ public final class AppSettings {
             }
             if !isApplyingConfig {
                 defaults.set(blurRadius, forKey: Keys.blurRadius)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+    public var animationStyle: AimAnimationStyle {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(animationStyle.rawValue, forKey: Keys.animationStyle)
                 syncAndScheduleConfigSave()
             }
         }
@@ -239,6 +248,7 @@ public final class AppSettings {
             self.opacity = Self.clampOpacity(loaded.config.window.opacity)
             self.backgroundBlur = loaded.config.window.backgroundBlur
             self.blurRadius = Self.clampBlurRadius(Double(loaded.config.window.blurRadius))
+            self.animationStyle = loaded.config.window.animationStyle
         } else {
             if let storedOpacity = defaults.object(forKey: Keys.opacity) as? Double {
                 self.opacity = Self.clampOpacity(storedOpacity)
@@ -251,6 +261,12 @@ public final class AppSettings {
                 self.blurRadius = Self.clampBlurRadius(storedBlur)
             } else {
                 self.blurRadius = Self.clampBlurRadius(Double(loaded.config.window.blurRadius))
+            }
+            if let rawAnim = defaults.string(forKey: Keys.animationStyle),
+               let parsedAnim = AimAnimationStyle(rawValue: rawAnim) {
+                self.animationStyle = parsedAnim
+            } else {
+                self.animationStyle = loaded.config.window.animationStyle
             }
         }
         self.quitOnLastWindowClose = loaded.config.window.quitOnLastWindowClose
@@ -338,6 +354,7 @@ public final class AppSettings {
             opacity = Self.clampOpacity(result.config.window.opacity)
             backgroundBlur = result.config.window.backgroundBlur
             blurRadius = Self.clampBlurRadius(Double(result.config.window.blurRadius))
+            animationStyle = result.config.window.animationStyle
             quitOnLastWindowClose = result.config.window.quitOnLastWindowClose
             cursorStyle = Self.cursorStyle(from: result.config.terminal.cursorStyle)
             cursorBlink = result.config.terminal.cursorBlink
@@ -381,6 +398,7 @@ public final class AppSettings {
         config.window.opacity = opacity
         config.window.backgroundBlur = backgroundBlur
         config.window.blurRadius = Int(blurRadius.rounded())
+        config.window.animationStyle = animationStyle
         config.window.quitOnLastWindowClose = quitOnLastWindowClose
         config.terminal.cursorStyle = Self.aimCursorStyle(from: cursorStyle)
         config.terminal.cursorBlink = cursorBlink
@@ -474,6 +492,7 @@ public final class AppSettings {
         opacity = 1.0
         backgroundBlur = true
         blurRadius = 20
+        animationStyle = .snappy
         quitOnLastWindowClose = true
         cursorStyle = .block
         cursorBlink = false
@@ -491,6 +510,7 @@ public final class AppSettings {
         defaults.set(opacity, forKey: Keys.opacity)
         defaults.set(backgroundBlur, forKey: Keys.backgroundBlur)
         defaults.set(blurRadius, forKey: Keys.blurRadius)
+        defaults.set(animationStyle.rawValue, forKey: Keys.animationStyle)
         defaults.set(cursorStyle.rawValue, forKey: Keys.cursorStyle)
         defaults.set(cursorBlink, forKey: Keys.cursorBlink)
         persistConfigNow()

@@ -26,6 +26,24 @@ public enum AimCursorStyle: String, CaseIterable, Codable, Equatable, Sendable {
     case underline
 }
 
+/// UI motion/animation preset configured in `[window] animation_style`.
+public enum AimAnimationStyle: String, CaseIterable, Codable, Equatable, Sendable {
+    case snappy
+    case subtle
+    case none
+
+    public var isEnabled: Bool { self != .none }
+
+    /// Multiplier applied to base animation durations (`0` disables motion).
+    public var durationMultiplier: Double {
+        switch self {
+        case .snappy: 1.0
+        case .subtle: 0.65
+        case .none: 0.0
+        }
+    }
+}
+
 /// Complete user configuration loaded from `~/.config/aim/config.toml`.
 public struct AimConfig: Equatable, Sendable {
     public struct Font: Equatable, Sendable {
@@ -75,6 +93,7 @@ public struct AimConfig: Equatable, Sendable {
         public var opacity: Double
         public var backgroundBlur: Bool
         public var blurRadius: Int
+        public var animationStyle: AimAnimationStyle
 
         public init(
             width: Double = 1100,
@@ -85,7 +104,8 @@ public struct AimConfig: Equatable, Sendable {
             quitOnLastWindowClose: Bool = true,
             opacity: Double = 1.0,
             backgroundBlur: Bool = true,
-            blurRadius: Int = 20
+            blurRadius: Int = 20,
+            animationStyle: AimAnimationStyle = .snappy
         ) {
             self.width = width
             self.height = height
@@ -96,6 +116,7 @@ public struct AimConfig: Equatable, Sendable {
             self.opacity = opacity
             self.backgroundBlur = backgroundBlur
             self.blurRadius = blurRadius
+            self.animationStyle = animationStyle
         }
     }
 
@@ -353,6 +374,7 @@ extension AimConfig {
             ("window", "opacity", formatTOMLOpacity(config.window.opacity)),
             ("window", "background_blur", config.window.backgroundBlur ? "true" : "false"),
             ("window", "blur_radius", "\(min(100, max(0, config.window.blurRadius)))"),
+            ("window", "animation_style", formatTOMLString(config.window.animationStyle.rawValue)),
             (
                 "window",
                 "quit_on_last_window_close",
@@ -583,6 +605,8 @@ extension AimConfig {
     background_blur = true
     # Behind-window Gaussian blur radius (0..100; 20 matches Rex/Ghostty):
     blur_radius = 20
+    # UI motion style ("snappy" | "subtle" | "none"):
+    animation_style = "snappy"
 
     [terminal]
     # shell = "/bin/zsh"
@@ -755,6 +779,15 @@ extension AimConfig {
                     window.blurRadius = Int(d.rounded())
                 } else {
                     warnings.append("aim config: window.blur_radius must be between 0 and 100")
+                }
+            case "animation_style":
+                if let s = value.stringValue?.lowercased(),
+                   let parsed = AimAnimationStyle(rawValue: s) {
+                    window.animationStyle = parsed
+                } else {
+                    warnings.append(
+                        "aim config: window.animation_style must be 'snappy', 'subtle', or 'none'"
+                    )
                 }
             default:
                 warnings.append("aim config: unknown key 'window.\(key)' ignored")

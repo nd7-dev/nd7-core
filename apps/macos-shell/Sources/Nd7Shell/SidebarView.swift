@@ -79,6 +79,22 @@ struct SidebarView: View {
     let destroySession: (Session) -> Void
     let openSettings: () -> Void
 
+    @Namespace private var selectionNamespace
+
+    private var motionMultiplier: Double {
+        settings.animationStyle.durationMultiplier
+    }
+
+    private var selectionAnimation: Animation? {
+        guard motionMultiplier > 0 else { return nil }
+        return .spring(response: 0.22 * motionMultiplier, dampingFraction: 0.84)
+    }
+
+    private var foldAnimation: Animation? {
+        guard motionMultiplier > 0 else { return nil }
+        return .spring(response: 0.20 * motionMultiplier, dampingFraction: 0.88)
+    }
+
     var body: some View {
         let theme = settings.theme
         VStack(spacing: 0) {
@@ -140,11 +156,26 @@ struct SidebarView: View {
                             session: session,
                             folded: folded,
                             showBusy: settings.showBusyIndicators,
+                            animationStyle: settings.animationStyle,
                             theme: theme,
                             editing: editing,
-                            onToggleFold: { settings.toggleSessionFolded(session.id) },
+                            onToggleFold: {
+                                if let foldAnimation {
+                                    withAnimation(foldAnimation) {
+                                        settings.toggleSessionFolded(session.id)
+                                    }
+                                } else {
+                                    settings.toggleSessionFolded(session.id)
+                                }
+                            },
                             onNewWindow: {
-                                settings.setSessionFolded(session.id, folded: false)
+                                if let foldAnimation {
+                                    withAnimation(foldAnimation) {
+                                        settings.setSessionFolded(session.id, folded: false)
+                                    }
+                                } else {
+                                    settings.setSessionFolded(session.id, folded: false)
+                                }
                                 newWindowInSession(session.id)
                             },
                             onCommitRename: { newLabel in
@@ -159,14 +190,21 @@ struct SidebarView: View {
                                 WindowRow(
                                     window: window,
                                     showBusy: settings.showBusyIndicators,
+                                    animationStyle: settings.animationStyle,
                                     theme: theme,
                                     selected: selected,
+                                    selectionNamespace: selectionNamespace,
                                     editing: editing,
                                     onSelect: { select(window.id) },
                                     onCommitRename: { newLabel in
                                         renameWindow(window.id, newLabel)
                                     },
                                     onClose: { closeWindow(window.id, session.id) }
+                                )
+                                .transition(
+                                    motionMultiplier > 0
+                                        ? .opacity.combined(with: .move(edge: .top))
+                                        : .identity
                                 )
                                 .contextMenu {
                                     Button("Rename Window…") {
@@ -191,6 +229,7 @@ struct SidebarView: View {
                         }
                     }
                 }
+                .animation(selectionAnimation, value: shown.id)
                 .padding(.horizontal, 6)
                 .padding(.bottom, 8)
             }
@@ -220,6 +259,7 @@ private struct SessionHeaderRow: View {
     let session: Session
     let folded: Bool
     let showBusy: Bool
+    let animationStyle: AimAnimationStyle
     let theme: AppTheme
     @Bindable var editing: RailEditingState
     let onToggleFold: () -> Void
@@ -246,7 +286,12 @@ private struct SessionHeaderRow: View {
                 .font(.system(size: 8.5, weight: .bold))
                 .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.65 : 0.38))
                 .rotationEffect(.degrees(folded ? 0 : 90))
-                .animation(.easeOut(duration: 0.14), value: folded)
+                .animation(
+                    animationStyle.isEnabled
+                        ? .easeOut(duration: 0.14 * animationStyle.durationMultiplier)
+                        : nil,
+                    value: folded
+                )
                 .frame(width: 11, height: 11)
 
             if isEditing {
@@ -360,6 +405,7 @@ private struct RailIconButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .animation(.easeOut(duration: 0.12), value: hovered)
         .onHover { hovered = $0 }
         .help(help)
     }
@@ -370,8 +416,10 @@ private struct RailIconButton: View {
 private struct WindowRow: View {
     let window: Nd7CoreModel.Window
     let showBusy: Bool
+    let animationStyle: AimAnimationStyle
     let theme: AppTheme
     let selected: Bool
+    let selectionNamespace: Namespace.ID
     @Bindable var editing: RailEditingState
     let onSelect: () -> Void
     let onCommitRename: (String) -> Void
@@ -432,20 +480,25 @@ private struct WindowRow: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 5.5)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(
-                    selected
-                        ? theme.sidebarSelectionColor
-                        : (hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(
-                            selected ? theme.sidebarSelectionBorderColor : Color.clear,
-                            lineWidth: 0.75
-                        )
-                )
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(theme.sidebarSelectionColor)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.sidebarSelectionBorderColor, lineWidth: 0.75)
+                    )
+                    .matchedGeometryEffect(id: "activeWindowPill", in: selectionNamespace)
+            } else if hovered {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(theme.foregroundColor.opacity(0.05))
+            }
+        }
+        .animation(
+            animationStyle.isEnabled
+                ? .easeOut(duration: 0.12 * animationStyle.durationMultiplier)
+                : nil,
+            value: hovered
         )
         .contentShape(Rectangle())
         .onHover { hovered = $0 }

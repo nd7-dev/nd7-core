@@ -344,6 +344,8 @@ struct AimConfigTests {
         settings.padding = 4
         settings.opacity = 0.80
         settings.backgroundBlur = true
+        settings.blurRadius = 24
+        settings.animationStyle = .subtle
         settings.cursorStyle = .underline
         settings.cursorBlink = true
         settings.copyOnSelect = true
@@ -373,6 +375,8 @@ struct AimConfigTests {
         #expect(reloaded.padding == 4)
         #expect(abs(reloaded.opacity - 0.80) < 0.001)
         #expect(reloaded.backgroundBlur)
+        #expect(reloaded.blurRadius == 24)
+        #expect(reloaded.animationStyle == .subtle)
         #expect(reloaded.cursorStyle == .underline)
         #expect(reloaded.cursorBlink)
         #expect(reloaded.copyOnSelect)

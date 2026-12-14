@@ -378,6 +378,7 @@ final class PaneCardView: NSView {
     private var headerVisible = true
     private var contentPadding: CGFloat = 8
     private var backgroundOpacity: Double = 1.0
+    private var animationStyle: AimAnimationStyle = .snappy
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -457,11 +458,16 @@ final class PaneCardView: NSView {
         layOutChildren()
     }
 
+    func setAnimationStyle(_ style: AimAnimationStyle) {
+        animationStyle = style
+    }
+
     func setFocused(_ focused: Bool, showRing: Bool) {
+        let changed = isFocusedState != focused || showRingState != showRing
         isFocusedState = focused
         showRingState = showRing
         header.setEmphasized(!showRing || focused, showFocusBar: false)
-        updateBorderAppearance()
+        updateBorderAppearance(animated: changed && window != nil && animationStyle.isEnabled)
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -469,14 +475,30 @@ final class PaneCardView: NSView {
         layOutChildren()
     }
 
-    private func updateBorderAppearance() {
-        if showRingState && isFocusedState {
-            contentContainer.layer?.borderWidth = 1.5
-            contentContainer.layer?.borderColor = theme.focusRingColor.cgColor
-        } else {
-            contentContainer.layer?.borderWidth = 1
-            contentContainer.layer?.borderColor = theme.cardBorderColor.cgColor
+    private func updateBorderAppearance(animated: Bool = false) {
+        let targetWidth: CGFloat = (showRingState && isFocusedState) ? 1.5 : 1.0
+        let targetColor: CGColor = (showRingState && isFocusedState)
+            ? theme.focusRingColor.cgColor
+            : theme.cardBorderColor.cgColor
+
+        if animated, let containerLayer = contentContainer.layer {
+            let duration = 0.14 * animationStyle.durationMultiplier
+            let colorAnim = CABasicAnimation(keyPath: "borderColor")
+            colorAnim.fromValue = containerLayer.borderColor
+            colorAnim.toValue = targetColor
+            colorAnim.duration = duration
+            colorAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            containerLayer.add(colorAnim, forKey: "borderColor")
+
+            let widthAnim = CABasicAnimation(keyPath: "borderWidth")
+            widthAnim.fromValue = containerLayer.borderWidth
+            widthAnim.toValue = targetWidth
+            widthAnim.duration = duration
+            widthAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            containerLayer.add(widthAnim, forKey: "borderWidth")
         }
+        contentContainer.layer?.borderWidth = targetWidth
+        contentContainer.layer?.borderColor = targetColor
     }
 
     private func layOutChildren() {

@@ -270,4 +270,49 @@ struct Nd7RenderSurfaceTests {
         surface.renderForced()
         #expect(surface.gridSize.columns > 0 && surface.gridSize.rows > 0)
     }
+
+    @Test func scrollAccumulatorPreventsRunawayTrackpadMomentumTail() {
+        var acc = ScrollAccumulator()
+        // 20pt JetBrainsMono cell height (~26pt). A decaying trackpad momentum
+        // tail of 60 tiny sub-pixel ticks totaling 18pt must emit 0 lines instead
+        // of 60 lines (which previously made `git log` / `less` scroll forever).
+        var totalLines: Int32 = 0
+        for _ in 0..<60 {
+            totalLines += acc.consume(
+                deltaY: -0.3,
+                hasPreciseDeltas: true,
+                cellHeightPoints: 26.0,
+                momentumPhase: .changed
+            )
+        }
+        #expect(totalLines == 0)
+
+        // A real swipe of 80pt at 26pt/line emits exactly 3 lines down.
+        acc.reset()
+        let swipeLines = acc.consume(
+            deltaY: -80.0,
+            hasPreciseDeltas: true,
+            cellHeightPoints: 26.0,
+            phase: .began
+        )
+        #expect(swipeLines == 3)
+
+        // Direction reversal clears stale remainder immediately.
+        let reverseLines = acc.consume(
+            deltaY: 26.0,
+            hasPreciseDeltas: true,
+            cellHeightPoints: 26.0,
+            phase: .changed
+        )
+        #expect(reverseLines == -1)
+
+        // Physical notched mouse wheel still moves 1 line per discrete notch.
+        acc.reset()
+        let notchLines = acc.consume(
+            deltaY: -0.4,
+            hasPreciseDeltas: false,
+            cellHeightPoints: 26.0
+        )
+        #expect(notchLines == 1)
+    }
 }
