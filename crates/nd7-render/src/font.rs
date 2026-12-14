@@ -129,9 +129,11 @@ impl AsRef<[u8]> for FontBytes {
 struct LoadedFont {
     data: Arc<FontBytes>,
     offset: u32,
+    face_index: u32,
     key: CacheKey,
     is_color_emoji: bool,
     shaper_face: Option<ShaperFace>,
+    shaper_attempted: bool,
 }
 
 impl LoadedFont {
@@ -139,15 +141,26 @@ impl LoadedFont {
         let font = FontRef::from_index(data.as_slice(), index as usize)?;
         let offset = font.offset;
         let key = font.key;
-        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
-        let shaper_face = ShaperFace::new(blob, index);
         Some(Self {
             data,
             offset,
+            face_index: index,
             key,
             is_color_emoji,
-            shaper_face,
+            shaper_face: None,
+            shaper_attempted: false,
         })
+    }
+
+    /// Lazily construct the internal [`ShaperFace`] on first shaping request for this font.
+    #[inline]
+    fn shaper_face(&mut self) -> Option<&ShaperFace> {
+        if !self.shaper_attempted {
+            self.shaper_attempted = true;
+            let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = self.data.clone();
+            self.shaper_face = ShaperFace::new(blob, self.face_index);
+        }
+        self.shaper_face.as_ref()
     }
 
     #[inline]
@@ -175,10 +188,18 @@ struct ClusterCacheKey {
 /// Direct-mapped entry for `fallback_fast`: `(packed_key, cached_font_choice)`.
 type FallbackFastSlot = (u64, Option<(u16, bool)>);
 
+/// Lazy loading state for one entry in `FAST_FALLBACK_PATHS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackSlot {
+    Unloaded,
+    Loaded(u16),
+    Missing,
+}
+
 /// Portable font discovery, shaping, and rasterization engine.
 pub struct FontEngine {
     db: Database,
-    fallbacks_loaded: bool,
+    fallback_slots: Vec<FallbackSlot>,
     nerd_fallbacks_loaded: bool,
     system_fonts_loaded: bool,
     db_fallback_ids: Option<Vec<ID>>,
@@ -186,7 +207,7 @@ pub struct FontEngine {
     /// Font index for each of `[Regular, Bold, Italic, BoldItalic]`, plus whether
     /// bold must be synthesized by the rasterizer.
     primary: [(Option<u16>, bool); 4],
-    /// Fallback font indices searched in order (emoji, symbols, CJK, general).
+    /// Fallback font indices actually matched and activated during font selection.
     fallbacks: Vec<u16>,
     /// Maps `(fontdb::ID)` -> index in `self.fonts` to avoid duplicate loads.
     id_to_font: HashMap<ID, u16>,
@@ -305,7 +326,7 @@ impl FontEngine {
     ) -> Self {
         let mut engine = Self {
             db: Database::new(),
-            fallbacks_loaded: false,
+            fallback_slots: vec![FallbackSlot::Unloaded; FAST_FALLBACK_PATHS.len()],
             nerd_fallbacks_loaded: false,
             system_fonts_loaded: false,
             db_fallback_ids: None,
@@ -378,6 +399,14 @@ impl FontEngine {
                 _ => None,
             })
             .collect();
+        // Include curated fallback files present on disk (stat only, without loading them)
+        // so lazy fallback loading keeps the host font fingerprint stable.
+        for &(p, _) in FAST_FALLBACK_PATHS {
+            let path = Path::new(p);
+            if let Ok(meta) = std::fs::metadata(path) {
+                out.push((path.to_path_buf(), meta.len()));
+            }
+        }
         out.sort();
         out.dedup();
         out
@@ -401,16 +430,64 @@ impl FontEngine {
         self.cache_generation
     }
 
+    fn has_family(&self, name: &str) -> bool {
+        self.db
+            .query(&Query {
+                families: &[Family::Name(name)],
+                ..Query::default()
+            })
+            .is_some()
+    }
+
     fn load_initial_fonts(&mut self) {
-        if self.requested_family.is_some() {
-            self.ensure_system_fonts_loaded();
-        } else {
-            // Fast path: load only lightweight primary monospace fonts at startup;
-            // emoji/CJK/symbol fallbacks are mmap'd lazily on first non-ASCII miss.
+        if let Some(req) = self.requested_family.clone() {
+            // Fast path: check curated system monospace files first (SF Mono, Menlo, Monaco)
+            // before scanning user directories or the full system font catalog.
             for p in FAST_MONO_PATHS {
                 let path = Path::new(p);
                 if path.exists() {
                     let _ = self.db.load_font_file(path);
+                }
+            }
+            if !self.has_family(&req) {
+                #[cfg(target_os = "macos")]
+                {
+                    if let Ok(home) = std::env::var("HOME") {
+                        let user_fonts = Path::new(&home).join("Library/Fonts");
+                        if user_fonts.is_dir() {
+                            self.db.load_fonts_dir(user_fonts);
+                        }
+                    }
+                    let local_fonts = Path::new("/Library/Fonts");
+                    if !self.has_family(&req) && local_fonts.is_dir() {
+                        self.db.load_fonts_dir(local_fonts);
+                    }
+                }
+                if !self.has_family(&req) {
+                    self.ensure_system_fonts_loaded();
+                }
+            }
+        } else {
+            // Fast path: on macOS `Menlo.ttc` packs Regular/Bold/Italic/BoldItalic
+            // in one file and is the first `PREFERRED_MONO_FAMILIES` match; only
+            // load the other curated mono files if it is missing.
+            #[cfg(target_os = "macos")]
+            let primary_batch: &[&str] = &["/System/Library/Fonts/Menlo.ttc"];
+            #[cfg(not(target_os = "macos"))]
+            let primary_batch = FAST_MONO_PATHS;
+
+            for p in primary_batch {
+                let path = Path::new(p);
+                if path.exists() {
+                    let _ = self.db.load_font_file(path);
+                }
+            }
+            if self.db.is_empty() {
+                for p in FAST_MONO_PATHS {
+                    let path = Path::new(p);
+                    if path.exists() {
+                        let _ = self.db.load_font_file(path);
+                    }
                 }
             }
             if self.db.is_empty() {
@@ -420,36 +497,44 @@ impl FontEngine {
         self.resolve_primary();
     }
 
-    fn ensure_fast_fallbacks_loaded(&mut self) {
-        if self.fallbacks_loaded {
-            return;
+    /// Lazily load a single curated fallback slot from `FAST_FALLBACK_PATHS` on demand.
+    fn load_fallback_slot(&mut self, slot: usize) -> Option<u16> {
+        match self.fallback_slots[slot] {
+            FallbackSlot::Loaded(idx) => return Some(idx),
+            FallbackSlot::Missing => return None,
+            FallbackSlot::Unloaded => {}
         }
-        self.fallbacks_loaded = true;
-        for &(p, is_emoji) in FAST_FALLBACK_PATHS {
-            let path = Path::new(p);
-            if !path.exists() {
-                continue;
-            }
-            let _ = self.db.load_font_file(path);
-            // Pick the regular-weight upright face from this file so TTC
-            // collections (e.g. GeezaPro, Kohinoor, Hiragino) choose Regular
-            // deterministically regardless of internal dot-prefixed family names.
-            let best_id = self
-                .db
-                .faces()
-                .filter(|f| matches!(&f.source, fontdb::Source::File(fp) if fp == path))
-                .min_by_key(|f| {
-                    let italic_pen = u32::from(f.style != DbStyle::Normal);
-                    let weight_pen = f.weight.0.abs_diff(Weight::NORMAL.0) as u32;
-                    (italic_pen, weight_pen, f.index)
-                })
-                .map(|f| f.id);
-            if let Some(id) = best_id
-                && let Some(idx) = self.load_face_by_id(id, is_emoji)
-                && !self.fallbacks.contains(&idx)
-            {
-                self.fallbacks.push(idx);
-            }
+
+        let (p, is_emoji) = FAST_FALLBACK_PATHS[slot];
+        let path = Path::new(p);
+        if !path.exists() {
+            self.fallback_slots[slot] = FallbackSlot::Missing;
+            return None;
+        }
+
+        let _ = self.db.load_font_file(path);
+        // Pick the regular-weight upright face from this file so TTC
+        // collections (e.g. GeezaPro, Kohinoor, Hiragino) choose Regular
+        // deterministically regardless of internal dot-prefixed family names.
+        let best_id = self
+            .db
+            .faces()
+            .filter(|f| matches!(&f.source, fontdb::Source::File(fp) if fp == path))
+            .min_by_key(|f| {
+                let italic_pen = u32::from(f.style != DbStyle::Normal);
+                let weight_pen = f.weight.0.abs_diff(Weight::NORMAL.0) as u32;
+                (italic_pen, weight_pen, f.index)
+            })
+            .map(|f| f.id);
+
+        if let Some(id) = best_id
+            && let Some(idx) = self.load_face_by_id(id, is_emoji)
+        {
+            self.fallback_slots[slot] = FallbackSlot::Loaded(idx);
+            Some(idx)
+        } else {
+            self.fallback_slots[slot] = FallbackSlot::Missing;
+            None
         }
     }
 
@@ -892,8 +977,8 @@ impl FontEngine {
         out.clear();
         let Some(face) = self
             .fonts
-            .get(usize::from(font_idx))
-            .and_then(|f| f.shaper_face.as_ref())
+            .get_mut(usize::from(font_idx))
+            .and_then(|f| f.shaper_face())
         else {
             return;
         };
@@ -972,10 +1057,16 @@ impl FontEngine {
         prefer_emoji: bool,
     ) -> Option<(u16, bool)> {
         if prefer_emoji {
-            self.ensure_fast_fallbacks_loaded();
-            for &idx in &self.fallbacks {
-                let f = &self.fonts[usize::from(idx)];
-                if f.is_color_emoji && f.has_glyph(ch) {
+            for (slot, &(_, is_emoji)) in FAST_FALLBACK_PATHS.iter().enumerate() {
+                if !is_emoji {
+                    continue;
+                }
+                if let Some(idx) = self.load_fallback_slot(slot)
+                    && self.fonts[usize::from(idx)].has_glyph(ch)
+                {
+                    if !self.fallbacks.contains(&idx) {
+                        self.fallbacks.push(idx);
+                    }
                     return Some((idx, false));
                 }
             }
@@ -987,7 +1078,41 @@ impl FontEngine {
             return Some((idx, synth_bold));
         }
 
-        self.ensure_fast_fallbacks_loaded();
+        // Probe non-emoji curated fallbacks lazily in exact precedence order,
+        // stopping at the first face that covers `ch` (never touching Apple Color
+        // Emoji or PingFang/Arial Unicode unless actually needed).
+        for (slot, &(_, is_emoji)) in FAST_FALLBACK_PATHS.iter().enumerate() {
+            if is_emoji {
+                continue;
+            }
+            if let Some(idx) = self.load_fallback_slot(slot)
+                && self.fonts[usize::from(idx)].has_glyph(ch)
+            {
+                if !self.fallbacks.contains(&idx) {
+                    self.fallbacks.push(idx);
+                }
+                return Some((idx, style.is_bold()));
+            }
+        }
+
+        // If no non-emoji curated face covered `ch`, try curated emoji faces.
+        if !prefer_emoji {
+            for (slot, &(_, is_emoji)) in FAST_FALLBACK_PATHS.iter().enumerate() {
+                if !is_emoji {
+                    continue;
+                }
+                if let Some(idx) = self.load_fallback_slot(slot)
+                    && self.fonts[usize::from(idx)].has_glyph(ch)
+                {
+                    if !self.fallbacks.contains(&idx) {
+                        self.fallbacks.push(idx);
+                    }
+                    return Some((idx, false));
+                }
+            }
+        }
+
+        // Check any already-discovered extra system fallback faces before scanning.
         for &idx in &self.fallbacks {
             if self.fonts[usize::from(idx)].has_glyph(ch) {
                 let synth_bold = style.is_bold() && !self.fonts[usize::from(idx)].is_color_emoji;
@@ -1341,5 +1466,26 @@ mod tests {
                 "expected Nerd Font folder glyph U+F07B to rasterize via fallback"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lazy_fallbacks_and_explicit_menlo_avoid_eager_scans() {
+        // Requesting Menlo explicitly must resolve via FAST_MONO_PATHS without scanning
+        // the entire system font catalog.
+        let engine = FontEngine::new(13.0, 2.0, Some("Menlo"));
+        assert!(!engine.system_fonts_loaded);
+        assert!(engine.loaded_font_count() <= 4);
+
+        // Selecting an Arabic character must not load Apple Color Emoji or scan system fonts.
+        let mut lazy = FontEngine::new(13.0, 2.0, None);
+        assert_eq!(lazy.fallbacks.len(), 0);
+        let chosen = lazy.select_font_for_char('م', FontStyle::Regular, false);
+        assert!(chosen.is_some());
+        assert!(!lazy.system_fonts_loaded);
+        assert!(
+            !lazy.fonts.iter().any(|f| f.is_color_emoji),
+            "Arabic lookup must not eagerly load Apple Color Emoji"
+        );
     }
 }
