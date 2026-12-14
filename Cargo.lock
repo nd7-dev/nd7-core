@@ -1051,6 +1051,7 @@ dependencies = [
  "ed25519-dalek",
  "itertools",
  "libc",
+ "nd7-proto",
  "rand_core",
  "serde",
  "serde_json",

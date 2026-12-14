@@ -5,6 +5,9 @@
 //!
 //! `sessions` and `show` arrive with milestone M5.
 
+#[path = "nd7_cli/mod.rs"]
+mod mux;
+
 use std::{
     env,
     io::{self, Read},
@@ -49,7 +52,22 @@ commands:
                              that session's nd7 run, which opens it outside the sandbox
   allow <path>               let the running session write under <path>, from the next
                              command on; --session <pid> picks one when several run
-  deny <path>                take that grant back";
+  deny <path>                take that grant back
+
+multiplexer commands (nd7d):
+  new [LABEL] [-- CMD]       create a new multiplexer session
+  ls [-s S] [-q] [--short]   list sessions (or blocks in a session)
+  spawn [OPTS] -- CMD        spawn a command in a new window or split (--split, --wait)
+  split [OPTS] [-- CMD]      split a block (--split right|left|down|up, --ratio, --wait)
+  send [--submit] [TEXT]     send text (and optional Enter atomically) to a block
+  send-key KEY...            send named terminal keys to a block
+  capture [OPTS]             capture a block's scrollback and screen (--format text|vt, --trim)
+  wait [--for DUR] [TARGET]  wait for a block to exit and return its exit code
+  kill SESSION...            destroy one or more sessions (resolves all targets first)
+  events [-s S] [--all]      stream monotonic server events (--json emits flushed NDJSON)
+  block <respawn|close|label> manage an individual block
+  api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
+  server <start|stop|status> manage the background nd7d daemon";
 
 /// What a clean verify does and does not prove. Printed with every success so
 /// nobody reads it as more than it is.
@@ -143,6 +161,19 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("new") => mux::cmd_new(args),
+        Some("ls") => mux::cmd_ls(args),
+        Some("spawn") => mux::cmd_spawn_or_split(false, args),
+        Some("split") => mux::cmd_spawn_or_split(true, args),
+        Some("send") => mux::cmd_send(args),
+        Some("send-key") => mux::cmd_send_key(args),
+        Some("capture") => mux::cmd_capture(args),
+        Some("wait") => mux::cmd_wait(args),
+        Some("kill") => mux::cmd_kill(args),
+        Some("events") => mux::cmd_events(args),
+        Some("block") => mux::cmd_block(args),
+        Some("api") => mux::cmd_api(args),
+        Some("server") => mux::cmd_server(args),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
