@@ -63,6 +63,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         host.appearance = NSAppearance(named: settings.theme.isDark ? .darkAqua : .aqua)
         host.collectionBehavior.insert(.fullScreenPrimary)
         host.minSize = NSSize(width: 640, height: 420)
+        host.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
         self.host = host
 
         super.init(window: host)
@@ -143,6 +147,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
                 openSettings: { [weak self] in self?.openSettingsAction(nil) }
             )
         )
+        // Prevent SwiftUI's hosting controller from pushing min/max/intrinsic
+        // constraints onto the NSWindow and locking vertical resizing or zoom.
+        sidebar.sizingOptions = []
         sidebar.preferredContentSize = NSSize(
             width: settings.config.window.sidebarWidth,
             height: settings.config.window.height

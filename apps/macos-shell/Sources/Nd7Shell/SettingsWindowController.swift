@@ -87,6 +87,7 @@ public final class SettingsWindowController: NSWindowController {
 
         let root = SettingsRootView(settings: settings)
         let hosting = NSHostingController(rootView: root)
+        hosting.sizingOptions = []
         window.contentViewController = hosting
         window.setContentSize(NSSize(width: 780, height: 560))
         followAppearance()
@@ -266,6 +267,22 @@ private struct InterfaceSettingsPane: View {
                 subtitle: "Animate ••• dots on sidebar rows while a window's shell is printing output.",
                 isOn: $settings.showBusyIndicators
             )
+            Divider().opacity(0.25)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Window & split padding")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Outer margin around panes and gap between splits (also set via [window] padding in config.toml).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Slider(value: $settings.padding, in: 0...16, step: 1)
+                    .frame(width: 120)
+                Text("\(Int(settings.padding)) pt")
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 38, alignment: .trailing)
+            }
         }
     }
 }

@@ -192,7 +192,7 @@ struct MainWindowControllerTests {
         #expect(!shell.controller.isSwitcherVisible)
     }
 
-    @Test func supportsFullscreenAndMaximizesToVisibleScreen() throws {
+    @Test func supportsFullscreenAndResizesBothWidthAndHeightFreely() throws {
         let shell = makeShell()
         defer { shell.stop() }
         let window = try #require(shell.controller.window)
@@ -202,5 +202,9 @@ struct MainWindowControllerTests {
         let standard = shell.controller.windowWillUseStandardFrame(window, defaultFrame: fallback)
         #expect(standard.width >= 640)
         #expect(standard.height >= 420)
+
+        window.setContentSize(NSSize(width: 1400, height: 960))
+        #expect(abs(window.frame.width - 1400) < 2)
+        #expect(abs(window.frame.height - 960) < 2)
     }
 }

@@ -23,6 +23,7 @@ public final class AppSettings {
         static let showBusyIndicators = "aim.settings.showBusyIndicators"
         static let showPaneHeaders = "aim.settings.showPaneHeaders"
         static let closeOnCleanExit = "aim.settings.closeOnCleanExit"
+        static let padding = "aim.settings.padding"
     }
 
     public let configURL: URL
@@ -60,7 +61,16 @@ public final class AppSettings {
     }
 
     public var lineHeight: Double
-    public var padding: Double
+    public var padding: Double {
+        didSet {
+            let clamped = min(24, max(0, padding.rounded()))
+            if clamped != padding {
+                padding = clamped
+                return
+            }
+            if !isApplyingConfig { defaults.set(padding, forKey: Keys.padding) }
+        }
+    }
     public var opacity: Double
     public var quitOnLastWindowClose: Bool
     public var copyOnSelect: Bool
@@ -131,7 +141,13 @@ public final class AppSettings {
         }
 
         self.lineHeight = loaded.config.font.lineHeight
-        self.padding = loaded.config.window.padding
+        if loaded.fileExisted {
+            self.padding = loaded.config.window.padding
+        } else if let storedPad = defaults.object(forKey: Keys.padding) as? Double {
+            self.padding = min(24, max(0, storedPad))
+        } else {
+            self.padding = loaded.config.window.padding
+        }
         self.opacity = loaded.config.window.opacity
         self.quitOnLastWindowClose = loaded.config.window.quitOnLastWindowClose
         self.copyOnSelect = loaded.config.terminal.copyOnSelect
@@ -253,7 +269,7 @@ public final class AppSettings {
         fontFamily = "SF Mono"
         fontSize = Self.defaultFontSize
         lineHeight = 1.15
-        padding = 2
+        padding = AimConfig.Window().padding
         opacity = 1.0
         quitOnLastWindowClose = true
         cursorStyle = .block

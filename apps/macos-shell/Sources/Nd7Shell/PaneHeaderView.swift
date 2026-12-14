@@ -154,6 +154,9 @@ public final class PaneHeaderView: NSView {
 
     public override func mouseDown(with event: NSEvent) {
         onClick?()
+        if event.clickCount == 2 {
+            window?.performZoom(nil)
+        }
     }
 
     func setEmphasized(_ emphasized: Bool) {
