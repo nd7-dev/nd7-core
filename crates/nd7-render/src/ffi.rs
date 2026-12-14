@@ -90,7 +90,7 @@ impl From<CellGridSize> for Nd7CellSize {
 }
 
 /// Key event action matching `nd7term::input::key::KeyAction`.
-#[repr(i32)]
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nd7KeyAction {
     Release = 0,
@@ -119,7 +119,7 @@ pub struct Nd7KeyEvent {
 }
 
 /// Pointer event action.
-#[repr(i32)]
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nd7MouseAction {
     Press = 0,
@@ -128,7 +128,7 @@ pub enum Nd7MouseAction {
 }
 
 /// Pointer button identifier.
-#[repr(i32)]
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nd7MouseButton {
     None = 0,

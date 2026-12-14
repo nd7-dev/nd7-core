@@ -13,53 +13,32 @@
 /**
  * Key event action matching `nd7term::input::key::KeyAction`.
  */
-enum Nd7KeyAction
-#ifdef __cplusplus
-  : int32_t
-#endif // __cplusplus
- {
+typedef enum Nd7KeyAction {
   Nd7KeyAction_Release = 0,
   Nd7KeyAction_Press = 1,
   Nd7KeyAction_Repeat = 2,
-};
-#ifndef __cplusplus
-typedef int32_t Nd7KeyAction;
-#endif // __cplusplus
+} Nd7KeyAction;
 
 /**
  * Pointer event action.
  */
-enum Nd7MouseAction
-#ifdef __cplusplus
-  : int32_t
-#endif // __cplusplus
- {
+typedef enum Nd7MouseAction {
   Nd7MouseAction_Press = 0,
   Nd7MouseAction_Release = 1,
   Nd7MouseAction_Motion = 2,
-};
-#ifndef __cplusplus
-typedef int32_t Nd7MouseAction;
-#endif // __cplusplus
+} Nd7MouseAction;
 
 /**
  * Pointer button identifier.
  */
-enum Nd7MouseButton
-#ifdef __cplusplus
-  : int32_t
-#endif // __cplusplus
- {
+typedef enum Nd7MouseButton {
   Nd7MouseButton_None = 0,
   Nd7MouseButton_Left = 1,
   Nd7MouseButton_Right = 2,
   Nd7MouseButton_Middle = 3,
   Nd7MouseButton_Four = 4,
   Nd7MouseButton_Five = 5,
-};
-#ifndef __cplusplus
-typedef int32_t Nd7MouseButton;
-#endif // __cplusplus
+} Nd7MouseButton;
 
 /**
  * Opaque terminal rendering surface handle.
@@ -143,7 +122,7 @@ typedef struct Nd7CellSize {
  * Key event delivered from the native window to `nd7_surface_key`.
  */
 typedef struct Nd7KeyEvent {
-  Nd7KeyAction action;
+  enum Nd7KeyAction action;
   /**
    * Physical key code matching `nd7term::input::key::Key` (`0` = Unidentified).
    */
@@ -175,8 +154,8 @@ typedef struct Nd7KeyEvent {
  * Pointer event delivered from the native window to `nd7_surface_mouse`.
  */
 typedef struct Nd7MouseEvent {
-  Nd7MouseAction action;
-  Nd7MouseButton button;
+  enum Nd7MouseAction action;
+  enum Nd7MouseButton button;
   /**
    * Modifier bitmask (`1`=Shift, `2`=Ctrl, `4`=Alt, `8`=Super).
    */
