@@ -38,7 +38,7 @@ backend.seedSampleWorkspace()
 
 let controller = MainWindowController(
     backend: backend,
-    showing: backend.sessions[0].windows[0],
+    showing: backend.sessions[0].windows[0].id,
     factory: Nd7RenderSurfaceFactory()
 )
 controller.showWindow(nil)

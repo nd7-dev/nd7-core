@@ -1,44 +1,39 @@
 import AppKit
-import Foundation
 
 import Nd7CoreModel
-import Nd7TerminalSurface
 
 /// The panes of one window, each showing a block's terminal.
 ///
 /// The split tree says where the panes go; this view does nothing else with
 /// it. Dragging the dividers, zooming and the rest of the chrome come later,
 /// and they change where the frames come from, not how they are put on screen.
+///
+/// The panes are lent to the view, never made by it, so the same surfaces come
+/// back when the user returns to a window.
 @MainActor
 public final class PaneLayoutView: NSView {
-    private let layout: SplitNode
-    private let panes: [BlockID: TerminalPaneController]
+    private var layout: SplitNode?
+    private var panes: [BlockID: TerminalPaneController] = [:]
 
     /// The space between two panes, and half of it around the edge.
     private static let gap: CGFloat = 2
 
-    public init(
-        frame: NSRect,
-        backend: any Nd7Backend,
-        showing window: Window,
-        factory: any TerminalSurfaceFactory
-    ) {
-        layout = window.layout
-        panes = Dictionary(uniqueKeysWithValues: window.layout.leaves.map { block in
-            (block, TerminalPaneController(backend: backend, block: block, factory: factory))
-        })
-        super.init(frame: frame)
+    /// Shows one window: its panes, where its split tree puts them. The panes
+    /// of whatever was on screen before step aside.
+    public func show(layout: SplitNode, panes: [BlockID: TerminalPaneController]) {
+        for (block, pane) in self.panes where panes[block] == nil {
+            pane.view.removeFromSuperview()
+        }
+        self.layout = layout
+        self.panes = panes
 
         for (block, pane) in panes {
             pane.onClick = { [weak self] in self?.focus(block) }
-            addSubview(pane.view)
+            if pane.view.superview !== self {
+                addSubview(pane.view)
+            }
         }
         layOutPanes()
-    }
-
-    @available(*, unavailable)
-    public required init?(coder: NSCoder) {
-        fatalError("PaneLayoutView is created in code, never from a nib")
     }
 
     /// Where each pane goes in a view of `bounds`, with `gap` points between
@@ -67,19 +62,13 @@ public final class PaneLayoutView: NSView {
         }
     }
 
-    /// Lets go of every pane. The window calls this as it closes.
-    public func close() {
-        for pane in panes.values {
-            pane.close()
-        }
-    }
-
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         layOutPanes()
     }
 
     private func layOutPanes() {
+        guard let layout else { return }
         for (block, frame) in Self.paneFrames(of: layout, in: bounds, gap: Self.gap) {
             panes[block]?.view.frame = frame
         }
