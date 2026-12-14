@@ -19,7 +19,7 @@ use std::{
 use nd7_core::session;
 use nd7_proto::{
     client::{ClientError, ControlClient},
-    id::{BlockId, SessionId},
+    id::{BlockId, PermissionRequestId, SessionId},
     layout::{AgentAttentionState, SplitSide},
     methods::{
         BlockCaptureParams, BlockCaptureResult, BlockCloseParams, BlockCloseResult,
@@ -32,6 +32,10 @@ use nd7_proto::{
         SessionDestroyResult, SessionListResult, SessionNewSplitParams, SessionNewSplitResult,
         SessionNewWindowParams, SessionNewWindowResult, SessionSetLabelParams,
         WindowSetLabelParams,
+    },
+    permissions::{
+        PermissionChannel, PermissionDecision, PermissionListFilter, PermissionListParams,
+        PermissionListResult, PermissionRequestView, PermissionResolveParams, PermissionScope,
     },
 };
 use serde_json::{Value, json};
@@ -2793,9 +2797,437 @@ pub fn push_record_attention_hint(
     let _ = client.call::<_, nd7_proto::layout::BlockView>("block.report_status", &params);
 }
 
+// --- F6 interactive permission approvals CLI ---
+
+/// `nd7 approvals [--json] [--all] [--watch]`
+pub fn cmd_approvals(args: impl Iterator<Item = String>) -> ExitCode {
+    let mut json_mode = false;
+    let mut all = false;
+    let mut watch = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_mode = true,
+            "--all" => all = true,
+            "--watch" => watch = true,
+            "-h" | "--help" => {
+                println!("usage: nd7 approvals [--json] [--all] [--watch]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                return emit_error(
+                    "approvals",
+                    &format!("unknown argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("approvals", &e, json_mode),
+    };
+
+    if watch {
+        if let Err(e) = client.call::<_, SessionAttachResult>(
+            "session.attach",
+            &SessionAttachParams {
+                session: None,
+                all: true,
+            },
+        ) {
+            return emit_client_error("approvals", &e, json_mode);
+        }
+        install_sigint_handler();
+        let stdout = io::stdout();
+        loop {
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                return ExitCode::from(130);
+            }
+            match client.read_event() {
+                Ok(ev) => {
+                    if !ev.event.starts_with("permission.") {
+                        continue;
+                    }
+                    let mut out = stdout.lock();
+                    if json_mode {
+                        if let Ok(line) = serde_json::to_string(&ev) {
+                            let _ = writeln!(out, "{line}");
+                        }
+                    } else {
+                        let _ = writeln!(out, "[{}] {} {}", ev.seq, ev.event, ev.payload);
+                    }
+                    let _ = out.flush();
+                }
+                Err(_) if INTERRUPTED.load(Ordering::SeqCst) => return ExitCode::from(130),
+                Err(ClientError::Io(e))
+                    if e.kind() == io::ErrorKind::UnexpectedEof
+                        || e.kind() == io::ErrorKind::BrokenPipe =>
+                {
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => return emit_client_error("approvals", &e, json_mode),
+            }
+        }
+    }
+
+    let filter = if all {
+        PermissionListFilter::All
+    } else {
+        PermissionListFilter::Pending
+    };
+    match client.call::<_, PermissionListResult>(
+        "permission.list",
+        &PermissionListParams {
+            status_filter: Some(filter),
+            limit: None,
+        },
+    ) {
+        Ok(res) => {
+            if json_mode {
+                print_json(&res)
+            } else {
+                for r in &res.requests {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        r.request_id.short(),
+                        r.status,
+                        r.kind.tag(),
+                        r.granted_scope.unwrap_or(r.requested_scope),
+                        r.block_id.short(),
+                        r.canonical_target,
+                        r.reason
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("approvals", &e, json_mode),
+    }
+}
+
+/// `nd7 approve <req-id> [--once | --ttl <duration> | --session] [--note TEXT] [--json]`
+pub fn cmd_approve(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut target: Option<String> = None;
+    let mut scope: Option<PermissionScope> = None;
+    let mut note: Option<String> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--once" => {
+                if scope.is_some() {
+                    return emit_error(
+                        "approve",
+                        "specify at most one of --once, --ttl, or --session",
+                        2,
+                        json_mode,
+                    );
+                }
+                scope = Some(PermissionScope::Once);
+            }
+            "--session" => {
+                if scope.is_some() {
+                    return emit_error(
+                        "approve",
+                        "specify at most one of --once, --ttl, or --session",
+                        2,
+                        json_mode,
+                    );
+                }
+                scope = Some(PermissionScope::Session);
+            }
+            "--ttl" => {
+                if scope.is_some() {
+                    return emit_error(
+                        "approve",
+                        "specify at most one of --once, --ttl, or --session",
+                        2,
+                        json_mode,
+                    );
+                }
+                let Some(val) = args.next() else {
+                    return emit_error(
+                        "approve",
+                        "--ttl requires a duration (e.g. 5m, 30s)",
+                        2,
+                        json_mode,
+                    );
+                };
+                match parse_ttl_duration_secs(&val) {
+                    Ok(secs) => scope = Some(PermissionScope::Ttl { ttl_seconds: secs }),
+                    Err(msg) => return emit_error("approve", &msg, 2, json_mode),
+                }
+            }
+            "--note" => match args.next() {
+                Some(n) => note = Some(n),
+                None => return emit_error("approve", "--note requires text", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: nd7 approve <req-id> [--once | --ttl <duration> | --session] [--note TEXT] [--json]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            s if s.starts_with('-') => {
+                return emit_error("approve", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if target.is_none() => target = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "approve",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let Some(req_arg) = target else {
+        return emit_error(
+            "approve",
+            "usage: nd7 approve <req-id> [--once | --ttl <duration> | --session] [--note TEXT] [--json]",
+            2,
+            json_mode,
+        );
+    };
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("approve", &e, json_mode),
+    };
+    let request_id = match resolve_permission_request_id(&mut client, &req_arg) {
+        Ok(id) => id,
+        Err((code, msg)) => return emit_error("approve", &msg, code, json_mode),
+    };
+
+    match client.call::<_, PermissionRequestView>(
+        "permission.resolve",
+        &PermissionResolveParams {
+            request_id,
+            decision: PermissionDecision::Approved,
+            scope,
+            note,
+            channel: Some(PermissionChannel::Cli),
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                let scope_disp = view.granted_scope.unwrap_or(view.requested_scope);
+                let grant = view.grant_id.map(|g| format!(" ({g})")).unwrap_or_default();
+                println!("approved {} [{scope_disp}]{grant}", view.request_id);
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("approve", &e, json_mode),
+    }
+}
+
+/// `nd7 deny <req-id> [--note TEXT] [--json]`
+pub fn cmd_deny(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut target: Option<String> = None;
+    let mut note: Option<String> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--note" => match args.next() {
+                Some(n) => note = Some(n),
+                None => return emit_error("deny", "--note requires text", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                println!("usage: nd7 deny <req-id> [--note TEXT] [--json]");
+                return ExitCode::SUCCESS;
+            }
+            s if s.starts_with('-') => {
+                return emit_error("deny", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if target.is_none() => target = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "deny",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let Some(req_arg) = target else {
+        return emit_error(
+            "deny",
+            "usage: nd7 deny <req-id> [--note TEXT] [--json]",
+            2,
+            json_mode,
+        );
+    };
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("deny", &e, json_mode),
+    };
+    let request_id = match resolve_permission_request_id(&mut client, &req_arg) {
+        Ok(id) => id,
+        Err((code, msg)) => return emit_error("deny", &msg, code, json_mode),
+    };
+
+    match client.call::<_, PermissionRequestView>(
+        "permission.resolve",
+        &PermissionResolveParams {
+            request_id,
+            decision: PermissionDecision::Denied,
+            scope: None,
+            note,
+            channel: Some(PermissionChannel::Cli),
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                println!("denied {}", view.request_id);
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("deny", &e, json_mode),
+    }
+}
+
+/// Disambiguates `nd7 deny <req-id> [--note TEXT]` (F6) from legacy
+/// `nd7 deny [--session <pid>] <path>` (`nd7 run` write-root revocation).
+pub fn looks_like_permission_deny(args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--session") {
+        return false;
+    }
+    if args.iter().any(|a| a == "--note" || a == "--json") {
+        return true;
+    }
+    let Some(first_pos) = args.iter().find(|a| !a.starts_with('-')) else {
+        return false;
+    };
+    if first_pos.starts_with("req:") {
+        return true;
+    }
+    if first_pos.contains('/') || first_pos.starts_with('.') || first_pos.starts_with('~') {
+        return false;
+    }
+    if Path::new(first_pos).exists() {
+        return false;
+    }
+    let clean: String = first_pos.chars().filter(|&c| c != '-').collect();
+    clean.len() >= 4 && clean.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn resolve_permission_request_id(
+    client: &mut ControlClient,
+    query: &str,
+) -> Result<PermissionRequestId, (u8, String)> {
+    if let Ok(id) = query.parse::<PermissionRequestId>() {
+        return Ok(id);
+    }
+    let list = client
+        .call::<_, PermissionListResult>(
+            "permission.list",
+            &PermissionListParams {
+                status_filter: Some(PermissionListFilter::Pending),
+                limit: None,
+            },
+        )
+        .map_err(|e| match &e {
+            ClientError::PermissionDenied(_) => (5, e.to_string()),
+            ClientError::Rpc(r) if r.code == nd7_proto::control::ErrorCode::PermissionDenied => {
+                (5, r.message.clone())
+            }
+            _ => (1, e.to_string()),
+        })?;
+
+    let matches: Vec<PermissionRequestId> = list
+        .requests
+        .iter()
+        .map(|r| r.request_id)
+        .filter(|id| id.matches_hex_suffix(query))
+        .collect();
+
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err((
+            4,
+            format!("no pending permission request matches `{query}`"),
+        )),
+        many => Err((
+            3,
+            format!(
+                "ambiguous permission request `{query}` matches {} pending requests",
+                many.len()
+            ),
+        )),
+    }
+}
+
+fn parse_ttl_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty --ttl duration".to_owned());
+    }
+    let (num_str, mult) = if let Some(n) = s.strip_suffix('s') {
+        (n, 1u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400u64)
+    } else {
+        (s, 1u64)
+    };
+    let n: u64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid --ttl duration `{raw}` (examples: 30s, 5m, 1h)"))?;
+    let total = n.saturating_mul(mult);
+    if total == 0 {
+        return Err("--ttl duration must be >= 1s".to_owned());
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_ttl_duration_and_deny_disambiguation_work() {
+        assert_eq!(parse_ttl_duration_secs("2s").unwrap(), 2);
+        assert_eq!(parse_ttl_duration_secs("5m").unwrap(), 300);
+        assert_eq!(parse_ttl_duration_secs("1h").unwrap(), 3600);
+        assert_eq!(parse_ttl_duration_secs("45").unwrap(), 45);
+        assert!(parse_ttl_duration_secs("0s").is_err());
+        assert!(parse_ttl_duration_secs("bad").is_err());
+
+        assert!(looks_like_permission_deny(&[
+            "req:01900000-0000-7000-8000-000000000001".to_owned()
+        ]));
+        assert!(looks_like_permission_deny(&["a1b2c3d4".to_owned()]));
+        assert!(looks_like_permission_deny(&[
+            "a1b2c3d4".to_owned(),
+            "--note".to_owned(),
+            "no".to_owned()
+        ]));
+        assert!(!looks_like_permission_deny(&["/tmp/foo".to_owned()]));
+        assert!(!looks_like_permission_deny(&["./relative".to_owned()]));
+        assert!(!looks_like_permission_deny(&[
+            "--session".to_owned(),
+            "1234".to_owned(),
+            "/tmp/foo".to_owned()
+        ]));
+    }
 
     #[test]
     fn hook_events_map_to_expected_attention_states() {

@@ -158,16 +158,37 @@ fn main() -> ExitCode {
         Some("init") => init(args),
         Some("hook-prefix") => hook_prefix(),
         Some("open") => open(args),
-        Some(verb @ ("allow" | "deny")) => match grant(verb, args) {
+        Some("allow") => match grant("allow", args) {
             Ok(msg) => {
                 println!("{msg}");
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("nd7 {verb}: {e}\nusage: nd7 {verb} [--session <pid>] <path>");
+                eprintln!("nd7 allow: {e}\nusage: nd7 allow [--session <pid>] <path>");
                 ExitCode::from(2)
             }
         },
+        Some("deny") => {
+            let rest: Vec<String> = args.collect();
+            if mux::looks_like_permission_deny(&rest) {
+                mux::cmd_deny(rest.into_iter())
+            } else {
+                match grant("deny", rest.into_iter()) {
+                    Ok(msg) => {
+                        println!("{msg}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "nd7 deny: {e}\nusage: nd7 deny <req-id> [--note TEXT] | nd7 deny [--session <pid>] <path>"
+                        );
+                        ExitCode::from(2)
+                    }
+                }
+            }
+        }
+        Some("approvals") => mux::cmd_approvals(args),
+        Some("approve") => mux::cmd_approve(args),
         Some("new") => mux::cmd_new(args),
         Some("ls") => mux::cmd_ls(args),
         Some("spawn") => mux::cmd_spawn_or_split(false, args),
