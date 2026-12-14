@@ -18,6 +18,10 @@ include = [
     "Nd7MouseEvent",
     "Nd7FrameStats",
 ]
+exclude = ["INITIAL_ATLAS_SIZE", "MAX_ATLAS_SIZE"]
+
+[enum]
+prefix_with_name = true
 
 [parse]
 parse_deps = false
