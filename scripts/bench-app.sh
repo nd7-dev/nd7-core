@@ -7,7 +7,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP="$ROOT_DIR/apps/macos/.build/release/Nd7Terminal"
+APP="$ROOT_DIR/apps/macos-shell/.build/release/Nd7App"
 DATA_DIR="$ROOT_DIR/build/bench-data"
 RESULT_DIR="$ROOT_DIR/build/bench-results"
 LATENCY_SAMPLES=200
@@ -75,7 +75,7 @@ dir_bytes() { du -sk "$1" | awk '{print $1 * 1024}'; }
 echo "=== 1. Build (release) ==="
 if [[ "$BUILD" -eq 1 ]]; then
     run "$ROOT_DIR/scripts/build-macos-xcframework.sh" --release
-    run swift build -c release --package-path "$ROOT_DIR/apps/macos"
+    run swift build -c release --package-path "$ROOT_DIR/apps/macos-shell"
 else
     echo "(skipped)"
 fi
