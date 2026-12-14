@@ -1,0 +1,841 @@
+//! Portable Rust font discovery, shaping, and rasterization (`fontdb` + `swash`).
+//!
+//! Works identically on macOS and Linux without CoreText or FreeType:
+//! - Fast-loads primary monospace + emoji/symbol fonts on startup (< 5 ms),
+//!   lazily scanning the full `fontdb::Database` only if a custom family or
+//!   uncovered fallback glyph is encountered.
+//! - Shapes grapheme clusters via `swash::shape` and rasterizes monochrome
+//!   outlines (`AtlasKind::Mask`) and color emoji bitmaps/COLR (`AtlasKind::Color`)
+//!   into [`GlyphAtlas`].
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use fontdb::{Database, Family, ID, Query, Style as DbStyle, Weight};
+use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
+use swash::shape::ShapeContext;
+use swash::{CacheKey, FontRef};
+
+use crate::atlas::{AtlasKind, CachedGlyph, GlyphAtlas, GlyphBitmap, GlyphKey};
+
+/// Font style slot for a terminal cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FontStyle {
+    Regular = 0,
+    Bold = 1,
+    Italic = 2,
+    BoldItalic = 3,
+}
+
+impl FontStyle {
+    #[inline]
+    pub const fn from_flags(bold: bool, italic: bool) -> Self {
+        match (bold, italic) {
+            (false, false) => Self::Regular,
+            (true, false) => Self::Bold,
+            (false, true) => Self::Italic,
+            (true, true) => Self::BoldItalic,
+        }
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn is_bold(self) -> bool {
+        matches!(self, Self::Bold | Self::BoldItalic)
+    }
+
+    #[inline]
+    pub const fn is_italic(self) -> bool {
+        matches!(self, Self::Italic | Self::BoldItalic)
+    }
+}
+
+/// Physical-pixel metrics for the monospace terminal cell grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CellMetrics {
+    pub font_size_pt: f32,
+    pub scale_factor: f32,
+    pub font_size_px: f32,
+    pub width_px: f32,
+    pub height_px: f32,
+    pub baseline_px: f32,
+    pub underline_pos_px: f32,
+    pub underline_thickness_px: f32,
+    pub strikeout_pos_px: f32,
+    pub strikeout_thickness_px: f32,
+}
+
+impl CellMetrics {
+    /// Fallback metrics used only when no fonts exist on the system (e.g. minimal CI container).
+    pub fn fallback(font_size_pt: f32, scale_factor: f32) -> Self {
+        let font_size_px = (font_size_pt * scale_factor).max(8.0);
+        let width_px = (font_size_px * 0.6).round().max(4.0);
+        let height_px = (font_size_px * 1.25).round().max(8.0);
+        let baseline_px = (height_px * 0.8).round();
+        let thickness = (scale_factor.max(1.0)).round();
+        Self {
+            font_size_pt,
+            scale_factor,
+            font_size_px,
+            width_px,
+            height_px,
+            baseline_px,
+            underline_pos_px: (baseline_px + thickness * 2.0).min(height_px - thickness),
+            underline_thickness_px: thickness,
+            strikeout_pos_px: (baseline_px * 0.65).round(),
+            strikeout_thickness_px: thickness,
+        }
+    }
+}
+
+/// A single positioned glyph emitted by shaping a terminal cell or grapheme cluster.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionedGlyph {
+    pub cached: CachedGlyph,
+    pub x_offset: f32,
+    pub y_offset: f32,
+}
+
+struct LoadedFont {
+    data: Arc<Vec<u8>>,
+    offset: u32,
+    key: CacheKey,
+    is_color_emoji: bool,
+}
+
+impl LoadedFont {
+    fn from_bytes(data: Arc<Vec<u8>>, index: u32, is_color_emoji: bool) -> Option<Self> {
+        let font = FontRef::from_index(&data, index as usize)?;
+        let offset = font.offset;
+        let key = font.key;
+        Some(Self {
+            data,
+            offset,
+            key,
+            is_color_emoji,
+        })
+    }
+
+    #[inline]
+    fn as_ref(&self) -> FontRef<'_> {
+        FontRef {
+            data: &self.data,
+            offset: self.offset,
+            key: self.key,
+        }
+    }
+
+    #[inline]
+    fn has_glyph(&self, ch: char) -> bool {
+        self.as_ref().charmap().map(ch) != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClusterCacheKey {
+    style: FontStyle,
+    wide: bool,
+    text: String,
+}
+
+/// Portable font discovery, shaping, and rasterization engine.
+pub struct FontEngine {
+    db: Database,
+    system_fonts_loaded: bool,
+    fonts: Vec<LoadedFont>,
+    /// Font index for each of `[Regular, Bold, Italic, BoldItalic]`, plus whether
+    /// bold must be synthesized by the rasterizer.
+    primary: [(Option<u16>, bool); 4],
+    /// Fallback font indices searched in order (emoji, symbols, CJK, general).
+    fallbacks: Vec<u16>,
+    /// Maps `(fontdb::ID)` -> index in `self.fonts` to avoid duplicate loads.
+    id_to_font: HashMap<ID, u16>,
+    /// Requested family name (None = auto monospace).
+    requested_family: Option<String>,
+    metrics: CellMetrics,
+    shape_ctx: ShapeContext,
+    scale_ctx: ScaleContext,
+    /// Fast O(1) cache for printable ASCII `0x20..=0x7E` per style.
+    ascii_cache: [[Option<CachedGlyph>; 96]; 4],
+    /// Cache for non-ASCII single chars and multi-codepoint grapheme clusters.
+    cluster_cache: HashMap<ClusterCacheKey, Vec<PositionedGlyph>>,
+}
+
+/// Curated fast-path system font files so startup does not scan 500+ fonts.
+#[cfg(target_os = "macos")]
+const FAST_MONO_PATHS: &[&str] = &[
+    "/System/Library/Fonts/SFNSMono.ttf",
+    "/System/Library/Fonts/SFNSMonoItalic.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Monaco.ttf",
+];
+
+#[cfg(target_os = "macos")]
+const FAST_FALLBACK_PATHS: &[&str] = &[
+    "/System/Library/Fonts/Apple Color Emoji.ttc",
+    "/System/Library/Fonts/Apple Symbols.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+];
+
+#[cfg(not(target_os = "macos"))]
+const FAST_MONO_PATHS: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+];
+
+#[cfg(not(target_os = "macos"))]
+const FAST_FALLBACK_PATHS: &[&str] = &[
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+];
+
+const PREFERRED_MONO_FAMILIES: &[&str] = &[
+    "SF Mono",
+    "Menlo",
+    "JetBrains Mono",
+    "Fira Code",
+    "Hack",
+    "Monaco",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Courier New",
+];
+
+impl FontEngine {
+    /// Initialize a font engine for `font_size_pt` at `scale_factor` and optional `family`.
+    pub fn new(font_size_pt: f32, scale_factor: f32, family: Option<&str>) -> Self {
+        let mut engine = Self {
+            db: Database::new(),
+            system_fonts_loaded: false,
+            fonts: Vec::new(),
+            primary: [(None, false); 4],
+            fallbacks: Vec::new(),
+            id_to_font: HashMap::new(),
+            requested_family: family.filter(|s| !s.is_empty()).map(str::to_owned),
+            metrics: CellMetrics::fallback(font_size_pt, scale_factor),
+            shape_ctx: ShapeContext::new(),
+            scale_ctx: ScaleContext::new(),
+            ascii_cache: [[None; 96]; 4],
+            cluster_cache: HashMap::with_capacity(256),
+        };
+        engine.load_initial_fonts();
+        engine.recompute_metrics(font_size_pt, scale_factor);
+        engine
+    }
+
+    #[inline]
+    pub fn metrics(&self) -> CellMetrics {
+        self.metrics
+    }
+
+    #[inline]
+    pub fn loaded_font_count(&self) -> usize {
+        self.fonts.len()
+    }
+
+    /// Update font size / DPI scale and invalidate glyph lookup caches.
+    pub fn set_size(&mut self, font_size_pt: f32, scale_factor: f32) {
+        self.recompute_metrics(font_size_pt, scale_factor);
+        self.clear_caches();
+    }
+
+    /// Clear shaped-glyph lookup caches (call when [`GlyphAtlas`] is cleared).
+    pub fn clear_caches(&mut self) {
+        self.ascii_cache = [[None; 96]; 4];
+        self.cluster_cache.clear();
+    }
+
+    fn load_initial_fonts(&mut self) {
+        if self.requested_family.is_some() {
+            self.ensure_system_fonts_loaded();
+        } else {
+            for p in FAST_MONO_PATHS {
+                let path = Path::new(p);
+                if path.exists() {
+                    let _ = self.db.load_font_file(path);
+                }
+            }
+            for p in FAST_FALLBACK_PATHS {
+                let path = Path::new(p);
+                if path.exists() {
+                    let _ = self.db.load_font_file(path);
+                }
+            }
+            if self.db.is_empty() {
+                self.ensure_system_fonts_loaded();
+            }
+        }
+        self.resolve_primary_and_fallbacks();
+    }
+
+    fn ensure_system_fonts_loaded(&mut self) {
+        if self.system_fonts_loaded {
+            return;
+        }
+        self.db.load_system_fonts();
+        self.system_fonts_loaded = true;
+    }
+
+    fn resolve_primary_and_fallbacks(&mut self) {
+        // Choose primary family name.
+        let mut chosen_family: Option<String> = None;
+        if let Some(ref req) = self.requested_family
+            && self
+                .db
+                .query(&Query {
+                    families: &[Family::Name(req)],
+                    ..Query::default()
+                })
+                .is_some()
+        {
+            chosen_family = Some(req.clone());
+        }
+        if chosen_family.is_none() {
+            for &name in PREFERRED_MONO_FAMILIES {
+                if self
+                    .db
+                    .query(&Query {
+                        families: &[Family::Name(name)],
+                        ..Query::default()
+                    })
+                    .is_some()
+                {
+                    chosen_family = Some(name.to_owned());
+                    break;
+                }
+            }
+        }
+
+        let styles = [
+            (FontStyle::Regular, Weight::NORMAL, DbStyle::Normal),
+            (FontStyle::Bold, Weight::BOLD, DbStyle::Normal),
+            (FontStyle::Italic, Weight::NORMAL, DbStyle::Italic),
+            (FontStyle::BoldItalic, Weight::BOLD, DbStyle::Italic),
+        ];
+
+        for (style, weight, db_style) in styles {
+            let fam_list: Vec<Family<'_>> = match &chosen_family {
+                Some(name) => vec![Family::Name(name), Family::Monospace, Family::SansSerif],
+                None => vec![Family::Monospace, Family::SansSerif],
+            };
+            let id = self
+                .db
+                .query(&Query {
+                    families: &fam_list,
+                    weight,
+                    style: db_style,
+                    ..Query::default()
+                })
+                .or_else(|| {
+                    self.db.query(&Query {
+                        families: &fam_list,
+                        ..Query::default()
+                    })
+                });
+            if let Some(face_id) = id {
+                let face_weight = self
+                    .db
+                    .face(face_id)
+                    .map(|f| f.weight.0)
+                    .unwrap_or(Weight::NORMAL.0);
+                let synth_bold = style.is_bold() && face_weight < 600;
+                let idx = self.load_face_by_id(face_id, false);
+                self.primary[style.index()] = (idx, synth_bold);
+            }
+        }
+
+        // Add emoji & symbol fallback fonts first so emoji render in color.
+        let fallback_families = [
+            ("Apple Color Emoji", true),
+            ("Noto Color Emoji", true),
+            ("Apple Symbols", false),
+            ("PingFang SC", false),
+            ("Hiragino Sans GB", false),
+            ("Arial Unicode MS", false),
+            ("DejaVu Sans", false),
+        ];
+        for (name, is_emoji) in fallback_families {
+            if let Some(id) = self.db.query(&Query {
+                families: &[Family::Name(name)],
+                ..Query::default()
+            }) && let Some(idx) = self.load_face_by_id(id, is_emoji)
+                && !self.fallbacks.contains(&idx)
+            {
+                self.fallbacks.push(idx);
+            }
+        }
+    }
+
+    fn load_face_by_id(&mut self, id: ID, is_color_emoji: bool) -> Option<u16> {
+        if let Some(&idx) = self.id_to_font.get(&id) {
+            return Some(idx);
+        }
+        let face = self.db.face(id)?;
+        let index = face.index;
+        let bytes: Arc<Vec<u8>> = match &face.source {
+            fontdb::Source::Binary(b) => Arc::new(b.as_ref().as_ref().to_vec()),
+            fontdb::Source::File(path) => Arc::new(std::fs::read(path).ok()?),
+            fontdb::Source::SharedFile(_, b) => Arc::new(b.as_ref().as_ref().to_vec()),
+        };
+        let loaded = LoadedFont::from_bytes(bytes, index, is_color_emoji)?;
+        let idx = u16::try_from(self.fonts.len()).ok()?;
+        self.fonts.push(loaded);
+        self.id_to_font.insert(id, idx);
+        Some(idx)
+    }
+
+    fn recompute_metrics(&mut self, font_size_pt: f32, scale_factor: f32) {
+        let font_size_pt = font_size_pt.clamp(6.0, 96.0);
+        let scale_factor = scale_factor.clamp(0.5, 4.0);
+        let font_size_px = font_size_pt * scale_factor;
+
+        let Some((Some(reg_idx), _)) = self.primary.first().copied() else {
+            self.metrics = CellMetrics::fallback(font_size_pt, scale_factor);
+            return;
+        };
+        let font = self.fonts[usize::from(reg_idx)].as_ref();
+        let m = font.metrics(&[]).scale(font_size_px);
+
+        // Measure advance of 'M' / '0' for exact monospace cell width.
+        let glyph_m = font.charmap().map('M');
+        let advance = if glyph_m != 0 {
+            font.glyph_metrics(&[])
+                .scale(font_size_px)
+                .advance_width(glyph_m)
+        } else {
+            m.average_width.max(font_size_px * 0.6)
+        };
+        let width_px = advance.round().max(4.0);
+        let ascent = m.ascent.ceil();
+        let descent = m.descent.ceil();
+        let leading = m.leading.ceil().max(0.0);
+        let height_px = (ascent + descent + leading)
+            .max(font_size_px.ceil())
+            .max(8.0);
+        let baseline_px = (ascent + leading * 0.5).round();
+        let thickness = m.stroke_size.max(scale_factor).round().max(1.0);
+        let underline_pos_px = (baseline_px - m.underline_offset)
+            .round()
+            .clamp(baseline_px + 1.0, (height_px - thickness).max(baseline_px));
+        let strikeout_pos_px = (baseline_px - m.strikeout_offset)
+            .round()
+            .clamp(1.0, baseline_px);
+
+        self.metrics = CellMetrics {
+            font_size_pt,
+            scale_factor,
+            font_size_px,
+            width_px,
+            height_px,
+            baseline_px,
+            underline_pos_px,
+            underline_thickness_px: thickness,
+            strikeout_pos_px,
+            strikeout_thickness_px: thickness,
+        };
+    }
+
+    #[inline]
+    fn size_q(&self) -> u16 {
+        (self.metrics.font_size_px * 4.0)
+            .round()
+            .clamp(16.0, 65000.0) as u16
+    }
+
+    /// Fast-path lookup & rasterization for a printable ASCII character (`0x20..=0x7E`).
+    pub fn rasterize_ascii(
+        &mut self,
+        byte: u8,
+        style: FontStyle,
+        atlas: &mut GlyphAtlas,
+    ) -> CachedGlyph {
+        if !(0x20..=0x7E).contains(&byte) || byte == b' ' {
+            return CachedGlyph::empty();
+        }
+        let slot = usize::from(byte - 0x20);
+        if let Some(cached) = self.ascii_cache[style.index()][slot] {
+            return cached;
+        }
+        let (font_idx, synth_bold) = match self.primary[style.index()] {
+            (Some(idx), sb) => (idx, sb),
+            (None, _) => return CachedGlyph::empty(),
+        };
+        let gid = self.fonts[usize::from(font_idx)]
+            .as_ref()
+            .charmap()
+            .map(char::from(byte));
+        if gid == 0 {
+            let empty = CachedGlyph::empty();
+            self.ascii_cache[style.index()][slot] = Some(empty);
+            return empty;
+        }
+        let cached = self.rasterize_glyph(font_idx, gid, synth_bold, false, atlas);
+        self.ascii_cache[style.index()][slot] = Some(cached);
+        cached
+    }
+
+    /// Shape and rasterize an arbitrary Unicode cluster (single char, CJK, combining
+    /// marks, ZWJ color emoji, etc.).
+    pub fn shape_cluster(
+        &mut self,
+        text: &str,
+        style: FontStyle,
+        wide: bool,
+        atlas: &mut GlyphAtlas,
+    ) -> &[PositionedGlyph] {
+        // Check cache first via temporary key.
+        let key = ClusterCacheKey {
+            style,
+            wide,
+            text: text.to_owned(),
+        };
+        if !self.cluster_cache.contains_key(&key) {
+            let glyphs = self.shape_cluster_uncached(text, style, wide, atlas);
+            self.cluster_cache.insert(key.clone(), glyphs);
+        }
+        &self.cluster_cache[&key]
+    }
+
+    fn shape_cluster_uncached(
+        &mut self,
+        text: &str,
+        style: FontStyle,
+        wide: bool,
+        atlas: &mut GlyphAtlas,
+    ) -> Vec<PositionedGlyph> {
+        let Some(first_char) = text.chars().next() else {
+            return Vec::new();
+        };
+        let prefer_emoji = is_likely_emoji(text);
+        let (font_idx, synth_bold) =
+            match self.select_font_for_char(first_char, style, prefer_emoji) {
+                Some(found) => found,
+                None => return Vec::new(),
+            };
+
+        let is_color_emoji = self.fonts[usize::from(font_idx)].is_color_emoji;
+        let font_size = self.metrics.font_size_px;
+
+        // Shape the cluster using swash.
+        let mut shaper = self
+            .shape_ctx
+            .builder(self.fonts[usize::from(font_idx)].as_ref())
+            .size(font_size)
+            .build();
+        shaper.add_str(text);
+
+        let mut raw_glyphs: Vec<(u16, f32, f32, f32)> = Vec::new();
+        shaper.shape_with(|cluster| {
+            for g in cluster.glyphs {
+                raw_glyphs.push((g.id, g.x, g.y, g.advance));
+            }
+        });
+
+        let mut out = Vec::with_capacity(raw_glyphs.len());
+        let mut pen_x = 0.0f32;
+        for (gid, gx, gy, advance) in raw_glyphs {
+            if gid == 0 {
+                continue;
+            }
+            let cached =
+                self.rasterize_glyph(font_idx, gid, synth_bold && !is_color_emoji, wide, atlas);
+            out.push(PositionedGlyph {
+                cached,
+                x_offset: pen_x + gx,
+                y_offset: gy,
+            });
+            pen_x += advance;
+        }
+        out
+    }
+
+    fn select_font_for_char(
+        &mut self,
+        ch: char,
+        style: FontStyle,
+        prefer_emoji: bool,
+    ) -> Option<(u16, bool)> {
+        if prefer_emoji {
+            for &idx in &self.fallbacks {
+                let f = &self.fonts[usize::from(idx)];
+                if f.is_color_emoji && f.has_glyph(ch) {
+                    return Some((idx, false));
+                }
+            }
+        }
+
+        if let (Some(idx), synth_bold) = self.primary[style.index()]
+            && self.fonts[usize::from(idx)].has_glyph(ch)
+        {
+            return Some((idx, synth_bold));
+        }
+
+        for &idx in &self.fallbacks {
+            if self.fonts[usize::from(idx)].has_glyph(ch) {
+                return Some((idx, false));
+            }
+        }
+
+        // Lazy full system font scan if we haven't done it yet.
+        if !self.system_fonts_loaded {
+            self.ensure_system_fonts_loaded();
+            // Search newly loaded faces for one that covers `ch`.
+            let candidate_ids: Vec<ID> = self.db.faces().map(|f| f.id).collect();
+            for id in candidate_ids {
+                if self.id_to_font.contains_key(&id) {
+                    continue;
+                }
+                let is_emoji = self
+                    .db
+                    .face(id)
+                    .is_some_and(|f| f.families.iter().any(|(n, _)| n.contains("Emoji")));
+                if let Some(idx) = self.load_face_by_id(id, is_emoji)
+                    && self.fonts[usize::from(idx)].has_glyph(ch)
+                {
+                    self.fallbacks.push(idx);
+                    return Some((idx, false));
+                }
+            }
+        }
+
+        None
+    }
+
+    fn rasterize_glyph(
+        &mut self,
+        font_idx: u16,
+        glyph_id: u16,
+        synthetic_bold: bool,
+        wide: bool,
+        atlas: &mut GlyphAtlas,
+    ) -> CachedGlyph {
+        let size_q = self.size_q();
+        let key = GlyphKey {
+            font_idx,
+            glyph_id,
+            size_q,
+            synthetic_bold,
+        };
+        if let Some(cached) = atlas.get(&key) {
+            return cached;
+        }
+
+        let font = self.fonts[usize::from(font_idx)].as_ref();
+        let px = self.metrics.font_size_px;
+        let mut scaler = self.scale_ctx.builder(font).size(px).hint(true).build();
+
+        let mut render = Render::new(&[
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::ColorOutline(0),
+            Source::Bitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ]);
+        if synthetic_bold {
+            render.embolden((px * 0.04).max(0.5));
+        }
+
+        let Some(image) = render.render(&mut scaler, glyph_id) else {
+            return atlas.insert(
+                key,
+                GlyphBitmap {
+                    kind: AtlasKind::Mask,
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                    pixels: &[],
+                },
+            );
+        };
+
+        let w = image.placement.width;
+        let h = image.placement.height;
+        if w == 0 || h == 0 {
+            return atlas.insert(
+                key,
+                GlyphBitmap {
+                    kind: AtlasKind::Mask,
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                    pixels: &[],
+                },
+            );
+        }
+
+        match image.content {
+            Content::Mask => atlas.insert(
+                key,
+                GlyphBitmap {
+                    kind: AtlasKind::Mask,
+                    left: image.placement.left,
+                    top: image.placement.top,
+                    width: w,
+                    height: h,
+                    pixels: &image.data,
+                },
+            ),
+            Content::Color => {
+                // Clamp oversized bitmap strikes (e.g. Apple Color Emoji sbix) to fit cell bounds.
+                let max_w = if wide {
+                    (self.metrics.width_px * 2.0).round() as u32
+                } else {
+                    (self.metrics.width_px * 1.5).round() as u32
+                }
+                .max(8);
+                let max_h = self.metrics.height_px.round().max(8.0) as u32;
+                if w > max_w || h > max_h {
+                    let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+                    let nw = ((w as f32) * scale).round().max(1.0) as u32;
+                    let nh = ((h as f32) * scale).round().max(1.0) as u32;
+                    let resized = downscale_rgba(&image.data, w, h, nw, nh);
+                    let top = ((self.metrics.baseline_px
+                        - (self.metrics.height_px - nh as f32) * 0.5)
+                        .round()) as i32;
+                    let left = ((max_w.saturating_sub(nw)) / 2) as i32;
+                    atlas.insert(
+                        key,
+                        GlyphBitmap {
+                            kind: AtlasKind::Color,
+                            left,
+                            top,
+                            width: nw,
+                            height: nh,
+                            pixels: &resized,
+                        },
+                    )
+                } else {
+                    atlas.insert(
+                        key,
+                        GlyphBitmap {
+                            kind: AtlasKind::Color,
+                            left: image.placement.left,
+                            top: image.placement.top,
+                            width: w,
+                            height: h,
+                            pixels: &image.data,
+                        },
+                    )
+                }
+            }
+            Content::SubpixelMask => {
+                // Fold RGB subpixel mask to grayscale alpha for background-independent blending.
+                let mut mask = Vec::with_capacity((w * h) as usize);
+                for rgb in image.data.as_chunks::<3>().0 {
+                    let avg =
+                        ((u16::from(rgb[0]) + u16::from(rgb[1]) + u16::from(rgb[2])) / 3) as u8;
+                    mask.push(avg);
+                }
+                atlas.insert(
+                    key,
+                    GlyphBitmap {
+                        kind: AtlasKind::Mask,
+                        left: image.placement.left,
+                        top: image.placement.top,
+                        width: w,
+                        height: h,
+                        pixels: &mask,
+                    },
+                )
+            }
+        }
+    }
+}
+
+fn is_likely_emoji(text: &str) -> bool {
+    if text.contains('\u{FE0F}') || text.contains('\u{200D}') {
+        return true;
+    }
+    text.chars().any(|c| {
+        let cp = c as u32;
+        (0x1F300..=0x1FAFF).contains(&cp)
+            || (0x2600..=0x27BF).contains(&cp)
+            || (0x1F1E6..=0x1F1FF).contains(&cp)
+    })
+}
+
+/// Simple box/bilinear RGBA downscaler for oversized bitmap emoji strikes.
+fn downscale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dw * dh * 4) as usize];
+    for dy in 0..dh {
+        let sy0 = (dy * sh) / dh;
+        let sy1 = (((dy + 1) * sh) / dh).max(sy0 + 1).min(sh);
+        for dx in 0..dw {
+            let sx0 = (dx * sw) / dw;
+            let sx1 = (((dx + 1) * sw) / dw).max(sx0 + 1).min(sw);
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut a = 0u32;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let off = ((sy * sw + sx) * 4) as usize;
+                    r += u32::from(src[off]);
+                    g += u32::from(src[off + 1]);
+                    b += u32::from(src[off + 2]);
+                    a += u32::from(src[off + 3]);
+                    count += 1;
+                }
+            }
+            let doff = ((dy * dw + dx) * 4) as usize;
+            let c = count.max(1);
+            dst[doff] = (r / c) as u8;
+            dst[doff + 1] = (g / c) as u8;
+            dst[doff + 2] = (b / c) as u8;
+            dst[doff + 3] = (a / c) as u8;
+        }
+    }
+    dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_monospace_and_rasterizes_ascii() {
+        let mut engine = FontEngine::new(14.0, 2.0, None);
+        let m = engine.metrics();
+        assert!(m.width_px >= 4.0);
+        assert!(m.height_px >= 8.0);
+        assert!(m.baseline_px > 0.0 && m.baseline_px <= m.height_px);
+
+        let mut atlas = GlyphAtlas::new();
+        if engine.loaded_font_count() > 0 {
+            let g = engine.rasterize_ascii(b'A', FontStyle::Regular, &mut atlas);
+            assert!(g.width > 0 && g.height > 0);
+            assert_eq!(g.kind, AtlasKind::Mask);
+            // Second call hits fast ASCII cache without growing atlas.
+            let len_before = atlas.len();
+            let g2 = engine.rasterize_ascii(b'A', FontStyle::Regular, &mut atlas);
+            assert_eq!(g, g2);
+            assert_eq!(atlas.len(), len_before);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rasterizes_color_emoji_on_macos() {
+        let mut engine = FontEngine::new(14.0, 2.0, None);
+        let mut atlas = GlyphAtlas::new();
+        let glyphs = engine.shape_cluster("🦀", FontStyle::Regular, true, &mut atlas);
+        assert!(!glyphs.is_empty(), "expected crab emoji to shape");
+        assert_eq!(glyphs[0].cached.kind, AtlasKind::Color);
+        assert!(glyphs[0].cached.width > 0 && glyphs[0].cached.height > 0);
+    }
+}
