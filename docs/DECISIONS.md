@@ -505,3 +505,71 @@ design, plan, and decision log now live in that repository (`docs/DESIGN.md`,
 - Cross-repo versions must be pinned between `nd7-core` and `libnd7term`.
 - `docs/rex/libnd7term.md` in `nd7-core` becomes a pointer to the external
   repository while retaining the `nd7-render` design section.
+
+## ADR-0011: `nd7-render` uses `wgpu`, `swash` + `fontdb` (lazy `mmap`), and an opaque `cbindgen` C ABI
+
+- Date: 2026-12-14
+- Status: accepted
+
+### Context
+ADR-0009 chose to build `nd7-render` in Rust behind a C ABI consumed by the
+native Swift/AppKit macOS shell (`apps/macos/`) and future Linux shells. Spike
+S2 ([docs/spikes/2026-12-14-S2-rendering.md](spikes/2026-12-14-S2-rendering.md))
+prototyped and benchmarked the full Swift/AppKit ↔ `CAMetalLayer` ↔ `nd7-render`
+↔ `libnd7term` stack against a live POSIX PTY on Apple Silicon (M1 Pro):
+
+- End-to-end keystroke-to-present latency (200 real PTY + `CAMetalLayer`
+  round-trips): **p50 = 0.455 ms**, p95 = 1.688 ms, p99 = 5.493 ms (well under
+  the 10 ms p50 target).
+- Full 80×24 256-color SGR frame: 90 µs CPU scene build, 1.54 ms total GPU
+  wait; packed 200×62 (12,400-cell) truecolor grid: 489 µs CPU, 2.05 ms total.
+- Clean-frame O(1) skip: 15.9 ns/call.
+- Warm startup → first frame: 182.7 ms (464 ms cold Metal PSO compile); RSS:
+  75.4 MB; final dead-stripped Swift executable: 7.0 MB (`Nd7Render.xcframework`
+  unstripped static archive: 38 MB).
+
+### Decision
+1. **Workspace layout:** Convert `nd7-core`'s root `Cargo.toml` into a Cargo
+   workspace (`default-members = ["."]`, adding `crates/nd7-render` as a
+   `staticlib` + `rlib` depending on `nd7term` pinned to `libnd7term` git
+   revision). Root `nd7` and `nd7-exec` keep ADR-0003's zero-async blocking
+   `std` I/O.
+2. **GPU backend:** Use **`wgpu`** (`metal` + `wgsl` on macOS attaching directly
+   to `CAMetalLayer` via `CoreAnimationLayer`; Vulkan on Linux) with a single
+   render pass and two instanced draw calls (rectangles + dual-atlas glyphs).
+3. **Font and shaping stack:** Use **`swash` + `fontdb`** with **`memmap2`**
+   and lazy fallback loading (only primary monospace faces at startup; emoji,
+   symbol, and CJK `.ttc` collections `mmap`-ed lazily on first non-ASCII miss)
+   feeding dual dynamic shelf-packed atlases (`R8Unorm` mask + `Rgba8UnormSrgb`
+   color emoji).
+4. **C ABI and macOS packaging:** Expose a minimal opaque `Nd7Surface` C ABI in
+   `crates/nd7-render/src/ffi.rs` using `#[repr(C)]` enums (`prefix_with_name`)
+   generated via `cbindgen` in `build.rs` (`include/nd7_render.h` +
+   `include/module.modulemap`), packaged into `Nd7Render.xcframework` by
+   `scripts/build-macos-xcframework.sh` and consumed by `apps/macos/` (SwiftPM).
+   OSC 52 clipboard reads remain denied by default across the ABI boundary.
+
+### Alternatives considered
+- **Direct `metal` crate + `.metallib` on macOS.** Would cut ~150–300 ms from
+  cold shader compilation and shrink the static archive, but forfeits Linux
+  renderer portability and forces maintaining a second Vulkan backend later.
+  `wgpu` already delivers 0.455 ms p50 keystroke latency and 480+ FPS at 200×62.
+- **CoreText on macOS for font discovery and rasterization.** Faster to wire for
+  macOS-only ligatures/emoji, but none of the font/shaping pipeline carries over
+  to Linux; `swash` + `fontdb` handles Apple Color Emoji (`sbix`) and Linux
+  fonts with one pure-Rust implementation.
+- **`cosmic-text` for terminal layout.** Built for multi-paragraph rich text
+  reflow rather than fixed monospace terminal cells; direct `swash` + `fontdb`
+  keeps ASCII lookup O(1) and gives direct control over lazy `mmap` fallback
+  loading (which saved ~250 MB RSS and ~1.2 s startup over eager font reads).
+
+### Consequences
+- Easier: one cross-platform Rust renderer and font stack serves both macOS
+  (`apps/macos/`) and future Linux clients; `cargo fmt`, `clippy`, and headless
+  tests run on both `ubuntu-latest` and `macos-latest` CI.
+- Harder: cold launch pays ~150–440 ms for `wgpu`/Naga WGSL→MSL shader
+  compilation, and `libnd7_render.a` adds ~38 MB to intermediate build artifacts
+  (~7 MB in the linked macOS app).
+- Must revisit: if cold-start time becomes noticeable, add `wgpu` pipeline
+  caching or cached MSL; add `NSTextInputClient` IME composition and multi-cell
+  programming ligature shaping as F5 matures.
