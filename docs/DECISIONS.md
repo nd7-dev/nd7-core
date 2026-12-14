@@ -573,3 +573,87 @@ prototyped and benchmarked the full Swift/AppKit ↔ `CAMetalLayer` ↔ `nd7-ren
 - Must revisit: if cold-start time becomes noticeable, add `wgpu` pipeline
   caching or cached MSL; add `NSTextInputClient` IME composition and multi-cell
   programming ligature shaping as F5 matures.
+
+## ADR-0012: Identify the owner by socket, not by peer introspection
+
+- Date: 2026-12-14
+- Status: accepted; refines F4 in ADR-0008
+
+### Context
+F4 in [rex/first-five.md](rex/first-five.md) identified the owner principal by
+introspecting the peer of a single socket: `getpeereid` for the UID,
+`LOCAL_PEERPID` for the pid, and `sandbox_check(peer_pid, NULL, 0) == 0` to
+prove the peer was not Seatbelt-confined, with spike S3 to verify the chain and
+`LOCAL_PEERTOKEN` as a candidate cure for pid reuse. That chain re-derives a
+boundary we already have. `sandbox_check` is absent from Apple's public SDK
+headers, the pid is resolved only after the connection is open, and every step
+needs an impersonation argument.
+
+Seatbelt filters Unix-socket connects by path, so the kernel can answer "is this
+peer confined?" before the connection exists. `src/policy.rs` already leans on
+that: a confined block may reach gpg-agent's restricted `S.gpg-agent.extra`
+socket but not its main socket.
+
+### Decision
+`nd7d` listens on two Unix sockets in `~/.nd7/run/` (mode `0700`), both mode
+`0600`:
+
+- `~/.nd7/run/owner.sock` carries the owner principal and grants full access.
+  Neither `render_floor()` nor `render_policy()` allows connecting to it: both
+  are `(deny default)`, and both additionally end with an explicit
+  `(deny network-outbound (literal "<owner.sock>"))` so that a later broad allow
+  rule — a subpath over `~/.nd7/run`, say — cannot open it by accident, since
+  the last matching SBPL rule wins. A successful `connect()` is therefore kernel
+  proof that the peer is not confined. `nd7d` still checks that `getpeereid`
+  reports its own UID.
+- `~/.nd7/run/nd7d.sock` carries block principals and keeps its current name.
+  Blocks reach it through the control-socket allow rule they already have. Every
+  connection must present a valid `ND7_TOKEN`, and `nd7d` keeps verifying that
+  the peer's pid descends from that block's root pid. The same UID check
+  applies.
+
+Control and data connections follow the same split: owner clients use
+`owner.sock` for both, blocks use `nd7d.sock` for both. Blocks cannot write
+under `~/.nd7`, so neither socket can be replaced or shadowed. The `nd7` CLI
+connects to `nd7d.sock` with the token when `ND7_TOKEN` is set and to
+`owner.sock` otherwise; `EPERM` from `owner.sock` means it is running inside a
+sandboxed block without a token, which it reports before exiting `5`. The macOS
+app (F5) connects to `owner.sock`. Owner actions — `--no-sandbox`, `nd7 grant`,
+`policy.allow` and `policy.deny` — are accepted on `owner.sock` only.
+
+An unconfined process with the user's UID gains nothing by reaching
+`owner.sock`: it can already read the user's files or kill `nd7d`. The socket
+only has to keep confined processes out.
+
+### Alternatives considered
+- **Peer introspection via `sandbox_check` (the original F4 plan).** Rebuilds
+  the sandbox boundary after the connection is open, on an API Apple does not
+  publish in its SDK headers, and leaves both a pid-reuse race on owner identity
+  and an impersonation argument to make.
+- **An owner secret file under `~/.nd7` that the floor denies reading.** Works,
+  but adds a secret on disk to create, protect, and rotate, and still rests on
+  the floor denying the read: the same trust boundary with more moving parts.
+- **One socket with tokens for everyone, the owner included.** The owner's token
+  then has to live somewhere confined processes cannot read, which reduces to
+  the secret file above.
+
+### Consequences
+- The data connection no longer needs a ticket. Every connection now
+  authenticates itself, so a client attaches with a `data.attach` frame on a
+  fresh connection to the socket it already uses for control, and `data.connect`
+  disappears from the method set.
+- Spike S3 shrinks from a parallel research spike to a verification checklist of
+  about an hour, run before F4: confined processes, their descendants, and
+  processes they `exec` all get `EPERM` on `owner.sock`; no unconfined helper
+  reachable through `open`, `launchd`/`launchctl`, or `osascript` will connect
+  on a block's behalf, and F2's `open` broker must not become one; a descriptor
+  for `owner.sock` can only arrive from a process that is already
+  owner-equivalent; and a block cannot read another block's environment, which
+  is where `ND7_TOKEN` lives.
+- The pid-reuse question (`LOCAL_PEERTOKEN` audit token vs. `LOCAL_PEERPID` plus
+  process start time) no longer gates owner identity. It stays open as hardening
+  for the block socket's descendant check.
+- F4's principal model, F5's connection, and F2's profile text in
+  [rex/first-five.md](rex/first-five.md) change accordingly.
+- F1 gains a second listener. F2 adds the explicit deny rule to both profiles,
+  with a test.
