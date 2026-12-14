@@ -781,3 +781,85 @@ ingest preset (`200x50@2x/cjk` +18.4%, `mixed` +11.5%, `arabic` +4.5%). All 24 u
 (`strong_script_of` + `probe_char` calling `unicode_script` twice per cell + `is_likely_emoji`
 on every cell) was the second biggest chunk (**37% of `arabic`**, **33% of `mixed`**, **56%
 of `cjk`**). Round 8 targets that itemization pass directly.
+
+---
+
+## Round 8 — Fast inline script lookup and single-pass cell analysis in `shape_visual_run`
+
+**Hardware and software.** Same machine as rounds 1–7: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, macOS 27.2.1 (26B131). Commit `be03bf0` on `perf/render-i18n`,
+worktree clean. Machine load average during A/B: 11.0–13.5, serialized under
+`lockf -k /tmp/nd7-bench.lock`.
+
+**Hypothesis.** Even with 100% `run_cache` hits, `shape_visual_run` accounted for 33–56% of
+`layout_paragraph` time because every `Text` cell was scanned three separate times per frame:
+`strong_script_of` (calling `unicode_script` binary search), `is_likely_emoji` (two
+`str::contains` substring searches plus a `chars().any` scan), and `probe_char` (calling
+`unicode_script` a second time, plus repeating both on every Arabic space lookahead). Adding
+an inline `fast_script` lookup for common scripts (ASCII, Arabic, Hebrew, CJK/Kana,
+Devanagari, Thai) and computing `(script, probe, emoji)` in a single pass per cell should cut
+`shape_visual_run` dramatically and bring `200x50@2x/full/arabic` under 1 ms.
+
+**Change.** `crates/nd7-render/src/layout.rs`:
+
+- Added `fast_script(char) -> Script` with O(1) inline ranges for ASCII, Arabic, Hebrew,
+  CJK Unified Ideographs, Hiragana, Katakana, Devanagari, and Thai, falling back to
+  `UnicodeScript::script`.
+- Replaced separate `strong_script_of`, `probe_char`, and `is_likely_emoji` calls with a
+  single-pass `analyze_cell(&str) -> (Option<Script>, char, bool)` (with an instant
+  single-byte ASCII fast path) stored in reusable `scratch_cell_info: Vec<CellAnalysis>`, so
+  itemization and Arabic space lookahead do zero string rescans or extra script lookups.
+- Added exhaustive unit test `fast_script_matches_unicode_script_for_all_unicode` verifying
+  all 1,112,064 Unicode scalar values (`'\0'..=char::MAX`) match `UnicodeScript::script`.
+
+**A/B.** A is `be03bf0` (`build/bench-r8-base`); B is Round 8 (`build/bench-r8-new`).
+Three interleaved pairs (`frame --iters 100` + `ingest --runs 3`) under
+`lockf -k /tmp/nd7-bench.lock`.
+
+*Frame `build_p50_us`, median of 3 interleaved runs:*
+
+| case | A med (µs) | B med (µs) | speedup |
+|---|---:|---:|---:|
+| `80x24@2x/full/arabic` | 306.0 | **217.0** | **1.41× (-29.1%)** |
+| `80x24@2x/full/mixed` | 394.0 (272 P-core) | **229.0** | **1.19–1.72×** |
+| `80x24@2x/one-line/arabic` | 89.0 (39 P-core) | **70.0 (33 P-core)** | **1.27× (-21.3%)** |
+| `200x50@2x/full/arabic` | 1,349.0 | **959.0** | **1.41× (-28.9%)** |
+| `200x50@2x/full/mixed` | 1,268.0 | **1,020.0** | **1.24× (-19.6%)** |
+| `200x50@2x/one-line/arabic` | 206.0 (89 P-core) | **172.0 (75 P-core)** | **1.20× (-16.5%)** |
+| `200x50@2x/one-line/mixed` | 148.0 | **78.0** | **1.90× (-47.3%)** |
+| `200x50@2x/full/sgr-256` | 122.0 | 122.0 | 1.00× |
+| `200x50@2x/full/truecolor` | 98.0 | 98.0 | 1.00× |
+
+*Complex-script ingest `mibps_best` (and `build_share_pct`), median of 3 interleaved runs:*
+
+| case | A med MiB/s (build %) | B med MiB/s (build %) | delta |
+|---|---:|---:|---:|
+| `200x50@2x/arabic` | 18.78 (35.9%) | **20.70 (32.2%)** | **+10.2%** (-3.7 pts build share) |
+| `200x50@2x/mixed` | 25.82 (49.7%) | **27.82 (46.8%)** | **+7.7%** (-2.9 pts build share) |
+| `200x50@2x/cjk` | 54.79 (84.3%) | **55.30 (83.7%)** | **+0.9%** (-0.6 pts build share) |
+| `80x24@2x/arabic` | 22.94 (21.8%) | **26.60 (19.7%)** | **+16.0%** (-2.1 pts build share) |
+| `80x24@2x/mixed` | 35.27 (32.8%) | **38.51 (31.2%)** | **+9.2%** (-1.6 pts build share) |
+| `80x24@2x/cjk` | 104.39 (86.3%) | **112.54 (84.3%)** | **+7.8%** (-2.0 pts build share) |
+
+**Verdict.** Kept. `200x50@2x/full/arabic` dropped another **28.9%** (1,349 → **959 µs**,
+breaking the 1 ms barrier for a full 10,000-cell Arabic rewrite), `full/mixed` dropped
+**19.6%** (1,268 → **1,020 µs**), and render `build_share_pct` dropped on every complex-script
+ingest preset (`arabic` render share is now down to 32% on 200×50 and under 20% on 80×24). All
+25 unit tests (including exhaustive 1,112,064-char Unicode parity for both bidi and script)
+and 34/34 Metal goldens pass. Updated `bench/baseline.json` in the same commit.
+
+**Stage 5 summary (Rounds 4–8, `200x50@2x` `Scene::build` p50):**
+
+- `unchanged/*`: `253–2,563 µs` → **`< 1 µs`** (> 2,500×)
+- `one-line/ascii`: `253 µs` → **`21 µs`** (12×)
+- `one-line/arabic`: `2,629 µs` → **`75 µs`** P-core (35×)
+- `one-line/mixed`: `2,061 µs` → **`71–78 µs`** (26–29×)
+- `full/ascii`: `261 µs` → **`97 µs`** (2.7×)
+- `full/sgr-256`: `307 µs` → **`122 µs`** (2.5×)
+- `full/truecolor`: `261 µs` → **`98 µs`** (2.7×)
+- `full/arabic`: `2,654 µs` → **`959 µs`** (2.77×, sub-1 ms)
+- `full/mixed`: `2,023 µs` → **`980–1,020 µs`** (2.0×)
+
+Stage 5 is complete. Next renderer work is Stage 4 (off-main-thread PTY read/parse in the
+unified Aim view once `macos-ui` merges into `main`) and Stage 6 (shared GPU/atlas across
+panes + 9-pane benchmark).

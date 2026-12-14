@@ -85,7 +85,7 @@ fn is_rtl_or_bidi_ctrl(ch: char) -> bool {
 
 use crate::atlas::{CachedGlyph, GlyphAtlas};
 use crate::builtin;
-use crate::font::{CellMetrics, FontEngine, FontStyle, is_likely_emoji};
+use crate::font::{CellMetrics, FontEngine, FontStyle};
 use crate::shaper::{Direction, ShapedGlyph};
 
 /// Maximum cached shaped runs before the cache is cleared.
@@ -265,6 +265,13 @@ struct CachedRun {
     glyphs: Vec<CachedPlacedGlyph>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CellAnalysis {
+    script: Script,
+    probe: char,
+    emoji: bool,
+}
+
 /// Reusable per-frame layout scratch buffers and rasterized shaped-run cache.
 #[derive(Default)]
 pub(crate) struct LayoutEngine {
@@ -273,7 +280,7 @@ pub(crate) struct LayoutEngine {
     row_ranges: Vec<(Range<usize>, Range<usize>)>,
     scratch_run_spans: Vec<(Range<usize>, bool, u16)>,
     scratch_items: Vec<RunItem>,
-    scratch_scripts: Vec<Script>,
+    scratch_cell_info: Vec<CellAnalysis>,
     scratch_shaped: Vec<ShapedGlyph>,
     cache_generation: u64,
     cache_atlas_gen: (u64, u64),
@@ -288,7 +295,7 @@ impl LayoutEngine {
             row_ranges: Vec::with_capacity(8),
             scratch_run_spans: Vec::with_capacity(16),
             scratch_items: Vec::with_capacity(32),
-            scratch_scripts: Vec::with_capacity(256),
+            scratch_cell_info: Vec::with_capacity(256),
             scratch_shaped: Vec::with_capacity(128),
             cache_generation: 0,
             cache_atlas_gen: (0, 0),
@@ -570,28 +577,36 @@ impl LayoutEngine {
         out_glyphs: &mut Vec<PlacedGlyph>,
     ) {
         let mut items = std::mem::take(&mut self.scratch_items);
-        let mut cell_scripts = std::mem::take(&mut self.scratch_scripts);
+        let mut cell_info = std::mem::take(&mut self.scratch_cell_info);
         items.clear();
-        cell_scripts.clear();
+        cell_info.clear();
+        cell_info.reserve(run_cells.len());
 
-        // First resolve the script of every `Text` cell in this run, attaching
-        // Common/Inherited/Unknown characters to their neighbor's script.
+        // Single pass per cell: compute strong script, font probe char, and emoji flag
+        // once, attaching Common/Inherited/Unknown characters to their neighbor's script.
         let mut prev_script: Option<Script> = None;
         for cell in run_cells {
             if cell.kind != CellKind::Text {
-                cell_scripts.push(Script::Common);
+                cell_info.push(CellAnalysis {
+                    script: Script::Common,
+                    probe: ' ',
+                    emoji: false,
+                });
                 continue;
             }
-            let s = strong_script_of(&para_text[cell.byte_start..cell.byte_end]);
-            match s {
-                Some(strong) => {
-                    prev_script = Some(strong);
-                    cell_scripts.push(strong);
+            let (strong, probe, emoji) = analyze_cell(&para_text[cell.byte_start..cell.byte_end]);
+            let script = match strong {
+                Some(s) => {
+                    prev_script = Some(s);
+                    s
                 }
-                None => {
-                    cell_scripts.push(prev_script.unwrap_or(Script::Common));
-                }
-            }
+                None => prev_script.unwrap_or(Script::Common),
+            };
+            cell_info.push(CellAnalysis {
+                script,
+                probe,
+                emoji,
+            });
         }
         // Back-fill leading Common/Inherited cells from the first strong script after them.
         let mut next_script: Option<Script> = None;
@@ -600,12 +615,12 @@ impl LayoutEngine {
                 next_script = None;
                 continue;
             }
-            if cell_scripts[i] != Script::Common {
-                next_script = Some(cell_scripts[i]);
+            if cell_info[i].script != Script::Common {
+                next_script = Some(cell_info[i].script);
             } else if let Some(ns) = next_script {
-                cell_scripts[i] = ns;
+                cell_info[i].script = ns;
             } else {
-                cell_scripts[i] = Script::Latin;
+                cell_info[i].script = Script::Latin;
             }
         }
 
@@ -626,10 +641,10 @@ impl LayoutEngine {
                 }
                 CellKind::Text => {
                     let style = cell.style;
-                    let script = cell_scripts[idx];
-                    let cell_str = &para_text[cell.byte_start..cell.byte_end];
-                    let emoji = is_likely_emoji(cell_str);
-                    let probe = probe_char(cell_str);
+                    let info = cell_info[idx];
+                    let script = info.script;
+                    let emoji = info.emoji;
+                    let probe = info.probe;
 
                     let Some((font_idx, synth_bold)) =
                         fonts.select_font_for_char(probe, style, emoji)
@@ -655,18 +670,12 @@ impl LayoutEngine {
                                 // Only absorb a space if another compatible Arabic Text
                                 // cell immediately follows it.
                                 let follows = run_cells.get(idx + 1).is_some_and(|after| {
+                                    let after_info = cell_info[idx + 1];
                                     after.kind == CellKind::Text
                                         && after.style == style
-                                        && cell_scripts[idx + 1] == script
-                                        && !is_likely_emoji(
-                                            &para_text[after.byte_start..after.byte_end],
-                                        )
-                                        && fonts.face_has_glyph(
-                                            font_idx,
-                                            probe_char(
-                                                &para_text[after.byte_start..after.byte_end],
-                                            ),
-                                        )
+                                        && after_info.script == script
+                                        && !after_info.emoji
+                                        && fonts.face_has_glyph(font_idx, after_info.probe)
                                 });
                                 if follows {
                                     idx += 1;
@@ -674,18 +683,13 @@ impl LayoutEngine {
                                 }
                                 break;
                             }
+                            let next_info = cell_info[idx];
                             if next.kind != CellKind::Text
                                 || next.style != style
-                                || cell_scripts[idx] != script
+                                || next_info.script != script
+                                || next_info.emoji
+                                || !fonts.face_has_glyph(font_idx, next_info.probe)
                             {
-                                break;
-                            }
-                            let next_str = &para_text[next.byte_start..next.byte_end];
-                            if is_likely_emoji(next_str) {
-                                break;
-                            }
-                            let next_probe = probe_char(next_str);
-                            if !fonts.face_has_glyph(font_idx, next_probe) {
                                 break;
                             }
                             idx += 1;
@@ -781,7 +785,7 @@ impl LayoutEngine {
         }
 
         self.scratch_items = items;
-        self.scratch_scripts = cell_scripts;
+        self.scratch_cell_info = cell_info;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1300,27 +1304,88 @@ fn sanitize_bidi_char(ch: char) -> char {
     }
 }
 
-/// First strong (non-Common, non-Inherited, non-Unknown) script in `s`.
-fn strong_script_of(s: &str) -> Option<Script> {
-    for ch in s.chars() {
-        let sc = ch.script();
-        if !matches!(sc, Script::Common | Script::Inherited | Script::Unknown) {
-            return Some(sc);
-        }
+/// Fast Unicode script lookup with O(1) inline ranges for ASCII, Arabic,
+/// Hebrew, CJK/Kana, Devanagari, and Thai, falling back to `unicode_script`.
+/// Exhaustively verified against `UnicodeScript::script` for all 1,112,064
+/// Unicode scalar values in unit tests.
+#[inline]
+fn fast_script(ch: char) -> Script {
+    let cp = ch as u32;
+    if cp < 0x80 {
+        return if (b'A' as u32..=b'Z' as u32).contains(&cp)
+            || (b'a' as u32..=b'z' as u32).contains(&cp)
+        {
+            Script::Latin
+        } else {
+            Script::Common
+        };
     }
-    None
+    match cp {
+        0x0620..=0x063F | 0x0641..=0x064A | 0x0660..=0x0669 | 0x066E..=0x066F => Script::Arabic,
+        0x064B..=0x0655 => Script::Inherited,
+        0x0591..=0x05BD | 0x05D0..=0x05EA => Script::Hebrew,
+        0x4E00..=0x9FFF => Script::Han,
+        0x3041..=0x3096 => Script::Hiragana,
+        0x30A1..=0x30FA => Script::Katakana,
+        0x0900..=0x0950 | 0x0955..=0x0963 | 0x0966..=0x097F => Script::Devanagari,
+        0x0E01..=0x0E3A | 0x0E40..=0x0E5B => Script::Thai,
+        _ => ch.script(),
+    }
 }
 
-/// Representative character for font lookup: first non-whitespace, preferring
-/// a character with a strong script over combining marks.
-fn probe_char(s: &str) -> char {
+#[inline]
+fn is_emoji_codepoint(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x200D | 0x2600..=0x27BF | 0xFE0F | 0x1F1E6..=0x1F1FF | 0x1F300..=0x1FAFF
+    )
+}
+
+/// Single-pass cell analysis returning `(strong_script, probe_char, is_likely_emoji)`.
+#[inline]
+fn analyze_cell(s: &str) -> (Option<Script>, char, bool) {
+    let bytes = s.as_bytes();
+    // Instant fast path for single-byte ASCII cells (digits, Latin, punctuation).
+    if bytes.len() == 1 && bytes[0] < 0x80 {
+        let ch = bytes[0] as char;
+        let strong = if bytes[0].is_ascii_alphabetic() {
+            Some(Script::Latin)
+        } else {
+            None
+        };
+        return (strong, ch, false);
+    }
+
+    let mut strong: Option<Script> = None;
+    let mut probe: Option<char> = None;
+    let mut first_char: Option<char> = None;
+    let mut emoji = false;
+
     for ch in s.chars() {
-        let sc = ch.script();
-        if !ch.is_whitespace() && !matches!(sc, Script::Inherited | Script::Unknown) {
-            return ch;
+        if first_char.is_none() {
+            first_char = Some(ch);
+        }
+        let cp = ch as u32;
+        if cp >= 0x200D && is_emoji_codepoint(cp) {
+            emoji = true;
+        }
+        if strong.is_none() || probe.is_none() {
+            let sc = fast_script(ch);
+            if strong.is_none()
+                && !matches!(sc, Script::Common | Script::Inherited | Script::Unknown)
+            {
+                strong = Some(sc);
+            }
+            if probe.is_none()
+                && !ch.is_whitespace()
+                && !matches!(sc, Script::Inherited | Script::Unknown)
+            {
+                probe = Some(ch);
+            }
         }
     }
-    s.chars().next().unwrap_or(' ')
+
+    (strong, probe.or(first_char).unwrap_or(' '), emoji)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1476,6 +1541,18 @@ mod tests {
                     expected
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fast_script_matches_unicode_script_for_all_unicode() {
+        for ch in '\0'..=char::MAX {
+            assert_eq!(
+                fast_script(ch),
+                ch.script(),
+                "fast_script mismatch at U+{:04X}",
+                ch as u32
+            );
         }
     }
 }
