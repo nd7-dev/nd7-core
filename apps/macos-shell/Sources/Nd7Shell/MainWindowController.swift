@@ -21,6 +21,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
     private let paneLayout = PaneLayoutView()
     private let shown: ShownWindow
     private var switcherView: NSView?
+    private var paneTopConstraint: NSLayoutConstraint?
+    private var sidebarCollapseObservation: NSKeyValueObservation?
 
     /// Whether the floating `⌘K` switcher overlay is currently on screen.
     public var isSwitcherVisible: Bool { switcherView != nil }
@@ -48,8 +50,17 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
 
         let split = NSSplitViewController()
         host.contentViewController = split
-        split.addSplitViewItem(makeSidebarItem())
-        split.addSplitViewItem(NSSplitViewItem(viewController: makeContentViewController()))
+        let sidebarItem = makeSidebarItem()
+        split.addSplitViewItem(sidebarItem)
+        split.addSplitViewItem(makeContentItem())
+
+        sidebarCollapseObservation = sidebarItem.observe(\.isCollapsed, options: [.initial, .new]) {
+            [weak self] item, _ in
+            let collapsed = item.isCollapsed
+            MainActor.assumeIsolated {
+                self?.paneTopConstraint?.constant = collapsed ? 44 : 8
+            }
+        }
 
         // Handing the window a content view controller shrinks it to that
         // controller's fitting size, so the opening size is set afterwards.
@@ -60,7 +71,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         host.toolbar = toolbar
-        host.toolbarStyle = .unifiedCompact
+        host.toolbarStyle = .unified
 
         follow()
     }
@@ -106,24 +117,38 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         let item = NSSplitViewItem(sidebarWithViewController: sidebar)
         item.minimumThickness = 200
         item.maximumThickness = 340
+        item.titlebarSeparatorStyle = .none
         return item
     }
 
-    /// The panes, kept clear of the toolbar by the safe area AppKit leaves
-    /// under it.
+    /// The content split item: opts into macOS 26's floating inset Liquid Glass
+    /// sidebar, while pinning the pane cards to the safe leading edge so they
+    /// slide smoothly when the sidebar collapses.
+    private func makeContentItem() -> NSSplitViewItem {
+        let item = NSSplitViewItem(viewController: makeContentViewController())
+        item.automaticallyAdjustsSafeAreaInsets = true
+        item.titlebarSeparatorStyle = .none
+        return item
+    }
+
+    /// The panes, kept clear of the floating inset sidebar by the leading safe
+    /// area while rising beside the toolbar strip at the top, as in Rex.
     private func makeContentViewController() -> NSViewController {
         let content = NSViewController()
         content.view = NSView()
         paneLayout.translatesAutoresizingMaskIntoConstraints = false
         content.view.addSubview(paneLayout)
 
-        // All toolbar items sit over the sidebar, so the content side rises up
-        // to align its pane cards beside the toolbar strip, as in Rex.
+        let safe = content.view.safeAreaLayoutGuide
+        let topConstraint = paneLayout.topAnchor.constraint(
+            equalTo: content.view.topAnchor, constant: 8
+        )
+        paneTopConstraint = topConstraint
         NSLayoutConstraint.activate([
-            paneLayout.leadingAnchor.constraint(equalTo: content.view.leadingAnchor, constant: 6),
-            paneLayout.trailingAnchor.constraint(equalTo: content.view.trailingAnchor, constant: -6),
-            paneLayout.topAnchor.constraint(equalTo: content.view.topAnchor, constant: 8),
-            paneLayout.bottomAnchor.constraint(equalTo: content.view.bottomAnchor, constant: -6),
+            paneLayout.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 6),
+            paneLayout.trailingAnchor.constraint(equalTo: content.view.trailingAnchor, constant: -8),
+            topConstraint,
+            paneLayout.bottomAnchor.constraint(equalTo: content.view.bottomAnchor, constant: -8),
         ])
 
         paneLayout.onSplit = { [weak self] block, axis in

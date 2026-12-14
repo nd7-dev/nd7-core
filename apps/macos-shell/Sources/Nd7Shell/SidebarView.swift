@@ -46,12 +46,25 @@ struct SidebarView: View {
                 Text("This Mac")
                     .font(.system(size: 13, weight: .medium))
             }
+            .selectionDisabled(true)
             ForEach(backend.sessions) { session in
-                Section(session.label) {
+                Section {
                     ForEach(session.windows) { window in
                         WindowRow(window: window)
                             .tag(window.id)
+                            .contextMenu {
+                                Button("Close Window", role: .destructive) {
+                                    for block in window.layout.leaves {
+                                        backend.closeBlock(block)
+                                    }
+                                }
+                            }
                     }
+                } header: {
+                    Text(session.label)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .textCase(nil)
                 }
             }
         }
