@@ -164,11 +164,24 @@ struct MainWindowControllerTests {
         #expect(has(key: "d", modifiers: [.command], action: #selector(MainWindowController.splitRightAction(_:))))
         #expect(has(key: "d", modifiers: [.shift, .command], action: #selector(MainWindowController.splitDownAction(_:))))
         #expect(has(key: "w", modifiers: [.command], action: #selector(MainWindowController.closePaneAction(_:))))
+        #expect(has(key: "k", modifiers: [.command], action: #selector(MainWindowController.toggleSwitcherAction(_:))))
         #expect(has(key: "\r", modifiers: [.shift, .command], action: #selector(MainWindowController.toggleZoomAction(_:))))
         #expect(has(
             key: String(UnicodeScalar(NSEvent.SpecialKey.leftArrow.rawValue)!),
             modifiers: [.option, .command],
             action: #selector(MainWindowController.focusLeftAction(_:))
         ))
+    }
+
+    @Test func togglesTheWindowSwitcherOverlay() {
+        let shell = makeShell()
+        defer { shell.stop() }
+        #expect(!shell.controller.isSwitcherVisible)
+
+        shell.controller.toggleSwitcherAction(nil)
+        #expect(shell.controller.isSwitcherVisible)
+
+        shell.controller.toggleSwitcherAction(nil)
+        #expect(!shell.controller.isSwitcherVisible)
     }
 }

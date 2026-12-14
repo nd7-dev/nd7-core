@@ -20,6 +20,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
     private let host: NSWindow
     private let paneLayout = PaneLayoutView()
     private let shown: ShownWindow
+    private var switcherView: NSView?
+
+    /// Whether the floating `⌘K` switcher overlay is currently on screen.
+    public var isSwitcherVisible: Bool { switcherView != nil }
 
     public init(
         backend: any Nd7Backend, showing window: WindowID, factory: any TerminalSurfaceFactory
@@ -166,13 +170,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
     ) -> NSToolbarItem? {
         switch identifier {
         case Self.switcher:
-            // Nothing answers it until the ⌘K switcher is built, so AppKit
-            // validates it as disabled.
             let item = NSToolbarItem(itemIdentifier: identifier)
             item.image = NSImage(
                 systemSymbolName: "command", accessibilityDescription: "Switch window"
             )
             item.label = "Switch"
+            item.toolTip = "Switch Window (⌘K)"
+            item.target = self
+            item.action = #selector(toggleSwitcherAction(_:))
             return item
 
         case Self.adder:
@@ -274,6 +279,49 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
         backend.moveFocus(.down, in: shown.id)
     }
 
+    /// Shows or hides the floating `⌘K` window switcher overlay.
+    @objc public func toggleSwitcherAction(_ sender: Any?) {
+        if switcherView != nil {
+            dismissSwitcher()
+        } else {
+            presentSwitcher()
+        }
+    }
+
+    private func presentSwitcher() {
+        guard switcherView == nil, let container = host.contentView else { return }
+        let overlay = NSHostingView(
+            rootView: WindowSwitcherOverlay(
+                backend: backend,
+                shown: shown,
+                onSelect: { [weak self] window in
+                    self?.dismissSwitcher()
+                    self?.show(window)
+                },
+                onDismiss: { [weak self] in
+                    self?.dismissSwitcher()
+                }
+            )
+        )
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: container.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+        switcherView = overlay
+    }
+
+    private func dismissSwitcher() {
+        switcherView?.removeFromSuperview()
+        switcherView = nil
+        if let focused = currentFocusedBlock() {
+            paneLayout.focus(focused)
+        }
+    }
+
     private func currentFocusedBlock() -> BlockID? {
         guard let window = backend.sessions.flatMap(\.windows).first(where: { $0.id == shown.id })
         else { return nil }
@@ -321,7 +369,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, N
             isSandboxed: backend.isSandboxed,
             zoomedBlock: target.zoomedBlock
         )
-        if let focused = target.focusedBlock {
+        if switcherView == nil, let focused = target.focusedBlock {
             paneLayout.focus(focused)
         }
     }

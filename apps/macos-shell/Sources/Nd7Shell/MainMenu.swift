@@ -75,6 +75,11 @@ public func buildMainMenu() -> NSMenu {
         keyEquivalent: "s"
     )
     sidebarItem.keyEquivalentModifierMask = [.control, .command]
+    viewMenu.addItem(
+        withTitle: "Switch Window…",
+        action: #selector(MainWindowController.toggleSwitcherAction(_:)),
+        keyEquivalent: "k"
+    )
     viewMenu.addItem(.separator())
 
     let zoomItem = viewMenu.addItem(
