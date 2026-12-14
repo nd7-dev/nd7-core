@@ -17,6 +17,56 @@ use crate::font::{CellMetrics, FontEngine, FontStyle};
 /// Selection highlight overlay tint (linear RGBA, translucent blue).
 const SELECTION_BG: [f32; 4] = [0.12, 0.28, 0.68, 0.42];
 
+/// Where the cursor is drawn: its cell in the viewport and that cell's pixel rect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorCell {
+    /// Visual column the cursor is drawn at.
+    pub col: u16,
+    /// Viewport row, counted from the top of the viewport.
+    pub row: u16,
+    pub x_px: f32,
+    pub y_px: f32,
+    /// Cell width, doubled when the cursor sits on a wide character.
+    pub width_px: f32,
+    pub height_px: f32,
+}
+
+/// Locate the cell the cursor is drawn in, or `None` when the cursor is outside the viewport.
+///
+/// DECTCEM visibility is ignored: a hidden cursor still has a position. [`Scene::build`] uses
+/// this for the cursor rects it pushes, so the drawn cursor and any reported one agree. Once
+/// lines are reordered for display (UAX #9), this is where the logical column becomes a visual
+/// one.
+pub fn cursor_cell(
+    state: &RenderState,
+    metrics: CellMetrics,
+    padding: (f32, f32),
+) -> Option<CursorCell> {
+    let cv = state.cursor().viewport?;
+    let overscan_above = usize::from(state.overscan().above);
+    let all_rows = state.row_data();
+    let vp_rows = usize::from(state.rows());
+    let rows = all_rows.get(overscan_above..(overscan_above + vp_rows).min(all_rows.len()))?;
+
+    let row = usize::from(cv.y);
+    let col = usize::from(cv.x);
+    if row >= rows.len() || col >= usize::from(state.cols()) {
+        return None;
+    }
+    let wide = rows[row]
+        .raws
+        .get(col)
+        .is_some_and(|c| c.wide() == CellWide::Wide);
+    Some(CursorCell {
+        col: cv.x,
+        row: cv.y,
+        x_px: padding.0 + (col as f32) * metrics.width_px,
+        y_px: padding.1 + (row as f32) * metrics.height_px,
+        width_px: metrics.width_px * if wide { 2.0 } else { 1.0 },
+        height_px: metrics.height_px,
+    })
+}
+
 /// GPU instance for Pass 1 (colored rectangles).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -331,38 +381,29 @@ impl Scene {
 
         // 4. Cursor geometry (drawn after cell backgrounds; block cursor sits behind glyphs
         // because rects render in Pass 1 and glyphs render in Pass 2).
-        if let Some(cv) = cursor_vp {
-            let cy = usize::from(cv.y);
-            let cx = usize::from(cv.x);
-            if cy < rows.len() && cx < vp_cols {
-                let wide_cursor = rows[cy]
-                    .raws
-                    .get(cx)
-                    .is_some_and(|c| c.wide() == CellWide::Wide);
-                let span = if wide_cursor { 2.0 } else { 1.0 };
-                let x = pad_x + (cx as f32) * cw;
-                let y = pad_y + (cy as f32) * ch;
-                let w = cw * span;
-                let col = rgb_to_linear(cursor_rgb, 1.0);
-                let stroke = metrics.scale_factor.max(1.0).round();
+        if cursor.visible
+            && let Some(cc) = cursor_cell(state, metrics, padding)
+        {
+            let (x, y, w) = (cc.x_px, cc.y_px, cc.width_px);
+            let col = rgb_to_linear(cursor_rgb, 1.0);
+            let stroke = metrics.scale_factor.max(1.0).round();
 
-                match effective_cursor_style {
-                    RenderCursorStyle::Block => {
-                        self.push_rect(x, y, w, ch, col);
-                    }
-                    RenderCursorStyle::Bar => {
-                        self.push_rect(x, y, (stroke * 2.0).min(cw), ch, col);
-                    }
-                    RenderCursorStyle::Underline => {
-                        let h = (stroke * 2.0).min(ch);
-                        self.push_rect(x, y + ch - h, w, h, col);
-                    }
-                    RenderCursorStyle::BlockHollow => {
-                        self.push_rect(x, y, w, stroke, col);
-                        self.push_rect(x, y + ch - stroke, w, stroke, col);
-                        self.push_rect(x, y, stroke, ch, col);
-                        self.push_rect(x + w - stroke, y, stroke, ch, col);
-                    }
+            match effective_cursor_style {
+                RenderCursorStyle::Block => {
+                    self.push_rect(x, y, w, ch, col);
+                }
+                RenderCursorStyle::Bar => {
+                    self.push_rect(x, y, (stroke * 2.0).min(cw), ch, col);
+                }
+                RenderCursorStyle::Underline => {
+                    let h = (stroke * 2.0).min(ch);
+                    self.push_rect(x, y + ch - h, w, h, col);
+                }
+                RenderCursorStyle::BlockHollow => {
+                    self.push_rect(x, y, w, stroke, col);
+                    self.push_rect(x, y + ch - stroke, w, stroke, col);
+                    self.push_rect(x, y, stroke, ch, col);
+                    self.push_rect(x + w - stroke, y, stroke, ch, col);
                 }
             }
         }
@@ -542,5 +583,28 @@ mod tests {
                 assert!(g.uv_min[1] >= 0.0 && g.uv_max[1] <= 1.0);
             }
         }
+    }
+
+    #[test]
+    fn block_cursor_rect_matches_cursor_cell() {
+        let mut term = Terminal::new(Config::new(40, 10));
+        term.feed(b"ab");
+
+        let mut render_state = RenderState::new();
+        render_state.update(&mut term);
+
+        let mut fonts = FontEngine::new(14.0, 2.0, None);
+        let mut atlas = GlyphAtlas::new();
+        let mut scene = Scene::new();
+        let padding = (8.0, 8.0);
+        scene.build(&render_state, &mut fonts, &mut atlas, true, padding);
+
+        let cell =
+            cursor_cell(&render_state, fonts.metrics(), padding).expect("cursor in viewport");
+        // Unstyled text pushes no background or selection rects, so the block cursor is the
+        // only rect, and it must cover exactly the cell `cursor_cell` reports.
+        assert_eq!(scene.rects.len(), 1, "rects={}", scene.rects.len());
+        assert_eq!(scene.rects[0].pos, [cell.x_px, cell.y_px]);
+        assert_eq!(scene.rects[0].size, [cell.width_px, cell.height_px]);
     }
 }

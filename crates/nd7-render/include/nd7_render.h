@@ -119,6 +119,45 @@ typedef struct Nd7CellSize {
 } Nd7CellSize;
 
 /**
+ * Cursor placement returned by `nd7_surface_cursor_rect`.
+ */
+typedef struct Nd7CursorRect {
+  /**
+   * `false` when the cursor is scrolled out of view or nothing has rendered yet;
+   * every other field is then `0`.
+   */
+  bool in_viewport;
+  /**
+   * DECTCEM cursor visibility. The position stays valid when this is `false`.
+   */
+  bool visible;
+  /**
+   * Visual column, where the cursor is drawn.
+   */
+  uint16_t col;
+  /**
+   * Viewport row, counted from the top of the viewport.
+   */
+  uint16_t row;
+  /**
+   * Left edge of the cell in physical pixels.
+   */
+  float x_px;
+  /**
+   * Top edge of the cell in physical pixels.
+   */
+  float y_px;
+  /**
+   * Cell width in physical pixels, doubled over a wide character.
+   */
+  float width_px;
+  /**
+   * Cell height in physical pixels.
+   */
+  float height_px;
+} Nd7CursorRect;
+
+/**
  * Key event delivered from the native window to `nd7_surface_key`.
  */
 typedef struct Nd7KeyEvent {
@@ -262,6 +301,19 @@ struct Nd7CellSize nd7_surface_resize(struct Nd7Surface *surface,
  * `surface` must be valid.
  */
 struct Nd7CellSize nd7_surface_cell_size(const struct Nd7Surface *surface);
+
+/**
+ * Query where the cursor sits, as of the last rendered frame.
+ *
+ * Pixels are physical pixels in the surface's coordinate space, origin at the top-left of
+ * the drawable and padding included, the same units as `Nd7SurfaceConfig.width_px`. The rect
+ * covers the whole cell, or both cells of a wide character, whatever shape the cursor takes.
+ * A `NULL` surface returns a zeroed struct.
+ *
+ * # Safety
+ * `surface` must be valid.
+ */
+struct Nd7CursorRect nd7_surface_cursor_rect(const struct Nd7Surface *surface);
 
 /**
  * Update font size in logical points and return the updated grid geometry.

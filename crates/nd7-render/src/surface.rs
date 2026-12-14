@@ -21,7 +21,7 @@ use nd7term::{Config, Mode, RenderDirty, RenderState, Rgb, ScreenId, ScrollViewp
 use crate::atlas::GlyphAtlas;
 use crate::font::FontEngine;
 use crate::gpu::GpuRenderer;
-use crate::scene::Scene;
+use crate::scene::{CursorCell, Scene, cursor_cell};
 
 /// Default modern dark terminal colors (overridable by OSC 10/11/12).
 const DEFAULT_BG: Rgb = Rgb::new(0x11, 0x13, 0x18);
@@ -29,7 +29,7 @@ const DEFAULT_FG: Rgb = Rgb::new(0xE6, 0xEA, 0xF2);
 const DEFAULT_CURSOR: Rgb = Rgb::new(0x7A, 0xA2, 0xF7);
 
 /// Default logical padding around the cell grid (multiplied by `scale_factor`).
-const DEFAULT_PADDING_PT: f32 = 8.0;
+pub(crate) const DEFAULT_PADDING_PT: f32 = 8.0;
 
 /// Multi-click repeat window in nanoseconds (400 ms, standard macOS double-click interval).
 const MULTI_CLICK_INTERVAL_NS: u64 = 400_000_000;
@@ -338,6 +338,15 @@ impl Surface {
             cell_width_px: m.width_px.round().max(1.0) as u32,
             cell_height_px: m.height_px.round().max(1.0) as u32,
         }
+    }
+
+    /// Return where the cursor was drawn in the last rendered frame, with its DECTCEM
+    /// visibility, or `None` if the cursor is outside the viewport or nothing has rendered yet.
+    ///
+    /// The position holds whether or not the cursor is visible.
+    pub fn cursor_rect(&self) -> Option<(CursorCell, bool)> {
+        let cell = cursor_cell(&self.render_state, self.fonts.metrics(), self.padding_px)?;
+        Some((cell, self.render_state.cursor().visible))
     }
 
     /// Return latest frame timing and primitive statistics.
