@@ -1,8 +1,38 @@
+import Foundation
+
+/// A terminal's size in cells.
+public struct GridSize: Hashable, Sendable {
+    public var columns: Int
+    public var rows: Int
+
+    public init(columns: Int, rows: Int) {
+        self.columns = columns
+        self.rows = rows
+    }
+}
+
+/// A running subscription to one block's output.
+@MainActor
+public final class OutputSubscription {
+    private var stop: (() -> Void)?
+
+    public init(cancel: @escaping () -> Void) {
+        self.stop = cancel
+    }
+
+    /// Stops the subscription. Cancelling twice does nothing.
+    public func cancel() {
+        stop?()
+        stop = nil
+    }
+}
+
 /// What the UI asks the server for. `MockNd7Backend` stands in for `nd7d`
 /// until the real client exists.
 ///
-/// This is the structure half: the sessions, windows and blocks the user sees,
-/// and the audit log behind them.
+/// The structure half holds the sessions, windows and blocks the user sees,
+/// and the audit log behind them; the data plane carries what the terminals
+/// type and print.
 @MainActor
 public protocol Nd7Backend: AnyObject {
     /// Every session the server holds, oldest first.
@@ -50,4 +80,16 @@ public protocol Nd7Backend: AnyObject {
 
     /// Moves one divider.
     func setRatio(_ ratio: Double, ofSplit split: SplitID, in window: WindowID)
+
+    /// Sends what the user typed or pasted to a block's process.
+    func sendInput(_ data: Data, to block: BlockID)
+
+    /// Tells the server how many cells a block's terminal now holds.
+    func resizeBlock(_ block: BlockID, to grid: GridSize)
+
+    /// Hands a block's output to `handler` until the subscription is
+    /// cancelled.
+    func subscribeToOutput(
+        of block: BlockID, handler: @escaping (Data) -> Void
+    ) -> OutputSubscription
 }
