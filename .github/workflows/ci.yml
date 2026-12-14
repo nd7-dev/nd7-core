@@ -26,4 +26,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --features test-seams -- -D warnings
+      - run: cargo clippy -p nd7-render --all-targets -- -D warnings
       - run: cargo test --features test-seams
+      - run: cargo test -p nd7-render

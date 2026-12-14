@@ -10,7 +10,7 @@
 
 FEATURES := --features test-seams
 
-.PHONY: check fmt fmt-fix clippy clippy-fix test unit integration e2e outside-session install
+.PHONY: check fmt fmt-fix clippy clippy-fix test unit integration e2e render-test outside-session install
 
 ## Everything CI runs, in CI's order.
 check: fmt clippy test
@@ -26,10 +26,12 @@ fmt-fix:
 ## Lints over the library, both binaries and every test, warnings as errors.
 clippy:
 	cargo clippy --all-targets $(FEATURES) -- -D warnings
+	cargo clippy -p nd7-render --all-targets -- -D warnings
 
 ## Apply clippy's mechanical fixes. Read the diff afterwards.
 clippy-fix:
 	cargo clippy --fix --allow-dirty --all-targets $(FEATURES)
+	cargo clippy --fix --allow-dirty -p nd7-render --all-targets
 
 ## Fails with one line when run from inside an nd7 session; see the top.
 outside-session:
@@ -38,9 +40,14 @@ outside-session:
 		exit 1; \
 	}
 
-## Every test: unit, integration and end-to-end.
+## Every test: unit, integration, end-to-end, and nd7-render.
 test: outside-session
 	cargo test $(FEATURES)
+	cargo test -p nd7-render
+
+## nd7-render crate tests only.
+render-test:
+	cargo test -p nd7-render
 
 ## Unit tests only: the `#[cfg(test)]` modules in the library and binaries.
 unit: outside-session
