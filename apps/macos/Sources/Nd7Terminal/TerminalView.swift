@@ -3,9 +3,37 @@ import CNd7Render
 import Foundation
 import QuartzCore
 
+/// `CAMetalLayer` that timestamps the moment each frame reaches the screen.
+///
+/// `wgpu` acquires every frame's `CAMetalDrawable` by sending `nextDrawable` to the
+/// layer it was handed, and it keeps that drawable private, so overriding the method
+/// here is the only way to register a presented handler on the frame `nd7-render` is
+/// about to present. Outside the benchmark modes `onPresented` is nil and a frame
+/// costs one increment and one nil check.
+final class TimedMetalLayer: CAMetalLayer {
+    /// Drawables handed out so far. The count at the end of a render identifies the
+    /// frame that render presented.
+    private(set) var framesAcquired: UInt64 = 0
+
+    /// Called with `(frame id, presentedTime)` once a frame is on screen. `presentedTime`
+    /// is in the `CACurrentMediaTime` timebase and is `0` if the frame never reached the
+    /// screen. Runs on a Core Animation thread, not the main thread.
+    var onPresented: ((UInt64, CFTimeInterval) -> Void)?
+
+    override func nextDrawable() -> CAMetalDrawable? {
+        guard let drawable = super.nextDrawable() else { return nil }
+        framesAcquired += 1
+        if let onPresented {
+            let id = framesAcquired
+            drawable.addPresentedHandler { onPresented(id, $0.presentedTime) }
+        }
+        return drawable
+    }
+}
+
 /// Native AppKit `NSView` backed by a `CAMetalLayer` driven by `nd7-render`.
 final class TerminalView: NSView {
-    private var metalLayer: CAMetalLayer!
+    private var metalLayer: TimedMetalLayer!
     private var surface: OpaquePointer?
     private let pty = PtyProcess()
     private var fontSizePt: Float = 13.0
@@ -21,9 +49,21 @@ final class TerminalView: NSView {
     /// Policy toggle for OSC 52 clipboard writes (reads are always denied).
     var allowOsc52Write: Bool = true
 
-    /// Hook invoked after each rendered frame (used by `--bench-latency`).
-    var onFramePresented: ((Data, Nd7FrameStats) -> Void)?
+    /// Hook invoked after each rendered frame with the chunk that triggered it, the frame
+    /// statistics, and the id of the frame just presented (used by the benchmark modes).
+    var onFramePresented: ((Data, Nd7FrameStats, UInt64) -> Void)?
     var onProcessExit: ((Int32) -> Void)?
+
+    /// Hook invoked when a frame reaches the screen; see `TimedMetalLayer.onPresented`.
+    var onFrameOnScreen: ((UInt64, CFTimeInterval) -> Void)? {
+        get { metalLayer?.onPresented }
+        set {
+            if metalLayer == nil {
+                _ = layer
+            }
+            metalLayer.onPresented = newValue
+        }
+    }
 
     private var lastFedChunk = Data()
 
@@ -51,7 +91,7 @@ final class TerminalView: NSView {
     }
 
     override func makeBackingLayer() -> CALayer {
-        let layer = CAMetalLayer()
+        let layer = TimedMetalLayer()
         layer.isOpaque = true
         layer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         layer.pixelFormat = .bgra8Unorm_srgb
@@ -226,7 +266,7 @@ final class TerminalView: NSView {
             lastRenderTime = now
             if nd7_surface_render(surface) {
                 let stats = nd7_surface_stats(surface)
-                onFramePresented?(lastFedChunk, stats)
+                onFramePresented?(lastFedChunk, stats, metalLayer.framesAcquired)
             }
             return
         }
@@ -238,7 +278,7 @@ final class TerminalView: NSView {
                 self.lastRenderTime = DispatchTime.now().uptimeNanoseconds
                 if nd7_surface_render(s) {
                     let stats = nd7_surface_stats(s)
-                    self.onFramePresented?(self.lastFedChunk, stats)
+                    self.onFramePresented?(self.lastFedChunk, stats, self.metalLayer.framesAcquired)
                 }
             }
         }
@@ -324,6 +364,21 @@ final class TerminalView: NSView {
             )
             _ = nd7_surface_key(surface, &ev)
         }
+    }
+
+    /// Feed terminal output straight into the surface, bypassing the PTY
+    /// (used by `--bench-startup` to fill scrollback deterministically).
+    func injectOutput(_ bytes: [UInt8]) {
+        guard let surface else { return }
+        bytes.withUnsafeBufferPointer { buf in
+            _ = nd7_surface_feed(surface, buf.baseAddress, UInt(buf.count))
+        }
+    }
+
+    /// Render and present one frame unconditionally (used by `--bench-startup`).
+    func renderForced() {
+        guard let surface else { return }
+        _ = nd7_surface_render_force(surface)
     }
 
     func currentStats() -> Nd7FrameStats {

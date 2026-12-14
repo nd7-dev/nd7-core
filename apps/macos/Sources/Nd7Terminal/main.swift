@@ -1,20 +1,24 @@
 import AppKit
 import Foundation
+import QuartzCore
 
-let startNs = DispatchTime.now().uptimeNanoseconds
+// Every benchmark timestamp in this app, including the presented times Core Animation
+// reports for a drawable, is on the `CACurrentMediaTime` clock.
+let startSec = CACurrentMediaTime()
 
-var benchIters: Int? = nil
 let args = CommandLine.arguments
+var benchMode: BenchMode? = nil
 if let idx = args.firstIndex(of: "--bench-latency") {
-    if idx + 1 < args.count, let n = Int(args[idx + 1]), n > 0 {
-        benchIters = n
-    } else {
-        benchIters = 100
-    }
+    let parsed = idx + 1 < args.count ? Int(args[idx + 1]) : nil
+    benchMode = .latency(iterations: parsed.map { max(1, $0) } ?? 100)
+} else if let idx = args.firstIndex(of: "--bench-scroll"), idx + 1 < args.count {
+    benchMode = .scroll(path: args[idx + 1])
+} else if args.contains("--bench-startup") {
+    benchMode = .startup
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-let delegate = AppDelegate(processStartNs: startNs, benchIterations: benchIters)
+let delegate = AppDelegate(processStartSec: startSec, benchMode: benchMode)
 app.delegate = delegate
 app.run()
