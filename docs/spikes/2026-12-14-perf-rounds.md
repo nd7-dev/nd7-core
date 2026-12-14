@@ -1023,3 +1023,111 @@ explicit `font_family` is requested, and loads all 11 fallback files (including 
 `Apple Color Emoji.ttc` and 80 MB `PingFang.ttc`) on the very first non-ASCII glyph. Making
 fallback and explicit-family loading strictly lazy will slash cold non-ASCII frame time and
 RSS.
+
+---
+
+## Round 11 (Stage 7) — Lazy per-face fallback font loading, lazy `ShaperFace`, and single-file macOS startup batch
+
+**Hardware and software.** Same machine as rounds 1–10: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, macOS 27.2.1 (26B131). Commit `126ccec` on `perf/render-i18n`,
+worktree clean. Machine load average during A/B: 3.5–4.8, serialized under
+`lockf -k /tmp/nd7-bench.lock`.
+
+**Hypothesis.** In `crates/nd7-render/src/font.rs`, three eager font-loading paths paid
+avoidable startup and first-non-ASCII latency and memory:
+
+1. `FontEngine::new` eagerly loaded all 4 `FAST_MONO_PATHS` files (including `SFNSMono.ttf`,
+   `SFNSMonoItalic.ttf`, and `Monaco.ttf`) even though macOS defaults to `Menlo.ttc`, which
+   already bundles Regular, Bold, Italic, and BoldItalic in a single collection file.
+2. Any explicit `font_family` (such as `"Menlo"`, which `Aim.app` passes from `config.toml`)
+   immediately fell back to `load_system_fonts()`, scanning all 500+ system font files.
+3. The very first non-ASCII glyph called `ensure_fallbacks_loaded`, which eagerly parsed and
+   indexed all 11 `FAST_FALLBACK_PATHS` files — including 180 MB `Apple Color Emoji.ttc` and
+   80 MB `PingFang.ttc` — and built `harfrust::ShaperFace` eagerly for every loaded face
+   even when unused.
+
+Loading only `Menlo.ttc` on default macOS startup, probing `FAST_MONO_PATHS` →
+`~/Library/Fonts` → `/Library/Fonts` before a full system scan for explicit families, loading
+each `FAST_FALLBACK_PATHS` file lazily one-by-one (with direct script/emoji hints so e.g.
+emoji jumps straight to `Apple Color Emoji.ttc` and CJK straight to `PingFang.ttc`), and
+constructing `ShaperFace` on first shaping use should cut `FontEngine::new` and every
+cold non-ASCII first frame by 20–40% while eliminating unused font mappings from Aim.app RSS.
+
+**Change.** `crates/nd7-render/src/font.rs`:
+
+- Loaded only `"/System/Library/Fonts/Menlo.ttc"` in the macOS default startup batch (4 faces
+  from 1 file vs 14+ faces across 4 files), falling back to the rest of `FAST_MONO_PATHS`
+  and `load_system_fonts()` only if unavailable.
+- Resolved explicit `font_family` requests through staged directories (`FAST_MONO_PATHS` →
+  `~/Library/Fonts` → `/Library/Fonts` → full `load_system_fonts()`) so `"Menlo"` or
+  user-installed monospace fonts never scan 500+ system fonts.
+- Replaced bulk `ensure_fallbacks_loaded` with per-slot lazy loading over `FAST_FALLBACK_PATHS`
+  (tracked via `fast_fallback_loaded: [bool; N]`) plus script/emoji candidate prioritization
+  (Arabic → `GeezaPro.ttc`, Hebrew → `ArialHB.ttc`, Devanagari → `DevanagariMT.ttc`, Thai →
+  `Thonburi.ttc` / `Ayuthaya.ttf`, CJK → `PingFang.ttc`, Emoji → `Apple Color Emoji.ttc`),
+  falling back to full system scan only after all fast fallbacks miss.
+- Made `LoadedFont::shaper_face` lazy (`Option<ShaperFace>`, built on first `shaper_face_mut`
+  call), keeping `harfrust` strictly isolated inside `crates/nd7-render/src/shaper.rs`.
+- Kept `FontEngine::active_font_files()` deterministic via `std::fs::metadata` stat checks on
+  `FAST_FALLBACK_PATHS` so `tests/golden.rs` host fingerprints remain stable without loading
+  unused fallback fonts at runtime.
+- Added unit test `lazy_fallbacks_and_explicit_menlo_avoid_eager_scans` verifying default and
+  explicit `"Menlo"` startup load only 1 file (`Menlo.ttc`), avoid `load_system_fonts()`, and
+  still load Arabic/CJK/Emoji fallbacks lazily on demand.
+
+**A/B.** A is `126ccec` (`build/bench-r11-base`); B is Round 11 (`build/bench-r11-new`). Five
+interleaved pairs of `startup`, `scrollback`, and `panes`, plus a 3-pair `panes --iters 100`
+steady-state confirmation, all under `lockf -k /tmp/nd7-bench.lock`.
+
+| metric (median of 5 interleaved pairs) | A med | B med | delta |
+|---|---:|---:|---:|
+| `startup/font_engine_new_ms` | 0.40 ms | **0.24 ms** | **-39.9% (1.67× faster)** |
+| `startup/first_frame_emoji_ms` | 4.99 ms | **3.03 ms** | **-39.4% (1.65× faster)** |
+| `startup/first_frame_cjk_ms` | 4.00 ms | **2.76 ms** | **-31.0% (1.45× faster)** |
+| `startup/first_frame_arabic_ms` | 3.05 ms | **2.28 ms** | **-25.0% (1.33× faster)** |
+| `startup/first_frame_hebrew_ms` | 2.74 ms | **2.08 ms** | **-24.2% (1.32× faster)** |
+| `startup/first_frame_devanagari_ms` | 2.93 ms | **2.25 ms** | **-23.0% (1.30× faster)** |
+| `startup/first_frame_thai_ms` | 3.53 ms | **2.81 ms** | **-20.5% (1.26× faster)** |
+
+Steady-state check (`panes --iters 100`, 3 pairs): neutral on P-cores (`stream9_tick_p50_us`
+1,569 → 1,546 µs and 1,608 → 1,574 µs; full `baseline.json` capture: `1,536.6 µs`, focused
+keystroke `48.3 µs`, `idle` `15.9 ns/call`, `0.0%` over 8.33 ms).
+
+**Verdict.** Kept. Every single font startup and cold non-ASCII first-frame metric improved by
+**20–40%** (`FontEngine::new` is now **0.24 ms** with 4 faces), all 29 `nd7-render` unit tests,
+full workspace tests, and 34/34 Metal goldens (`0 skipped, 0 failed`) pass, and `harfrust`
+remains strictly isolated inside `crates/nd7-render/src/shaper.rs`. Updated
+`bench/baseline.json` in the same commit.
+
+---
+
+### Stage 7 Summary (Rounds 10–11, combined `nd7-render` + `Nd7App` end-to-end)
+
+Rebuilt `build/Nd7Render.xcframework` and `apps/macos-shell/.build/release/Nd7App` (zero edits
+to `apps/macos-shell/`) and ran 3 warm runs of `Nd7App --bench-startup` under
+`lockf -k /tmp/nd7-bench.lock /usr/bin/time -l`:
+
+| metric | Pre-Stage-7 (`472e9e9`) | After Rounds 10–11 | delta |
+|---|---:|---:|---:|
+| `nd7-render` `FontEngine::new` | 0.40 ms | **0.24 ms** | **-40.0%** |
+| `nd7-render` `GpuRenderer::new_offscreen` | 2.80 ms | **1.77 ms** | **-36.8%** |
+| `nd7-render` cold first frame (Arabic / CJK / Emoji) | 3.05 / 4.00 / 4.99 ms | **2.28 / 2.76 / 3.03 ms** | **-25% to -39%** |
+| `nd7-render` RSS after 1 surface (`scrollback`) | 29.94 MiB | **19.92 MiB** | **-10.0 MiB (-33.5%)** |
+| `nd7-render` peak `phys_footprint` (1 surface) | 78.1 MiB | **62.4 MiB** | **-15.7 MiB (-20.1%)** |
+| `Nd7App --bench-startup` `rss_at_first_frame_mb` | 125.0 MiB | **107.3 MiB** (106.4–107.4) | **-17.7 MiB (-14.2%)** |
+| `Nd7App --bench-startup` peak `phys_footprint` | 81.7 MiB (before scrollback) | **71.1 MiB** (incl. 100k scrollback) | **-10.6+ MiB** |
+| `Nd7App --bench-startup` warm `startup_to_first_frame_ms` | 363–386 ms | **339–369 ms** (best 339.3 ms) | **-24 ms best** |
+
+**Key finding for the `< 100 ms` Aim.app startup target:** `nd7-render` startup is now **~2.0 ms**
+total (`0.24 ms` font init + `1.77 ms` Metal device/pipeline/atlas setup) — **under 0.6%** of
+`Nd7App`'s 339–369 ms warm startup. The remaining **~340–365 ms** and **~71 MiB** footprint sit
+outside `nd7-render` in `apps/macos-shell` and macOS AppKit:
+
+- `NSApplication.run()` / LaunchServices / `WindowServer` first-frame presentation
+- `AimBrand.applicationIcon()` decoding `Aim.icns` into an **8.2 MiB** `CG Image` on launch
+- `NSWindow` + 2× Retina `CAMetalLayer` `IOSurface` swapchain (**17.6 MiB**)
+- Eager `buildMainMenu()` + `forkpty` shell spawn before first present
+
+Closing the gap to `< 100 ms` will require `apps/macos-shell` changes (deferring icon/menu/shell
+work past first Metal present and sharing one `Nd7RenderContext` across panes), which we can
+tackle alongside Stage 4 (off-main-thread PTY read/parse) once cleared to edit `apps/macos-shell/`.
