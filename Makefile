@@ -9,8 +9,12 @@
 # `nd7 run` sets `ND7_SESSION`, and the test targets refuse when it is set.
 
 FEATURES := --features test-seams
+BENCH_BIN := target/release/examples/bench
+BENCH_LOCK := /tmp/nd7-bench.lock
+BENCH_BASELINE := bench/baseline.json
+BENCH_TMP := /tmp/nd7-bench-current.json
 
-.PHONY: check fmt fmt-fix clippy clippy-fix test unit integration e2e render-test outside-session install
+.PHONY: check fmt fmt-fix clippy clippy-fix test unit integration e2e render-test bench bench-baseline outside-session install
 
 ## Everything CI runs, in CI's order.
 check: fmt clippy test
@@ -48,6 +52,17 @@ test: outside-session
 ## nd7-render crate tests only.
 render-test:
 	cargo test -p nd7-render
+
+## Rerun the renderer benchmark suite under lockf and fail if any gated metric regresses >5%.
+bench:
+	cargo build -p nd7-render --release --example bench
+	lockf -k $(BENCH_LOCK) $(BENCH_BIN) --json $(BENCH_TMP)
+	$(BENCH_BIN) compare --max-regression 5 $(BENCH_BASELINE) $(BENCH_TMP)
+
+## Capture a fresh bench/baseline.json under lockf (for kept optimization rounds).
+bench-baseline:
+	cargo build -p nd7-render --release --example bench
+	lockf -k $(BENCH_LOCK) $(BENCH_BIN) --json $(BENCH_BASELINE)
 
 ## Unit tests only: the `#[cfg(test)]` modules in the library and binaries.
 unit: outside-session

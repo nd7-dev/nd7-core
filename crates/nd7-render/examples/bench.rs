@@ -800,7 +800,28 @@ fn read_metrics(path: &str) -> (serde_json::Value, Metrics) {
     (doc, metrics)
 }
 
-fn run_compare(base_path: &str, new_path: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetricPolarity {
+    HigherIsBetter,
+    LowerIsBetter,
+    Diagnostic,
+}
+
+fn metric_polarity(key: &str) -> MetricPolarity {
+    if key.ends_with("/mibps_best") || key.ends_with("/mibps_mean") {
+        MetricPolarity::HigherIsBetter
+    } else if key.ends_with("/feed_share_pct")
+        || key.ends_with("/build_share_pct")
+        || key.ends_with("/frames")
+        || key.ends_with("_p95_us")
+    {
+        MetricPolarity::Diagnostic
+    } else {
+        MetricPolarity::LowerIsBetter
+    }
+}
+
+fn run_compare(base_path: &str, new_path: &str, max_regression: Option<f64>) -> bool {
     let (base_doc, base) = read_metrics(base_path);
     let (new_doc, new) = read_metrics(new_path);
     let commit = |doc: &serde_json::Value| doc["commit"].as_str().unwrap_or("unknown").to_owned();
@@ -809,14 +830,24 @@ fn run_compare(base_path: &str, new_path: &str) {
         commit(&base_doc),
         commit(&new_doc)
     );
-    println!(
-        "flagging changes beyond +/-{NOISE_PCT:.0}%: p50 timings, throughputs and counts settle \
-         inside that run to run, p95 timings do not"
-    );
+    if let Some(limit) = max_regression {
+        println!(
+            "gate: failing when any gated metric is more than {limit:.1}% worse \
+             (diagnostic shares, frame counts and p95 tails are printed but not gated)"
+        );
+    } else {
+        println!(
+            "flagging changes beyond +/-{NOISE_PCT:.0}%: p50 timings, throughputs and counts settle \
+             inside that run to run, p95 timings do not"
+        );
+    }
     println!(
         "{:<60} | {:>12} | {:>12} | {:>8}",
         "metric", "base", "new", "delta"
     );
+
+    let mut gated = 0usize;
+    let mut regressions: Vec<(String, f64, f64, f64)> = Vec::new();
 
     for (key, base_value) in &base {
         let Some(new_value) = new.get(key) else {
@@ -827,7 +858,35 @@ fn run_compare(base_path: &str, new_path: &str) {
         } else {
             (new_value - base_value) / base_value * 100.0
         };
-        let flag = if delta.abs() > NOISE_PCT { " <<" } else { "" };
+        let flag = if let Some(limit) = max_regression {
+            match metric_polarity(key) {
+                MetricPolarity::Diagnostic => "",
+                MetricPolarity::HigherIsBetter => {
+                    gated += 1;
+                    let worse = if *base_value == 0.0 { 0.0 } else { -delta };
+                    if worse > limit {
+                        regressions.push((key.clone(), *base_value, *new_value, worse));
+                        " !! REGRESSION"
+                    } else {
+                        ""
+                    }
+                }
+                MetricPolarity::LowerIsBetter => {
+                    gated += 1;
+                    let worse = if *base_value == 0.0 { 0.0 } else { delta };
+                    if worse > limit {
+                        regressions.push((key.clone(), *base_value, *new_value, worse));
+                        " !! REGRESSION"
+                    } else {
+                        ""
+                    }
+                }
+            }
+        } else if delta.abs() > NOISE_PCT {
+            " <<"
+        } else {
+            ""
+        };
         println!("{key:<60} | {base_value:>12.2} | {new_value:>12.2} | {delta:>7.1}%{flag}");
     }
 
@@ -845,6 +904,25 @@ fn run_compare(base_path: &str, new_path: &str) {
             }
         }
     }
+
+    if let Some(limit) = max_regression {
+        println!();
+        if regressions.is_empty() {
+            println!("gate: PASS ({gated} gated metrics within {limit:.1}% regression limit)");
+            true
+        } else {
+            println!(
+                "gate: FAIL ({} of {gated} gated metrics regressed by more than {limit:.1}%):",
+                regressions.len()
+            );
+            for (key, b, n, worse) in &regressions {
+                println!("  {key}: {b:.2} -> {n:.2} ({worse:+.1}% worse)");
+            }
+            false
+        }
+    } else {
+        true
+    }
 }
 
 // --- entry point ------------------------------------------------------------
@@ -858,8 +936,30 @@ fn arg_value(args: &[String], i: usize) -> &str {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "compare") {
-        assert_eq!(args.len(), 3, "usage: bench -- compare base.json new.json");
-        run_compare(&args[1], &args[2]);
+        let mut max_regression: Option<f64> = None;
+        let mut positional: Vec<&str> = Vec::new();
+        let mut i = 1usize;
+        while i < args.len() {
+            if args[i] == "--max-regression" {
+                max_regression = Some(
+                    arg_value(&args, i)
+                        .parse()
+                        .expect("--max-regression needs a percentage number"),
+                );
+                i += 2;
+            } else {
+                positional.push(&args[i]);
+                i += 1;
+            }
+        }
+        assert_eq!(
+            positional.len(),
+            2,
+            "usage: bench -- compare [--max-regression PCT] base.json new.json"
+        );
+        if !run_compare(positional[0], positional[1], max_regression) {
+            std::process::exit(1);
+        }
         return;
     }
 
