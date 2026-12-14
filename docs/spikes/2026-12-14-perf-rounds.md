@@ -1,0 +1,427 @@
+# Renderer performance rounds
+
+A log of timed experiments on the `nd7-render` stack and the `apps/macos` test app
+(`Nd7Terminal`). One section per round, in order, including the rounds we reverted —
+a hypothesis that failed is worth as much as one that held, and costs more to test twice.
+
+Each round records:
+
+- **Hypothesis** — what we expected and why.
+- **Evidence** — the measurement that decided it, before any code changed.
+- **Change** — the diff, or "none".
+- **A/B** — interleaved runs of the old and new binaries, since the machine is shared
+  and a single pair of runs proves nothing.
+- **Verdict** — kept or reverted, and the number that decided it.
+
+Every round names its hardware, OS, commit and exact commands, because none of these
+numbers travel.
+
+---
+
+## Round 1 — Is the window presenting at 60 Hz?
+
+**Hardware and software.** MacBook Pro 16" (`MacBookPro18,1`), Apple M1 Pro, 16-core GPU,
+built-in Liquid Retina XDR (3456×2234, 2× backing scale). macOS 27.2.1 (26B131).
+Commit `ddb62a7` on `perf/render-i18n`, worktree clean.
+
+**Hypothesis.** `Nd7Terminal --bench-latency 200` reports keystroke→`present()` at
+p50 0.46 ms but keystroke→on-screen at p50 21.0 ms. Nothing in the app asks for a frame
+rate: no display link, no `preferredFrameRateRange`. If the layer were presenting on a
+60 Hz grid, each frame would wait one or two 16.7 ms refreshes, and opting the window
+into 120 Hz would roughly halve the on-screen figure.
+
+**Evidence.** The display is a ProMotion panel and `NSScreen` already reports the full
+range. A throwaway program printing the refresh fields of every `NSScreen`:
+
+```
+$ swiftc -O screeninfo.swift -o screeninfo && ./screeninfo
+screen: Built-in Retina Display  frame=(0.0, 0.0, 1728.0, 1117.0)  scale=2.0
+  maximumFramesPerSecond   = 120
+  minimumRefreshInterval   = 0.008333
+  maximumRefreshInterval   = 0.041667
+  displayUpdateGranularity = 0.004167
+```
+
+That says the panel can run at 120 Hz, not that our frames reach it at 120 Hz. To measure
+the cadence we actually get, a temporary `--bench-cadence <spacingMs>` mode rendered for
+2 s — flat out at `spacingMs = 0`, otherwise one `nd7_surface_render_force` every
+`spacingMs` — and histogrammed the gap between consecutive `presentedTime`s and the gap
+between the return of `present()` and `presentedTime`. Four spacings, to separate a
+saturated pipeline from an idle one:
+
+```
+$ ./apps/macos/.build/release/Nd7Terminal --bench-cadence 0
+  frames_presented : 200
+  interval between consecutive presentedTime (ms): n=199 p50=8.33 p95=8.33
+    [8-9 ms)     ############################################################ 195
+    [33-34 ms)   ## 2
+    [166-167 ms) # 1
+    [249-250 ms) # 1
+  presentedTime - present() return (ms): n=195 p50=23.62 p95=23.96
+    [19-20 ms) 2   [20-21 ms) 3   [21-22 ms) 3
+    [22-23 ms) 11  [23-24 ms) 172 [24-25 ms) 4
+
+$ ./apps/macos/.build/release/Nd7Terminal --bench-cadence 8
+  frames_presented : 152
+  interval between consecutive presentedTime (ms): n=151 p50=8.33 p95=16.67
+    [8-9 ms)   ############################################################ 103
+    [16-17 ms) ############################################## 46
+    [24-25 ms) ## 2
+  presentedTime - present() return (ms): n=152 p50=20.86 p95=24.18
+
+$ ./apps/macos/.build/release/Nd7Terminal --bench-cadence 16
+  frames_presented : 88
+  interval between consecutive presentedTime (ms): n=87 p50=16.67 p95=25.00
+    [8-9 ms)   #### 4
+    [16-17 ms) ####################################################### 55
+    [24-25 ms) ################ 16
+    [25-26 ms) ######### 9
+    [33-34 ms) ## 2
+    [41-42 ms) # 1
+  presentedTime - present() return (ms): n=87 p50=20.47 p95=25.49
+
+$ ./apps/macos/.build/release/Nd7Terminal --bench-cadence 30
+  frames_presented : 52
+  interval between consecutive presentedTime (ms): n=51 p50=33.33 p95=33.33
+    [25-26 ms) # 1
+    [33-34 ms) ################################################ 48
+    [37-38 ms) ## 2
+  presentedTime - present() return (ms): n=52 p50=24.04 p95=24.60
+```
+
+Every gap between presented frames is a multiple of 8.333 ms — 8.33, 16.67, 25.00,
+33.33, 41.67 — and never a multiple of 16.67 alone. Rendering flat out, the layer holds
+a clean 8.33 ms cadence for 195 of 199 intervals. The window already presents at 120 Hz
+without anyone asking for it.
+
+The 21 ms is the second histogram, and it does not move with the frame rate: a frame
+waits 20–24 ms from the return of `present()` to scanout whether we render every 8 ms or
+every 30 ms. At `spacingMs = 30` the pipeline is empty when `present()` is called and the
+wait is still 24 ms, so this is neither refresh quantization nor a backed-up drawable
+queue. It is the fixed cost of the Core Animation commit and WindowServer composite that
+sit between our present and the panel — about three 120 Hz refreshes.
+
+The latency benchmark's own numbers say the same thing. Three runs of the unmodified
+`ddb62a7` binary, load average 6.6–6.9:
+
+| run | present p50 | present p95 | on-screen p50 | on-screen p95 | on-screen min | on-screen max |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 0.802 | 3.230 | 22.158 | 26.425 | 16.847 | 32.280 |
+| 2 | 0.717 | 2.976 | 22.134 | 26.282 | 16.605 | 38.784 |
+| 3 | 0.745 | 7.485 | 23.190 | 31.880 | 17.091 | 38.780 |
+
+Keystrokes land at a phase uncorrelated with vsync, so the spread from the floor to p95
+measures the quantization step. It is 9.6 ms (16.8 → 26.4), one 120 Hz refresh. A 60 Hz
+grid would spread those samples over 16.7 ms and put p50 near 25 ms, not 22 ms.
+
+**Change.** None. The step 1 stopping rule applies: frames already land on a 120 Hz
+cadence, so a display link or `preferredFrameRateRange` would ask for something the
+window already has. The `--bench-cadence` mode and the `TerminalView.renderForcedTimed`
+it needed were reverted (`git checkout --`); the worktree is back at `ddb62a7`.
+
+**A/B.** Not run. There is no B.
+
+**Verdict.** Refuted; no change. The display is ProMotion, the window presents at
+120 Hz already, and keystroke→on-screen p50 is ~22 ms because a frame waits ~20–24 ms
+between `present()` and scanout, whatever the frame rate.
+
+**What this means for later rounds.** The renderer's share of keystroke→on-screen is
+under 1 ms; the rest is the wait after `present()`. Rendering faster will not move it.
+What might is how and when we hand the frame to Core Animation, and none of that is
+tested yet: `CAMetalLayer.displaySyncEnabled`, `presentsWithTransaction`,
+`maximumDrawableCount` and wgpu's `desired_maximum_frame_latency`, whether the
+implicit `CATransaction` commit at the end of the run-loop pass adds a refresh, and
+pacing frames against a display link so one is ready just before the compositor's
+deadline. Round 2 covers pacing; the layer settings get their own round.
+
+---
+
+## Round 2 — Does one render per PTY chunk cap scroll throughput?
+
+**Hardware and software.** Same machine as round 1: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, built-in Liquid Retina XDR at 120 Hz. macOS 27.2.1 (26B131).
+Commit `a0e81b0` on `perf/render-i18n`, worktree clean. The machine is shared and was
+busy throughout: load average 5.5–14.4 across the session.
+
+**Hypothesis.** `TerminalView.renderNowOrCoalesce` rendered whenever 2 ms had passed
+since the last render *started*. A render blocks in `wgpu`'s `get_current_texture`, which
+sends `nextDrawable` to the `CAMetalLayer` and waits up to a full refresh for a free
+drawable. The render therefore outlasts its own 2 ms guard, so the test passed again for
+the next chunk, and every chunk got its own blocking render on the main thread. If that
+is true, scroll throughput is not set by how fast we parse and draw bytes but by how the
+kernel happens to chunk PTY output, and the run lasts one refresh per chunk.
+
+**Evidence.** Divide `frames_presented` by `spawn_to_last_frame_s` for the seven
+unmodified runs of each file (the A column of the tables below):
+
+| file | slowest run | frames / s | fastest run | frames / s |
+|---|---:|---:|---:|---:|
+| ascii-50mb | 11.058 s, 1302 frames | 117.7 | 0.744 s, 74 frames | 99.5 |
+| sgr-20mb | 44.127 s, 5249 frames | 118.9 | 0.895 s, 80 frames | 89.4 |
+| mixed-20mb | 47.217 s, 5271 frames | 111.6 | 0.795 s, 76 frames | 95.6 |
+
+Every slow run sits within a few percent of the 120 Hz refresh rate. A 47-second run of
+`mixed-20mb` and a 0.795-second run of the same bytes differ by a factor of 59, and the
+only thing that changed is the frame count: 5271 against 76. The duration is the frame
+count divided by the refresh rate. Bytes per second is a by-product.
+
+**Change.** `apps/macos/Sources/Nd7Terminal/TerminalView.swift` — feed every chunk as it
+arrives, but render at most once per display refresh:
+
+- `scheduleRender()` renders on the spot only when nothing is already waiting *and* a
+  full refresh has passed since the last render began. That is the idle case: the
+  compositor has freed a drawable, `nextDrawable` returns at once, and keystroke echo
+  does not wait for a tick.
+- Otherwise the chunk sets `needsRender` and a `CADisplayLink`, built by
+  `NSView.displayLink(target:selector:)`, draws it on the next tick — one frame per tick,
+  whatever the chunk rate. A tick with nothing to draw invalidates the link, so the link
+  exists only while output is arriving (and, because it retains the view, so does the
+  retain cycle).
+- `refreshIntervalNs` comes from the view's screen, so the gate is one refresh on a
+  60 Hz display too.
+
+The main thread cannot sit blocked on `nextDrawable` with PTY data queueing behind it
+because both paths into `nd7_surface_render` are spaced a refresh apart: the display link
+fires on the vsync boundary, by which point the previous frame has been presented and its
+drawable returned, and the immediate path refuses to run until a refresh has elapsed since
+the last render started. Under a burst the display link owns rendering outright; the
+immediate path cannot fire, because `needsRender` is already set.
+
+`apps/macos/Package.swift` — deployment target raised from macOS 13 to macOS 14, which is
+what `NSView.displayLink(target:selector:)` needs. The alternative, `CVDisplayLink`, has
+been deprecated since macOS 15 and would have to hop to the main thread by hand.
+
+No Rust, no C ABI, no `libnd7term`. `cargo test -p nd7-render --test golden`: 21 ok,
+10 known broken, 0 failed, unchanged.
+
+**A/B.** A is the `a0e81b0` binary saved before the change; B is the same tree with the
+change. Runs alternate A, B, A, B on the same file so a load spike hits both sides:
+
+```
+$ ./scripts/build-macos-xcframework.sh --release
+$ swift build -c release --package-path apps/macos
+$ cp apps/macos/.build/release/Nd7Terminal build/Nd7Terminal-r2-base   # A, at a0e81b0
+$ ./scripts/gen-bench-files.sh build/bench-data
+# apply the change
+$ swift build -c release --package-path apps/macos
+$ cp apps/macos/.build/release/Nd7Terminal build/Nd7Terminal-r2-new    # B
+
+$ for i in $(seq 1 7); do
+    for n in ascii-50mb sgr-20mb mixed-20mb; do
+      for s in base new; do
+        build/Nd7Terminal-r2-$s --bench-scroll build/bench-data/$n.txt
+      done
+    done
+  done
+$ for i in 1 2 3 4; do
+    for s in base new; do build/Nd7Terminal-r2-$s --bench-latency 200; done
+  done
+$ for i in 1 2 3 4; do
+    for s in base new; do build/Nd7Terminal-r2-$s --bench-startup; done
+  done
+```
+
+*Scroll, `ascii-50mb.txt` (52 428 825 bytes), 7 runs per side:*
+
+| run | A wall s | A MiB/s | A frames | A dropped | B wall s | B MiB/s | B frames | B dropped |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 11.058 | 4.5 | 1302 | 15 | 0.480 | 104.2 | 44 | 3 |
+| 2 | 9.710 | 5.1 | 1145 | 11 | 0.702 | 71.3 | 70 | 4 |
+| 3 | 0.879 | 56.9 | 88 | 7 | 0.573 | 87.2 | 57 | 1 |
+| 4 | 4.279 | 11.7 | 490 | 11 | 0.683 | 73.2 | 70 | 2 |
+| 5 | 1.386 | 36.1 | 145 | 11 | 1.035 | 48.3 | 106 | 8 |
+| 6 | 1.246 | 40.1 | 115 | 19 | 0.830 | 60.3 | 82 | 7 |
+| 7 | 0.744 | 67.2 | 74 | 5 | 0.670 | 74.6 | 69 | 1 |
+| **median** | **1.386** | **36.1** | **145** | **11** | **0.683** | **73.2** | **70** | **3** |
+| **min–max** | 0.744–11.058 | 4.5–67.2 | 74–1302 | 5–19 | 0.480–1.035 | 48.3–104.2 | 44–106 | 1–8 |
+
+*Scroll, `sgr-20mb.txt` (20 971 587 bytes), 7 runs per side:*
+
+| run | A wall s | A MiB/s | A frames | A dropped | B wall s | B MiB/s | B frames | B dropped |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1.696 | 11.8 | 186 | 7 | 0.335 | 59.7 | 28 | 2 |
+| 2 | 44.127 | 0.5 | 5249 | 35 | 0.353 | 56.7 | 20 | 7 |
+| 3 | 1.319 | 15.2 | 137 | 11 | 0.318 | 62.8 | 25 | 3 |
+| 4 | 2.344 | 8.5 | 260 | 10 | 0.317 | 63.1 | 25 | 3 |
+| 5 | 3.172 | 6.3 | 342 | 24 | 0.598 | 33.4 | 40 | 9 |
+| 6 | 0.895 | 22.3 | 80 | 14 | 0.459 | 43.5 | 29 | 4 |
+| 7 | 1.444 | 13.9 | 155 | 8 | 0.296 | 67.5 | 22 | 3 |
+| **median** | **1.696** | **11.8** | **186** | **11** | **0.335** | **59.7** | **25** | **3** |
+| **min–max** | 0.895–44.127 | 0.5–22.3 | 80–5249 | 7–35 | 0.296–0.598 | 33.4–67.5 | 20–40 | 2–9 |
+
+*Scroll, `mixed-20mb.txt` (20 971 525 bytes), 7 runs per side:*
+
+| run | A wall s | A MiB/s | A frames | A dropped | B wall s | B MiB/s | B frames | B dropped |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 38.465 | 0.5 | 4554 | 48 | 0.268 | 74.6 | 13 | 7 |
+| 2 | 2.679 | 7.5 | 282 | 19 | 0.302 | 66.2 | 22 | 5 |
+| 3 | 0.795 | 25.1 | 76 | 9 | 0.253 | 79.1 | 11 | 7 |
+| 4 | 8.620 | 2.3 | 1002 | 22 | 0.293 | 68.3 | 19 | 5 |
+| 5 | 0.891 | 22.4 | 53 | 17 | 0.441 | 45.3 | 24 | 14 |
+| 6 | 3.077 | 6.5 | 344 | 15 | 0.296 | 67.5 | 20 | 5 |
+| 7 | 47.217 | 0.4 | 5271 | 382 | 0.248 | 80.8 | 6 | 13 |
+| **median** | **3.077** | **6.5** | **344** | **19** | **0.293** | **68.3** | **19** | **7** |
+| **min–max** | 0.795–47.217 | 0.4–25.1 | 53–5271 | 9–382 | 0.248–0.441 | 45.3–80.8 | 6–24 | 5–14 |
+
+*Keystroke latency, `--bench-latency 200`, 4 runs per side, all figures in ms:*
+
+| side | run | present p50 | present p95 | on-screen p50 | on-screen p95 | on-screen min | on-screen max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A | 1 | 0.448 | 0.706 | 21.649 | 24.975 | 16.600 | 31.627 |
+| B | 1 | 0.445 | 0.666 | 21.735 | 24.943 | 17.055 | 32.167 |
+| A | 2 | 0.523 | 8.512 | 23.104 | 32.282 | 17.042 | 77.514 |
+| B | 2 | 0.507 | 8.362 | 22.256 | 32.259 | 16.870 | 33.087 |
+| A | 3 | 0.470 | 1.503 | 21.099 | 24.938 | 16.609 | 26.291 |
+| B | 3 | 0.721 | 2.702 | 21.753 | 24.945 | 16.608 | 30.417 |
+| A | 4 | 0.450 | 0.793 | 21.167 | 24.932 | 16.608 | 33.271 |
+| B | 4 | 0.447 | 0.841 | 21.177 | 24.935 | 16.588 | 33.266 |
+| **A median** | | **0.460** | **1.148** | **21.408** | **24.956** | | |
+| **B median** | | **0.477** | **1.772** | **21.744** | **24.944** | | |
+
+Run 2 is the loaded outlier on both sides; its 8.4 ms p95 appears in A and B alike.
+
+*Startup, `--bench-startup`, 4 runs per side:*
+
+| side | run | startup to first frame ms | RSS at first frame MB | 100k-line feed+render ms | RSS after MB |
+|---|---:|---:|---:|---:|---:|
+| A | 1 | 283.69 | 93.11 | 21.56 | 102.69 |
+| B | 1 | 302.62 | 93.69 | 17.95 | 102.44 |
+| A | 2 | 271.13 | 94.11 | 19.76 | 103.86 |
+| B | 2 | 257.69 | 93.75 | 17.97 | 101.64 |
+| A | 3 | 258.58 | 93.28 | 16.72 | 103.05 |
+| B | 3 | 238.66 | 92.56 | 18.34 | 102.16 |
+| A | 4 | 256.80 | 93.84 | 18.65 | 103.66 |
+| B | 4 | 258.19 | 94.06 | 19.40 | 101.89 |
+| **A median** | | **264.86** | | | |
+| **B median** | | **257.94** | | | |
+
+**Verdict.** Kept. Median wall time falls 2.0× on `ascii-50mb`, 5.1× on `sgr-20mb` and
+10.5× on `mixed-20mb`, and the worst run of all 21 goes from 47.2 s to 1.04 s. The number
+that decided it is not the median but the spread: A's runs of one file range over a factor
+of 15 to 59, B's over 1.8 to 2.2. Throughput now depends on the bytes, not on how the
+kernel sliced them. Keystroke latency does not move — on-screen p50 21.41 → 21.74 ms,
+inside the 21.1–23.1 ms spread of A's own four runs — and startup does not either,
+264.9 → 257.9 ms.
+
+**What this means for later rounds.**
+
+Pacing did not touch the wait after `present()`. On-screen p50 minus present p50 is
+20.95 ms on A and 21.27 ms on B: the same three refreshes round 1 found, whether frames
+are handed over on a vsync boundary or at an arbitrary phase. Arriving on the boundary
+buys nothing, which strengthens round 1's reading that the cost sits in the Core Animation
+commit and the WindowServer composite. The layer settings round still owns that number.
+
+`frames_dropped` now means something, and it says the main thread is still the bottleneck.
+B presents 6 to 106 frames in runs lasting 0.25 to 1.0 s — well under the 30 to 124
+refreshes those runs span. The display link is not being starved of work; it is being
+starved of the main thread, which is inside `nd7_surface_feed` parsing the next 64 KiB.
+`mixed-20mb` is the clearest case: 6 frames and 13 dropped refreshes in 0.248 s. The next
+thing to measure is where feed time goes, and whether parsing belongs off the main thread.
+
+---
+
+## Round 3 — What is the windowed macOS keystroke-to-on-screen latency floor?
+
+**Hardware and software.** Same machine as rounds 1–2: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, built-in Liquid Retina XDR at 120 Hz. macOS 27.2.1 (26B131).
+Commit `1e668be` on `perf/render-i18n`, worktree clean. Machine load average during A/B:
+7.04–7.91. All measurements serialized under `lockf -k /tmp/nd7-bench.lock`.
+
+**Hypothesis.** Rounds 1 and 2 showed that keystroke→`present()` takes ~0.5–1.2 ms while
+`present()`→on-screen takes ~20–24 ms (~3 refreshes at 120 Hz), regardless of display-link
+pacing. In `crates/nd7-render/src/gpu.rs`, `GpuRenderer::new_metal_layer` configures the
+`wgpu::Surface` with `PresentMode::Fifo` and `desired_maximum_frame_latency: 1`. In
+`wgpu-hal` 24's Metal backend (`wgpu-hal/src/metal/surface.rs`), `PresentMode::Fifo` sets
+`CAMetalLayer.displaySyncEnabled = true`, `PresentMode::Immediate` sets
+`displaySyncEnabled = false`, `desired_maximum_frame_latency` sets
+`maximumDrawableCount = desired_maximum_frame_latency + 1` (so `1` already gives the Metal
+minimum of `2`), and `presentsWithTransaction` defaults to `false`. Disabling layer-level
+display sync (`displaySyncEnabled = false`) should bypass the layer's synchronized
+presentation queue while WindowServer still composites the window without tearing and Round
+2's `CADisplayLink` still caps burst frame rate.
+
+**Evidence.** Before touching ND7, a standalone Metal probe (`latency_floor.swift`, fresh
+`CAMetalLayer` per configuration, 10 warmup + 80 measured frames spaced 11 ms apart to sweep
+phase across 8.33 ms refreshes) measured every combination of `displaySyncEnabled`,
+`maximumDrawableCount` (2 vs 3), `presentsWithTransaction` (with and without explicit
+`CATransaction.flush()`), and `wgpu`'s separate present command buffer:
+
+| config | cpu p50 ms | cpu p95 ms | on-screen p50 ms | on-screen p95 ms | min ms | max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline (`sync=1, draw=2, txn=0`) | 0.087 | 0.114 | 20.765 | 24.461 | 16.090 | 24.463 |
+| wgpu-like (`sync=1, draw=2, txn=0, sepCB=1`) | 0.095 | 0.241 | 23.341 | 24.463 | 16.122 | 25.142 |
+| `draw=3` (`sync=1, draw=3, txn=0`) | 0.085 | 0.248 | 22.881 | 24.911 | 19.654 | 24.916 |
+| `nosync` (`sync=0, draw=2, txn=0`) | 0.083 | 0.188 | **4.328** | **8.596** | **3.728** | 13.401 |
+| `nosync+wgpuCB` (`sync=0, draw=2, txn=0, sepCB=1`) | 0.182 | 0.743 | **4.157** | **9.014** | **3.282** | 12.907 |
+| `nosync+draw=3` (`sync=0, draw=3, txn=0`) | 0.182 | 0.794 | 4.530 | 12.735 | 3.596 | 14.556 |
+| `txn` (`sync=1, draw=2, txn=1, flush=0`) | 0.513 | 1.459 | 23.809 | 25.109 | 18.750 | 27.245 |
+| `txn+flush` (`sync=1, draw=2, txn=1, flush=1`) | 1.345 | 4.220 | 22.528 | 26.769 | 17.881 | 29.101 |
+| `nosync+txn+flush` (`sync=0, draw=2, txn=1, flush=1`) | 1.518 | 4.023 | 23.412 | 26.339 | 17.796 | 36.687 |
+| `nosync+draw=3+txn+flush` (`sync=0, draw=3, txn=1, flush=1`) | 0.340 | 1.801 | 22.597 | 24.958 | 16.361 | 29.398 |
+
+Four clear results:
+
+1. `displaySyncEnabled = false` (`PresentMode::Immediate`) removes ~16.5 ms — two full
+   120 Hz refreshes — dropping the windowed Metal floor from 20.8 ms to **4.2–4.3 ms p50**
+   (half of one 8.33 ms refresh, min 3.3–3.7 ms).
+2. `maximumDrawableCount = 2` (`desired_maximum_frame_latency = 1`, already our current
+   setting) beats `3` in both median and p95 (4.33 / 8.60 ms vs 4.53 / 12.74 ms).
+3. `presentsWithTransaction = true` (with or without `CATransaction.flush()`) forces frames
+   back onto Core Animation's ~23 ms transaction queue even when `displaySyncEnabled = false`,
+   and adds 0.5–1.5 ms of CPU `waitUntilScheduled` time.
+4. `wgpu`'s separate present command buffer (`sepCB=1`) adds no measurable on-screen latency
+   (4.16 ms vs 4.33 ms).
+
+**Change.** `crates/nd7-render/src/gpu.rs` (`GpuRenderer::new_metal_layer`): pick
+`wgpu::PresentMode::Immediate` when `caps.present_modes` contains it (falling back to
+`wgpu::PresentMode::Fifo`), keeping `desired_maximum_frame_latency: 1`. No C ABI or Swift
+changes; offscreen rendering (`examples/bench.rs` and `bench/baseline.json`) is unaffected.
+
+**A/B.** A is `1e668be` (`PresentMode::Fifo`, `build/Nd7Terminal-r3-base`); B is the same
+tree with `PresentMode::Immediate` (`build/Nd7Terminal-r3-new`). Runs alternate A, B, A, B
+under `lockf -k /tmp/nd7-bench.lock`.
+
+*Keystroke latency, `--bench-latency 200`, 5 interleaved pairs, all figures in ms:*
+
+| side | run | present p50 | present p95 | on-screen p50 | on-screen p95 | on-screen min | on-screen max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A | 1 | 0.720 | 5.023 | 22.449 | 29.029 | 16.610 | 43.260 |
+| B | 1 | 1.171 | 3.360 | 11.473 | 30.130 | 5.743 | 41.630 |
+| A | 2 | 1.301 | 6.061 | 22.358 | 29.085 | 16.550 | 37.449 |
+| B | 2 | 0.461 | 0.607 | 7.436 | 13.206 | 3.904 | 34.674 |
+| A | 3 | 0.434 | 0.563 | 21.445 | 24.915 | 16.589 | 25.214 |
+| B | 3 | 0.474 | 3.033 | 7.080 | 19.143 | 3.911 | 29.092 |
+| A | 4 | 1.176 | 5.590 | 22.217 | 26.371 | 16.822 | 44.644 |
+| B | 4 | 1.761 | 6.265 | 6.929 | 19.225 | 3.623 | 32.779 |
+| A | 5 | 2.314 | 8.124 | 24.198 | 29.406 | 18.063 | 43.100 |
+| B | 5 | 1.685 | 3.893 | 7.059 | 15.363 | 3.709 | 31.541 |
+| **A median** | | **1.176** | **5.590** | **22.358** | **29.029** | **16.610** | |
+| **B median** | | **1.171** | **3.360** | **7.080** | **19.143** | **3.904** | |
+
+*Scroll throughput, 3 interleaved pairs per file (median of 3 runs):*
+
+| file | A wall s | A MiB/s | A frames | A dropped | B wall s | B MiB/s | B frames | B dropped |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ascii-50mb` | 0.700 | 71.5 | 71 | 2 | 0.690 | 72.5 | 68 | 9 |
+| `sgr-20mb` | 0.309 | 64.6 | 24 | 3 | 0.307 | 65.1 | 22 | 6 |
+| `mixed-20mb` | 0.394 | 50.8 | 3 | 33 | 0.402 | 49.7 | 3 | 32 |
+
+*Startup (warm), `--bench-startup`, 4 interleaved pairs (median of 4 runs):*
+
+| side | startup to first frame ms | RSS at first frame MB | 100k-line feed+render ms | RSS after MB |
+|---|---:|---:|---:|---:|
+| A median | 259.37 | 94.31 | 17.39 | 103.44 |
+| B median | 277.76 | 94.16 | 18.28 | 102.92 |
+
+**Verdict.** Kept. Keystroke-to-on-screen p50 drops **3.16×** from **22.358 ms to 7.080 ms**
+(-15.28 ms, well under the ≤ 12 ms target), on-screen min drops from 16.61 ms to **3.90 ms**
+(matching the standalone Metal floor of 3.73 ms), and on-screen p95 drops from 29.03 ms to
+19.14 ms. Scroll throughput and RSS are unchanged (71.5 → 72.5 MiB/s on `ascii-50mb`,
+64.6 → 65.1 MiB/s on `sgr-20mb`, 50.8 → 49.7 MiB/s on `mixed-20mb`); startup stays within
+the ~25 ms warm-run variance seen in Round 2.
+
+**What this means for later rounds.** Keystroke-to-on-screen latency is now at the macOS
+120 Hz windowed floor (~1 ms PTY+render + ~4–6 ms to next scanout). No further layer-setting
+work is needed; the next renderer wins are Stage 4 (off-main-thread PTY read/parse once the
+UI worker merges the terminal views), Stage 5 (dirty-row incremental frame build + shaped-row
+caching), Stage 6 (shared GPU/atlas across panes), and Stage 7 (startup and RSS).

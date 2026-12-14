@@ -224,6 +224,30 @@ impl Policy {
     }
 }
 
+/// Renders the ADR-0013 allow-all Seatbelt profile for an `nd7d` block rooted
+/// at `home` (resolved from passwd via [`crate::session::home`], never `$HOME`).
+///
+/// Permits everything by default except connecting to `owner.sock` and writing
+/// anywhere under `<home>/.nd7`.
+pub fn render_block_profile(home: &Path) -> String {
+    let nd7_dir = home.join(".nd7");
+    let owner_sock = nd7_dir.join("run/owner.sock");
+    render_block_profile_paths(&nd7_dir, &owner_sock)
+}
+
+/// Renders the ADR-0013 allow-all Seatbelt block profile for an explicit
+/// `nd7_dir` and `owner_sock` path (both canonical).
+pub fn render_block_profile_paths(nd7_dir: &Path, owner_sock: &Path) -> String {
+    format!(
+        "(version 1)\n\
+         (allow default)\n\
+         (deny network-outbound (literal {owner_sock}))\n\
+         (deny file-write* (subpath {nd7_dir}))\n",
+        owner_sock = sbpl_string(owner_sock),
+        nd7_dir = sbpl_string(nd7_dir),
+    )
+}
+
 /// A path as an SBPL string literal: wrapped in double quotes, with `\` and
 /// `"` escaped. The one place a path enters profile text, so the one place
 /// that could get the quoting wrong.
@@ -427,6 +451,21 @@ mod tests {
         let json = serde_json::to_string(&policy).unwrap();
 
         assert_eq!(serde_json::from_str::<Policy>(&json).unwrap(), policy);
+    }
+
+    #[test]
+    fn block_profile_carries_both_deny_rules_after_allow_default() {
+        let profile = render_block_profile(Path::new("/Users/ada"));
+        let expected = "(version 1)\n\
+                        (allow default)\n\
+                        (deny network-outbound (literal \"/Users/ada/.nd7/run/owner.sock\"))\n\
+                        (deny file-write* (subpath \"/Users/ada/.nd7\"))\n";
+        assert_eq!(profile, expected);
+        let allow_pos = profile.find("(allow default)").unwrap();
+        let owner_deny_pos = profile.find("(deny network-outbound").unwrap();
+        let nd7_deny_pos = profile.find("(deny file-write*").unwrap();
+        assert!(owner_deny_pos > allow_pos);
+        assert!(nd7_deny_pos > allow_pos);
     }
 
     #[cfg(target_os = "macos")]
@@ -717,6 +756,54 @@ mod tests {
             for profile in [without.render_floor(), without.render_policy()] {
                 assert!(!read_probe(&profile, &known_hosts).status.success());
             }
+
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn block_profile_allows_outside_and_denies_owner_sock_and_nd7_writes() {
+            // Short path under /private/tmp so socket paths stay well under macOS's 104B SUN_LEN.
+            let root = PathBuf::from(format!("/private/tmp/nd7-blk-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let run_dir = root.join(".nd7/run");
+            fs::create_dir_all(&run_dir).unwrap();
+            let owner_sock = run_dir.join("owner.sock");
+            let block_sock = run_dir.join("nd7d.sock");
+            let existing = root.join(".nd7/keep");
+            fs::write(&existing, "ok").unwrap();
+
+            listen(&owner_sock);
+            listen(&block_sock);
+
+            let profile = render_block_profile(&root);
+            compiles(&profile);
+
+            // Writes outside ~/.nd7 succeed.
+            assert_allowed(&profile, &root.join("outside"));
+
+            // Writes anywhere under ~/.nd7 fail with EPERM, and existing files cannot be unlinked.
+            assert_denied(&profile, &root.join(".nd7/probe"));
+            assert_denied(&profile, &run_dir.join("probe"));
+            let unlink = crate::sandbox::spawn_with_profile(&profile, "/bin/sh", &[])
+                .args(["-c", r#"rm "$1""#, "_", &existing.to_string_lossy()])
+                .output()
+                .unwrap();
+            assert!(!unlink.status.success());
+            assert!(existing.exists());
+
+            // Connecting to owner.sock fails (direct and in grandchild), while nd7d.sock succeeds.
+            assert!(!connects(&profile, &owner_sock));
+            assert!(connects(&profile, &block_sock));
+            let grandchild = crate::sandbox::spawn_with_profile(&profile, "/bin/sh", &[])
+                .args([
+                    "-c",
+                    r#"/bin/sh -c '/usr/bin/nc -U "$1" </dev/null' _ "$1""#,
+                    "_",
+                    &owner_sock.to_string_lossy(),
+                ])
+                .output()
+                .unwrap();
+            assert!(!grandchild.status.success());
 
             fs::remove_dir_all(&root).unwrap();
         }

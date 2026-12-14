@@ -279,10 +279,15 @@ scripts/build-macos-xcframework.sh --release
 swift run --package-path apps/macos -c release Nd7Terminal
 ```
 
-To reproduce the Spike S2 latency and GPU microbenchmarks:
+The renderer's performance suite measures ingest, frame, startup, idle and
+scrollback. With no argument it runs every group and prints one table each;
+`--json` records the run, and `compare` diffs two recordings. The Swift side
+measures keystroke-to-present latency separately:
 
 ```sh
-cargo run -p nd7-render --release --example bench_s2
+cargo run -p nd7-render --release --example bench
+cargo run -p nd7-render --release --example bench -- frame --json new.json
+cargo run -p nd7-render --release --example bench -- compare base.json new.json
 apps/macos/.build/release/Nd7Terminal --bench-latency 200
 ```
 

@@ -1,0 +1,481 @@
+//! Typed RPC method definitions and `schemars` JSON Schema generation for `help.all`.
+
+use schemars::{JsonSchema, schema_for};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    id::{BlockId, SessionId, SplitId, WindowId},
+    layout::{BlockView, FocusDirection, SessionSummary, SessionView, SplitSide},
+};
+
+/// Empty parameter object for parameterless methods.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EmptyParams {}
+
+// --- Server & discovery ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ServerVersionResult {
+    pub version: String,
+    pub protocol_version: u32,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PrincipalInfo {
+    Owner,
+    Block { block_id: BlockId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ServerWhoamiResult {
+    pub principal: PrincipalInfo,
+    pub uid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ServerStopResult {
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MethodDoc {
+    pub name: String,
+    pub description: String,
+    pub params_schema: Value,
+    pub result_schema: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HelpAllResult {
+    pub methods: Vec<MethodDoc>,
+}
+
+// --- Sessions & windows ---
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionCreateParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub no_sandbox: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionCreateResult {
+    pub session: SessionView,
+    pub window_id: WindowId,
+    pub block_id: BlockId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionListResult {
+    pub sessions: Vec<SessionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionViewParams {
+    pub session: SessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionDestroyParams {
+    pub session: SessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionDestroyResult {
+    pub destroyed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSetLabelParams {
+    pub session: SessionId,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionNewWindowParams {
+    pub session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    #[serde(default = "default_true")]
+    pub focus: bool,
+    #[serde(default)]
+    pub no_sandbox: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionNewWindowResult {
+    pub session: SessionView,
+    pub window_id: WindowId,
+    pub block_id: BlockId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionNewSplitParams {
+    pub block: BlockId,
+    #[serde(default = "default_split_side")]
+    pub direction: SplitSide,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    #[serde(default = "default_true")]
+    pub focus: bool,
+    #[serde(default)]
+    pub no_sandbox: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionNewSplitResult {
+    pub session: SessionView,
+    pub window_id: WindowId,
+    pub split_id: SplitId,
+    pub block_id: BlockId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionCloseWindowParams {
+    pub session: SessionId,
+    pub window: WindowId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionCloseWindowResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionView>,
+    pub session_destroyed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionFocusBlockParams {
+    pub block: BlockId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionFocusDirectionParams {
+    pub session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowId>,
+    pub direction: FocusDirection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionZoomBlockParams {
+    pub block: BlockId,
+    /// When omitted, toggles zoom on `block`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionResizePaneParams {
+    pub split: SplitId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSwapBlocksParams {
+    pub a: BlockId,
+    pub b: BlockId,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionAttachParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionAttachResult {
+    pub subscribed: bool,
+    pub current_seq: u64,
+}
+
+// --- Blocks ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockCloseParams {
+    pub block: BlockId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockCloseResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionView>,
+    pub session_destroyed: bool,
+}
+
+/// One atomic segment of terminal input in [`BlockInputParams`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputPart {
+    /// Text encoded as terminal paste (honoring bracketed paste mode).
+    Paste { text: String },
+    /// Named key (e.g. `Enter`, `Tab`, `Escape`, `C-c`, `Up`, `F1`).
+    Key { key: String },
+    /// Raw bytes encoded as standard base64, written directly to the PTY.
+    Raw { bytes_b64: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockInputParams {
+    pub block: BlockId,
+    pub parts: Vec<InputPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockInputResult {
+    pub bytes_written: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureFormat {
+    #[default]
+    Text,
+    Vt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockCaptureParams {
+    pub block: BlockId,
+    #[serde(default)]
+    pub format: CaptureFormat,
+    #[serde(default)]
+    pub trim: bool,
+    #[serde(default)]
+    pub unwrap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockCaptureResult {
+    pub content: String,
+    pub format: CaptureFormat,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockWaitParams {
+    pub block: BlockId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockWaitResult {
+    pub block: BlockId,
+    pub exited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockSetLabelParams {
+    pub block: BlockId,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlockRespawnParams {
+    pub block: BlockId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub no_sandbox: bool,
+}
+
+// --- Data plane handshake ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DataAttachParams {
+    pub block: BlockId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DataAttachResult {
+    pub block: BlockId,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_split_side() -> SplitSide {
+    SplitSide::Right
+}
+
+fn doc<P: JsonSchema, R: JsonSchema>(name: &str, description: &str) -> MethodDoc {
+    MethodDoc {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        params_schema: serde_json::to_value(schema_for!(P)).expect("params schema serializes"),
+        result_schema: serde_json::to_value(schema_for!(R)).expect("result schema serializes"),
+    }
+}
+
+/// Returns the complete self-describing method catalog served by `help.all`.
+pub fn all_method_docs() -> Vec<MethodDoc> {
+    vec![
+        doc::<EmptyParams, ServerVersionResult>(
+            "server.version",
+            "Return server version, wire protocol version, and daemon PID.",
+        ),
+        doc::<EmptyParams, ServerWhoamiResult>(
+            "server.whoami",
+            "Return the authenticated principal (owner or block) and peer UID.",
+        ),
+        doc::<EmptyParams, ServerStopResult>(
+            "server.stop",
+            "Stop nd7d cleanly, terminating all blocks and removing both Unix sockets (owner only).",
+        ),
+        doc::<EmptyParams, HelpAllResult>(
+            "help.all",
+            "List every RPC method with its description and JSON Schemas.",
+        ),
+        doc::<SessionCreateParams, SessionCreateResult>(
+            "session.create",
+            "Create a new session with an initial window and block.",
+        ),
+        doc::<EmptyParams, SessionListResult>(
+            "session.list",
+            "List all active sessions with window and block counts.",
+        ),
+        doc::<SessionViewParams, SessionView>(
+            "session.view",
+            "Return the full window, split-tree, and block hierarchy for a session.",
+        ),
+        doc::<SessionDestroyParams, SessionDestroyResult>(
+            "session.destroy",
+            "Destroy a session and terminate all of its blocks.",
+        ),
+        doc::<SessionSetLabelParams, SessionView>(
+            "session.set_label",
+            "Set or clear a session's mutable label (<= 128 chars, no control chars).",
+        ),
+        doc::<SessionNewWindowParams, SessionNewWindowResult>(
+            "session.new_window",
+            "Create a new window (tab) with an initial block inside a session.",
+        ),
+        doc::<SessionNewSplitParams, SessionNewSplitResult>(
+            "session.new_split",
+            "Split an existing block in the given direction and spawn a new block.",
+        ),
+        doc::<SessionCloseWindowParams, SessionCloseWindowResult>(
+            "session.close_window",
+            "Close a window and its blocks; destroys the session if it was the last window.",
+        ),
+        doc::<SessionFocusBlockParams, SessionView>(
+            "session.focus_block",
+            "Focus a specific block and make its window active.",
+        ),
+        doc::<SessionFocusDirectionParams, SessionView>(
+            "session.focus_direction",
+            "Move focus to the adjacent block in the given direction.",
+        ),
+        doc::<SessionZoomBlockParams, SessionView>(
+            "session.zoom_block",
+            "Toggle or explicitly set zoom state for a block within its window.",
+        ),
+        doc::<SessionResizePaneParams, SessionView>(
+            "session.resize_pane",
+            "Adjust a split container's ratio (absolute or relative delta).",
+        ),
+        doc::<SessionSwapBlocksParams, SessionView>(
+            "session.swap_blocks",
+            "Swap two blocks' positions in the same window's split tree.",
+        ),
+        doc::<SessionAttachParams, SessionAttachResult>(
+            "session.attach",
+            "Subscribe this control connection to monotonic server event frames.",
+        ),
+        doc::<BlockCloseParams, BlockCloseResult>(
+            "block.close",
+            "Terminate and remove a block, collapsing its parent split (or closing the window/session).",
+        ),
+        doc::<BlockInputParams, BlockInputResult>(
+            "block.input",
+            "Deliver an atomic sequence of paste, key, and raw input parts to a block's PTY.",
+        ),
+        doc::<BlockCaptureParams, BlockCaptureResult>(
+            "block.capture",
+            "Capture a block's scrollback and visible screen as plain text or VT sequences.",
+        ),
+        doc::<BlockWaitParams, BlockWaitResult>(
+            "block.wait",
+            "Wait for a block's root process to exit, with optional timeout in milliseconds.",
+        ),
+        doc::<BlockSetLabelParams, BlockView>(
+            "block.set_label",
+            "Set or clear a block's mutable label (<= 128 chars, no control chars).",
+        ),
+        doc::<BlockRespawnParams, BlockView>(
+            "block.respawn",
+            "Terminate a block's process if alive and spawn a fresh process in the same block.",
+        ),
+        doc::<DataAttachParams, DataAttachResult>(
+            "data.attach",
+            "Upgrade a fresh socket connection to the binary data plane for a block (sends 0x04 VT snapshot then streams 0x01/0x02/0x03).",
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_all_generates_schemas_for_all_methods() {
+        let docs = all_method_docs();
+        assert!(docs.len() >= 20);
+        for method in &docs {
+            assert!(!method.name.is_empty());
+            assert!(!method.description.is_empty());
+            assert!(method.params_schema.is_object(), "{}", method.name);
+            assert!(method.result_schema.is_object(), "{}", method.name);
+        }
+        assert!(docs.iter().any(|m| m.name == "help.all"));
+        assert!(docs.iter().any(|m| m.name == "data.attach"));
+        assert!(docs.iter().any(|m| m.name == "block.input"));
+    }
+}

@@ -13,6 +13,9 @@ use nd7term::{RenderState, Rgb};
 
 use crate::atlas::{AtlasKind, CachedGlyph, GlyphAtlas};
 use crate::font::{CellMetrics, FontEngine, FontStyle};
+use crate::layout::{
+    LayoutEngine, RowBidiMap, RowLayout, paragraph_bounds, row_bidi_map, row_is_fast_ltr,
+};
 
 /// Selection highlight overlay tint (linear RGBA, translucent blue).
 const SELECTION_BG: [f32; 4] = [0.12, 0.28, 0.68, 0.42];
@@ -57,10 +60,17 @@ pub fn cursor_cell(
         .raws
         .get(col)
         .is_some_and(|c| c.wide() == CellWide::Wide);
+    let bidi = row_bidi_map(rows, row, usize::from(state.cols()));
+    let vis_col = if wide {
+        bidi.logical_to_visual(cv.x)
+            .min(bidi.logical_to_visual(cv.x.saturating_add(1)))
+    } else {
+        bidi.logical_to_visual(cv.x)
+    };
     Some(CursorCell {
-        col: cv.x,
+        col: vis_col,
         row: cv.y,
-        x_px: padding.0 + (col as f32) * metrics.width_px,
+        x_px: padding.0 + f32::from(vis_col) * metrics.width_px,
         y_px: padding.1 + (row as f32) * metrics.height_px,
         width_px: metrics.width_px * if wide { 2.0 } else { 1.0 },
         height_px: metrics.height_px,
@@ -95,8 +105,8 @@ pub struct Scene {
     pub clear_color: [f64; 4],
     pub rects: Vec<RectInstance>,
     pub glyphs: Vec<GlyphInstance>,
-    /// Reusable scratch buffer for assembling multi-codepoint grapheme clusters.
-    cluster_buf: String,
+    layout: LayoutEngine,
+    row_layouts: Vec<RowLayout>,
 }
 
 impl Scene {
@@ -105,8 +115,30 @@ impl Scene {
             clear_color: [0.0, 0.0, 0.0, 1.0],
             rects: Vec::with_capacity(256),
             glyphs: Vec::with_capacity(2048),
-            cluster_buf: String::with_capacity(32),
+            layout: LayoutEngine::new(),
+            row_layouts: Vec::new(),
         }
+    }
+
+    /// Map a visual column on viewport row `vp_row` back to its logical grid
+    /// column, using the bidi layout of the last rendered frame.
+    pub fn visual_to_logical(&self, vp_row: u16, visual_col: u16) -> u16 {
+        self.row_layouts
+            .get(usize::from(vp_row))
+            .map_or(visual_col, |rl| rl.bidi.visual_to_logical(visual_col))
+    }
+
+    /// Like [`Scene::visual_to_logical`], also reporting whether the visual
+    /// column lies inside an RTL bidi run.
+    pub(crate) fn visual_to_logical_dir(&self, vp_row: u16, visual_col: u16) -> (u16, bool) {
+        self.row_layouts
+            .get(usize::from(vp_row))
+            .map_or((visual_col, false), |rl| {
+                (
+                    rl.bidi.visual_to_logical(visual_col),
+                    rl.bidi.visual_is_rtl(visual_col),
+                )
+            })
     }
 
     /// Rebuild `rects` and `glyphs` from `state` using `fonts` and `atlas`.
@@ -135,7 +167,6 @@ impl Scene {
         let metrics = fonts.metrics();
         let cw = metrics.width_px;
         let ch = metrics.height_px;
-        let (pad_x, pad_y) = padding;
 
         let overscan_above = usize::from(state.overscan().above);
         let vp_rows = usize::from(state.rows());
@@ -160,223 +191,64 @@ impl Scene {
         };
         let cursor_rgb = colors.cursor.unwrap_or(default_fg);
 
-        for (y, row) in rows.iter().enumerate() {
-            let row_y = pad_y + (y as f32) * ch;
-            let cols = vp_cols.min(row.raws.len());
+        if self.row_layouts.len() < rows.len() {
+            self.row_layouts.resize_with(rows.len(), RowLayout::default);
+        } else {
+            self.row_layouts.truncate(rows.len());
+        }
 
-            // 1. Run-merged non-default cell backgrounds.
-            let mut run_start: Option<usize> = None;
-            let mut run_rgb = default_bg;
-            for x in 0..cols {
-                let cell = row.raws[x];
-                let style = if cell.style_id() != 0 {
-                    row.styles.get(x).copied().unwrap_or_default()
-                } else {
-                    Default::default()
-                };
-                let inverse = (style.flags & style_flags::INVERSE) != 0;
-                let mut bg = row.cell_bg_rgb(x, &colors.palette).unwrap_or(default_bg);
-                if inverse {
-                    bg = row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg);
-                }
+        let mut y = 0usize;
+        while y < rows.len() {
+            let para_range = paragraph_bounds(rows, y);
+            let fast_para = rows[para_range.clone()]
+                .iter()
+                .all(|r| row_is_fast_ltr(r, vp_cols));
 
-                if bg != default_bg {
-                    match run_start {
-                        Some(_) if run_rgb == bg => {}
-                        Some(start) => {
-                            self.push_rect(
-                                pad_x + (start as f32) * cw,
-                                row_y,
-                                ((x - start) as f32) * cw,
-                                ch,
-                                rgb_to_linear(run_rgb, 1.0),
-                            );
-                            run_start = Some(x);
-                            run_rgb = bg;
-                        }
-                        None => {
-                            run_start = Some(x);
-                            run_rgb = bg;
-                        }
-                    }
-                } else if let Some(start) = run_start.take() {
-                    self.push_rect(
-                        pad_x + (start as f32) * cw,
-                        row_y,
-                        ((x - start) as f32) * cw,
-                        ch,
-                        rgb_to_linear(run_rgb, 1.0),
-                    );
-                }
-            }
-            if let Some(start) = run_start {
-                self.push_rect(
-                    pad_x + (start as f32) * cw,
-                    row_y,
-                    ((cols - start) as f32) * cw,
-                    ch,
-                    rgb_to_linear(run_rgb, 1.0),
-                );
-            }
-
-            // 2. Selection highlight for this row.
-            if let Some((sel_start, sel_end)) = row.selection {
-                let s = usize::from(sel_start).min(cols);
-                let e = (usize::from(sel_end) + 1).min(cols);
-                if s < e {
-                    self.push_rect(
-                        pad_x + (s as f32) * cw,
-                        row_y,
-                        ((e - s) as f32) * cw,
-                        ch,
-                        SELECTION_BG,
-                    );
-                }
-            }
-
-            // 3. Cells: decorations + glyphs.
-            let mask_size = atlas.mask_atlas().size();
-            let color_size = atlas.color_atlas().size();
-            // Note: atlas may grow mid-loop, so we compute UVs using the current atlas size
-            // in a second tiny pass or store atlas pixel coords? Better: compute UVs after
-            // rasterization in a final fixup if atlas grew, OR read atlas size per push and
-            // recompute only if size changed! Let's track initial sizes and fixup on growth.
-            let _ = (mask_size, color_size);
-
-            for x in 0..cols {
-                let cell = row.raws[x];
-                let wide = cell.wide();
-                if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
-                    continue;
-                }
-                let cell_span = if wide == CellWide::Wide { 2.0 } else { 1.0 };
-                let cell_x = pad_x + (x as f32) * cw;
-
-                let style = if cell.style_id() != 0 {
-                    row.styles.get(x).copied().unwrap_or_default()
-                } else {
-                    Default::default()
-                };
-                let flags = style.flags;
-                let inverse = (flags & style_flags::INVERSE) != 0;
-                let faint = (flags & style_flags::FAINT) != 0;
-                let invisible = (flags & style_flags::INVISIBLE) != 0;
-
-                let mut fg_rgb = row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg);
-                let bg_rgb = row.cell_bg_rgb(x, &colors.palette).unwrap_or(default_bg);
-                if inverse {
-                    fg_rgb = bg_rgb;
-                }
-
-                // If solid block cursor sits on this cell, contrast glyph with default bg.
-                let on_block_cursor = effective_cursor_style == RenderCursorStyle::Block
-                    && cursor_vp.is_some_and(|cv| usize::from(cv.y) == y && usize::from(cv.x) == x);
-                if on_block_cursor {
-                    fg_rgb = default_bg;
-                }
-
-                let fg_alpha = if faint { 0.55 } else { 1.0 };
-                let fg_linear = rgb_to_linear(fg_rgb, fg_alpha);
-
-                // Underline / strikethrough / overline decorations.
-                if flags != 0 {
-                    let ul_kind = style.underline();
-                    if ul_kind != 0 {
-                        let ul_rgb = match style.underline_color {
-                            StyleColor::None => fg_rgb,
-                            StyleColor::Palette(idx) => colors.palette[usize::from(idx)],
-                            StyleColor::Rgb(r, g, b) => Rgb::new(r, g, b),
-                        };
-                        let ul_color = rgb_to_linear(ul_rgb, fg_alpha);
-                        self.push_underline(
-                            ul_kind,
-                            cell_x,
-                            row_y,
-                            cw * cell_span,
-                            metrics,
-                            ul_color,
-                        );
-                    }
-                    if (flags & style_flags::STRIKETHROUGH) != 0 {
-                        self.push_rect(
-                            cell_x,
-                            row_y + metrics.strikeout_pos_px,
-                            cw * cell_span,
-                            metrics.strikeout_thickness_px,
-                            fg_linear,
-                        );
-                    }
-                    if (flags & style_flags::OVERLINE) != 0 {
-                        self.push_rect(
-                            cell_x,
-                            row_y,
-                            cw * cell_span,
-                            metrics.underline_thickness_px,
-                            fg_linear,
-                        );
-                    }
-                }
-
-                if invisible {
-                    continue;
-                }
-
-                let tag = cell.content_tag();
-                if tag >= 2 {
-                    continue;
-                }
-                let cp = cell.cp();
-                if cp == 0 || cp == b' ' as u32 {
-                    continue;
-                }
-
-                let font_style = FontStyle::from_flags(
-                    (flags & style_flags::BOLD) != 0,
-                    (flags & style_flags::ITALIC) != 0,
-                );
-
-                // Fast path for single printable ASCII codepoints.
-                if tag == 0 && (0x21..=0x7E).contains(&cp) {
-                    let cached = fonts.rasterize_ascii(cp as u8, font_style, atlas);
-                    self.push_cached_glyph(cached, cell_x, row_y, metrics, fg_linear, 0.0, 0.0);
-                    continue;
-                }
-
-                // General Unicode / wide / grapheme cluster path.
-                self.cluster_buf.clear();
-                if let Some(ch) = char::from_u32(cp) {
-                    self.cluster_buf.push(ch);
-                }
-                if tag == 1
-                    && let Some(suffix) = row.graphemes.get(x)
-                {
-                    for &scp in suffix {
-                        if let Some(ch) = char::from_u32(scp) {
-                            self.cluster_buf.push(ch);
-                        }
-                    }
-                }
-                if self.cluster_buf.is_empty() {
-                    continue;
-                }
-                let shaped = fonts.shape_cluster(
-                    &self.cluster_buf,
-                    font_style,
-                    wide == CellWide::Wide,
-                    atlas,
-                );
-                for pg in shaped {
-                    self.push_cached_glyph(
-                        pg.cached,
-                        cell_x,
-                        row_y,
+            if fast_para {
+                for row_idx in para_range.clone() {
+                    self.row_layouts[row_idx].bidi = RowBidiMap::identity();
+                    self.row_layouts[row_idx].glyphs.clear();
+                    self.build_fast_row(
+                        row_idx,
+                        &rows[row_idx],
+                        vp_cols,
+                        colors,
+                        default_bg,
+                        default_fg,
                         metrics,
-                        fg_linear,
-                        pg.x_offset,
-                        pg.y_offset,
+                        padding,
+                        cursor_vp,
+                        effective_cursor_style,
+                        fonts,
+                        atlas,
+                    );
+                }
+            } else {
+                self.layout.layout_paragraph(
+                    rows,
+                    para_range.clone(),
+                    vp_cols,
+                    fonts,
+                    atlas,
+                    &mut self.row_layouts[para_range.clone()],
+                );
+                for row_idx in para_range.clone() {
+                    self.build_shaped_row(
+                        row_idx,
+                        &rows[row_idx],
+                        vp_cols,
+                        colors,
+                        default_bg,
+                        default_fg,
+                        metrics,
+                        padding,
+                        cursor_vp,
+                        effective_cursor_style,
                     );
                 }
             }
+
+            y = para_range.end;
         }
 
         // 4. Cursor geometry (drawn after cell backgrounds; block cursor sits behind glyphs
@@ -421,6 +293,438 @@ impl Scene {
             g.uv_min[1] *= inv;
             g.uv_max[0] *= inv;
             g.uv_max[1] *= inv;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_fast_row(
+        &mut self,
+        y: usize,
+        row: &nd7term::render::RenderRow,
+        vp_cols: usize,
+        colors: &nd7term::render::RenderColors,
+        default_bg: Rgb,
+        default_fg: Rgb,
+        metrics: CellMetrics,
+        padding: (f32, f32),
+        cursor_vp: Option<nd7term::render::RenderCursorViewport>,
+        effective_cursor_style: RenderCursorStyle,
+        fonts: &mut FontEngine,
+        atlas: &mut GlyphAtlas,
+    ) {
+        let cw = metrics.width_px;
+        let ch = metrics.height_px;
+        let (pad_x, pad_y) = padding;
+        let row_y = pad_y + (y as f32) * ch;
+        let cols = vp_cols.min(row.raws.len());
+
+        // 1. Run-merged non-default cell backgrounds.
+        let mut run_start: Option<usize> = None;
+        let mut run_rgb = default_bg;
+        for x in 0..cols {
+            let cell = row.raws[x];
+            let style = if cell.style_id() != 0 {
+                row.styles.get(x).copied().unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let inverse = (style.flags & style_flags::INVERSE) != 0;
+            let mut bg = row.cell_bg_rgb(x, &colors.palette).unwrap_or(default_bg);
+            if inverse {
+                bg = row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg);
+            }
+
+            if bg != default_bg {
+                match run_start {
+                    Some(_) if run_rgb == bg => {}
+                    Some(start) => {
+                        self.push_rect(
+                            pad_x + (start as f32) * cw,
+                            row_y,
+                            ((x - start) as f32) * cw,
+                            ch,
+                            rgb_to_linear(run_rgb, 1.0),
+                        );
+                        run_start = Some(x);
+                        run_rgb = bg;
+                    }
+                    None => {
+                        run_start = Some(x);
+                        run_rgb = bg;
+                    }
+                }
+            } else if let Some(start) = run_start.take() {
+                self.push_rect(
+                    pad_x + (start as f32) * cw,
+                    row_y,
+                    ((x - start) as f32) * cw,
+                    ch,
+                    rgb_to_linear(run_rgb, 1.0),
+                );
+            }
+        }
+        if let Some(start) = run_start {
+            self.push_rect(
+                pad_x + (start as f32) * cw,
+                row_y,
+                ((cols - start) as f32) * cw,
+                ch,
+                rgb_to_linear(run_rgb, 1.0),
+            );
+        }
+
+        // 2. Selection highlight for this row.
+        if let Some((sel_start, sel_end)) = row.selection {
+            let s = usize::from(sel_start).min(cols);
+            let e = (usize::from(sel_end) + 1).min(cols);
+            if s < e {
+                self.push_rect(
+                    pad_x + (s as f32) * cw,
+                    row_y,
+                    ((e - s) as f32) * cw,
+                    ch,
+                    SELECTION_BG,
+                );
+            }
+        }
+
+        // 3. Cells: decorations + ASCII / built-in glyphs.
+        for x in 0..cols {
+            let cell = row.raws[x];
+            let cell_x = pad_x + (x as f32) * cw;
+
+            let style = if cell.style_id() != 0 {
+                row.styles.get(x).copied().unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let flags = style.flags;
+            let inverse = (flags & style_flags::INVERSE) != 0;
+            let faint = (flags & style_flags::FAINT) != 0;
+            let invisible = (flags & style_flags::INVISIBLE) != 0;
+
+            let mut fg_rgb = row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg);
+            let bg_rgb = row.cell_bg_rgb(x, &colors.palette).unwrap_or(default_bg);
+            if inverse {
+                fg_rgb = bg_rgb;
+            }
+
+            let on_block_cursor = effective_cursor_style == RenderCursorStyle::Block
+                && cursor_vp.is_some_and(|cv| usize::from(cv.y) == y && usize::from(cv.x) == x);
+            if on_block_cursor {
+                fg_rgb = default_bg;
+            }
+
+            let fg_alpha = if faint { 0.55 } else { 1.0 };
+            let fg_linear = rgb_to_linear(fg_rgb, fg_alpha);
+
+            if flags != 0 {
+                self.push_cell_decorations(
+                    &style, colors, fg_rgb, fg_alpha, fg_linear, cell_x, row_y, cw, metrics,
+                );
+            }
+
+            if invisible {
+                continue;
+            }
+
+            let tag = cell.content_tag();
+            if tag >= 2 {
+                continue;
+            }
+            let cp = cell.cp();
+            if cp == 0 || cp == b' ' as u32 {
+                continue;
+            }
+
+            let font_style = FontStyle::from_flags(
+                (flags & style_flags::BOLD) != 0,
+                (flags & style_flags::ITALIC) != 0,
+            );
+
+            if (0x21..=0x7E).contains(&cp) {
+                let cached = fonts.rasterize_ascii(cp as u8, font_style, atlas);
+                self.push_cached_glyph(cached, cell_x, row_y, metrics, fg_linear, 0.0, 0.0);
+                continue;
+            }
+
+            if let Some(cached) = crate::builtin::builtin_glyph(cp, metrics, atlas) {
+                self.push_cached_glyph(cached, cell_x, row_y, metrics, fg_linear, 0.0, 0.0);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_shaped_row(
+        &mut self,
+        y: usize,
+        row: &nd7term::render::RenderRow,
+        vp_cols: usize,
+        colors: &nd7term::render::RenderColors,
+        default_bg: Rgb,
+        default_fg: Rgb,
+        metrics: CellMetrics,
+        padding: (f32, f32),
+        cursor_vp: Option<nd7term::render::RenderCursorViewport>,
+        effective_cursor_style: RenderCursorStyle,
+    ) {
+        let cw = metrics.width_px;
+        let ch = metrics.height_px;
+        let (pad_x, pad_y) = padding;
+        let row_y = pad_y + (y as f32) * ch;
+        let cols = vp_cols.min(row.raws.len());
+
+        // 1. Run-merged non-default cell backgrounds in visual order.
+        let mut run_start: Option<usize> = None;
+        let mut run_rgb = default_bg;
+        for vis_x in 0..cols {
+            let x = usize::from(self.row_layouts[y].bidi.visual_to_logical(vis_x as u16));
+            let cell = row.raws[x];
+            let style = if cell.style_id() != 0 {
+                row.styles.get(x).copied().unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let inverse = (style.flags & style_flags::INVERSE) != 0;
+            let mut bg = row.cell_bg_rgb(x, &colors.palette).unwrap_or(default_bg);
+            if inverse {
+                bg = row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg);
+            }
+
+            if bg != default_bg {
+                match run_start {
+                    Some(_) if run_rgb == bg => {}
+                    Some(start) => {
+                        self.push_rect(
+                            pad_x + (start as f32) * cw,
+                            row_y,
+                            ((vis_x - start) as f32) * cw,
+                            ch,
+                            rgb_to_linear(run_rgb, 1.0),
+                        );
+                        run_start = Some(vis_x);
+                        run_rgb = bg;
+                    }
+                    None => {
+                        run_start = Some(vis_x);
+                        run_rgb = bg;
+                    }
+                }
+            } else if let Some(start) = run_start.take() {
+                self.push_rect(
+                    pad_x + (start as f32) * cw,
+                    row_y,
+                    ((vis_x - start) as f32) * cw,
+                    ch,
+                    rgb_to_linear(run_rgb, 1.0),
+                );
+            }
+        }
+        if let Some(start) = run_start {
+            self.push_rect(
+                pad_x + (start as f32) * cw,
+                row_y,
+                ((cols - start) as f32) * cw,
+                ch,
+                rgb_to_linear(run_rgb, 1.0),
+            );
+        }
+
+        // 2. Selection highlight mapped from logical range to visual column spans.
+        if let Some((sel_start, sel_end)) = row.selection {
+            if self.row_layouts[y].bidi.is_identity() {
+                let s = usize::from(sel_start).min(cols);
+                let e = (usize::from(sel_end) + 1).min(cols);
+                if s < e {
+                    self.push_rect(
+                        pad_x + (s as f32) * cw,
+                        row_y,
+                        ((e - s) as f32) * cw,
+                        ch,
+                        SELECTION_BG,
+                    );
+                }
+            } else {
+                let mut span_start: Option<usize> = None;
+                for vis_x in 0..cols {
+                    let lc = self.row_layouts[y].bidi.visual_to_logical(vis_x as u16);
+                    let selected = lc >= sel_start && lc <= sel_end;
+                    if selected {
+                        if span_start.is_none() {
+                            span_start = Some(vis_x);
+                        }
+                    } else if let Some(start) = span_start.take() {
+                        self.push_rect(
+                            pad_x + (start as f32) * cw,
+                            row_y,
+                            ((vis_x - start) as f32) * cw,
+                            ch,
+                            SELECTION_BG,
+                        );
+                    }
+                }
+                if let Some(start) = span_start {
+                    self.push_rect(
+                        pad_x + (start as f32) * cw,
+                        row_y,
+                        ((cols - start) as f32) * cw,
+                        ch,
+                        SELECTION_BG,
+                    );
+                }
+            }
+        }
+
+        // 3. Cell decorations (underline, strikethrough, overline) at visual positions.
+        for x in 0..cols {
+            let cell = row.raws[x];
+            let wide = cell.wide();
+            if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+                continue;
+            }
+            if cell.style_id() == 0 {
+                continue;
+            }
+            let style = row.styles.get(x).copied().unwrap_or_default();
+            let flags = style.flags;
+            if flags == 0 {
+                continue;
+            }
+            let inverse = (flags & style_flags::INVERSE) != 0;
+            let faint = (flags & style_flags::FAINT) != 0;
+            let mut fg_rgb = row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg);
+            let bg_rgb = row.cell_bg_rgb(x, &colors.palette).unwrap_or(default_bg);
+            if inverse {
+                fg_rgb = bg_rgb;
+            }
+            let on_block_cursor = effective_cursor_style == RenderCursorStyle::Block
+                && cursor_vp.is_some_and(|cv| usize::from(cv.y) == y && usize::from(cv.x) == x);
+            if on_block_cursor {
+                fg_rgb = default_bg;
+            }
+            let fg_alpha = if faint { 0.55 } else { 1.0 };
+            let fg_linear = rgb_to_linear(fg_rgb, fg_alpha);
+
+            let cell_span = if wide == CellWide::Wide { 2.0 } else { 1.0 };
+            let vis_x = if wide == CellWide::Wide {
+                self.row_layouts[y]
+                    .bidi
+                    .logical_to_visual(x as u16)
+                    .min(self.row_layouts[y].bidi.logical_to_visual(x as u16 + 1))
+            } else {
+                self.row_layouts[y].bidi.logical_to_visual(x as u16)
+            };
+            self.push_cell_decorations(
+                &style,
+                colors,
+                fg_rgb,
+                fg_alpha,
+                fg_linear,
+                pad_x + f32::from(vis_x) * cw,
+                row_y,
+                cw * cell_span,
+                metrics,
+            );
+        }
+
+        // 4. Shaped & placed glyphs colored by their source logical cell.
+        let glyph_count = self.row_layouts[y].glyphs.len();
+        for gi in 0..glyph_count {
+            let pg = self.row_layouts[y].glyphs[gi];
+            if pg.cached.width == 0 || pg.cached.height == 0 {
+                continue;
+            }
+            let x = usize::from(pg.logical_col);
+            if x >= cols {
+                continue;
+            }
+            let cell = row.raws[x];
+            let style = if cell.style_id() != 0 {
+                row.styles.get(x).copied().unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let flags = style.flags;
+            if (flags & style_flags::INVISIBLE) != 0 {
+                continue;
+            }
+            let inverse = (flags & style_flags::INVERSE) != 0;
+            let faint = (flags & style_flags::FAINT) != 0;
+            let mut fg_rgb = row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg);
+            let bg_rgb = row.cell_bg_rgb(x, &colors.palette).unwrap_or(default_bg);
+            if inverse {
+                fg_rgb = bg_rgb;
+            }
+            let on_block_cursor = effective_cursor_style == RenderCursorStyle::Block
+                && cursor_vp.is_some_and(|cv| usize::from(cv.y) == y && usize::from(cv.x) == x);
+            if on_block_cursor {
+                fg_rgb = default_bg;
+            }
+            let fg_alpha = if faint { 0.55 } else { 1.0 };
+            let fg_linear = rgb_to_linear(fg_rgb, fg_alpha);
+
+            let gx = (pad_x + pg.x_px).round();
+            let gy = (row_y + metrics.baseline_px - pg.y_offset - pg.cached.top as f32).round();
+            let kind = match pg.cached.kind {
+                AtlasKind::Mask => 0u32,
+                AtlasKind::Color => 1u32,
+            };
+            self.glyphs.push(GlyphInstance {
+                pos: [gx, gy],
+                size: [pg.width_px.round().max(1.0), pg.cached.height as f32],
+                uv_min: [pg.cached.atlas_x as f32, pg.cached.atlas_y as f32],
+                uv_max: [
+                    (pg.cached.atlas_x + pg.cached.width) as f32,
+                    (pg.cached.atlas_y + pg.cached.height) as f32,
+                ],
+                color: fg_linear,
+                kind,
+                _pad: [0; 3],
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_cell_decorations(
+        &mut self,
+        style: &nd7term::grid::Style,
+        colors: &nd7term::render::RenderColors,
+        fg_rgb: Rgb,
+        fg_alpha: f32,
+        fg_linear: [f32; 4],
+        cell_x: f32,
+        row_y: f32,
+        width: f32,
+        metrics: CellMetrics,
+    ) {
+        let flags = style.flags;
+        let ul_kind = style.underline();
+        if ul_kind != 0 {
+            let ul_rgb = match style.underline_color {
+                StyleColor::None => fg_rgb,
+                StyleColor::Palette(idx) => colors.palette[usize::from(idx)],
+                StyleColor::Rgb(r, g, b) => Rgb::new(r, g, b),
+            };
+            let ul_color = rgb_to_linear(ul_rgb, fg_alpha);
+            self.push_underline(ul_kind, cell_x, row_y, width, metrics, ul_color);
+        }
+        if (flags & style_flags::STRIKETHROUGH) != 0 {
+            self.push_rect(
+                cell_x,
+                row_y + metrics.strikeout_pos_px,
+                width,
+                metrics.strikeout_thickness_px,
+                fg_linear,
+            );
+        }
+        if (flags & style_flags::OVERLINE) != 0 {
+            self.push_rect(
+                cell_x,
+                row_y,
+                width,
+                metrics.underline_thickness_px,
+                fg_linear,
+            );
         }
     }
 
@@ -606,5 +910,108 @@ mod tests {
         assert_eq!(scene.rects.len(), 1, "rects={}", scene.rects.len());
         assert_eq!(scene.rects[0].pos, [cell.x_px, cell.y_px]);
         assert_eq!(scene.rects[0].size, [cell.width_px, cell.height_px]);
+    }
+
+    #[test]
+    fn rtl_cursor_and_selection_map_to_visual_columns() {
+        let mut term = Terminal::new(Config::new(20, 4));
+        // Logical cols 0='ا', 1='د', 2='ر', cursor parked at logical col 0 (`\x1b[1;1H`).
+        term.feed("\u{627}\u{62F}\u{631}\x1b[1;1H".as_bytes());
+        // Select logical cols 0..=1 ("اد").
+        assert!(term.set_selection(Selection::new(
+            ScreenPoint::new(0, 0),
+            ScreenPoint::new(0, 1),
+            false,
+        )));
+
+        let mut render_state = RenderState::new();
+        render_state.update(&mut term);
+
+        let mut fonts = FontEngine::new(13.0, 2.0, None);
+        let mut atlas = GlyphAtlas::new();
+        let mut scene = Scene::new();
+        let padding = (16.0, 16.0);
+        let cw = fonts.metrics().width_px;
+        scene.build(&render_state, &mut fonts, &mut atlas, true, padding);
+
+        // Logical col 0 ('ا') sits at visual col 2 (rightmost of the 3-cell RTL run).
+        let cc = cursor_cell(&render_state, fonts.metrics(), padding).expect("cursor");
+        assert_eq!(cc.col, 2);
+        assert_eq!(cc.x_px, padding.0 + 2.0 * cw);
+
+        // Logical cols 0..=1 occupy visual cols 1..=2.
+        let sel_rect = scene
+            .rects
+            .iter()
+            .find(|r| r.color == SELECTION_BG)
+            .expect("selection rect");
+        assert_eq!(sel_rect.pos[0], padding.0 + cw);
+        assert_eq!(sel_rect.size[0], 2.0 * cw);
+
+        // Visual-to-logical inverse maps visual 0 -> logical 2, visual 2 -> logical 0.
+        assert_eq!(scene.visual_to_logical(0, 0), 2);
+        assert_eq!(scene.visual_to_logical(0, 1), 1);
+        assert_eq!(scene.visual_to_logical(0, 2), 0);
+        assert_eq!(scene.visual_to_logical(0, 3), 3);
+    }
+
+    #[test]
+    fn digits_inside_arabic_stay_ltr_and_soft_wrap_reorders_per_row() {
+        // 1. Arabic-Indic and Western digits inside Arabic keep LTR order (level 2).
+        for sample in [
+            "\u{627}\u{644}\u{633}\u{639}\u{631} \u{662}\u{665}\u{660} \u{62C}\u{646}\u{64A}\u{647}",
+            "\u{627}\u{644}\u{633}\u{639}\u{631} 250 \u{62C}\u{646}\u{64A}\u{647}",
+        ] {
+            let mut term = Terminal::new(Config::new(24, 2));
+            term.feed(sample.as_bytes());
+            let mut rs = RenderState::new();
+            rs.update(&mut term);
+            let rows = rs.row_data();
+            let bidi = row_bidi_map(rows, 0, 24);
+            // Logical cols 6, 7, 8 are the three digits ('2', '5', '0').
+            let v6 = bidi.logical_to_visual(6);
+            let v7 = bidi.logical_to_visual(7);
+            let v8 = bidi.logical_to_visual(8);
+            assert_eq!(
+                (v7, v8),
+                (v6 + 1, v6 + 2),
+                "digits must stay LTR in {sample}"
+            );
+            // Logical col 0 ('ا' of السعر) sits to the right of the digits.
+            assert!(bidi.logical_to_visual(0) > v8);
+            // Logical col 10 ('ج' of جنيه) sits to the left of the digits.
+            assert!(bidi.logical_to_visual(10) < v6);
+        }
+
+        // 2. Soft-wrapped mixed paragraph: row 0 ends inside an Arabic run and wraps
+        //    onto row 1 with digits; both rows must reorder independently per line.
+        let mut term = Terminal::new(Config::new(16, 3));
+        term.feed("hello \u{627}\u{62F}\u{631}\u{627}\u{62F}\u{631}\u{627}\u{62F}\u{631}\u{627}250 \u{62C}\u{646}\u{64A}\u{647}".as_bytes());
+        let mut rs = RenderState::new();
+        rs.update(&mut term);
+        let rows = rs.row_data();
+        assert!(rows[0].raw.wrap(), "row 0 should soft-wrap");
+        assert!(
+            rows[1].raw.wrap_continuation(),
+            "row 1 should continue row 0"
+        );
+
+        let b0 = row_bidi_map(rows, 0, 16);
+        // Row 0: "hello " stays at 0..6, Arabic tail 6..16 reverses.
+        assert_eq!(b0.logical_to_visual(0), 0);
+        assert_eq!(b0.logical_to_visual(6), 15);
+        assert_eq!(b0.logical_to_visual(15), 6);
+
+        let b1 = row_bidi_map(rows, 1, 16);
+        // Row 1: "250 جنيه" starts with digits at logical 0..3 followed by RTL " جنيه"
+        // inside an RTL context inherited across the soft-wrap boundary.
+        let d0 = b1.logical_to_visual(0);
+        let d1 = b1.logical_to_visual(1);
+        let d2 = b1.logical_to_visual(2);
+        assert_eq!((d1, d2), (d0 + 1, d0 + 2), "wrapped digits stay LTR");
+        assert!(
+            b1.logical_to_visual(4) < d0,
+            "Arabic word sits left of wrapped digits"
+        );
     }
 }

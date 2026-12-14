@@ -1,0 +1,1123 @@
+//! Paragraph UAX #9 bidi reordering and per-row shaping pipeline.
+//!
+//! Soft-wrapped rows are grouped into logical paragraphs via `PackedRow::wrap`
+//! and `PackedRow::wrap_continuation`, analyzed with an explicit LTR base level
+//! (`unicode-bidi`), itemized by script/style/font, and shaped through
+//! [`FontEngine`] (which delegates to the isolated [`crate::shaper`] boundary).
+//! Plain ASCII / built-in-only paragraphs bypass bidi and shaping completely.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+
+use nd7term::grid::{CellWide, style_flags};
+use nd7term::render::RenderRow;
+use unicode_bidi::{BidiInfo, Level};
+use unicode_script::{Script, UnicodeScript};
+
+use crate::atlas::{CachedGlyph, GlyphAtlas};
+use crate::builtin;
+use crate::font::{CellMetrics, FontEngine, FontStyle, is_likely_emoji};
+use crate::shaper::{Direction, ShapedGlyph};
+
+/// Maximum cached shaped runs before the cache is cleared.
+const MAX_CACHED_RUNS: usize = 4096;
+
+/// Logical <-> visual column map for one viewport row.
+///
+/// Empty vectors represent the identity mapping (used for plain ASCII rows and
+/// any row where bidi reordering leaves every column in place).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RowBidiMap {
+    logical_to_visual: Vec<u16>,
+    visual_to_logical: Vec<u16>,
+    visual_is_rtl: Vec<bool>,
+}
+
+impl RowBidiMap {
+    #[inline]
+    pub(crate) fn identity() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn is_identity(&self) -> bool {
+        self.logical_to_visual.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn logical_to_visual(&self, logical_col: u16) -> u16 {
+        self.logical_to_visual
+            .get(usize::from(logical_col))
+            .copied()
+            .unwrap_or(logical_col)
+    }
+
+    #[inline]
+    pub(crate) fn visual_to_logical(&self, visual_col: u16) -> u16 {
+        self.visual_to_logical
+            .get(usize::from(visual_col))
+            .copied()
+            .unwrap_or(visual_col)
+    }
+
+    #[inline]
+    pub(crate) fn visual_is_rtl(&self, visual_col: u16) -> bool {
+        self.visual_is_rtl
+            .get(usize::from(visual_col))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+/// One rasterized glyph placed onto a row's pixel grid, ready for `Scene`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlacedGlyph {
+    pub cached: CachedGlyph,
+    /// Logical column of the source cell that supplies foreground color/visibility.
+    pub logical_col: u16,
+    /// Left edge of the glyph quad relative to `padding.0` (physical pixels).
+    pub x_px: f32,
+    /// Rendered quad width in physical pixels (differs from `cached.width` only
+    /// when a medial cursive Arabic glyph stretches to meet cell boundaries).
+    pub width_px: f32,
+    /// Vertical offset above baseline in physical pixels.
+    pub y_offset: f32,
+}
+
+/// Layout output for a single non-fast viewport row.
+#[derive(Debug, Default)]
+pub(crate) struct RowLayout {
+    pub bidi: RowBidiMap,
+    pub glyphs: Vec<PlacedGlyph>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellKind {
+    Empty,
+    Space,
+    Builtin(u32),
+    Text,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LogicalCell {
+    logical_col: u16,
+    width: u8,
+    byte_start: usize,
+    byte_end: usize,
+    style: FontStyle,
+    kind: CellKind,
+    wide: bool,
+}
+
+#[derive(Debug)]
+struct CachedRun {
+    font_idx: u16,
+    script_tag: &'static str,
+    direction: Direction,
+    text: String,
+    glyphs: Vec<ShapedGlyph>,
+}
+
+/// Reusable per-frame layout scratch buffers and shaped-run cache.
+#[derive(Default)]
+pub(crate) struct LayoutEngine {
+    para_text: String,
+    para_cells: Vec<LogicalCell>,
+    row_ranges: Vec<(Range<usize>, Range<usize>)>,
+    scratch_shaped: Vec<ShapedGlyph>,
+    cache_generation: u64,
+    run_cache: HashMap<u64, CachedRun>,
+}
+
+impl LayoutEngine {
+    pub(crate) fn new() -> Self {
+        Self {
+            para_text: String::with_capacity(512),
+            para_cells: Vec::with_capacity(256),
+            row_ranges: Vec::with_capacity(8),
+            scratch_shaped: Vec::with_capacity(128),
+            cache_generation: 0,
+            run_cache: HashMap::with_capacity(256),
+        }
+    }
+
+    /// Lay out a soft-wrapped paragraph `rows[para_range]` into `out_rows`
+    /// (one [`RowLayout`] per row in `para_range`).
+    ///
+    /// Caller must ensure `para_range` is non-empty and not on the ASCII fast path.
+    pub(crate) fn layout_paragraph(
+        &mut self,
+        rows: &[RenderRow],
+        para_range: Range<usize>,
+        cols: usize,
+        fonts: &mut FontEngine,
+        atlas: &mut GlyphAtlas,
+        out_rows: &mut [RowLayout],
+    ) {
+        if self.cache_generation != fonts.cache_generation() {
+            self.run_cache.clear();
+            self.cache_generation = fonts.cache_generation();
+        }
+
+        let metrics = fonts.metrics();
+        self.build_paragraph_buffer(&rows[para_range.clone()], cols);
+
+        if self.para_text.is_empty() {
+            for slot in out_rows.iter_mut() {
+                slot.bidi = RowBidiMap::identity();
+                slot.glyphs.clear();
+            }
+            return;
+        }
+
+        // Move scratch buffers into locals so `bidi_info` can borrow `para_text`
+        // while `self.shape_visual_run` borrows `&mut self` for `run_cache`.
+        let para_text = std::mem::take(&mut self.para_text);
+        let para_cells = std::mem::take(&mut self.para_cells);
+        let row_ranges = std::mem::take(&mut self.row_ranges);
+
+        let bidi_info = BidiInfo::new(&para_text, Some(Level::ltr()));
+        let para_info = &bidi_info.paragraphs[0];
+
+        for (local_idx, (byte_range, cell_range)) in row_ranges.iter().enumerate() {
+            let row = &rows[para_range.start + local_idx];
+            let row_cols = cols.min(row.raws.len());
+            let row_cells = &para_cells[cell_range.clone()];
+            let slot = &mut out_rows[local_idx];
+            slot.glyphs.clear();
+
+            if row_cells.is_empty() || byte_range.is_empty() {
+                slot.bidi = RowBidiMap::identity();
+                continue;
+            }
+
+            let (levels, vruns) = bidi_info.visual_runs(para_info, byte_range.clone());
+            let mut l2v = vec![0u16; row_cols];
+            let mut v2l = vec![0u16; row_cols];
+            let mut v_rtl = vec![false; row_cols];
+            for c in 0..row_cols {
+                l2v[c] = c as u16;
+                v2l[c] = c as u16;
+            }
+
+            let mut any_reordered = false;
+            let mut any_rtl = false;
+            let mut vis_col = 0u16;
+            let mut run_spans: Vec<(Range<usize>, bool, u16)> = Vec::with_capacity(vruns.len());
+
+            for vrun in &vruns {
+                let c_start = row_cells.partition_point(|c| c.byte_start < vrun.start);
+                let c_end = row_cells.partition_point(|c| c.byte_start < vrun.end);
+                if c_start >= c_end {
+                    continue;
+                }
+                let rtl = levels[vrun.start].is_rtl();
+                let run_vis_start = vis_col;
+                if rtl {
+                    any_rtl = true;
+                    for cell in row_cells[c_start..c_end].iter().rev() {
+                        for w in 0..u16::from(cell.width) {
+                            let lc = cell.logical_col + w;
+                            let vc = vis_col + w;
+                            if usize::from(lc) < row_cols && usize::from(vc) < row_cols {
+                                l2v[usize::from(lc)] = vc;
+                                v2l[usize::from(vc)] = lc;
+                                v_rtl[usize::from(vc)] = true;
+                                if lc != vc {
+                                    any_reordered = true;
+                                }
+                            }
+                        }
+                        vis_col += u16::from(cell.width);
+                    }
+                } else {
+                    for cell in &row_cells[c_start..c_end] {
+                        for w in 0..u16::from(cell.width) {
+                            let lc = cell.logical_col + w;
+                            let vc = vis_col + w;
+                            if usize::from(lc) < row_cols && usize::from(vc) < row_cols {
+                                l2v[usize::from(lc)] = vc;
+                                v2l[usize::from(vc)] = lc;
+                                if lc != vc {
+                                    any_reordered = true;
+                                }
+                            }
+                        }
+                        vis_col += u16::from(cell.width);
+                    }
+                }
+                run_spans.push((c_start..c_end, rtl, run_vis_start));
+            }
+
+            slot.bidi = if any_reordered || any_rtl {
+                RowBidiMap {
+                    logical_to_visual: l2v,
+                    visual_to_logical: v2l,
+                    visual_is_rtl: v_rtl,
+                }
+            } else {
+                RowBidiMap::identity()
+            };
+
+            // Itemize and shape each visual run left to right.
+            for (c_range, rtl, _run_vis_start) in run_spans {
+                self.shape_visual_run(
+                    &para_text,
+                    &row_cells[c_range],
+                    rtl,
+                    &slot.bidi,
+                    metrics,
+                    fonts,
+                    atlas,
+                    &mut slot.glyphs,
+                );
+            }
+        }
+
+        // Return reusable buffers to `self`.
+        self.para_text = para_text;
+        self.para_cells = para_cells;
+        self.row_ranges = row_ranges;
+    }
+
+    fn build_paragraph_buffer(&mut self, para_rows: &[RenderRow], cols: usize) {
+        self.para_text.clear();
+        self.para_cells.clear();
+        self.row_ranges.clear();
+
+        for row in para_rows {
+            let row_cols = cols.min(row.raws.len());
+            let row_byte_start = self.para_text.len();
+            let row_cell_start = self.para_cells.len();
+
+            for x in 0..row_cols {
+                let cell = row.raws[x];
+                let wide = cell.wide();
+                if wide == CellWide::SpacerTail {
+                    continue;
+                }
+                let cell_width: u8 = if wide == CellWide::Wide { 2 } else { 1 };
+                let byte_start = self.para_text.len();
+
+                let style = if cell.style_id() != 0 {
+                    let s = row.styles.get(x).copied().unwrap_or_default();
+                    FontStyle::from_flags(
+                        (s.flags & style_flags::BOLD) != 0,
+                        (s.flags & style_flags::ITALIC) != 0,
+                    )
+                } else {
+                    FontStyle::Regular
+                };
+
+                let tag = cell.content_tag();
+                let cp = cell.cp();
+                let kind = if wide == CellWide::SpacerHead || tag >= 2 || cp == 0 {
+                    self.para_text.push(' ');
+                    CellKind::Empty
+                } else if tag == 0 && cp == b' ' as u32 {
+                    self.para_text.push(' ');
+                    CellKind::Space
+                } else if tag == 0 && builtin::is_builtin(cp) {
+                    self.para_text.push(char::from_u32(cp).unwrap_or(' '));
+                    CellKind::Builtin(cp)
+                } else {
+                    let base = char::from_u32(cp).map(sanitize_bidi_char).unwrap_or(' ');
+                    self.para_text.push(base);
+                    if tag == 1
+                        && let Some(suffix) = row.graphemes.get(x)
+                    {
+                        for &scp in suffix {
+                            if let Some(ch) = char::from_u32(scp) {
+                                self.para_text.push(sanitize_bidi_char(ch));
+                            }
+                        }
+                    }
+                    CellKind::Text
+                };
+
+                let byte_end = self.para_text.len();
+                self.para_cells.push(LogicalCell {
+                    logical_col: x as u16,
+                    width: cell_width,
+                    byte_start,
+                    byte_end,
+                    style,
+                    kind,
+                    wide: wide == CellWide::Wide,
+                });
+            }
+
+            self.row_ranges.push((
+                row_byte_start..self.para_text.len(),
+                row_cell_start..self.para_cells.len(),
+            ));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_visual_run(
+        &mut self,
+        para_text: &str,
+        run_cells: &[LogicalCell],
+        rtl: bool,
+        bidi: &RowBidiMap,
+        metrics: CellMetrics,
+        fonts: &mut FontEngine,
+        atlas: &mut GlyphAtlas,
+        out_glyphs: &mut Vec<PlacedGlyph>,
+    ) {
+        let mut items: Vec<RunItem> = Vec::with_capacity(8);
+
+        // First resolve the script of every `Text` cell in this run, attaching
+        // Common/Inherited/Unknown characters to their neighbor's script.
+        let mut cell_scripts: Vec<Script> = Vec::with_capacity(run_cells.len());
+        let mut prev_script: Option<Script> = None;
+        for cell in run_cells {
+            if cell.kind != CellKind::Text {
+                cell_scripts.push(Script::Common);
+                continue;
+            }
+            let s = strong_script_of(&para_text[cell.byte_start..cell.byte_end]);
+            match s {
+                Some(strong) => {
+                    prev_script = Some(strong);
+                    cell_scripts.push(strong);
+                }
+                None => {
+                    cell_scripts.push(prev_script.unwrap_or(Script::Common));
+                }
+            }
+        }
+        // Back-fill leading Common/Inherited cells from the first strong script after them.
+        let mut next_script: Option<Script> = None;
+        for (i, cell) in run_cells.iter().enumerate().rev() {
+            if cell.kind != CellKind::Text {
+                next_script = None;
+                continue;
+            }
+            if cell_scripts[i] != Script::Common {
+                next_script = Some(cell_scripts[i]);
+            } else if let Some(ns) = next_script {
+                cell_scripts[i] = ns;
+            } else {
+                cell_scripts[i] = Script::Latin;
+            }
+        }
+
+        // Partition `run_cells` into maximal items of uniform kind/style/script/font.
+        let mut idx = 0usize;
+        while idx < run_cells.len() {
+            let cell = run_cells[idx];
+            match cell.kind {
+                CellKind::Empty | CellKind::Space => {
+                    idx += 1;
+                }
+                CellKind::Builtin(cp) => {
+                    items.push(RunItem::Builtin {
+                        logical_col: cell.logical_col,
+                        cp,
+                    });
+                    idx += 1;
+                }
+                CellKind::Text => {
+                    let style = cell.style;
+                    let script = cell_scripts[idx];
+                    let cell_str = &para_text[cell.byte_start..cell.byte_end];
+                    let emoji = is_likely_emoji(cell_str);
+                    let probe = probe_char(cell_str);
+
+                    let Some((font_idx, synth_bold)) =
+                        fonts.select_font_for_char(probe, style, emoji)
+                    else {
+                        idx += 1;
+                        continue;
+                    };
+                    let face_is_emoji = fonts.face_is_color_emoji(font_idx);
+
+                    let start = idx;
+                    idx += 1;
+                    // Color emoji clusters shape individually (each is 1 wide cell
+                    // under Mode 2027); non-emoji text extends across contiguous cells
+                    // sharing style, script, and font coverage. For Arabic RTL runs,
+                    // keep interior single spaces between words of the same style inside
+                    // one phrase so word spacing matches HarfBuzz shaping.
+                    if !emoji && !face_is_emoji {
+                        let keep_spaces =
+                            rtl && script == Script::Arabic && fonts.face_has_glyph(font_idx, ' ');
+                        while idx < run_cells.len() {
+                            let next = run_cells[idx];
+                            if keep_spaces && next.kind == CellKind::Space {
+                                // Only absorb a space if another compatible Arabic Text
+                                // cell immediately follows it.
+                                let follows = run_cells.get(idx + 1).is_some_and(|after| {
+                                    after.kind == CellKind::Text
+                                        && after.style == style
+                                        && cell_scripts[idx + 1] == script
+                                        && !is_likely_emoji(
+                                            &para_text[after.byte_start..after.byte_end],
+                                        )
+                                        && fonts.face_has_glyph(
+                                            font_idx,
+                                            probe_char(
+                                                &para_text[after.byte_start..after.byte_end],
+                                            ),
+                                        )
+                                });
+                                if follows {
+                                    idx += 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                            if next.kind != CellKind::Text
+                                || next.style != style
+                                || cell_scripts[idx] != script
+                            {
+                                break;
+                            }
+                            let next_str = &para_text[next.byte_start..next.byte_end];
+                            if is_likely_emoji(next_str) {
+                                break;
+                            }
+                            let next_probe = probe_char(next_str);
+                            if !fonts.face_has_glyph(font_idx, next_probe) {
+                                break;
+                            }
+                            idx += 1;
+                        }
+                    }
+
+                    items.push(RunItem::Shaped {
+                        cells: start..idx,
+                        font_idx,
+                        synth_bold: synth_bold && !face_is_emoji,
+                        script,
+                        is_emoji: emoji || face_is_emoji,
+                    });
+                }
+            }
+        }
+
+        // Inside an RTL visual run, items lay out right-to-left logically,
+        // i.e. reverse order when emitting visual left-to-right.
+        if rtl {
+            items.reverse();
+        }
+
+        let direction = if rtl { Direction::Rtl } else { Direction::Ltr };
+        for item in items {
+            match item {
+                RunItem::Builtin { logical_col, cp } => {
+                    if let Some(cached) = builtin::builtin_glyph(cp, metrics, atlas) {
+                        let vis_col = bidi.logical_to_visual(logical_col);
+                        out_glyphs.push(PlacedGlyph {
+                            cached,
+                            logical_col,
+                            x_px: f32::from(vis_col) * metrics.width_px + cached.left as f32,
+                            width_px: cached.width as f32,
+                            y_offset: 0.0,
+                        });
+                    }
+                }
+                RunItem::Shaped {
+                    cells,
+                    font_idx,
+                    synth_bold,
+                    script,
+                    is_emoji,
+                } => {
+                    let item_cells = &run_cells[cells];
+                    let item_byte_start = item_cells[0].byte_start;
+                    let item_byte_end = item_cells[item_cells.len() - 1].byte_end;
+                    let item_text = &para_text[item_byte_start..item_byte_end];
+
+                    // Fast path inside mixed rows: single printable ASCII cell with primary font.
+                    if !rtl
+                        && !is_emoji
+                        && item_cells.len() == 1
+                        && item_text.len() == 1
+                        && item_text.as_bytes()[0].is_ascii_graphic()
+                    {
+                        let cell = item_cells[0];
+                        let cached =
+                            fonts.rasterize_ascii(item_text.as_bytes()[0], cell.style, atlas);
+                        let vis_col = bidi.logical_to_visual(cell.logical_col);
+                        out_glyphs.push(PlacedGlyph {
+                            cached,
+                            logical_col: cell.logical_col,
+                            x_px: f32::from(vis_col) * metrics.width_px + cached.left as f32,
+                            width_px: cached.width as f32,
+                            y_offset: 0.0,
+                        });
+                        continue;
+                    }
+
+                    let script_tag = script.short_name();
+                    let shaped =
+                        self.shape_cached(fonts, font_idx, script_tag, direction, item_text);
+
+                    place_item_glyphs(
+                        item_text,
+                        item_byte_start,
+                        item_cells,
+                        &shaped,
+                        font_idx,
+                        synth_bold,
+                        script,
+                        rtl,
+                        bidi,
+                        metrics,
+                        fonts,
+                        atlas,
+                        out_glyphs,
+                    );
+                    self.scratch_shaped = shaped;
+                }
+            }
+        }
+    }
+
+    fn shape_cached(
+        &mut self,
+        fonts: &mut FontEngine,
+        font_idx: u16,
+        script_tag: &'static str,
+        direction: Direction,
+        text: &str,
+    ) -> Vec<ShapedGlyph> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        font_idx.hash(&mut h);
+        script_tag.hash(&mut h);
+        direction.hash(&mut h);
+        text.hash(&mut h);
+        let key_hash = h.finish();
+
+        if let Some(hit) = self.run_cache.get(&key_hash)
+            && hit.font_idx == font_idx
+            && hit.script_tag == script_tag
+            && hit.direction == direction
+            && hit.text == text
+        {
+            let mut out = std::mem::take(&mut self.scratch_shaped);
+            out.clear();
+            out.extend_from_slice(&hit.glyphs);
+            return out;
+        }
+
+        let mut out = std::mem::take(&mut self.scratch_shaped);
+        fonts.shape_run_into(font_idx, text, Some(script_tag), direction, &mut out);
+
+        if self.run_cache.len() >= MAX_CACHED_RUNS {
+            self.run_cache.clear();
+        }
+        self.run_cache.insert(
+            key_hash,
+            CachedRun {
+                font_idx,
+                script_tag,
+                direction,
+                text: text.to_owned(),
+                glyphs: out.clone(),
+            },
+        );
+        out
+    }
+}
+
+enum RunItem {
+    Builtin {
+        logical_col: u16,
+        cp: u32,
+    },
+    Shaped {
+        cells: Range<usize>,
+        font_idx: u16,
+        synth_bold: bool,
+        script: Script,
+        is_emoji: bool,
+    },
+}
+
+/// Place shaped glyphs of one item onto the terminal cell grid.
+///
+/// - Connected cursive Arabic phrases (items containing at least one cursive
+///   join) and Devanagari runs (which share a continuous top shirorekha bar)
+///   flow at their natural shaped advances inside the item's visual cell span,
+///   shrinking only if needed to fit the span—so cursive joins and conjuncts
+///   connect cleanly without stretching vertical strokes.
+/// - All other runs (Latin, Hebrew, non-joining Arabic, CJK, emoji, Thai)
+///   anchor each shaped cluster to its exact visual cell span so every cell
+///   lines up on the monospace grid.
+#[allow(clippy::too_many_arguments)]
+fn place_item_glyphs(
+    item_text: &str,
+    item_byte_start: usize,
+    item_cells: &[LogicalCell],
+    shaped: &[ShapedGlyph],
+    font_idx: u16,
+    synth_bold: bool,
+    script: Script,
+    rtl: bool,
+    bidi: &RowBidiMap,
+    metrics: CellMetrics,
+    fonts: &mut FontEngine,
+    atlas: &mut GlyphAtlas,
+    out_glyphs: &mut Vec<PlacedGlyph>,
+) {
+    if shaped.is_empty() || item_cells.is_empty() {
+        return;
+    }
+
+    let cw = metrics.width_px;
+    let is_arabic_rtl = rtl && script == Script::Arabic;
+    let proportional_flow = (is_arabic_rtl
+        && item_has_arabic_join(item_text, item_byte_start, item_cells))
+        || script == Script::Devanagari;
+
+    if proportional_flow {
+        let mut vis_min = u16::MAX;
+        let mut vis_max = 0u16;
+        let mut any_wide = false;
+        for c in item_cells {
+            if c.wide {
+                any_wide = true;
+            }
+            for w in 0..u16::from(c.width) {
+                let vc = bidi.logical_to_visual(c.logical_col + w);
+                vis_min = vis_min.min(vc);
+                vis_max = vis_max.max(vc + 1);
+            }
+        }
+        if vis_min >= vis_max {
+            return;
+        }
+        let span_left = f32::from(vis_min) * cw;
+        let target_w = f32::from(vis_max - vis_min) * cw;
+        let total_adv: f32 = shaped.iter().map(|g| g.x_advance).sum();
+        let x_scale = if total_adv > target_w && total_adv > 0.5 {
+            target_w / total_adv
+        } else {
+            1.0
+        };
+
+        let mut pen_x = 0.0f32;
+        for g in shaped {
+            if g.glyph_id == 0 {
+                pen_x += g.x_advance;
+                continue;
+            }
+            let abs_start = item_byte_start + g.cluster_start;
+            let c_idx = item_cells
+                .partition_point(|c| c.byte_end <= abs_start)
+                .min(item_cells.len() - 1);
+            let source_col = item_cells[c_idx].logical_col;
+
+            let cached =
+                fonts.rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, atlas);
+            if cached.width > 0 && cached.height > 0 {
+                let (x_px, width_px) = if (x_scale - 1.0).abs() < 0.005 {
+                    (
+                        span_left + pen_x + g.x_offset + cached.left as f32,
+                        cached.width as f32,
+                    )
+                } else if g.x_advance <= 0.0 {
+                    let w = cached.width as f32;
+                    let unscaled_center = pen_x + g.x_offset + cached.left as f32 + w * 0.5;
+                    (span_left + unscaled_center * x_scale - w * 0.5, w)
+                } else {
+                    (
+                        span_left + (pen_x + g.x_offset + cached.left as f32) * x_scale,
+                        (cached.width as f32 * x_scale).max(1.0),
+                    )
+                };
+                out_glyphs.push(PlacedGlyph {
+                    cached,
+                    logical_col: source_col,
+                    x_px,
+                    width_px,
+                    y_offset: g.y_offset,
+                });
+            }
+            pen_x += g.x_advance;
+        }
+        return;
+    }
+
+    // Per-cluster grid-anchored placement.
+    let mut gi = 0usize;
+    while gi < shaped.len() {
+        let cluster_start = shaped[gi].cluster_start;
+        let cluster_end = shaped[gi].cluster_end;
+        let mut g_end = gi + 1;
+        while g_end < shaped.len()
+            && shaped[g_end].cluster_start == cluster_start
+            && shaped[g_end].cluster_end == cluster_end
+        {
+            g_end += 1;
+        }
+        let cluster_glyphs = &shaped[gi..g_end];
+        gi = g_end;
+
+        let abs_start = item_byte_start + cluster_start;
+        let abs_end = item_byte_start + cluster_end;
+        let c_start = item_cells
+            .partition_point(|c| c.byte_end <= abs_start)
+            .min(item_cells.len() - 1);
+        let c_end = item_cells
+            .partition_point(|c| c.byte_start < abs_end)
+            .max(c_start + 1)
+            .min(item_cells.len());
+
+        let mut vis_min = u16::MAX;
+        let mut vis_max = 0u16;
+        let mut any_wide = false;
+        for c in &item_cells[c_start..c_end] {
+            if c.wide {
+                any_wide = true;
+            }
+            for w in 0..u16::from(c.width) {
+                let vc = bidi.logical_to_visual(c.logical_col + w);
+                vis_min = vis_min.min(vc);
+                vis_max = vis_max.max(vc + 1);
+            }
+        }
+        if vis_min >= vis_max {
+            continue;
+        }
+
+        let span_left = f32::from(vis_min) * cw;
+        let source_col = item_cells[c_start].logical_col;
+
+        let mut pen_x = 0.0f32;
+        for g in cluster_glyphs {
+            if g.glyph_id == 0 {
+                pen_x += g.x_advance;
+                continue;
+            }
+            let cached =
+                fonts.rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, atlas);
+            if cached.width > 0 && cached.height > 0 {
+                out_glyphs.push(PlacedGlyph {
+                    cached,
+                    logical_col: source_col,
+                    x_px: span_left + pen_x + g.x_offset + cached.left as f32,
+                    width_px: cached.width as f32,
+                    y_offset: g.y_offset,
+                });
+            }
+            pen_x += g.x_advance;
+        }
+    }
+}
+
+/// Fast check: true when a row contains only ASCII or built-in glyphs and no
+/// grapheme clusters, so it can never require bidi reordering or shaping.
+pub(crate) fn row_is_fast_ltr(row: &RenderRow, cols: usize) -> bool {
+    if row.raw.grapheme() {
+        return false;
+    }
+    let n = cols.min(row.raws.len());
+    for cell in &row.raws[..n] {
+        let tag = cell.content_tag();
+        if tag >= 2 {
+            continue;
+        }
+        if tag != 0 || cell.wide() != CellWide::Narrow {
+            return false;
+        }
+        let cp = cell.cp();
+        if cp >= 0x80 && !builtin::is_builtin(cp) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Find the `[start, end)` range of rows belonging to the soft-wrapped
+/// paragraph containing `target`.
+pub(crate) fn paragraph_bounds(rows: &[RenderRow], target: usize) -> Range<usize> {
+    let mut start = target;
+    while start > 0 && rows[start - 1].raw.wrap() && rows[start].raw.wrap_continuation() {
+        start -= 1;
+    }
+    let mut end = target + 1;
+    while end < rows.len() && rows[end - 1].raw.wrap() && rows[end].raw.wrap_continuation() {
+        end += 1;
+    }
+    start..end
+}
+
+/// Compute the [`RowBidiMap`] for a single viewport row, considering its full
+/// soft-wrapped paragraph. Returns identity with zero allocations on ASCII rows.
+pub(crate) fn row_bidi_map(rows: &[RenderRow], target: usize, cols: usize) -> RowBidiMap {
+    if target >= rows.len() || cols == 0 {
+        return RowBidiMap::identity();
+    }
+    let para_range = paragraph_bounds(rows, target);
+    if rows[para_range.clone()]
+        .iter()
+        .all(|r| row_is_fast_ltr(r, cols))
+    {
+        return RowBidiMap::identity();
+    }
+
+    let mut para_text = String::with_capacity((para_range.end - para_range.start) * cols);
+    let mut target_byte_range = 0..0;
+    let mut target_cells: Vec<(u16, u8, usize)> = Vec::with_capacity(cols);
+
+    for (offset, row) in rows[para_range.clone()].iter().enumerate() {
+        let is_target = para_range.start + offset == target;
+        let row_cols = cols.min(row.raws.len());
+        let row_byte_start = para_text.len();
+        for x in 0..row_cols {
+            let cell = row.raws[x];
+            let wide = cell.wide();
+            if wide == CellWide::SpacerTail {
+                continue;
+            }
+            let width: u8 = if wide == CellWide::Wide { 2 } else { 1 };
+            let b_start = para_text.len();
+            let tag = cell.content_tag();
+            let cp = cell.cp();
+            if wide == CellWide::SpacerHead || tag >= 2 || cp == 0 {
+                para_text.push(' ');
+            } else {
+                para_text.push(char::from_u32(cp).map(sanitize_bidi_char).unwrap_or(' '));
+                if tag == 1
+                    && let Some(suffix) = row.graphemes.get(x)
+                {
+                    for &scp in suffix {
+                        if let Some(ch) = char::from_u32(scp) {
+                            para_text.push(sanitize_bidi_char(ch));
+                        }
+                    }
+                }
+            }
+            if is_target {
+                target_cells.push((x as u16, width, b_start));
+            }
+        }
+        if is_target {
+            target_byte_range = row_byte_start..para_text.len();
+        }
+    }
+
+    if para_text.is_empty() || target_byte_range.is_empty() {
+        return RowBidiMap::identity();
+    }
+
+    let bidi_info = BidiInfo::new(&para_text, Some(Level::ltr()));
+    let para_info = &bidi_info.paragraphs[0];
+    let (levels, vruns) = bidi_info.visual_runs(para_info, target_byte_range);
+
+    let row_cols = cols.min(rows[target].raws.len());
+    let mut l2v: Vec<u16> = (0..row_cols as u16).collect();
+    let mut v2l: Vec<u16> = (0..row_cols as u16).collect();
+    let mut v_rtl = vec![false; row_cols];
+    let mut any_reordered = false;
+    let mut any_rtl = false;
+    let mut vis_col = 0u16;
+
+    for vrun in vruns {
+        let c_start = target_cells.partition_point(|c| c.2 < vrun.start);
+        let c_end = target_cells.partition_point(|c| c.2 < vrun.end);
+        if c_start >= c_end {
+            continue;
+        }
+        let rtl = levels[vrun.start].is_rtl();
+        if rtl {
+            any_rtl = true;
+            for &(lc_base, width, _) in target_cells[c_start..c_end].iter().rev() {
+                for w in 0..u16::from(width) {
+                    let lc = lc_base + w;
+                    let vc = vis_col + w;
+                    if usize::from(lc) < row_cols && usize::from(vc) < row_cols {
+                        l2v[usize::from(lc)] = vc;
+                        v2l[usize::from(vc)] = lc;
+                        v_rtl[usize::from(vc)] = true;
+                        if lc != vc {
+                            any_reordered = true;
+                        }
+                    }
+                }
+                vis_col += u16::from(width);
+            }
+        } else {
+            for &(lc_base, width, _) in &target_cells[c_start..c_end] {
+                for w in 0..u16::from(width) {
+                    let lc = lc_base + w;
+                    let vc = vis_col + w;
+                    if usize::from(lc) < row_cols && usize::from(vc) < row_cols {
+                        l2v[usize::from(lc)] = vc;
+                        v2l[usize::from(vc)] = lc;
+                        if lc != vc {
+                            any_reordered = true;
+                        }
+                    }
+                }
+                vis_col += u16::from(width);
+            }
+        }
+    }
+
+    if any_reordered || any_rtl {
+        RowBidiMap {
+            logical_to_visual: l2v,
+            visual_to_logical: v2l,
+            visual_is_rtl: v_rtl,
+        }
+    } else {
+        RowBidiMap::identity()
+    }
+}
+
+/// Replace Unicode paragraph separators so `unicode-bidi` always treats our
+/// soft-wrapped terminal paragraph as a single paragraph.
+#[inline]
+fn sanitize_bidi_char(ch: char) -> char {
+    match ch {
+        '\n' | '\r' | '\u{000B}' | '\u{001C}'..='\u{001F}' | '\u{0085}' | '\u{2029}' => ' ',
+        other => other,
+    }
+}
+
+/// First strong (non-Common, non-Inherited, non-Unknown) script in `s`.
+fn strong_script_of(s: &str) -> Option<Script> {
+    for ch in s.chars() {
+        let sc = ch.script();
+        if !matches!(sc, Script::Common | Script::Inherited | Script::Unknown) {
+            return Some(sc);
+        }
+    }
+    None
+}
+
+/// Representative character for font lookup: first non-whitespace, preferring
+/// a character with a strong script over combining marks.
+fn probe_char(s: &str) -> char {
+    for ch in s.chars() {
+        let sc = ch.script();
+        if !ch.is_whitespace() && !matches!(sc, Script::Inherited | Script::Unknown) {
+            return ch;
+        }
+    }
+    s.chars().next().unwrap_or(' ')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArabicJoin {
+    /// Non-joining (digits, punctuation, Hamza, ZWNJ, etc.).
+    None,
+    /// Transparent combining marks (harakat/tashkeel).
+    Transparent,
+    /// Right-joining only (joins to preceding logical letter = visual right):
+    /// alef, dal, thal, reh, zain, waw, teh marbuta, etc.
+    Right,
+    /// Dual-joining (joins on both sides): beh, teh, jeem, seen, lam, meem, etc.
+    Dual,
+    /// Join-causing (tatweel U+0640, ZWJ U+200D): behaves as dual-joining.
+    Causing,
+}
+
+impl ArabicJoin {
+    #[inline]
+    fn can_join_right(self) -> bool {
+        matches!(self, Self::Right | Self::Dual | Self::Causing)
+    }
+
+    #[inline]
+    fn can_join_left(self) -> bool {
+        matches!(self, Self::Dual | Self::Causing)
+    }
+}
+
+/// Unicode Arabic joining type for Arabic, Persian, and Urdu codepoints.
+fn arabic_joining_type(ch: char) -> ArabicJoin {
+    let cp = ch as u32;
+    match cp {
+        0x200D | 0x0640 => ArabicJoin::Causing,
+        0x200C | 0x0621 | 0x0660..=0x0669 | 0x06F0..=0x06F9 => ArabicJoin::None,
+        // Harakat, tashkeel, Koranic annotation marks (transparent).
+        0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8
+        | 0x06EA..=0x06ED => ArabicJoin::Transparent,
+        // Right-joining letters (Arabic, Persian, Urdu).
+        0x0622..=0x0625
+        | 0x0627
+        | 0x0629
+        | 0x062F..=0x0632
+        | 0x0648
+        | 0x0671..=0x0673
+        | 0x0675..=0x0677
+        | 0x0688..=0x0699
+        | 0x06C0
+        | 0x06C3..=0x06CB
+        | 0x06CD
+        | 0x06CF
+        | 0x06D2..=0x06D3
+        | 0x06D5
+        | 0x06EE..=0x06EF => ArabicJoin::Right,
+        // Remaining Arabic letters in U+0620..=U+06D3 and Arabic Supplement/Extended-A.
+        0x0620
+        | 0x0626
+        | 0x0628
+        | 0x062A..=0x062E
+        | 0x0633..=0x063F
+        | 0x0641..=0x0647
+        | 0x0649..=0x064A
+        | 0x066E..=0x066F
+        | 0x0678..=0x0687
+        | 0x069A..=0x06BF
+        | 0x06C1..=0x06C2
+        | 0x06CC
+        | 0x06CE
+        | 0x06D0..=0x06D1
+        | 0x06FA..=0x06FC
+        | 0x06FF
+        | 0x0750..=0x077F
+        | 0x08A0..=0x08C9 => ArabicJoin::Dual,
+        _ => ArabicJoin::None,
+    }
+}
+
+/// Effective joining types at the start and end of a text slice, skipping
+/// transparent combining marks.
+fn slice_edge_joins(s: &str) -> (ArabicJoin, ArabicJoin) {
+    let first = s
+        .chars()
+        .map(arabic_joining_type)
+        .find(|&j| j != ArabicJoin::Transparent)
+        .unwrap_or(ArabicJoin::None);
+    let last = s
+        .chars()
+        .rev()
+        .map(arabic_joining_type)
+        .find(|&j| j != ArabicJoin::Transparent)
+        .unwrap_or(ArabicJoin::None);
+    (first, last)
+}
+
+/// Whether any adjacent pair of cells in `item_cells` forms a cursive Arabic join.
+fn item_has_arabic_join(
+    item_text: &str,
+    item_byte_start: usize,
+    item_cells: &[LogicalCell],
+) -> bool {
+    let mut prev_can_left = false;
+    for cell in item_cells {
+        let rel_start = cell.byte_start - item_byte_start;
+        let rel_end = cell.byte_end - item_byte_start;
+        let (first, last) = slice_edge_joins(&item_text[rel_start..rel_end]);
+        if prev_can_left && first.can_join_right() {
+            return true;
+        }
+        prev_can_left = last.can_join_left();
+    }
+    false
+}

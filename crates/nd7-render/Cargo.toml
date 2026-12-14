@@ -14,10 +14,21 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 fontdb = "0.23"
+harfrust = "0.16"
 memmap2 = "0.9"
 nd7term = { git = "https://github.com/nd7-dev/libnd7term", rev = "7e4fa6b" }
 pollster = "0.4"
 swash = "0.2"
+unicode-bidi = "0.3"
+unicode-script = "0.5"
+
+[dev-dependencies]
+# `examples/bench.rs`: `libc` reads the process RSS, `serde_json` writes and
+# reads the results.
+libc = "0.2"
+serde_json = "1"
+# Encodes and decodes the reference images of `tests/golden.rs`.
+png = "0.18.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "24", default-features = false, features = ["metal", "wgsl"] }
@@ -27,3 +38,8 @@ wgpu = "24"
 
 [build-dependencies]
 cbindgen = "0.28"
+
+# Custom harness: the golden suite reports expected failures itself.
+[[test]]
+name = "golden"
+harness = false
