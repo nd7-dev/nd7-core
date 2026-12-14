@@ -31,6 +31,20 @@ editMenu.addItem(
 editItem.submenu = editMenu
 mainMenu.addItem(editItem)
 
+// ⌃⌘S is a menu shortcut, not something the split view controller offers on
+// its own, so the View menu is what makes it work. AppKit keeps the item's
+// title in step with the sidebar.
+let viewItem = NSMenuItem()
+let viewMenu = NSMenu(title: "View")
+let sidebarItem = viewMenu.addItem(
+    withTitle: "Hide Sidebar",
+    action: #selector(NSSplitViewController.toggleSidebar(_:)),
+    keyEquivalent: "s"
+)
+sidebarItem.keyEquivalentModifierMask = [.control, .command]
+viewItem.submenu = viewMenu
+mainMenu.addItem(viewItem)
+
 app.mainMenu = mainMenu
 
 let backend = LocalNd7Backend()

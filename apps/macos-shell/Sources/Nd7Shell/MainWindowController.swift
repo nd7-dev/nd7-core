@@ -1,31 +1,32 @@
 import AppKit
+import SwiftUI
 
 import Nd7CoreModel
 import Nd7TerminalSurface
 
-/// The app's window: dark, translucent, and filled by the panes of one of the
-/// workspace's windows. The titlebar is transparent and the content runs the
-/// whole height behind it, so only the traffic lights sit above the panes.
+/// The app's window: a sidebar of the workspace's windows beside the panes of
+/// whichever one is on screen. The titlebar is transparent and carries the
+/// toolbar, and the content runs the whole height behind it.
 ///
 /// Which workspace window is on screen is the controller's to say; everything
 /// else about it comes from the backend, and is read again whenever the
 /// workspace changes.
 @MainActor
-public final class MainWindowController: NSWindowController, NSWindowDelegate {
+public final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     /// The panes of every block the window has shown.
     public let registry: PaneRegistry
 
     private let backend: any Nd7Backend
     private let host: NSWindow
     private let paneLayout = PaneLayoutView()
-    private var shown: WindowID
+    private let shown: ShownWindow
 
     public init(
         backend: any Nd7Backend, showing window: WindowID, factory: any TerminalSurfaceFactory
     ) {
         self.backend = backend
         self.registry = PaneRegistry(backend: backend, factory: factory)
-        self.shown = window
+        self.shown = ShownWindow(id: window)
 
         let host = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
@@ -36,23 +37,27 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         host.titleVisibility = .hidden
         host.titlebarAppearsTransparent = true
         host.appearance = NSAppearance(named: .darkAqua)
-        host.center()
-
-        let background = NSVisualEffectView()
-        background.material = .underWindowBackground
-        background.blendingMode = .behindWindow
-        background.state = .active
-        host.contentView = background
         self.host = host
 
         super.init(window: host)
         host.delegate = self
 
-        // The content runs behind the titlebar, so the panes start below it
-        // and keep that much room as the window grows.
-        paneLayout.frame = host.contentLayoutRect
-        paneLayout.autoresizingMask = [.width, .height]
-        background.addSubview(paneLayout)
+        let split = NSSplitViewController()
+        host.contentViewController = split
+        split.addSplitViewItem(makeSidebarItem())
+        split.addSplitViewItem(NSSplitViewItem(viewController: makeContentViewController()))
+
+        // Handing the window a content view controller shrinks it to that
+        // controller's fitting size, so the opening size is set afterwards.
+        host.setContentSize(NSSize(width: 1100, height: 700))
+        host.center()
+
+        let toolbar = NSToolbar(identifier: "nd7.main")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        host.toolbar = toolbar
+        host.toolbarStyle = .unifiedCompact
+
         follow()
     }
 
@@ -64,13 +69,150 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Puts a workspace window on screen, with the keyboard in the pane it
     /// left the focus in.
     public func show(_ window: WindowID) {
-        shown = window
+        shown.id = window
         layOut()
+    }
+
+    /// The name a new session gets: the lowest number no session has taken.
+    public nonisolated static func nextSessionLabel(taken: [String]) -> String {
+        let used = Set(taken)
+        var number = 1
+        while used.contains("Session \(number)") {
+            number += 1
+        }
+        return "Session \(number)"
     }
 
     public func windowWillClose(_ notification: Notification) {
         registry.closeAll()
     }
+
+    // MARK: - The two halves of the window
+
+    private func makeSidebarItem() -> NSSplitViewItem {
+        let sidebar = NSHostingController(
+            rootView: SidebarView(
+                backend: backend,
+                shown: shown,
+                select: { [weak self] window in self?.show(window) }
+            )
+        )
+        sidebar.preferredContentSize = NSSize(width: 240, height: 700)
+
+        let item = NSSplitViewItem(sidebarWithViewController: sidebar)
+        item.minimumThickness = 200
+        item.maximumThickness = 340
+        return item
+    }
+
+    /// The panes, kept clear of the toolbar by the safe area AppKit leaves
+    /// under it.
+    private func makeContentViewController() -> NSViewController {
+        let content = NSViewController()
+        content.view = NSView()
+        paneLayout.translatesAutoresizingMaskIntoConstraints = false
+        content.view.addSubview(paneLayout)
+
+        let safe = content.view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            paneLayout.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            paneLayout.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            paneLayout.topAnchor.constraint(equalTo: safe.topAnchor),
+            paneLayout.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
+        ])
+        return content
+    }
+
+    // MARK: - Toolbar
+
+    private static let switcher = NSToolbarItem.Identifier("nd7.switcher")
+    private static let adder = NSToolbarItem.Identifier("nd7.new")
+
+    public func toolbarDefaultItemIdentifiers(
+        _ toolbar: NSToolbar
+    ) -> [NSToolbarItem.Identifier] {
+        // As in Rex, everything sits over the sidebar: the toggle beside the
+        // traffic lights, the switcher and the adder at the sidebar's far edge.
+        [.toggleSidebar, .flexibleSpace, Self.switcher, Self.adder, .sidebarTrackingSeparator]
+    }
+
+    public func toolbarAllowedItemIdentifiers(
+        _ toolbar: NSToolbar
+    ) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    public func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        switch identifier {
+        case Self.switcher:
+            // Nothing answers it until the ⌘K switcher is built, so AppKit
+            // validates it as disabled.
+            let item = NSToolbarItem(itemIdentifier: identifier)
+            item.image = NSImage(
+                systemSymbolName: "command", accessibilityDescription: "Switch window"
+            )
+            item.label = "Switch"
+            return item
+
+        case Self.adder:
+            let item = NSMenuToolbarItem(itemIdentifier: identifier)
+            item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New")
+            item.label = "New"
+            item.showsIndicator = false
+            // The item opens a menu rather than sending an action, and
+            // AppKit's own validation switches off an item with no action, so
+            // this one opts out of it.
+            item.autovalidates = false
+            let menu = NSMenu()
+            menu.addItem(
+                withTitle: "New Window", action: #selector(newWindow), keyEquivalent: ""
+            )
+            menu.addItem(
+                withTitle: "New Session", action: #selector(newSession), keyEquivalent: ""
+            )
+            for entry in menu.items {
+                entry.target = self
+            }
+            item.menu = menu
+            return item
+
+        default:
+            // The sidebar toggle and the tracking separator are AppKit's own.
+            return nil
+        }
+    }
+
+    /// Opens a shell in a new window of the session the screen is already in.
+    @objc private func newWindow() {
+        guard let session = backend.sessions.first(
+            where: { $0.windows.contains { $0.id == shown.id } }
+        ) else { return }
+        let window = backend.newWindow(
+            in: session.id,
+            label: "Shell",
+            workingDirectory: NSHomeDirectory(),
+            program: .shell
+        )
+        if let window { show(window) }
+    }
+
+    /// Opens a shell in a session of its own.
+    @objc private func newSession() {
+        let session = backend.createSession(
+            label: Self.nextSessionLabel(taken: backend.sessions.map(\.label)),
+            workingDirectory: NSHomeDirectory(),
+            program: .shell
+        )
+        if let window = backend.sessions.first(where: { $0.id == session })?.windows.first {
+            show(window.id)
+        }
+    }
+
+    // MARK: - Following the workspace
 
     /// Lays the shown window out and waits for the next change to the
     /// workspace, which brings us back here. Every change — a split, a closed
@@ -91,12 +233,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func layOut() {
         registry.dropClosedBlocks()
         let windows = backend.sessions.flatMap(\.windows)
-        guard let target = windows.first(where: { $0.id == shown }) ?? windows.first else {
+        guard let target = windows.first(where: { $0.id == shown.id }) ?? windows.first else {
             host.close()
             return
         }
 
-        shown = target.id
+        // Only on a real change: writing the same id back would wake the
+        // sidebar, and this method with it, for nothing.
+        if shown.id != target.id {
+            shown.id = target.id
+        }
         host.title = target.label
         paneLayout.show(
             layout: target.layout,
