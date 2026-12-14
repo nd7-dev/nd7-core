@@ -615,6 +615,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     private func resizeToBounds() {
+        guard bounds.width >= 1, bounds.height >= 1 else { return }
         let scale = currentScale()
         resize(
             pixelSize: CGSize(width: bounds.width * scale, height: bounds.height * scale),

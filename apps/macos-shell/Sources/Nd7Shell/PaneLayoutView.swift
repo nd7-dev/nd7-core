@@ -90,7 +90,7 @@ public final class PaneLayoutView: NSView {
             if let model = blocks[block] {
                 card.header.configure(
                     block: model,
-                    isSandboxed: isSandboxed,
+                    isSandboxed: model.sandbox.sandboxed,
                     isZoomed: zoomedBlock == block
                 )
             }

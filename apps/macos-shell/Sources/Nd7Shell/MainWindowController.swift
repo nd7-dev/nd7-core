@@ -95,6 +95,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         setUpLayers()
         host.setContentSize(initialSize)
+        host.layoutIfNeeded()
         host.center()
 
         followSettings()
@@ -1243,6 +1244,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             registry.applyAppearance(settings.terminalAppearance)
             if let local = backend as? LocalNd7Backend {
                 local.closeOnCleanExit = settings.closeOnCleanExit
+            } else if let daemon = backend as? Nd7dBackend {
+                daemon.closeOnCleanExit = settings.closeOnCleanExit
             }
             if lastAppliedKeybindings != settings.keybindings {
                 lastAppliedKeybindings = settings.keybindings
