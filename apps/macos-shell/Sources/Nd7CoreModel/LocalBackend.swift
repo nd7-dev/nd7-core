@@ -137,8 +137,14 @@ public final class LocalNd7Backend: Nd7Backend {
         ])
     }
 
+    /// Focusing the pane that already has the focus leaves the workspace
+    /// alone, so the views that follow the model are not woken for nothing —
+    /// and a view that focuses what the model told it to does not set the
+    /// model off again.
     public func focusBlock(_ block: BlockID) {
-        guard let place = place(ofBlock: block) else { return }
+        guard let place = place(ofBlock: block),
+              window(at: place).focusedBlock != block
+        else { return }
         update(at: place) { $0.focusedBlock = block }
     }
 
