@@ -20,7 +20,7 @@ struct WindowTests {
     }
 
     private func block(_ id: BlockID, _ label: String) -> Block {
-        Block(id: id, flavor: .terminal, label: label, workingDirectory: "/tmp")
+        Block(id: id, label: label, workingDirectory: "/tmp")
     }
 
     @Test func closingABlockTakesItOutOfTheLayoutAndTheBlocks() throws {
