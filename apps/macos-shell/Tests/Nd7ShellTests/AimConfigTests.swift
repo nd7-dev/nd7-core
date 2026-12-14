@@ -132,6 +132,7 @@ struct AimConfigTests {
         cursor_blink = true
         copy_on_select = true
         option_as_alt = "left"
+        macos_editing_shortcuts = false
 
         [keybindings]
         new_window = "cmd+n"
@@ -161,6 +162,7 @@ struct AimConfigTests {
         #expect(result.config.terminal.cursorBlink)
         #expect(result.config.terminal.copyOnSelect)
         #expect(result.config.terminal.optionAsAlt == .left)
+        #expect(!result.config.terminal.macosEditingShortcuts)
         #expect(result.config.keybindings["new_window"] == "cmd+n")
         #expect(result.config.keybindings["reload_config"] == "cmd+shift+r")
         #expect(result.warnings.count == 3)

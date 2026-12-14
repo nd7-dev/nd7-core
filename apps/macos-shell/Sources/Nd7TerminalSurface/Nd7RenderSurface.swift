@@ -133,10 +133,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Whether completing a left-drag selection copies text to the clipboard.
     private var copyOnSelect = false
 
+    /// Live Option-as-Alt mode (`0`=none, `1`=both, `2`=left, `3`=right).
+    private var optionAsAlt: Int32
+
+    /// Whether macOS line/word editing shortcuts translate to Emacs sequences.
+    private var macosEditingShortcuts: Bool
+
     /// Initial surface configuration from `AimConfig` (applied when creating the
     /// native surface).
     private let initialFontFamily: String?
-    private let initialOptionAsAlt: Int32
     private let initialScrollbackBytes: UInt
 
     /// The text an input method is composing, empty when none is in flight.
@@ -162,12 +167,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         frame frameRect: NSRect,
         fontFamily: String? = nil,
         fontSize: CGFloat = 13,
-        optionAsAlt: Int32 = 0,
+        optionAsAlt: Int32 = 2,
+        macosEditingShortcuts: Bool = true,
         scrollbackBytes: UInt = 10 * 1024 * 1024,
         onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)?
     ) {
         self.initialFontFamily = fontFamily
-        self.initialOptionAsAlt = optionAsAlt
+        self.optionAsAlt = optionAsAlt
+        self.macosEditingShortcuts = macosEditingShortcuts
         self.initialScrollbackBytes = scrollbackBytes
         super.init(frame: frameRect)
         self.fontSize = fontSize
@@ -225,13 +232,13 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             font_size_pt: Float(fontSize),
             font_family: nil,
             scrollback_bytes: initialScrollbackBytes,
-            // Left/right Option filtering runs per-event in `keyDown(with:)`
-            // using `NX_DEVICELALTKEYMASK`/`NX_DEVICERALTKEYMASK`; when enabled
-            // for either side, enable Meta encoding in `nd7term` and mark
-            // non-Alt Option text as consuming `modAlt`.
-            option_as_alt: initialOptionAsAlt != KeyMapping.optionAsAltNone
-                ? KeyMapping.optionAsAltBoth
-                : KeyMapping.optionAsAltNone
+            // Left/right Option filtering runs live per-event in `keyDown(with:)`
+            // using `NX_DEVICELALTKEYMASK`/`NX_DEVICERALTKEYMASK`. Keep Meta
+            // encoding enabled in `nd7term` so toggling `option_as_alt` live via
+            // `config.toml` reload takes effect immediately on open panes;
+            // non-Alt Option text marks `modAlt` consumed so composed symbols
+            // still emit verbatim.
+            option_as_alt: KeyMapping.optionAsAltBoth
         )
         var callbacks = Nd7Callbacks(
             user_data: Unmanaged.passUnretained(self).toOpaque(),
@@ -369,6 +376,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         guard let surface else { return }
         fontSize = appearance.font.pointSize
         copyOnSelect = appearance.copyOnSelect
+        optionAsAlt = appearance.optionAsAlt
+        macosEditingShortcuts = appearance.macosEditingShortcuts
         overlayForeground = appearance.foreground
         overlayBackground = appearance.background
         markedTextOverlay?.backgroundColor = overlayBackground
@@ -392,7 +401,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// through with a system beep, while leaving `Cmd+Opt+Arrows` and menu
     /// shortcuts completely untouched.
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard window?.firstResponder === self,
+        guard macosEditingShortcuts,
+              window?.firstResponder === self,
               markedText.isEmpty,
               event.type == .keyDown,
               let bytes = KeyMapping.macOSEditingBytes(
@@ -407,13 +417,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     /// Keys the user holds Ctrl or Cmd with go straight to the encoder, which
     /// keeps Ctrl-C an interrupt. Standard macOS line/word editing shortcuts
-    /// emit their expected terminal sequences directly, and Option-modified
-    /// keys matching `option_as_alt` bypass `interpretKeyEvents` to emit real
-    /// Emacs Meta sequences (`ESC <key>`) instead of macOS symbols. Everything
-    /// else goes through the input system, so dead keys, Arabic layouts, and
-    /// full input methods all get their turn before the terminal sees anything.
+    /// emit their expected terminal sequences directly when
+    /// `macos_editing_shortcuts` is enabled, and Option-modified keys matching
+    /// `option_as_alt` bypass `interpretKeyEvents` to emit real Emacs Meta
+    /// sequences (`ESC <key>`) instead of macOS symbols. Everything else goes
+    /// through the input system, so dead keys, Arabic layouts, and full input
+    /// methods all get their turn before the terminal sees anything.
     public override func keyDown(with event: NSEvent) {
-        if markedText.isEmpty,
+        if macosEditingShortcuts,
+           markedText.isEmpty,
            let bytes = KeyMapping.macOSEditingBytes(
                keyCode: event.keyCode, flags: event.modifierFlags
            )
@@ -429,7 +441,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
         if markedText.isEmpty,
            KeyMapping.shouldTreatOptionAsAlt(
-               flags: event.modifierFlags, optionAsAlt: initialOptionAsAlt
+               flags: event.modifierFlags, optionAsAlt: optionAsAlt
            )
         {
             send(
@@ -976,17 +988,20 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
     public var fontFamily: String?
     public var fontSize: CGFloat
     public var optionAsAlt: Int32
+    public var macosEditingShortcuts: Bool
     public var scrollbackBytes: UInt
 
     public init(
         fontFamily: String? = nil,
         fontSize: CGFloat = 13,
-        optionAsAlt: Int32 = 0,
+        optionAsAlt: Int32 = 2,
+        macosEditingShortcuts: Bool = true,
         scrollbackBytes: UInt = 10 * 1024 * 1024
     ) {
         self.fontFamily = fontFamily
         self.fontSize = fontSize
         self.optionAsAlt = optionAsAlt
+        self.macosEditingShortcuts = macosEditingShortcuts
         self.scrollbackBytes = scrollbackBytes
     }
 
@@ -998,6 +1013,7 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
             fontFamily: fontFamily,
             fontSize: fontSize,
             optionAsAlt: optionAsAlt,
+            macosEditingShortcuts: macosEditingShortcuts,
             scrollbackBytes: scrollbackBytes,
             onFrameOnScreen: nil
         )

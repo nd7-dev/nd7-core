@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fontFamily: settings.fontFamily == "SF Mono" ? nil : settings.fontFamily,
             fontSize: CGFloat(settings.fontSize),
             optionAsAlt: settings.optionAsAlt.renderCode,
+            macosEditingShortcuts: settings.macosEditingShortcuts,
             scrollbackBytes: scrollbackBytes
         )
 

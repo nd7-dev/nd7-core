@@ -32,11 +32,13 @@ struct KeyInputTests {
         characters: String,
         charactersIgnoringModifiers: String? = nil,
         modifiers: NSEvent.ModifierFlags = [],
-        optionAsAlt: Int32 = 0
+        optionAsAlt: Int32 = 0,
+        macosEditingShortcuts: Bool = true
     ) -> Data {
         let surface = Nd7RenderSurface(
             frame: NSRect(x: 0, y: 0, width: 400, height: 240),
             optionAsAlt: optionAsAlt,
+            macosEditingShortcuts: macosEditingShortcuts,
             onFrameOnScreen: nil
         )
         let recorder = Recorder()
@@ -336,5 +338,145 @@ struct KeyInputTests {
                 optionAsAlt: KeyMapping.optionAsAltNone
             ) == "∫"
         )
+    }
+
+    @Test func disablingMacOSEditingShortcutsSendsRawKeysToSurface() throws {
+        // With macos_editing_shortcuts = false, Opt+Left and Cmd+Left bypass
+        // Emacs translation and pass straight to `nd7_surface_key`.
+        let optLeftRaw = bytes(
+            keyCode: UInt16(kVK_LeftArrow),
+            characters: "\u{F702}",
+            modifiers: leftOption,
+            optionAsAlt: KeyMapping.optionAsAltLeft,
+            macosEditingShortcuts: false
+        )
+        #expect(optLeftRaw != Data([0x1B, 0x62]))
+        #expect(String(decoding: optLeftRaw, as: UTF8.self) == "\u{1B}[1;3D")
+
+        let cmdLeftRaw = bytes(
+            keyCode: UInt16(kVK_LeftArrow),
+            characters: "\u{F702}",
+            modifiers: [.command],
+            optionAsAlt: KeyMapping.optionAsAltLeft,
+            macosEditingShortcuts: false
+        )
+        #expect(cmdLeftRaw != Data([0x01]))
+
+        // `performKeyEquivalent` also does not claim Cmd+Left when disabled.
+        let surface = Nd7RenderSurface(
+            frame: NSRect(x: 0, y: 0, width: 400, height: 240),
+            optionAsAlt: KeyMapping.optionAsAltLeft,
+            macosEditingShortcuts: false,
+            onFrameOnScreen: nil
+        )
+        let recorder = Recorder()
+        surface.delegate = recorder
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = surface
+        #expect(window.makeFirstResponder(surface))
+
+        let cmdLeft = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\u{F702}",
+                charactersIgnoringModifiers: "\u{F702}",
+                isARepeat: false,
+                keyCode: UInt16(kVK_LeftArrow)
+            )
+        )
+        #expect(!surface.performKeyEquivalent(with: cmdLeft))
+        #expect(recorder.input.isEmpty)
+    }
+
+    @Test func liveAppearanceReloadUpdatesMacOSEditingAndOptionAsAltOnOpenSurface() throws {
+        let surface = Nd7RenderSurface(
+            frame: NSRect(x: 0, y: 0, width: 400, height: 240),
+            optionAsAlt: KeyMapping.optionAsAltNone,
+            macosEditingShortcuts: true,
+            onFrameOnScreen: nil
+        )
+        let recorder = Recorder()
+        surface.delegate = recorder
+
+        func makeEvent(
+            keyCode: Int,
+            characters: String,
+            ignoring: String,
+            modifiers: NSEvent.ModifierFlags
+        ) throws -> NSEvent {
+            try #require(
+                NSEvent.keyEvent(
+                    with: .keyDown,
+                    location: .zero,
+                    modifierFlags: modifiers,
+                    timestamp: 0,
+                    windowNumber: 0,
+                    context: nil,
+                    characters: characters,
+                    charactersIgnoringModifiers: ignoring,
+                    isARepeat: false,
+                    keyCode: UInt16(keyCode)
+                )
+            )
+        }
+
+        let optLeft = try makeEvent(
+            keyCode: kVK_LeftArrow, characters: "\u{F702}", ignoring: "\u{F702}", modifiers: leftOption
+        )
+        let optB = try makeEvent(
+            keyCode: kVK_ANSI_B, characters: "∫", ignoring: "b", modifiers: leftOption
+        )
+
+        // Initially: macosEditingShortcuts = true, optionAsAlt = none.
+        surface.keyDown(with: optLeft)
+        #expect(recorder.input == Data([0x1B, 0x62]))
+        recorder.input.removeAll()
+
+        surface.keyDown(with: optB)
+        #expect(recorder.text == "∫")
+        recorder.input.removeAll()
+
+        // Live reload via applyAppearance: macosEditingShortcuts = false, optionAsAlt = left.
+        let reloaded = TerminalAppearance(
+            font: .monospacedSystemFont(ofSize: 13, weight: .regular),
+            foreground: .white,
+            background: .black,
+            cursorColor: .green,
+            selectionColor: .gray,
+            optionAsAlt: KeyMapping.optionAsAltLeft,
+            macosEditingShortcuts: false
+        )
+        surface.applyAppearance(reloaded)
+
+        surface.keyDown(with: optLeft)
+        #expect(recorder.text == "\u{1B}[1;3D")
+        recorder.input.removeAll()
+
+        surface.keyDown(with: optB)
+        #expect(recorder.text == "\u{1B}b")
+        recorder.input.removeAll()
+
+        // Live reload back: macosEditingShortcuts = true, optionAsAlt = none.
+        var restored = reloaded
+        restored.optionAsAlt = KeyMapping.optionAsAltNone
+        restored.macosEditingShortcuts = true
+        surface.applyAppearance(restored)
+
+        surface.keyDown(with: optLeft)
+        #expect(recorder.input == Data([0x1B, 0x62]))
+        recorder.input.removeAll()
+
+        surface.keyDown(with: optB)
+        #expect(recorder.text == "∫")
     }
 }

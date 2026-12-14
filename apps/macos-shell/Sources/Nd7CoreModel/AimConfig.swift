@@ -100,6 +100,7 @@ public struct AimConfig: Equatable, Sendable {
         public var cursorBlink: Bool
         public var copyOnSelect: Bool
         public var optionAsAlt: AimOptionAsAlt
+        public var macosEditingShortcuts: Bool
 
         public init(
             shell: String? = nil,
@@ -107,7 +108,8 @@ public struct AimConfig: Equatable, Sendable {
             cursorStyle: AimCursorStyle = .block,
             cursorBlink: Bool = false,
             copyOnSelect: Bool = false,
-            optionAsAlt: AimOptionAsAlt = .left
+            optionAsAlt: AimOptionAsAlt = .left,
+            macosEditingShortcuts: Bool = true
         ) {
             self.shell = shell
             self.scrollbackLines = scrollbackLines
@@ -115,6 +117,7 @@ public struct AimConfig: Equatable, Sendable {
             self.cursorBlink = cursorBlink
             self.copyOnSelect = copyOnSelect
             self.optionAsAlt = optionAsAlt
+            self.macosEditingShortcuts = macosEditingShortcuts
         }
     }
 
@@ -378,6 +381,8 @@ extension AimConfig {
     cursor_blink = false
     copy_on_select = false
     option_as_alt = "left"   # "left" (default) | "right" | "both" | "none"
+    # Translate macOS line/word editing shortcuts (Cmd+Arrows/Delete, Opt+Arrows/Delete):
+    macos_editing_shortcuts = true
 
     [keybindings]
     # Optional shortcut overrides (e.g. "cmd+t", "cmd+shift+d", "ctrl+cmd+s"):
@@ -568,6 +573,12 @@ extension AimConfig {
                     terminal.optionAsAlt = mode
                 } else {
                     warnings.append("aim config: terminal.option_as_alt must be none, left, right, or both")
+                }
+            case "macos_editing_shortcuts":
+                if let b = value.boolValue {
+                    terminal.macosEditingShortcuts = b
+                } else {
+                    warnings.append("aim config: terminal.macos_editing_shortcuts must be a boolean")
                 }
             default:
                 warnings.append("aim config: unknown key 'terminal.\(key)' ignored")

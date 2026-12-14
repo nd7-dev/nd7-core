@@ -46,6 +46,13 @@ public struct TerminalAppearance {
     /// Whether completing a mouse selection copies text automatically.
     public var copyOnSelect: Bool
 
+    /// macOS Option-as-Alt mode (`0`=none, `1`=both, `2`=left, `3`=right).
+    public var optionAsAlt: Int32
+
+    /// Whether macOS line/word editing shortcuts (`Cmd+Left/Right/Backspace/ForwardDelete`
+    /// and `Opt+Left/Right/Backspace/ForwardDelete`) translate to Emacs sequences.
+    public var macosEditingShortcuts: Bool
+
     public init(
         font: NSFont,
         foreground: NSColor,
@@ -55,7 +62,9 @@ public struct TerminalAppearance {
         palette: [NSColor] = [],
         cursorStyle: TerminalCursorStyle = .block,
         cursorBlink: Bool = false,
-        copyOnSelect: Bool = false
+        copyOnSelect: Bool = false,
+        optionAsAlt: Int32 = 2,
+        macosEditingShortcuts: Bool = true
     ) {
         self.font = font
         self.foreground = foreground
@@ -66,6 +75,8 @@ public struct TerminalAppearance {
         self.cursorStyle = cursorStyle
         self.cursorBlink = cursorBlink
         self.copyOnSelect = copyOnSelect
+        self.optionAsAlt = optionAsAlt
+        self.macosEditingShortcuts = macosEditingShortcuts
     }
 
     /// Encodes the appearance's colors and cursor shape as standard xterm OSC

@@ -75,6 +75,7 @@ public final class AppSettings {
     public var quitOnLastWindowClose: Bool
     public var copyOnSelect: Bool
     public var optionAsAlt: AimOptionAsAlt
+    public var macosEditingShortcuts: Bool
     public var keybindings: AimConfig.Keybindings
 
     public var cursorStyle: TerminalCursorStyle {
@@ -152,6 +153,7 @@ public final class AppSettings {
         self.quitOnLastWindowClose = loaded.config.window.quitOnLastWindowClose
         self.copyOnSelect = loaded.config.terminal.copyOnSelect
         self.optionAsAlt = loaded.config.terminal.optionAsAlt
+        self.macosEditingShortcuts = loaded.config.terminal.macosEditingShortcuts
         self.keybindings = loaded.config.keybindings
 
         self.showBusyIndicators = defaults.object(forKey: Keys.showBusyIndicators) as? Bool ?? true
@@ -178,7 +180,9 @@ public final class AppSettings {
             fontFamily: fontFamily,
             cursorStyle: cursorStyle,
             cursorBlink: cursorBlink,
-            copyOnSelect: copyOnSelect
+            copyOnSelect: copyOnSelect,
+            optionAsAlt: optionAsAlt.renderCode,
+            macosEditingShortcuts: macosEditingShortcuts
         )
     }
 
@@ -222,6 +226,7 @@ public final class AppSettings {
             cursorBlink = result.config.terminal.cursorBlink
             copyOnSelect = result.config.terminal.copyOnSelect
             optionAsAlt = result.config.terminal.optionAsAlt
+            macosEditingShortcuts = result.config.terminal.macosEditingShortcuts
             keybindings = result.config.keybindings
             isApplyingConfig = false
         }
@@ -276,6 +281,7 @@ public final class AppSettings {
         cursorBlink = false
         copyOnSelect = false
         optionAsAlt = .left
+        macosEditingShortcuts = true
         showBusyIndicators = true
         showPaneHeaders = true
         closeOnCleanExit = true
