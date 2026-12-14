@@ -1,6 +1,6 @@
 # First Five Features Specification
 
-Status: **accepted scope** (ADR-0008, updated by [ADR-0009](../DECISIONS.md), 2026-12-12); architecture and wire-protocol choices below are **proposed** and will get their own ADRs once spikes settle them.
+Status: **accepted scope** (ADR-0008, updated by [ADR-0009](../DECISIONS.md), [ADR-0010](../DECISIONS.md), and [ADR-0011](../DECISIONS.md)); Spikes S1 (`libnd7term` @ `7e4fa6b`) and S2 (`nd7-render` + `apps/macos/` local MVP) are **complete**; `nd7d` wire-protocol choices below remain **proposed** until Spike S3 and F1 settle them.
 
 Platform: **macOS only** for these five features. The server, CLI, sandbox, audit, `libnd7term`, and `nd7-render` are built in Rust; the macOS attach client (F5) is a native Swift/AppKit shell we write, hosting `nd7-render` (ADR-0009, superseding ADR-0008's client clause). We do not use `libghostty` or Zig anywhere in our stack.
 
@@ -41,15 +41,15 @@ The word "session" now has three distinct meanings across `nd7`; this spec uses 
 - It listens on `~/.nd7/run/nd7d.sock`. `~/.nd7/run/` is mode `0700` and `nd7d.sock` is mode `0600`. The path stays comfortably under macOS's 104-byte Unix socket path limit.
 - `nd7 server start|stop|status` manages `nd7d`. Other client commands autostart `nd7d` when the socket is not listening.
 
-### Cargo workspace (proposed)
+### Cargo workspace (partially landed — ADR-0010, ADR-0011)
 
-- Keep the existing root crate (`nd7-core` library + `nd7` + `nd7-exec`) intact.
-- Consume `libnd7term` via the external `nd7term` crate from the `libnd7term` repository (ADR-0010): headless VT terminal core in Rust (no I/O, no GPU, no fonts); see [libnd7term.md](libnd7term.md).
-- Add `crates/nd7-render`: GPU renderer and font stack over `libnd7term`, exposing a C ABI for native clients. Never linked into `nd7d`.
-- Add `crates/nd7-proto`: wire types, JSON Schema generation via `schemars`, and a **blocking** `std::os::unix::net::UnixStream` client. No `tokio`.
-- Add `crates/nd7d`: the server binary, using `tokio`.
+- Keep the existing root crate (`nd7-core` library + `nd7` + `nd7-exec`) intact as `default-members = ["."]`.
+- **Done:** Consume `libnd7term` via the external `nd7term` crate pinned to `https://github.com/nd7-dev/libnd7term` rev `7e4fa6b` (ADR-0010); headless VT terminal core in Rust (no I/O, no GPU, no fonts).
+- **Done:** `crates/nd7-render`: GPU renderer (`wgpu`) and portable font stack (`swash` + `fontdb` + lazy `mmap`) over `libnd7term`, exposing an opaque `cbindgen` C ABI (ADR-0011); never linked into `nd7d`. See [libnd7term.md](libnd7term.md).
+- **Done (MVP):** `apps/macos/` (SwiftPM, `Nd7Terminal`) linking `build/Nd7Render.xcframework` built by `scripts/build-macos-xcframework.sh` (no `libghostty`, no Zig).
+- **Next:** Add `crates/nd7-proto`: wire types, JSON Schema generation via `schemars`, and a **blocking** `std::os::unix::net::UnixStream` client. No `tokio`.
+- **Next:** Add `crates/nd7d`: the server binary, using `tokio`.
 - `nd7 record` and the `nd7` CLI remain synchronous blocking `std` I/O (preserving ADR-0003 on the hook and CLI paths). `tokio` is confined to `nd7d`.
-- The native macOS client lives at `apps/macos/` (SwiftPM or Xcode project), linking the `nd7-render` xcframework built by `cargo` (no `libghostty`, no Zig).
 
 ### Wire protocol (proposed)
 
@@ -337,22 +337,22 @@ Provides a native macOS GUI application (Swift/AppKit shell we build ourselves, 
 - Sandbox badges accurately reflect sandboxed vs. `--no-sandbox` state and update when `nd7 allow`/`deny` runs.
 
 #### Open questions
-- `wgpu` vs. `metal` crate directly; CoreText on macOS vs. a portable shaper (`swash` / `cosmic-text` / HarfBuzz) reusable on Linux (spike S2).
+- ~~`wgpu` vs. `metal` crate directly; CoreText on macOS vs. a portable shaper (`swash` / `cosmic-text` / HarfBuzz) reusable on Linux (spike S2).~~ **Settled by Spike S2 & ADR-0011:** `wgpu` + `swash` + `fontdb` (lazy `mmap`) + opaque `cbindgen` C ABI.
 - Code-signing / Developer ID identity for local builds and distribution.
 
 ## 5. Spikes before building
 
 Each spike produces a short, time-boxed report under `docs/spikes/`, matching the existing spike reports:
 
-- **S1 — `libnd7term` design spike:** read Ghostty's terminal source at a pinned commit and write a design note covering page layout, parser, reflow, and snapshot serialization; prototype the parser and grid in Rust; measure throughput against `vte`/`alacritty_terminal`; set up the offline differential golden-test harness against Ghostty.
-- **S2 — Swift ↔ Rust rendering spike (highest risk for F5; run early):** build a minimal Swift/AppKit app hosting a `CAMetalLayer` drawn by a minimal `nd7-render` over a `cbindgen` C ABI, fed with PTY bytes; measure frame time and keystroke-to-screen latency; decide `wgpu` vs. `metal`; prove the `cargo` → xcframework → Xcode/SwiftPM build.
-- **S3 — macOS peer identity:** verify that `getpeereid` + `LOCAL_PEERPID` + `sandbox_check(peer_pid, NULL, 0)` reliably distinguishes unconfined owner peers from Seatbelt-confined block peers, and confirm a confined process cannot impersonate an owner. Evaluate `LOCAL_PEERTOKEN` (audit token) to eliminate PID-reuse races.
+- **S1 — `libnd7term` design spike (Done):** completed in `https://github.com/nd7-dev/libnd7term` (all milestones `C0`, `T0`–`T6` shipped at `7e4fa6b`; 100% non-kitty `libghostty-vt` 1.1.0 parity, 972/972 tests).
+- **S2 — Swift ↔ Rust rendering spike (Done — [Spike S2 report](../spikes/2026-12-14-S2-rendering.md), ADR-0011):** built `crates/nd7-render` (`wgpu` on `CAMetalLayer` + `swash`/`fontdb` lazy `mmap` + `cbindgen` C ABI), `scripts/build-macos-xcframework.sh`, and `apps/macos/` Swift/AppKit local terminal MVP. Measured **0.455 ms p50** keystroke-to-present latency (target < 10 ms), 1.54 ms 80×24 SGR frame, 75.4 MB RSS, 7.0 MB Swift executable.
+- **S3 — macOS peer identity (Next):** verify that `getpeereid` + `LOCAL_PEERPID` + `sandbox_check(peer_pid, NULL, 0)` reliably distinguishes unconfined owner peers from Seatbelt-confined block peers, and confirm a confined process cannot impersonate an owner. Evaluate `LOCAL_PEERTOKEN` (audit token) to eliminate PID-reuse races.
 
 ## 6. Build order
 
-1. **Spikes first:** run **S1**, **S2**, and **S3** in parallel.
-2. **Server vertical slice:** **`libnd7term` T0–T3 + T6** alongside **F1** → **F2** → **F3** → **F4**.
-3. **Client track (in parallel once F1's protocol is stable):** **`libnd7term` T4–T5** + **`nd7-render`** → **F5** (against a stub server if needed before F2–F4 land).
+1. **Terminal core & visible local MVP (Done):** **S1** (`libnd7term` complete @ `7e4fa6b`) → **S2** (`crates/nd7-render` + `apps/macos/` local `/bin/zsh -l` terminal MVP + ADR-0011).
+2. **Server vertical slice (Next):** **S3** (macOS peer identity) → **F1** (`nd7d` + `nd7-proto` on `libnd7term`) → **F2** (per-block Seatbelt sandbox) → **F3** (CLI) → **F4** (scoped principals + server audit).
+3. **Attach client & permissions:** wire **F5** (`apps/macos/` + `nd7-render` onto `nd7d` control/data sockets, sidebar, tabs, splits, sandbox badges), then **F6** (interactive permission requests via `nd7 mcp` + macOS notifications).
 
 ## 7. Open questions
 
