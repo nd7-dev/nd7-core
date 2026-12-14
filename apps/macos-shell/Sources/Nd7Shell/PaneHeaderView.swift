@@ -348,10 +348,15 @@ public final class PaneHeaderView: NSView {
     @objc private func closePressed() { onClose?() }
 }
 
-/// One popped-up Liquid Glass terminal window floating on top of the app's
-/// translucent base layer: an `NSGlassEffectView` with rounded corners,
-/// specular rim, and elevation shadow housing the blended pane header and
-/// padded terminal surface.
+/// One popped-up frosted-glass terminal window floating on top of the app's
+/// behind-window vibrancy base layer: rounded corners, crisp specular rim, and
+/// soft elevation shadow housing the blended pane header and padded terminal
+/// surface.
+///
+/// Rendering directly over the window's single `.behindWindow`
+/// `NSVisualEffectView` (without stacking an extra milky `NSGlassEffectView`
+/// haze layer behind the Metal canvas) keeps dark themes deep, rich, and
+/// saturated when translucent—matching Rex's frosted glass aesthetic.
 ///
 /// When `backgroundOpacity < 1.0`, `surroundFillView` fills the header and
 /// internal padding at the exact same `backgroundOpacity` while masking out
@@ -363,7 +368,6 @@ final class PaneCardView: NSView {
     private static let cornerRadius: CGFloat = 11
 
     let header = PaneHeaderView()
-    private let glassView = NSGlassEffectView()
     private let contentContainer = NSView()
     private let surroundFillView = NSView()
     private let surroundMask = CAShapeLayer()
@@ -395,10 +399,7 @@ final class PaneCardView: NSView {
         contentContainer.autoresizingMask = [.width, .height]
         contentContainer.addSubview(surroundFillView)
         contentContainer.addSubview(header)
-
-        glassView.cornerRadius = Self.cornerRadius
-        glassView.contentView = contentContainer
-        addSubview(glassView)
+        addSubview(contentContainer)
 
         applyTheme(theme, backgroundOpacity: backgroundOpacity)
     }
@@ -428,8 +429,7 @@ final class PaneCardView: NSView {
         self.backgroundOpacity = clamped
         let isTranslucent = clamped < 0.999
 
-        layer?.shadowOpacity = theme.isDark ? (isTranslucent ? 0.34 : 0.42) : 0.16
-        glassView.tintColor = isTranslucent ? .clear : theme.glassTintColor
+        layer?.shadowOpacity = theme.isDark ? (isTranslucent ? 0.32 : 0.42) : 0.16
         contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
         surroundFillView.layer?.backgroundColor = theme.backgroundNSColor
             .withAlphaComponent(CGFloat(clamped)).cgColor
@@ -476,7 +476,6 @@ final class PaneCardView: NSView {
     }
 
     private func layOutChildren() {
-        glassView.frame = bounds
         contentContainer.frame = bounds
         surroundFillView.frame = bounds
         layer?.shadowPath = CGPath(

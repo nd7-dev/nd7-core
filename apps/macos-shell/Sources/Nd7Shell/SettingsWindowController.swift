@@ -215,7 +215,7 @@ private struct GeneralSettingsPane: View {
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text("Live-reloads automatically on save (or press ⇧⌘R).")
+                    Text("Settings changes save automatically here and live-reload on edit (or press ⇧⌘R).")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }

@@ -337,6 +337,205 @@ extension AimConfig {
         return true
     }
 
+    /// Updates `source` TOML text in place with all UI-editable values from
+    /// `config`, preserving user comments, blank lines, inline comments,
+    /// custom `[colors]` hex overrides, `[keybindings]`, and unknown keys.
+    public static func updatingTOML(_ source: String, with config: AimConfig) -> String {
+        let updates: [(section: String, key: String, value: String)] = [
+            ("font", "family", formatTOMLString(config.font.family)),
+            ("font", "size", formatTOMLDouble(config.font.size, places: 1)),
+            ("font", "line_height", formatTOMLDouble(config.font.lineHeight, places: 2)),
+            ("colors", "preset", formatTOMLString(config.colors.preset)),
+            ("window", "padding", "\(Int(config.window.padding.rounded()))"),
+            ("window", "opacity", formatTOMLOpacity(config.window.opacity)),
+            ("window", "background_blur", config.window.backgroundBlur ? "true" : "false"),
+            (
+                "window",
+                "quit_on_last_window_close",
+                config.window.quitOnLastWindowClose ? "true" : "false"
+            ),
+            ("terminal", "cursor_style", formatTOMLString(config.terminal.cursorStyle.rawValue)),
+            ("terminal", "cursor_blink", config.terminal.cursorBlink ? "true" : "false"),
+            ("terminal", "copy_on_select", config.terminal.copyOnSelect ? "true" : "false"),
+            ("terminal", "option_as_alt", formatTOMLString(config.terminal.optionAsAlt.rawValue)),
+            (
+                "terminal",
+                "macos_editing_shortcuts",
+                config.terminal.macosEditingShortcuts ? "true" : "false"
+            ),
+        ]
+
+        var bySection: [String: [(key: String, value: String)]] = [:]
+        var sectionOrder: [String] = []
+        for item in updates {
+            if bySection[item.section] == nil {
+                sectionOrder.append(item.section)
+            }
+            bySection[item.section, default: []].append((item.key, item.value))
+        }
+
+        let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
+        let hadTrailingNewline = normalized.hasSuffix("\n")
+        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if hadTrailingNewline, lines.last == "" {
+            lines.removeLast()
+        }
+
+        var writtenKeys: [String: Set<String>] = [:]
+        var sectionEndIndices: [String: Int] = [:]
+        var currentSection: String? = nil
+
+        for idx in lines.indices {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let header = parseSectionHeader(trimmed) {
+                currentSection = header
+                sectionEndIndices[header] = idx
+                continue
+            }
+            if let sec = currentSection {
+                if !trimmed.isEmpty {
+                    sectionEndIndices[sec] = idx
+                }
+                guard !trimmed.hasPrefix("#"),
+                      let eq = line.firstIndex(of: "=")
+                else { continue }
+                let rawKey = line[..<eq].trimmingCharacters(in: .whitespaces)
+                guard let pair = bySection[sec]?.first(where: { $0.key == rawKey }) else {
+                    continue
+                }
+                let leadingIndent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+                let valuePart = String(line[line.index(after: eq)...])
+                let trailingComment = extractInlineComment(from: valuePart)
+                lines[idx] = "\(leadingIndent)\(rawKey) = \(pair.value)\(trailingComment)"
+                writtenKeys[sec, default: []].insert(rawKey)
+            }
+        }
+
+        // Insert any missing keys into their existing sections (walking from bottom
+        // to top so earlier insertion indices stay valid).
+        var insertions: [(afterIndex: Int, lines: [String])] = []
+        var missingSections: [(section: String, pairs: [(key: String, value: String)])] = []
+
+        for section in sectionOrder {
+            let remaining = (bySection[section] ?? []).filter {
+                !(writtenKeys[section]?.contains($0.key) ?? false)
+            }
+            guard !remaining.isEmpty else { continue }
+            if let endIdx = sectionEndIndices[section] {
+                insertions.append((endIdx, remaining.map { "\($0.key) = \($0.value)" }))
+            } else {
+                missingSections.append((section, remaining))
+            }
+        }
+
+        for insertion in insertions.sorted(by: { $0.afterIndex > $1.afterIndex }) {
+            lines.insert(contentsOf: insertion.lines, at: insertion.afterIndex + 1)
+        }
+
+        for missing in missingSections {
+            if let last = lines.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
+                lines.append("")
+            }
+            lines.append("[\(missing.section)]")
+            for pair in missing.pairs {
+                lines.append("\(pair.key) = \(pair.value)")
+            }
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Persists `config` into `url` (preserving comments and unrelated keys, or
+    /// starting from `defaultTemplate` when the file does not yet exist).
+    /// Returns the exact TOML text written to disk.
+    @discardableResult
+    public static func save(_ config: AimConfig, to url: URL) throws -> String {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let base: String
+        if FileManager.default.fileExists(atPath: url.path),
+           let existing = try? String(contentsOf: url, encoding: .utf8)
+        {
+            base = existing
+        } else {
+            base = defaultTemplate
+        }
+        let updated = updatingTOML(base, with: config)
+        try updated.write(to: url, atomically: true, encoding: .utf8)
+        return updated
+    }
+
+    private static func parseSectionHeader(_ trimmed: String) -> String? {
+        guard trimmed.hasPrefix("["), !trimmed.hasPrefix("[[") else { return nil }
+        guard let close = trimmed.firstIndex(of: "]") else { return nil }
+        let after = trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces)
+        guard after.isEmpty || after.hasPrefix("#") else { return nil }
+        let name = trimmed[trimmed.index(after: trimmed.startIndex)..<close]
+            .trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? nil : name
+    }
+
+    private static func extractInlineComment(from valuePart: String) -> String {
+        var inDoubleQuotes = false
+        var inSingleQuotes = false
+        var escaped = false
+        var index = valuePart.startIndex
+        while index < valuePart.endIndex {
+            let ch = valuePart[index]
+            if escaped {
+                escaped = false
+            } else if inDoubleQuotes {
+                if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDoubleQuotes = false }
+            } else if inSingleQuotes {
+                if ch == "'" { inSingleQuotes = false }
+            } else {
+                if ch == "\"" {
+                    inDoubleQuotes = true
+                } else if ch == "'" {
+                    inSingleQuotes = true
+                } else if ch == "#" {
+                    // Preserve spacing right before `#`.
+                    var start = index
+                    while start > valuePart.startIndex {
+                        let prev = valuePart.index(before: start)
+                        if valuePart[prev] == " " || valuePart[prev] == "\t" {
+                            start = prev
+                        } else {
+                            break
+                        }
+                    }
+                    let comment = String(valuePart[start...])
+                    return comment.hasPrefix(" ") || comment.hasPrefix("\t") ? comment : " " + comment
+                }
+            }
+            index = valuePart.index(after: index)
+        }
+        return ""
+    }
+
+    private static func formatTOMLString(_ raw: String) -> String {
+        let escaped = raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\t", with: "\\t")
+        return "\"\(escaped)\""
+    }
+
+    private static func formatTOMLDouble(_ value: Double, places: Int) -> String {
+        String(format: "%.\(places)f", value)
+    }
+
+    private static func formatTOMLOpacity(_ value: Double) -> String {
+        let clamped = value.isFinite ? min(1.0, max(0.0, value)) : 1.0
+        if clamped >= 0.999 { return "1.0" }
+        if clamped <= 0.001 { return "0.0" }
+        return String(format: "%.2f", clamped)
+    }
+
     /// Well-commented default `config.toml` template documenting every option.
     public static let defaultTemplate = """
     # Aim configuration (~/.config/aim/config.toml)

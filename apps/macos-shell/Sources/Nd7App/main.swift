@@ -74,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Flush any debounced UI settings changes to ~/.config/aim/config.toml.
+        settings?.persistConfigNow()
         // Disconnect cleanly from nd7d WITHOUT killing the daemon or its panes.
         daemonBackend?.disconnect()
         daemonBackend = nil

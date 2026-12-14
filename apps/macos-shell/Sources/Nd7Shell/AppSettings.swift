@@ -35,12 +35,19 @@ public final class AppSettings {
     public private(set) var configFileExisted: Bool = false
 
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let persistToConfigFile: Bool
     @ObservationIgnored private var watcher: AimConfigWatcher?
     @ObservationIgnored private var isApplyingConfig = false
+    @ObservationIgnored private var baselineFontSize: Double
+    @ObservationIgnored private var lastWrittenTOML: String?
+    @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
 
     public var themeID: String {
         didSet {
-            if !isApplyingConfig { defaults.set(themeID, forKey: Keys.themeID) }
+            if !isApplyingConfig {
+                defaults.set(themeID, forKey: Keys.themeID)
+                syncAndScheduleConfigSave()
+            }
         }
     }
 
@@ -48,7 +55,10 @@ public final class AppSettings {
 
     public var fontFamily: String {
         didSet {
-            if !isApplyingConfig { defaults.set(fontFamily, forKey: Keys.fontFamily) }
+            if !isApplyingConfig {
+                defaults.set(fontFamily, forKey: Keys.fontFamily)
+                syncAndScheduleConfigSave()
+            }
         }
     }
 
@@ -59,11 +69,18 @@ public final class AppSettings {
                 fontSize = clamped
                 return
             }
-            if !isApplyingConfig { defaults.set(fontSize, forKey: Keys.fontSize) }
+            if !isApplyingConfig {
+                defaults.set(fontSize, forKey: Keys.fontSize)
+                syncAndScheduleConfigSave()
+            }
         }
     }
 
-    public var lineHeight: Double
+    public var lineHeight: Double {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
     public var padding: Double {
         didSet {
             let clamped = min(24, max(0, padding.rounded()))
@@ -71,7 +88,10 @@ public final class AppSettings {
                 padding = clamped
                 return
             }
-            if !isApplyingConfig { defaults.set(padding, forKey: Keys.padding) }
+            if !isApplyingConfig {
+                defaults.set(padding, forKey: Keys.padding)
+                syncAndScheduleConfigSave()
+            }
         }
     }
     public var opacity: Double {
@@ -81,29 +101,57 @@ public final class AppSettings {
                 opacity = clamped
                 return
             }
-            if !isApplyingConfig { defaults.set(opacity, forKey: Keys.opacity) }
+            if !isApplyingConfig {
+                defaults.set(opacity, forKey: Keys.opacity)
+                syncAndScheduleConfigSave()
+            }
         }
     }
     public var backgroundBlur: Bool {
         didSet {
-            if !isApplyingConfig { defaults.set(backgroundBlur, forKey: Keys.backgroundBlur) }
+            if !isApplyingConfig {
+                defaults.set(backgroundBlur, forKey: Keys.backgroundBlur)
+                syncAndScheduleConfigSave()
+            }
         }
     }
-    public var quitOnLastWindowClose: Bool
-    public var copyOnSelect: Bool
-    public var optionAsAlt: AimOptionAsAlt
-    public var macosEditingShortcuts: Bool
+    public var quitOnLastWindowClose: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var copyOnSelect: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var optionAsAlt: AimOptionAsAlt {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var macosEditingShortcuts: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
     public var keybindings: AimConfig.Keybindings
 
     public var cursorStyle: TerminalCursorStyle {
         didSet {
-            if !isApplyingConfig { defaults.set(cursorStyle.rawValue, forKey: Keys.cursorStyle) }
+            if !isApplyingConfig {
+                defaults.set(cursorStyle.rawValue, forKey: Keys.cursorStyle)
+                syncAndScheduleConfigSave()
+            }
         }
     }
 
     public var cursorBlink: Bool {
         didSet {
-            if !isApplyingConfig { defaults.set(cursorBlink, forKey: Keys.cursorBlink) }
+            if !isApplyingConfig {
+                defaults.set(cursorBlink, forKey: Keys.cursorBlink)
+                syncAndScheduleConfigSave()
+            }
         }
     }
 
@@ -126,10 +174,12 @@ public final class AppSettings {
     public init(
         defaults: UserDefaults = .standard,
         configURL: URL = AimConfig.resolvePath(),
-        watchConfig: Bool = false
+        watchConfig: Bool = false,
+        persistToConfigFile: Bool? = nil
     ) {
         self.defaults = defaults
         self.configURL = configURL
+        self.persistToConfigFile = persistToConfigFile ?? watchConfig
 
         let loaded = AimConfig.load(from: configURL)
         self.config = loaded.config
@@ -163,6 +213,7 @@ public final class AppSettings {
         }
 
         self.lineHeight = loaded.config.font.lineHeight
+        self.baselineFontSize = Self.clampFontSize(loaded.config.font.size)
         if loaded.fileExisted {
             self.padding = loaded.config.window.padding
         } else if let storedPad = defaults.object(forKey: Keys.padding) as? Double {
@@ -239,14 +290,24 @@ public final class AppSettings {
     /// syntax errors and applying every updated knob live.
     @discardableResult
     public func reloadConfig() -> AimConfigLoadResult {
+        if let lastWrittenTOML,
+           let diskText = try? String(contentsOf: configURL, encoding: .utf8),
+           diskText == lastWrittenTOML
+        {
+            return AimConfigLoadResult(
+                config: config, warnings: configWarnings, fileExisted: true, succeeded: true
+            )
+        }
         let result = AimConfig.load(from: configURL, fallback: config)
         configWarnings = result.warnings
         configFileExisted = result.fileExisted
         Self.logWarnings(result.warnings)
         guard result.succeeded else { return result }
 
+        lastWrittenTOML = nil
         config = result.config
         if result.fileExisted {
+            baselineFontSize = Self.clampFontSize(result.config.font.size)
             isApplyingConfig = true
             themeID = result.config.colors.preset
             colorOverrides = result.config.colors
@@ -266,6 +327,55 @@ public final class AppSettings {
             isApplyingConfig = false
         }
         return result
+    }
+
+    /// Writes any pending UI preference changes straight into `config.toml`
+    /// immediately (preserving user comments and unrelated keys).
+    public func persistConfigNow() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        syncConfigFromLiveProperties()
+        guard persistToConfigFile else { return }
+        do {
+            let written = try AimConfig.save(config, to: configURL)
+            lastWrittenTOML = written
+            let wasMissing = !configFileExisted
+            configFileExisted = true
+            if wasMissing {
+                watcher?.start()
+            }
+        } catch {
+            let message = "aim config: could not save \(configURL.path): \(error.localizedDescription)"
+            configWarnings = [message]
+            fputs(message + "\n", stderr)
+        }
+    }
+
+    private func syncConfigFromLiveProperties() {
+        config.colors.preset = themeID
+        config.font.family = fontFamily
+        config.font.size = fontSize
+        config.font.lineHeight = lineHeight
+        config.window.padding = padding
+        config.window.opacity = opacity
+        config.window.backgroundBlur = backgroundBlur
+        config.window.quitOnLastWindowClose = quitOnLastWindowClose
+        config.terminal.cursorStyle = Self.aimCursorStyle(from: cursorStyle)
+        config.terminal.cursorBlink = cursorBlink
+        config.terminal.copyOnSelect = copyOnSelect
+        config.terminal.optionAsAlt = optionAsAlt
+        config.terminal.macosEditingShortcuts = macosEditingShortcuts
+    }
+
+    private func syncAndScheduleConfigSave() {
+        syncConfigFromLiveProperties()
+        guard persistToConfigFile else { return }
+        pendingSaveTask?.cancel()
+        pendingSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            self?.persistConfigNow()
+        }
     }
 
     /// Ensures `~/.config/aim/config.toml` exists with the commented default
@@ -328,10 +438,11 @@ public final class AppSettings {
     }
 
     public func resetFontSize() {
-        fontSize = Self.clampFontSize(config.font.size)
+        fontSize = Self.clampFontSize(baselineFontSize)
     }
 
     public func resetToDefaults() {
+        isApplyingConfig = true
         themeID = ThemeCatalog.defaultThemeID
         colorOverrides = AimConfig.Colors(preset: ThemeCatalog.defaultThemeID)
         fontFamily = "SF Mono"
@@ -349,6 +460,16 @@ public final class AppSettings {
         showBusyIndicators = true
         showPaneHeaders = true
         closeOnCleanExit = true
+        isApplyingConfig = false
+        defaults.set(themeID, forKey: Keys.themeID)
+        defaults.set(fontFamily, forKey: Keys.fontFamily)
+        defaults.set(fontSize, forKey: Keys.fontSize)
+        defaults.set(padding, forKey: Keys.padding)
+        defaults.set(opacity, forKey: Keys.opacity)
+        defaults.set(backgroundBlur, forKey: Keys.backgroundBlur)
+        defaults.set(cursorStyle.rawValue, forKey: Keys.cursorStyle)
+        defaults.set(cursorBlink, forKey: Keys.cursorBlink)
+        persistConfigNow()
     }
 
     /// Monospaced font families installed on this Mac, sorted alphabetically.
@@ -366,6 +487,14 @@ public final class AppSettings {
     }
 
     private static func cursorStyle(from style: AimCursorStyle) -> TerminalCursorStyle {
+        switch style {
+        case .block: .block
+        case .bar: .bar
+        case .underline: .underline
+        }
+    }
+
+    private static func aimCursorStyle(from style: TerminalCursorStyle) -> AimCursorStyle {
         switch style {
         case .block: .block
         case .bar: .bar

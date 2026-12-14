@@ -1462,10 +1462,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             let theme = settings.theme
             let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
             host.appearance = NSAppearance(named: appearanceName)
+            baseEffectView.material = .underWindowBackground
             baseEffectView.isHidden = !settings.backgroundBlur
             let isTranslucent = settings.opacity < 0.999
             let baseTint = isTranslucent
-                ? theme.backgroundNSColor.withAlphaComponent(theme.isDark ? 0.24 : 0.28)
+                ? theme.backgroundNSColor.withAlphaComponent(theme.isDark ? 0.24 : 0.24)
                 : theme.baseLayerTintColor
             baseTintView.layer?.backgroundColor = baseTint.cgColor
             collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)

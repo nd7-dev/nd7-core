@@ -2,6 +2,7 @@ import Foundation
 import Testing
 
 import Nd7CoreModel
+import Nd7Shell
 
 @MainActor
 struct AimConfigTests {
@@ -247,5 +248,123 @@ struct AimConfigTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(reloadCount >= 1)
+    }
+
+    @Test func updatingTOMLPreservesCommentsInlineCommentsAndCustomOverrides() {
+        let initial = """
+        # My custom Aim config
+
+        [font]
+        family = "SF Mono"   # keep this comment
+        size = 13.0
+
+        [colors]
+        preset = "aim-dark"
+        background = "#112233"
+
+        [window]
+        padding = 8
+        opacity = 1.0
+
+        [terminal]
+        shell = "/bin/zsh"
+        cursor_style = "block"   # "block" | "bar" | "underline"
+
+        [keybindings]
+        new_window = "cmd+n"
+        """
+
+        var updatedConfig = AimConfig.parse(initial).config
+        updatedConfig.font.family = "JetBrainsMono Nerd Font Mono"
+        updatedConfig.font.size = 16.0
+        updatedConfig.colors.preset = "cobalt-foundry"
+        updatedConfig.window.padding = 4
+        updatedConfig.window.opacity = 0.75
+        updatedConfig.window.backgroundBlur = false
+        updatedConfig.terminal.cursorStyle = .bar
+        updatedConfig.terminal.cursorBlink = true
+        updatedConfig.terminal.optionAsAlt = .both
+        updatedConfig.terminal.macosEditingShortcuts = false
+
+        let written = AimConfig.updatingTOML(initial, with: updatedConfig)
+        #expect(written.contains("# My custom Aim config"))
+        #expect(written.contains("# keep this comment"))
+        #expect(written.contains("# \"block\" | \"bar\" | \"underline\""))
+        #expect(written.contains("background = \"#112233\""))
+        #expect(written.contains("shell = \"/bin/zsh\""))
+        #expect(written.contains("new_window = \"cmd+n\""))
+
+        let reparsed = AimConfig.parse(written)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(reparsed.config.font.family == "JetBrainsMono Nerd Font Mono")
+        #expect(reparsed.config.font.size == 16.0)
+        #expect(reparsed.config.colors.preset == "cobalt-foundry")
+        #expect(reparsed.config.colors.background == "#112233")
+        #expect(reparsed.config.window.padding == 4)
+        #expect(abs(reparsed.config.window.opacity - 0.75) < 0.001)
+        #expect(!reparsed.config.window.backgroundBlur)
+        #expect(reparsed.config.terminal.shell == "/bin/zsh")
+        #expect(reparsed.config.terminal.cursorStyle == .bar)
+        #expect(reparsed.config.terminal.cursorBlink)
+        #expect(reparsed.config.terminal.optionAsAlt == .both)
+        #expect(!reparsed.config.terminal.macosEditingShortcuts)
+        #expect(reparsed.config.keybindings["new_window"] == "cmd+n")
+    }
+
+    @Test func appSettingsPersistsUIChangesBackToConfigFileAndReloadsCleanly() throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let configURL = dir.appendingPathComponent("config.toml")
+        let suiteName = "aim.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(
+            defaults: defaults,
+            configURL: configURL,
+            watchConfig: false,
+            persistToConfigFile: true
+        )
+        settings.themeID = "cobalt-foundry"
+        settings.fontFamily = "JetBrainsMono Nerd Font Mono"
+        settings.fontSize = 17
+        settings.padding = 4
+        settings.opacity = 0.80
+        settings.backgroundBlur = true
+        settings.cursorStyle = .underline
+        settings.cursorBlink = true
+        settings.copyOnSelect = true
+        settings.optionAsAlt = .left
+        settings.macosEditingShortcuts = false
+        settings.persistConfigNow()
+
+        #expect(FileManager.default.fileExists(atPath: configURL.path))
+
+        // Reload in a brand-new AppSettings with fresh UserDefaults to prove
+        // every UI setting round-tripped strictly through config.toml.
+        let freshSuite = "aim.test.fresh.\(UUID().uuidString)"
+        let freshDefaults = try #require(UserDefaults(suiteName: freshSuite))
+        defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+
+        let reloaded = AppSettings(
+            defaults: freshDefaults,
+            configURL: configURL,
+            watchConfig: false,
+            persistToConfigFile: false
+        )
+        #expect(reloaded.configFileExisted)
+        #expect(reloaded.configWarnings.isEmpty)
+        #expect(reloaded.themeID == "cobalt-foundry")
+        #expect(reloaded.fontFamily == "JetBrainsMono Nerd Font Mono")
+        #expect(reloaded.fontSize == 17)
+        #expect(reloaded.padding == 4)
+        #expect(abs(reloaded.opacity - 0.80) < 0.001)
+        #expect(reloaded.backgroundBlur)
+        #expect(reloaded.cursorStyle == .underline)
+        #expect(reloaded.cursorBlink)
+        #expect(reloaded.copyOnSelect)
+        #expect(reloaded.optionAsAlt == .left)
+        #expect(!reloaded.macosEditingShortcuts)
     }
 }
