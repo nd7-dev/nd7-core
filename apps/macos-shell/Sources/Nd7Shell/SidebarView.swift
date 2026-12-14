@@ -84,7 +84,19 @@ private struct WindowRow: View {
             // The busy indicator lands at the trailing edge, so a long label
             // stops short of it rather than running under it.
             Spacer(minLength: 20)
+            if isBusy {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .symbolEffect(.variableColor.iterative)
+            }
         }
+    }
+
+    /// One pane working marks the whole row, as in Rex: the row stands for
+    /// the window, and the user wants to know that something in it is moving.
+    private var isBusy: Bool {
+        window.blocks.values.contains { $0.activity == .busy }
     }
 
     /// What the window's focused pane runs, or its first pane when nothing
