@@ -38,8 +38,14 @@ const D: u8 = 3;
 /// The entry is keyed by the codepoint and the font size, which is what the cell
 /// size is derived from; the atlas is cleared on a font size or scale change, so
 /// no entry outlives the geometry it was drawn for.
+/// Whether `cp` is drawn by this module instead of taken from a font.
+#[inline]
+pub(crate) const fn is_builtin(cp: u32) -> bool {
+    matches!(cp, 0x2500..=0x259F | 0xE0B0..=0xE0B7)
+}
+
 pub fn builtin_glyph(cp: u32, metrics: CellMetrics, atlas: &mut GlyphAtlas) -> Option<CachedGlyph> {
-    if !matches!(cp, 0x2500..=0x259F | 0xE0B0..=0xE0B7) {
+    if !is_builtin(cp) {
         return None;
     }
     let key = GlyphKey {

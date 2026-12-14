@@ -6,9 +6,15 @@ os Darwin 27.2.0
 cell 16x32 pad 16x16 scale 2 font 13
 font 192120460 /System/Library/Fonts/Apple Color Emoji.ttc
 font 895440 /System/Library/Fonts/Apple Symbols.ttf
+font 967408 /System/Library/Fonts/GeezaPro.ttc
 font 23510656 /System/Library/Fonts/Hiragino Sans GB.ttc
+font 1379960 /System/Library/Fonts/Kohinoor.ttc
 font 2134132 /System/Library/Fonts/Menlo.ttc
+font 719968 /System/Library/Fonts/SFArabic.ttf
+font 62376 /System/Library/Fonts/SFHebrew.ttf
 font 23278008 /System/Library/Fonts/Supplemental/Arial Unicode.ttf
+font 303740 /System/Library/Fonts/Supplemental/Ayuthaya.ttf
+font 1503124 /System/Library/Fonts/Supplemental/Thonburi.ttc
 
 # `known-wrong` marks a reference that records output we know is wrong.
 case sgr-styles ok
@@ -16,6 +22,6 @@ case colors-256 ok
 case colors-truecolor ok
 case cjk-emoji-combining ok
 case box-powerline-arrows ok
-case arabic known-wrong Arabic is wrong in every line: isolated letter forms, left to right, no lam-alef ligature, harakat drawn after the base letter
-case scripts known-wrong Hebrew, Persian and Urdu run left to right, and the Persian and Urdu letters keep their isolated forms. Devanagari shapes each cell on its own, so the conjunct of स्त never forms. Thai is right
+case arabic ok
+case scripts ok
 case selection-overlay ok

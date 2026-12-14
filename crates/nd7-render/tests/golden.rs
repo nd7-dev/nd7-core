@@ -391,10 +391,7 @@ fn cases() -> Vec<Case> {
                  lam-alef: \u{644}\u{627} \u{633}\u{644}\u{627}\u{645}\r\n\
                  ref:      |0123456789|"
             ),
-            Some(
-                "Arabic is wrong in every line: isolated letter forms, left to right, \
-                 no lam-alef ligature, harakat drawn after the base letter",
-            ),
+            None,
         ),
         pixel(
             "scripts",
@@ -407,11 +404,7 @@ fn cases() -> Vec<Case> {
                  hindi:   \u{928}\u{92E}\u{938}\u{94D}\u{924}\u{947} \u{926}\u{941}\u{928}\u{93F}\u{92F}\u{93E}\r\n\
                  thai:    \u{E2A}\u{E27}\u{E31}\u{E2A}\u{E14}\u{E35}\u{E0A}\u{E32}\u{E27}\u{E42}\u{E25}\u{E01}"
             ),
-            Some(
-                "Hebrew, Persian and Urdu run left to right, and the Persian and Urdu \
-                 letters keep their isolated forms. Devanagari shapes each cell on its \
-                 own, so the conjunct of \u{938}\u{94D}\u{924} never forms. Thai is right",
-            ),
+            None,
         ),
         Case {
             name: "selection-overlay",
@@ -429,7 +422,7 @@ fn cases() -> Vec<Case> {
             format!("{HIDE_CURSOR}\u{628}\u{628}\u{628}\u{628}"),
             &[Check {
                 name: "initial-form-differs-from-medial",
-                known_broken: true,
+                known_broken: false,
                 run: check_arabic_joining,
             }],
         ),
@@ -441,12 +434,12 @@ fn cases() -> Vec<Case> {
             &[
                 Check {
                     name: "first-letter-is-right-most",
-                    known_broken: true,
+                    known_broken: false,
                     run: check_arabic_first_right,
                 },
                 Check {
                     name: "last-letter-is-left-most",
-                    known_broken: true,
+                    known_broken: false,
                     run: check_arabic_last_left,
                 },
             ],
@@ -458,7 +451,7 @@ fn cases() -> Vec<Case> {
             format!("{HIDE_CURSOR}\u{5E9}\u{5DC}\u{5D5}\u{5DD}"),
             &[Check {
                 name: "last-letter-is-left-most",
-                known_broken: true,
+                known_broken: false,
                 run: check_hebrew_last_left,
             }],
         ),
@@ -480,7 +473,7 @@ fn cases() -> Vec<Case> {
                 },
                 Check {
                     name: "arabic-run-is-reversed",
-                    known_broken: true,
+                    known_broken: false,
                     run: check_mixed_arabic,
                 },
             ],
@@ -492,7 +485,7 @@ fn cases() -> Vec<Case> {
             format!("{HIDE_CURSOR}\u{644}\u{627}"),
             &[Check {
                 name: "ligature-differs-from-isolated-parts",
-                known_broken: true,
+                known_broken: false,
                 run: check_lam_alef,
             }],
         ),
@@ -503,7 +496,7 @@ fn cases() -> Vec<Case> {
             format!("{HIDE_CURSOR}\u{628}\u{650}"),
             &[Check {
                 name: "mark-stays-over-the-base-letter",
-                known_broken: true,
+                known_broken: false,
                 run: check_harakat,
             }],
         ),

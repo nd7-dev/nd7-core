@@ -8,7 +8,9 @@ mod builtin;
 pub mod ffi;
 pub mod font;
 pub mod gpu;
+mod layout;
 pub mod scene;
+mod shaper;
 pub mod surface;
 
 /// Crate version exposed to native clients.

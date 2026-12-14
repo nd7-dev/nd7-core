@@ -1,12 +1,12 @@
-//! Portable Rust font discovery, shaping, and rasterization (`fontdb` + `swash`).
+//! Portable Rust font discovery, shaping, and rasterization (`fontdb` + `shaper` + `swash`).
 //!
 //! Works identically on macOS and Linux without CoreText or FreeType:
-//! - Fast-loads primary monospace + emoji/symbol fonts on startup (< 5 ms),
+//! - Fast-loads primary monospace + emoji/symbol/complex-script fonts on demand,
 //!   lazily scanning the full `fontdb::Database` only if a custom family or
 //!   uncovered fallback glyph is encountered.
-//! - Shapes grapheme clusters via `swash::shape` and rasterizes monochrome
-//!   outlines (`AtlasKind::Mask`) and color emoji bitmaps/COLR (`AtlasKind::Color`)
-//!   into [`GlyphAtlas`].
+//! - Shapes runs via the internal [`crate::shaper`] boundary and rasterizes
+//!   monochrome outlines (`AtlasKind::Mask`) and color emoji bitmaps/COLR
+//!   (`AtlasKind::Color`) with `swash::scale` into [`GlyphAtlas`].
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -16,10 +16,10 @@ use std::sync::Arc;
 use fontdb::{Database, Family, ID, Query, Style as DbStyle, Weight};
 use memmap2::Mmap;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
-use swash::shape::ShapeContext;
 use swash::{CacheKey, FontRef};
 
 use crate::atlas::{AtlasKind, CachedGlyph, GlyphAtlas, GlyphBitmap, GlyphKey};
+use crate::shaper::{Direction, ShapedGlyph, Shaper, ShaperFace, TextShaper};
 
 /// Font style slot for a terminal cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,11 +119,19 @@ impl FontBytes {
     }
 }
 
+impl AsRef<[u8]> for FontBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 struct LoadedFont {
     data: Arc<FontBytes>,
     offset: u32,
     key: CacheKey,
     is_color_emoji: bool,
+    shaper_face: Option<ShaperFace>,
 }
 
 impl LoadedFont {
@@ -131,11 +139,14 @@ impl LoadedFont {
         let font = FontRef::from_index(data.as_slice(), index as usize)?;
         let offset = font.offset;
         let key = font.key;
+        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
+        let shaper_face = ShaperFace::new(blob, index);
         Some(Self {
             data,
             offset,
             key,
             is_color_emoji,
+            shaper_face,
         })
     }
 
@@ -177,12 +188,18 @@ pub struct FontEngine {
     /// Requested family name (None = auto monospace).
     requested_family: Option<String>,
     metrics: CellMetrics,
-    shape_ctx: ShapeContext,
+    shaper: Shaper,
     scale_ctx: ScaleContext,
+    /// Monotonically incremented whenever font size, scale, or caches are invalidated.
+    cache_generation: u64,
     /// Fast O(1) cache for printable ASCII `0x20..=0x7E` per style.
     ascii_cache: [[Option<CachedGlyph>; 96]; 4],
-    /// Cache for non-ASCII single chars and multi-codepoint grapheme clusters.
+    /// Cache for single-cluster shaping calls (`shape_cluster`).
     cluster_cache: HashMap<ClusterCacheKey, Vec<PositionedGlyph>>,
+    /// Per-character font selection cache keyed by `(char, style, prefer_emoji)`.
+    fallback_cache: HashMap<(char, FontStyle, bool), Option<(u16, bool)>>,
+    /// Scratch buffer used by `shape_cluster_uncached`.
+    scratch_shaped: Vec<ShapedGlyph>,
 }
 
 /// Curated fast-path system font files so startup does not scan 500+ fonts.
@@ -194,13 +211,25 @@ const FAST_MONO_PATHS: &[&str] = &[
     "/System/Library/Fonts/Monaco.ttf",
 ];
 
+/// Ordered fallback faces on macOS: emoji, symbols, native complex-script faces
+/// (Arabic, Hebrew, Devanagari, Thai), CJK, then broad catch-all last so
+/// `Arial Unicode` never shadows script faces with modern layout tables.
 #[cfg(target_os = "macos")]
-const FAST_FALLBACK_PATHS: &[&str] = &[
-    "/System/Library/Fonts/Apple Color Emoji.ttc",
-    "/System/Library/Fonts/Apple Symbols.ttf",
-    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-    "/System/Library/Fonts/PingFang.ttc",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+const FAST_FALLBACK_PATHS: &[(&str, bool)] = &[
+    ("/System/Library/Fonts/Apple Color Emoji.ttc", true),
+    ("/System/Library/Fonts/Apple Symbols.ttf", false),
+    ("/System/Library/Fonts/SFArabic.ttf", false),
+    ("/System/Library/Fonts/GeezaPro.ttc", false),
+    ("/System/Library/Fonts/SFHebrew.ttf", false),
+    ("/System/Library/Fonts/Kohinoor.ttc", false),
+    ("/System/Library/Fonts/Supplemental/Thonburi.ttc", false),
+    ("/System/Library/Fonts/Supplemental/Ayuthaya.ttf", false),
+    ("/System/Library/Fonts/PingFang.ttc", false),
+    ("/System/Library/Fonts/Hiragino Sans GB.ttc", false),
+    (
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        false,
+    ),
 ];
 
 #[cfg(not(target_os = "macos"))]
@@ -215,9 +244,25 @@ const FAST_MONO_PATHS: &[&str] = &[
 ];
 
 #[cfg(not(target_os = "macos"))]
-const FAST_FALLBACK_PATHS: &[&str] = &[
-    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+const FAST_FALLBACK_PATHS: &[(&str, bool)] = &[
+    ("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", true),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        false,
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+        false,
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        false,
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        false,
+    ),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", false),
 ];
 
 const PREFERRED_MONO_FAMILIES: &[&str] = &[
@@ -245,10 +290,13 @@ impl FontEngine {
             id_to_font: HashMap::new(),
             requested_family: family.filter(|s| !s.is_empty()).map(str::to_owned),
             metrics: CellMetrics::fallback(font_size_pt, scale_factor),
-            shape_ctx: ShapeContext::new(),
+            shaper: Shaper::new(),
             scale_ctx: ScaleContext::new(),
+            cache_generation: 1,
             ascii_cache: [[None; 96]; 4],
             cluster_cache: HashMap::with_capacity(256),
+            fallback_cache: HashMap::with_capacity(256),
+            scratch_shaped: Vec::with_capacity(16),
         };
         engine.load_initial_fonts();
         engine.recompute_metrics(font_size_pt, scale_factor);
@@ -305,6 +353,12 @@ impl FontEngine {
     pub fn clear_caches(&mut self) {
         self.ascii_cache = [[None; 96]; 4];
         self.cluster_cache.clear();
+        self.cache_generation = self.cache_generation.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn cache_generation(&self) -> u64 {
+        self.cache_generation
     }
 
     fn load_initial_fonts(&mut self) {
@@ -331,26 +385,27 @@ impl FontEngine {
             return;
         }
         self.fallbacks_loaded = true;
-        for p in FAST_FALLBACK_PATHS {
+        for &(p, is_emoji) in FAST_FALLBACK_PATHS {
             let path = Path::new(p);
-            if path.exists() {
-                let _ = self.db.load_font_file(path);
+            if !path.exists() {
+                continue;
             }
-        }
-        let fallback_families = [
-            ("Apple Color Emoji", true),
-            ("Noto Color Emoji", true),
-            ("Apple Symbols", false),
-            ("PingFang SC", false),
-            ("Hiragino Sans GB", false),
-            ("Arial Unicode MS", false),
-            ("DejaVu Sans", false),
-        ];
-        for (name, is_emoji) in fallback_families {
-            if let Some(id) = self.db.query(&Query {
-                families: &[Family::Name(name)],
-                ..Query::default()
-            }) && let Some(idx) = self.load_face_by_id(id, is_emoji)
+            let _ = self.db.load_font_file(path);
+            // Pick the regular-weight upright face from this file so TTC
+            // collections (e.g. GeezaPro, Kohinoor, Hiragino) choose Regular
+            // deterministically regardless of internal dot-prefixed family names.
+            let best_id = self
+                .db
+                .faces()
+                .filter(|f| matches!(&f.source, fontdb::Source::File(fp) if fp == path))
+                .min_by_key(|f| {
+                    let italic_pen = u32::from(f.style != DbStyle::Normal);
+                    let weight_pen = f.weight.0.abs_diff(Weight::NORMAL.0) as u32;
+                    (italic_pen, weight_pen, f.index)
+                })
+                .map(|f| f.id);
+            if let Some(id) = best_id
+                && let Some(idx) = self.load_face_by_id(id, is_emoji)
                 && !self.fallbacks.contains(&idx)
             {
                 self.fallbacks.push(idx);
@@ -593,42 +648,101 @@ impl FontEngine {
             };
 
         let is_color_emoji = self.fonts[usize::from(font_idx)].is_color_emoji;
-        let font_size = self.metrics.font_size_px;
+        let mut shaped = std::mem::take(&mut self.scratch_shaped);
+        self.shape_run_into(font_idx, text, None, Direction::Ltr, &mut shaped);
 
-        // Shape the cluster using swash.
-        let mut shaper = self
-            .shape_ctx
-            .builder(self.fonts[usize::from(font_idx)].as_ref())
-            .size(font_size)
-            .build();
-        shaper.add_str(text);
-
-        let mut raw_glyphs: Vec<(u16, f32, f32, f32)> = Vec::new();
-        shaper.shape_with(|cluster| {
-            for g in cluster.glyphs {
-                raw_glyphs.push((g.id, g.x, g.y, g.advance));
-            }
-        });
-
-        let mut out = Vec::with_capacity(raw_glyphs.len());
+        let mut out = Vec::with_capacity(shaped.len());
         let mut pen_x = 0.0f32;
-        for (gid, gx, gy, advance) in raw_glyphs {
-            if gid == 0 {
+        for g in &shaped {
+            if g.glyph_id == 0 {
                 continue;
             }
-            let cached =
-                self.rasterize_glyph(font_idx, gid, synth_bold && !is_color_emoji, wide, atlas);
+            let cached = self.rasterize_glyph(
+                font_idx,
+                g.glyph_id,
+                synth_bold && !is_color_emoji,
+                wide,
+                atlas,
+            );
             out.push(PositionedGlyph {
                 cached,
-                x_offset: pen_x + gx,
-                y_offset: gy,
+                x_offset: pen_x + g.x_offset,
+                y_offset: g.y_offset,
             });
-            pen_x += advance;
+            pen_x += g.x_advance;
         }
+        self.scratch_shaped = shaped;
         out
     }
 
-    fn select_font_for_char(
+    /// Shape a single-font, single-direction run into `out` via the internal shaper.
+    pub(crate) fn shape_run_into(
+        &mut self,
+        font_idx: u16,
+        text: &str,
+        script_tag: Option<&str>,
+        direction: Direction,
+        out: &mut Vec<ShapedGlyph>,
+    ) {
+        out.clear();
+        let Some(face) = self
+            .fonts
+            .get(usize::from(font_idx))
+            .and_then(|f| f.shaper_face.as_ref())
+        else {
+            return;
+        };
+        self.shaper.shape(
+            face,
+            text,
+            script_tag,
+            direction,
+            self.metrics.font_size_px,
+            out,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn face_has_glyph(&self, font_idx: u16, ch: char) -> bool {
+        self.fonts
+            .get(usize::from(font_idx))
+            .is_some_and(|f| f.has_glyph(ch))
+    }
+
+    #[inline]
+    pub(crate) fn face_is_color_emoji(&self, font_idx: u16) -> bool {
+        self.fonts
+            .get(usize::from(font_idx))
+            .is_some_and(|f| f.is_color_emoji)
+    }
+
+    pub(crate) fn rasterize_shaped_glyph(
+        &mut self,
+        font_idx: u16,
+        glyph_id: u16,
+        synthetic_bold: bool,
+        wide: bool,
+        atlas: &mut GlyphAtlas,
+    ) -> CachedGlyph {
+        self.rasterize_glyph(font_idx, glyph_id, synthetic_bold, wide, atlas)
+    }
+
+    pub(crate) fn select_font_for_char(
+        &mut self,
+        ch: char,
+        style: FontStyle,
+        prefer_emoji: bool,
+    ) -> Option<(u16, bool)> {
+        let cache_key = (ch, style, prefer_emoji);
+        if let Some(&cached) = self.fallback_cache.get(&cache_key) {
+            return cached;
+        }
+        let found = self.select_font_for_char_uncached(ch, style, prefer_emoji);
+        self.fallback_cache.insert(cache_key, found);
+        found
+    }
+
+    fn select_font_for_char_uncached(
         &mut self,
         ch: char,
         style: FontStyle,
@@ -653,7 +767,8 @@ impl FontEngine {
         self.ensure_fast_fallbacks_loaded();
         for &idx in &self.fallbacks {
             if self.fonts[usize::from(idx)].has_glyph(ch) {
-                return Some((idx, false));
+                let synth_bold = style.is_bold() && !self.fonts[usize::from(idx)].is_color_emoji;
+                return Some((idx, synth_bold));
             }
         }
 
@@ -674,7 +789,7 @@ impl FontEngine {
                     && self.fonts[usize::from(idx)].has_glyph(ch)
                 {
                     self.fallbacks.push(idx);
-                    return Some((idx, false));
+                    return Some((idx, style.is_bold() && !is_emoji));
                 }
             }
         }
@@ -824,7 +939,7 @@ impl FontEngine {
     }
 }
 
-fn is_likely_emoji(text: &str) -> bool {
+pub(crate) fn is_likely_emoji(text: &str) -> bool {
     if text.contains('\u{FE0F}') || text.contains('\u{200D}') {
         return true;
     }

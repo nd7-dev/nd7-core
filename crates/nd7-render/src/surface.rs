@@ -583,7 +583,7 @@ impl Surface {
         }
 
         // Local selection gesture handling (Left button press / drag / release).
-        let Some(pin) = self.pixel_to_screen_point(event.pos) else {
+        let Some((pin, logical_xpos)) = self.pixel_to_screen_point(event.pos) else {
             return false;
         };
         let geom = self.gesture_geometry();
@@ -596,7 +596,7 @@ impl Surface {
                     GesturePress {
                         time_ns: Some(now_ns),
                         pin,
-                        xpos: f64::from(event.pos.x),
+                        xpos: logical_xpos,
                         ypos: f64::from(event.pos.y),
                         max_distance: f64::from(self.fonts.metrics().width_px),
                         repeat_interval_ns: MULTI_CLICK_INTERVAL_NS,
@@ -618,7 +618,7 @@ impl Surface {
                     &self.terminal,
                     GestureDrag {
                         pin,
-                        xpos: f64::from(event.pos.x),
+                        xpos: logical_xpos,
                         ypos: f64::from(event.pos.y),
                         rectangle: rect_mode,
                         word_boundary_codepoints: DEFAULT_WORD_BOUNDARIES,
@@ -780,7 +780,7 @@ impl Surface {
         }
     }
 
-    fn pixel_to_screen_point(&self, pos: MousePosition) -> Option<ScreenPoint> {
+    fn pixel_to_screen_point(&self, pos: MousePosition) -> Option<(ScreenPoint, f64)> {
         let cols = self.terminal.cols();
         let rows = self.terminal.rows();
         if cols == 0 || rows == 0 {
@@ -789,12 +789,24 @@ impl Surface {
         let m = self.fonts.metrics();
         let tx = (pos.x - self.padding_px.0).max(0.0);
         let ty = (pos.y - self.padding_px.1).max(0.0);
-        let col = ((tx / m.width_px) as u16).min(cols - 1);
+        let vis_col = ((tx / m.width_px) as u16).min(cols - 1);
         let vp_row = ((ty / m.height_px) as u16).min(rows - 1);
+        let (raw_col, is_rtl) = self.scene.visual_to_logical_dir(vp_row, vis_col);
+        let col = raw_col.min(cols - 1);
+        // Inside an RTL run (or any bidi-reordered cell), translate the pointer X
+        // into the logical cell's pixel coordinate (mirroring the intra-cell offset
+        // on RTL cells) so `SelectionGesture`'s half-cell edge checks agree with `pin`.
+        let logical_xpos = if !is_rtl && col == vis_col {
+            f64::from(pos.x)
+        } else {
+            let intra = (tx - f32::from(vis_col) * m.width_px).clamp(0.0, m.width_px);
+            let mapped_intra = if is_rtl { m.width_px - intra } else { intra };
+            f64::from(self.padding_px.0 + f32::from(col) * m.width_px + mapped_intra)
+        };
         let sy = self.terminal.viewport_row_offset() + usize::from(vp_row);
-        Some(ScreenPoint::new(
-            sy.min(self.terminal.total_rows() - 1),
-            col,
+        Some((
+            ScreenPoint::new(sy.min(self.terminal.total_rows() - 1), col),
+            logical_xpos,
         ))
     }
 }
@@ -909,5 +921,43 @@ mod tests {
         pty.lock().unwrap().clear();
         surface.feed(b"\x1b]52;c;?\x07");
         assert!(pty.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rtl_mouse_hit_test_maps_visual_to_logical_and_copy_stays_logical() {
+        let mut surface = Surface::new_headless(SurfaceConfig::default(), Box::new(NullHost));
+        // Logical cols 0='ا', 1='د', 2='ر' -> visual cols 0='ر', 1='د', 2='ا'.
+        surface.feed("\u{627}\u{62F}\u{631}".as_bytes());
+        assert!(surface.render(true).unwrap());
+
+        let m = surface.fonts.metrics();
+        let (pad_x, pad_y) = surface.padding_px();
+        let col_pos = |vis_col: u16, frac: f32| MousePosition {
+            x: pad_x + (f32::from(vis_col) + frac) * m.width_px,
+            y: pad_y + 0.5 * m.height_px,
+        };
+
+        // Drag right-to-left from visual col 2 ('ا', logical 0) across visual col 1 ('د', logical 1).
+        assert!(surface.handle_mouse(MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: col_pos(2, 0.8),
+        }));
+        assert!(surface.handle_mouse(MouseEvent {
+            action: MouseAction::Motion,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: col_pos(1, 0.2),
+        }));
+        assert!(surface.handle_mouse(MouseEvent {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: col_pos(1, 0.2),
+        }));
+
+        // Copy must stay in logical order ("اد"), not reversed visual order.
+        assert_eq!(surface.selection_text().as_deref(), Some("\u{627}\u{62F}"));
     }
 }
