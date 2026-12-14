@@ -65,7 +65,7 @@ final class PtyProcess {
         posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, slavePath, O_RDWR, 0)
         posix_spawn_file_actions_adddup2(&fileActions, STDIN_FILENO, STDOUT_FILENO)
         posix_spawn_file_actions_adddup2(&fileActions, STDIN_FILENO, STDERR_FILENO)
-        posix_spawn_file_actions_addchdir_np(&fileActions, directory)
+        posix_spawn_file_actions_addchdir(&fileActions, directory)
 
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
