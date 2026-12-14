@@ -29,6 +29,25 @@ public struct Window: Identifiable, Hashable, Sendable {
     }
 }
 
+extension Window {
+    /// Takes a block out of the window. Its sibling takes the space, the zoom
+    /// clears when the zoomed block is the one going, and the focus moves to
+    /// the first block left. Returns nil when that was the last block.
+    public func closing(_ block: BlockID) -> Window? {
+        guard let remaining = layout.removing(block) else { return nil }
+        var window = self
+        window.layout = remaining
+        window.blocks[block] = nil
+        if window.zoomedBlock == block {
+            window.zoomedBlock = nil
+        }
+        if window.focusedBlock == block {
+            window.focusedBlock = remaining.leaves.first
+        }
+        return window
+    }
+}
+
 /// A named group of windows, kept alive by the server.
 public struct Session: Identifiable, Hashable, Sendable {
     public let id: SessionID
