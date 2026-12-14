@@ -22,8 +22,9 @@ use nd7_proto::{
     methods::{
         BlockCaptureParams, BlockCaptureResult, BlockCloseParams, BlockCloseResult,
         BlockInputParams, BlockInputResult, BlockRespawnParams, BlockSetLabelParams,
-        BlockWaitParams, BlockWaitResult, CaptureFormat, EmptyParams, HelpAllResult, InputPart,
-        ServerStopResult, ServerVersionResult, SessionAttachParams, SessionAttachResult,
+        BlockWaitParams, BlockWaitResult, Capability, CaptureFormat, EmptyParams, GrantEntry,
+        GrantListParams, GrantListResult, GrantModifyParams, GrantRemoveResult, HelpAllResult,
+        InputPart, ServerStopResult, ServerVersionResult, SessionAttachParams, SessionAttachResult,
         SessionCreateParams, SessionCreateResult, SessionDestroyParams, SessionDestroyResult,
         SessionListResult, SessionNewSplitParams, SessionNewSplitResult, SessionNewWindowParams,
         SessionNewWindowResult,
@@ -1343,6 +1344,218 @@ fn cmd_block_label(mut args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+/// `nd7 grant add|remove|list ...` (owner only).
+pub fn cmd_grant(mut args: impl Iterator<Item = String>) -> ExitCode {
+    match args.next().as_deref() {
+        Some("add") => cmd_grant_modify(true, args),
+        Some("remove") => cmd_grant_modify(false, args),
+        Some("list") => cmd_grant_list(args),
+        Some(other) => emit_error(
+            "grant",
+            &format!("unknown subcommand `{other}` (expected add, remove, or list)"),
+            2,
+            false,
+        ),
+        None => emit_error("grant", "usage: nd7 grant <add|remove|list> ...", 2, false),
+    }
+}
+
+fn parse_capabilities(raw: &[String]) -> Result<Vec<Capability>, String> {
+    let mut caps = Vec::new();
+    for token in raw {
+        for part in token.split(',') {
+            if part.is_empty() {
+                continue;
+            }
+            let cap: Capability = part.parse()?;
+            if !caps.contains(&cap) {
+                caps.push(cap);
+            }
+        }
+    }
+    if caps.is_empty() {
+        return Err("at least one capability (read, input, lifecycle) is required".to_owned());
+    }
+    Ok(caps)
+}
+
+fn cmd_grant_modify(is_add: bool, mut args: impl Iterator<Item = String>) -> ExitCode {
+    let cmd_name = if is_add { "grant add" } else { "grant remove" };
+    let mut target_arg: Option<String> = None;
+    let mut grantee_arg: Option<String> = None;
+    let mut raw_caps: Vec<String> = Vec::new();
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--to" => match args.next() {
+                Some(b) => grantee_arg = Some(b),
+                None => return emit_error(cmd_name, "--to requires a grantee block", 2, json_mode),
+            },
+            "--target" => match args.next() {
+                Some(b) => target_arg = Some(b),
+                None => {
+                    return emit_error(cmd_name, "--target requires a target block", 2, json_mode);
+                }
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error(cmd_name, &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if target_arg.is_none() => target_arg = Some(pos.to_owned()),
+            pos => raw_caps.push(pos.to_owned()),
+        }
+    }
+
+    let Some(target_query) = target_arg else {
+        return emit_error(
+            cmd_name,
+            &format!(
+                "usage: nd7 {cmd_name} <target-block> --to <grantee-block> <read|input|lifecycle>..."
+            ),
+            2,
+            json_mode,
+        );
+    };
+    let Some(grantee_query) = grantee_arg else {
+        return emit_error(cmd_name, "--to <grantee-block> is required", 2, json_mode);
+    };
+    let capabilities = match parse_capabilities(&raw_caps) {
+        Ok(c) => c,
+        Err(e) => return emit_error(cmd_name, &e, 2, json_mode),
+    };
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error(cmd_name, &e, json_mode),
+    };
+    let target_block = match resolve_target(&mut client, None, None, Some(&target_query)) {
+        Ok(t) => t.block.id,
+        Err(e) => return emit_target_error(cmd_name, &e, json_mode),
+    };
+    let grantee_block = match resolve_target(&mut client, None, None, Some(&grantee_query)) {
+        Ok(t) => t.block.id,
+        Err(e) => return emit_target_error(cmd_name, &e, json_mode),
+    };
+
+    let params = GrantModifyParams {
+        target_block,
+        grantee_block,
+        capabilities,
+    };
+
+    if is_add {
+        match client.call::<_, GrantEntry>("grant.add", &params) {
+            Ok(entry) => {
+                if json_mode {
+                    print_json(&entry)
+                } else {
+                    let caps: Vec<&str> = entry.capabilities.iter().map(|c| c.as_str()).collect();
+                    println!(
+                        "{} -> {}: {}",
+                        entry.grantee_block,
+                        entry.target_block,
+                        caps.join(",")
+                    );
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => emit_client_error(cmd_name, &e, json_mode),
+        }
+    } else {
+        match client.call::<_, GrantRemoveResult>("grant.remove", &params) {
+            Ok(res) => {
+                if json_mode {
+                    print_json(&res)
+                } else {
+                    let caps: Vec<&str> = res.remaining.iter().map(|c| c.as_str()).collect();
+                    let rem = if caps.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        caps.join(",")
+                    };
+                    println!("{} -> {}: {rem}", res.grantee_block, res.target_block);
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => emit_client_error(cmd_name, &e, json_mode),
+        }
+    }
+}
+
+fn cmd_grant_list(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut target_arg: Option<String> = None;
+    let mut grantee_arg: Option<String> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--target" => match args.next() {
+                Some(b) => target_arg = Some(b),
+                None => return emit_error("grant list", "--target requires a block", 2, json_mode),
+            },
+            "--to" | "--grantee" => match args.next() {
+                Some(b) => grantee_arg = Some(b),
+                None => return emit_error("grant list", "--to requires a block", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            other => {
+                return emit_error(
+                    "grant list",
+                    &format!("unknown argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("grant list", &e, json_mode),
+    };
+    let target_block = match target_arg {
+        Some(q) => match resolve_target(&mut client, None, None, Some(&q)) {
+            Ok(t) => Some(t.block.id),
+            Err(e) => return emit_target_error("grant list", &e, json_mode),
+        },
+        None => None,
+    };
+    let grantee_block = match grantee_arg {
+        Some(q) => match resolve_target(&mut client, None, None, Some(&q)) {
+            Ok(t) => Some(t.block.id),
+            Err(e) => return emit_target_error("grant list", &e, json_mode),
+        },
+        None => None,
+    };
+
+    match client.call::<_, GrantListResult>(
+        "grant.list",
+        &GrantListParams {
+            target_block,
+            grantee_block,
+        },
+    ) {
+        Ok(list) => {
+            if json_mode {
+                print_json(&list)
+            } else {
+                for g in &list.grants {
+                    let caps: Vec<&str> = g.capabilities.iter().map(|c| c.as_str()).collect();
+                    println!(
+                        "{}\t->\t{}\t{}",
+                        g.grantee_block,
+                        g.target_block,
+                        caps.join(",")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("grant list", &e, json_mode),
+    }
+}
+
 /// `nd7 api list|describe|call`
 pub fn cmd_api(mut args: impl Iterator<Item = String>) -> ExitCode {
     match args.next().as_deref() {
@@ -1570,6 +1783,7 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
                         "version": ver.version,
                         "protocol_version": ver.protocol_version,
                         "pid": ver.pid,
+                        "audit_session_id": ver.audit_session_id,
                     }))
                 } else {
                     println!("nd7d running (pid {}, version {})", ver.pid, ver.version);
@@ -1612,6 +1826,7 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
                             "version": ver.version,
                             "protocol_version": ver.protocol_version,
                             "pid": ver.pid,
+                            "audit_session_id": ver.audit_session_id,
                         }))
                     } else {
                         println!(

@@ -66,6 +66,7 @@ multiplexer commands (nd7d):
   kill SESSION...            destroy one or more sessions (resolves all targets first)
   events [-s S] [--all]      stream monotonic server events (--json emits flushed NDJSON)
   block <respawn|close|label> manage an individual block
+  grant <add|remove|list>    manage cross-block capability grants (owner only)
   api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
   server <start|stop|status> manage the background nd7d daemon";
 
@@ -172,6 +173,7 @@ fn main() -> ExitCode {
         Some("kill") => mux::cmd_kill(args),
         Some("events") => mux::cmd_events(args),
         Some("block") => mux::cmd_block(args),
+        Some("grant") => mux::cmd_grant(args),
         Some("api") => mux::cmd_api(args),
         Some("server") => mux::cmd_server(args),
         Some("-h" | "--help") => {

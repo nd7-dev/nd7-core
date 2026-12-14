@@ -1,5 +1,6 @@
 //! Dual Unix-socket server (`owner.sock` + `nd7d.sock`), JSON-RPC control
-//! plane, monotonic event streaming, and batched binary data plane.
+//! plane, capability-checked event streaming, BLAKE3 audit logging, and
+//! batched binary data plane.
 
 use std::{
     fs, io,
@@ -20,13 +21,13 @@ use nd7_proto::{
     id::{BlockId, SessionId},
     methods::{
         BlockCaptureParams, BlockCloseParams, BlockInputParams, BlockRespawnParams,
-        BlockSetLabelParams, BlockWaitParams, BlockWaitResult, DataAttachParams, DataAttachResult,
-        HelpAllResult, ServerStopResult, ServerVersionResult, ServerWhoamiResult,
-        SessionAttachParams, SessionAttachResult, SessionCloseWindowParams, SessionCreateParams,
-        SessionDestroyParams, SessionDestroyResult, SessionFocusBlockParams,
-        SessionFocusDirectionParams, SessionNewSplitParams, SessionNewWindowParams,
-        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams,
-        SessionZoomBlockParams, all_method_docs,
+        BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability, DataAttachParams,
+        DataAttachResult, GrantListParams, GrantModifyParams, HelpAllResult, ServerStopResult,
+        ServerVersionResult, ServerWhoamiResult, SessionAttachParams, SessionAttachResult,
+        SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams, SessionDestroyResult,
+        SessionFocusBlockParams, SessionFocusDirectionParams, SessionNewSplitParams,
+        SessionNewWindowParams, SessionResizePaneParams, SessionSetLabelParams,
+        SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams, all_method_docs,
     },
 };
 use serde::de::DeserializeOwned;
@@ -38,7 +39,7 @@ use tokio::{
 };
 
 use crate::{
-    peer::{current_uid, is_descendant_of, peer_cred},
+    peer::{current_uid, is_descendant_of_verified, peer_cred},
     state::{Principal, ServerState},
 };
 
@@ -118,7 +119,6 @@ fn prepare_socket_path(path: &Path) -> io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    // Probe whether a live daemon is already listening on this socket.
     match std::os::unix::net::UnixStream::connect(path) {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
@@ -203,6 +203,12 @@ async fn handle_connection(
     let principal = match authenticate(socket_kind, cred.pid, first_req.token.as_deref(), &state) {
         Ok(p) => p,
         Err(err) => {
+            state.audit.record_api_call(
+                None,
+                &first_req.method,
+                &first_req.params,
+                err.code.as_str(),
+            );
             let resp = Response::err(first_req.id, err);
             let _ = write_control_response(&mut stream, &resp).await;
             return Ok(());
@@ -232,62 +238,107 @@ async fn handle_connection(
 
     let mut event_task: Option<tokio::task::JoinHandle<()>> = None;
 
-    // Handle the first request, then loop for subsequent requests on this connection.
     let mut current_req = Some(first_req);
     while let Some(req) = current_req {
         let req_principal = match authenticate(socket_kind, cred.pid, req.token.as_deref(), &state)
         {
             Ok(p) => p,
             Err(err) => {
+                state
+                    .audit
+                    .record_api_call(None, &req.method, &req.params, err.code.as_str());
                 let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
                 break;
             }
         };
 
         if req.method == "session.attach" {
+            let audit_params = req.params.clone();
             match parse_params::<SessionAttachParams>(req.params) {
                 Ok(params) => {
-                    if let Some(handle) = event_task.take() {
-                        handle.abort();
-                    }
-                    let mut rx = state.subscribe_events();
-                    let current_seq = state.current_seq();
-                    let resp = Response::ok(
-                        req.id,
-                        serde_json::to_value(SessionAttachResult {
-                            subscribed: true,
-                            current_seq,
-                        })
-                        .expect("serializes"),
-                    );
-                    if send_json(&out_tx, &resp).await.is_err() {
-                        break;
-                    }
-                    let ev_tx = out_tx.clone();
-                    let filter_session = if params.all { None } else { params.session };
-                    event_task = Some(tokio::spawn(async move {
-                        loop {
-                            match rx.recv().await {
-                                Ok(ev) => {
-                                    if matches_session_filter(&ev, filter_session)
-                                        && send_json(&ev_tx, &ev).await.is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            }
+                    if let Some(sid) = params.session
+                        && !state.can_read_session(req_principal, sid)
+                    {
+                        let err = RpcError::new(
+                            ErrorCode::PermissionDenied,
+                            format!("principal lacks `read` access to session {sid}"),
+                        );
+                        state.audit.record_api_call(
+                            Some(req_principal),
+                            "session.attach",
+                            &audit_params,
+                            err.code.as_str(),
+                        );
+                        let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
+                    } else {
+                        if let Some(handle) = event_task.take() {
+                            handle.abort();
                         }
-                    }));
+                        let mut rx = state.subscribe_events();
+                        let current_seq = state.current_seq();
+                        state.audit.record_api_call(
+                            Some(req_principal),
+                            "session.attach",
+                            &audit_params,
+                            "ok",
+                        );
+                        let resp = Response::ok(
+                            req.id,
+                            serde_json::to_value(SessionAttachResult {
+                                subscribed: true,
+                                current_seq,
+                            })
+                            .expect("serializes"),
+                        );
+                        if send_json(&out_tx, &resp).await.is_err() {
+                            break;
+                        }
+                        let ev_tx = out_tx.clone();
+                        let filter_session = if params.all { None } else { params.session };
+                        let ev_state = Arc::clone(&state);
+                        event_task = Some(tokio::spawn(async move {
+                            loop {
+                                match rx.recv().await {
+                                    Ok(ev) => {
+                                        if matches_event_access(
+                                            &ev,
+                                            filter_session,
+                                            req_principal,
+                                            &ev_state,
+                                        ) && send_json(&ev_tx, &ev).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }));
+                    }
                 }
                 Err(err) => {
+                    state.audit.record_api_call(
+                        Some(req_principal),
+                        "session.attach",
+                        &audit_params,
+                        err.code.as_str(),
+                    );
                     let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
                 }
             }
         } else {
-            let stop_after = req.method == "server.stop" && req_principal == Principal::Owner;
+            let method = req.method.clone();
+            let audit_params = req.params.clone();
+            let stop_after = method == "server.stop" && req_principal == Principal::Owner;
             let resp = dispatch_rpc(req, req_principal, cred.uid, &state).await;
+            let result_code = match &resp.error {
+                None => "ok",
+                Some(e) => e.code.as_str(),
+            };
+            state
+                .audit
+                .record_api_call(Some(req_principal), &method, &audit_params, result_code);
             let _ = send_json(&out_tx, &resp).await;
             if stop_after {
                 state.trigger_shutdown();
@@ -308,15 +359,36 @@ async fn handle_connection(
     Ok(())
 }
 
-fn matches_session_filter(ev: &EventFrame, filter: Option<SessionId>) -> bool {
-    let Some(want) = filter else {
+fn matches_event_access(
+    ev: &EventFrame,
+    filter: Option<SessionId>,
+    principal: Principal,
+    state: &ServerState,
+) -> bool {
+    if let Some(want) = filter {
+        let want_str = want.to_string();
+        if ev
+            .payload
+            .get("session")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s != want_str)
+        {
+            return false;
+        }
+    }
+    if principal == Principal::Owner {
         return true;
-    };
-    let want_str = want.to_string();
-    ev.payload
+    }
+    // Block principals only see events for sessions they have structural read on.
+    match ev
+        .payload
         .get("session")
         .and_then(Value::as_str)
-        .is_some_and(|s| s == want_str)
+        .and_then(|s| s.parse::<SessionId>().ok())
+    {
+        Some(sid) => state.can_read_session(principal, sid),
+        None => false,
+    }
 }
 
 fn authenticate(
@@ -334,7 +406,7 @@ fn authenticate(
                     "missing ND7_TOKEN on nd7d.sock",
                 ));
             };
-            let Some((block_id, root_pid)) = state.lookup_token(tok) else {
+            let Some((block_id, proc_id)) = state.lookup_token(tok) else {
                 return Err(RpcError::new(
                     ErrorCode::PermissionDenied,
                     "invalid ND7_TOKEN",
@@ -346,7 +418,7 @@ fn authenticate(
                     "could not verify peer PID for block token",
                 ));
             };
-            if !is_descendant_of(pid, root_pid) {
+            if !is_descendant_of_verified(pid, proc_id) {
                 return Err(RpcError::new(
                     ErrorCode::PermissionDenied,
                     "peer process does not descend from token's block",
@@ -360,24 +432,42 @@ fn authenticate(
 async fn handle_data_plane(
     mut stream: UnixStream,
     req: Request,
-    _principal: Principal,
+    principal: Principal,
     state: Arc<ServerState>,
 ) -> io::Result<()> {
+    let audit_params = req.params.clone();
     let params = match parse_params::<DataAttachParams>(req.params) {
         Ok(p) => p,
         Err(err) => {
+            state.audit.record_api_call(
+                Some(principal),
+                "data.attach",
+                &audit_params,
+                err.code.as_str(),
+            );
             let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
             return Ok(());
         }
     };
 
-    let rt = match state.block_runtime(params.block) {
+    // Enforce `read` capability on `data.attach` handshake (F4).
+    let rt = match state.block_runtime_with_cap(principal, params.block, Capability::Read) {
         Ok(r) => r,
         Err(err) => {
+            state.audit.record_api_call(
+                Some(principal),
+                "data.attach",
+                &audit_params,
+                err.code.as_str(),
+            );
             let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
             return Ok(());
         }
     };
+
+    state
+        .audit
+        .record_api_call(Some(principal), "data.attach", &audit_params, "ok");
 
     // Subscribe BEFORE snapshotting so we don't drop output emitted during handshake.
     let mut output_rx = rt.subscribe_output();
@@ -398,6 +488,7 @@ async fn handle_data_plane(
 
     let (mut reader, mut writer) = stream.into_split();
     let rt_in = Arc::clone(&rt);
+    let block_id = params.block;
 
     // Server -> client: batched 0x01 PTY output frames.
     let out_task = tokio::spawn(async move {
@@ -412,7 +503,6 @@ async fn handle_data_plane(
             let mut total_len = first.len();
             batch.push(first);
 
-            // Coalesce immediately available chunks into a single 0x01 frame.
             while total_len < DATA_BATCH_MAX_BYTES {
                 match output_rx.try_recv() {
                     Ok(chunk) => {
@@ -442,15 +532,20 @@ async fn handle_data_plane(
         }
     });
 
-    // Client -> server: 0x02 input and 0x03 resize frames.
+    // Client -> server: 0x02 input and 0x03 resize frames (require `input` capability!).
+    // Interactive data-plane keystrokes are intentionally NOT logged as `input` audit events.
     let mut in_buf = Vec::with_capacity(4096);
     while let Some(frame_type) = read_data_frame_async(&mut reader, &mut in_buf).await? {
         match frame_type {
             FRAME_INPUT => {
-                let _ = rt_in.write_raw(&in_buf);
+                if state.can_input_block(principal, block_id) {
+                    let _ = rt_in.write_raw(&in_buf);
+                }
             }
             FRAME_RESIZE => {
-                if let Ok(r) = ResizePayload::decode(&in_buf) {
+                if state.can_input_block(principal, block_id)
+                    && let Ok(r) = ResizePayload::decode(&in_buf)
+                {
                     let cell_px = match (r.cell_width_px, r.cell_height_px) {
                         (Some(cw), Some(ch)) => Some((u32::from(cw), u32::from(ch))),
                         _ => None,
@@ -478,6 +573,7 @@ async fn dispatch_rpc(
             version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: PROTOCOL_VERSION,
             pid: std::process::id(),
+            audit_session_id: Some(state.audit.session_id().to_owned()),
         }),
         "server.whoami" => to_val(ServerWhoamiResult {
             principal: principal.to_info(),
@@ -499,15 +595,15 @@ async fn dispatch_rpc(
         "session.create" => parse_params::<SessionCreateParams>(req.params)
             .and_then(|p| state.session_create(principal, p))
             .and_then(to_val),
-        "session.list" => to_val(state.session_list()),
+        "session.list" => to_val(state.session_list(principal)),
         "session.view" => parse_params::<SessionViewParams>(req.params)
-            .and_then(|p| state.session_view(p.session))
+            .and_then(|p| state.session_view(principal, p.session))
             .and_then(to_val),
         "session.destroy" => parse_params::<SessionDestroyParams>(req.params)
-            .and_then(|p| state.session_destroy(p.session))
+            .and_then(|p| state.session_destroy(principal, p.session))
             .and_then(|destroyed| to_val(SessionDestroyResult { destroyed })),
         "session.set_label" => parse_params::<SessionSetLabelParams>(req.params)
-            .and_then(|p| state.session_set_label(p))
+            .and_then(|p| state.session_set_label(principal, p))
             .and_then(to_val),
         "session.new_window" => parse_params::<SessionNewWindowParams>(req.params)
             .and_then(|p| state.session_new_window(principal, p))
@@ -516,43 +612,54 @@ async fn dispatch_rpc(
             .and_then(|p| state.session_new_split(principal, p))
             .and_then(to_val),
         "session.close_window" => parse_params::<SessionCloseWindowParams>(req.params)
-            .and_then(|p| state.session_close_window(p.session, p.window))
+            .and_then(|p| state.session_close_window(principal, p.session, p.window))
             .and_then(to_val),
         "session.focus_block" => parse_params::<SessionFocusBlockParams>(req.params)
-            .and_then(|p| state.session_focus_block(p.block))
+            .and_then(|p| state.session_focus_block(principal, p.block))
             .and_then(to_val),
         "session.focus_direction" => parse_params::<SessionFocusDirectionParams>(req.params)
-            .and_then(|p| state.session_focus_direction(p.session, p.window, p.direction))
+            .and_then(|p| {
+                state.session_focus_direction(principal, p.session, p.window, p.direction)
+            })
             .and_then(to_val),
         "session.zoom_block" => parse_params::<SessionZoomBlockParams>(req.params)
-            .and_then(|p| state.session_zoom_block(p))
+            .and_then(|p| state.session_zoom_block(principal, p))
             .and_then(to_val),
         "session.resize_pane" => parse_params::<SessionResizePaneParams>(req.params)
-            .and_then(|p| state.session_resize_pane(p))
+            .and_then(|p| state.session_resize_pane(principal, p))
             .and_then(to_val),
         "session.swap_blocks" => parse_params::<SessionSwapBlocksParams>(req.params)
-            .and_then(|p| state.session_swap_blocks(p))
+            .and_then(|p| state.session_swap_blocks(principal, p))
             .and_then(to_val),
         "block.close" => parse_params::<BlockCloseParams>(req.params)
-            .and_then(|p| state.block_close(p.block))
+            .and_then(|p| state.block_close(principal, p.block))
             .and_then(to_val),
         "block.input" => parse_params::<BlockInputParams>(req.params)
-            .and_then(|p| state.block_input(p))
+            .and_then(|p| state.block_input(principal, p))
             .and_then(to_val),
         "block.capture" => parse_params::<BlockCaptureParams>(req.params)
-            .and_then(|p| state.block_capture(p))
+            .and_then(|p| state.block_capture(principal, p))
             .and_then(to_val),
         "block.wait" => match parse_params::<BlockWaitParams>(req.params) {
-            Ok(p) => wait_for_block(state, p.block, p.timeout_ms)
+            Ok(p) => wait_for_block(state, principal, p.block, p.timeout_ms)
                 .await
                 .and_then(to_val),
             Err(e) => Err(e),
         },
         "block.set_label" => parse_params::<BlockSetLabelParams>(req.params)
-            .and_then(|p| state.block_set_label(p))
+            .and_then(|p| state.block_set_label(principal, p))
             .and_then(to_val),
         "block.respawn" => parse_params::<BlockRespawnParams>(req.params)
             .and_then(|p| state.block_respawn(principal, p))
+            .and_then(to_val),
+        "grant.add" => parse_params::<GrantModifyParams>(req.params)
+            .and_then(|p| state.grant_add(principal, p))
+            .and_then(to_val),
+        "grant.remove" => parse_params::<GrantModifyParams>(req.params)
+            .and_then(|p| state.grant_remove(principal, p))
+            .and_then(to_val),
+        "grant.list" => parse_params::<GrantListParams>(req.params)
+            .and_then(|p| state.grant_list(principal, p))
             .and_then(to_val),
         other => Err(RpcError::new(
             ErrorCode::MethodNotFound,
@@ -568,10 +675,11 @@ async fn dispatch_rpc(
 
 async fn wait_for_block(
     state: &ServerState,
+    principal: Principal,
     block_id: BlockId,
     timeout_ms: Option<u64>,
 ) -> Result<BlockWaitResult, RpcError> {
-    let mut rx = state.block_exit_watcher(block_id)?;
+    let mut rx = state.block_exit_watcher(principal, block_id)?;
     let current = *rx.borrow();
     if current.exited {
         return Ok(BlockWaitResult {

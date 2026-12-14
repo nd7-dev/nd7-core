@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hook::{
     Event,
-    event::{genesis_prev, hash_sealed_prefix, split_sealed},
+    event::{ServerEvent, genesis_prev, hash_sealed_prefix, split_sealed},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -124,6 +124,24 @@ impl SessionLog {
     /// A benign disagreement repairs itself (see the module docs); anything
     /// else returns a [`ChainError`] having written nothing.
     pub fn append(&self, mut event: Event) -> Result<()> {
+        self.append_sealed(|seq, prev| {
+            event.seq = seq;
+            event.prev = prev;
+            event.seal()
+        })
+    }
+
+    /// Link a `server:nd7d` audit frame to the chain, assign `seq`, and append
+    /// it as one sealed NDJSON line under the same lock and `head` sidecar.
+    pub fn append_server_event(&self, mut event: ServerEvent) -> Result<()> {
+        self.append_sealed(|seq, prev| {
+            event.seq = seq;
+            event.prev = prev;
+            event.seal()
+        })
+    }
+
+    fn append_sealed(&self, seal: impl FnOnce(u64, String) -> (String, String)) -> Result<()> {
         // Idempotent and cheap; the only place that may create the session.
         fs::create_dir_all(&self.dir)?;
         let _lock = self.lock_exclusive()?;
@@ -142,9 +160,7 @@ impl SessionLog {
             }
         };
         let (seq, prev) = self.next_link(head, last.as_deref())?;
-        event.seq = seq;
-        event.prev = prev;
-        let (line, hash) = event.seal();
+        let (line, hash) = seal(seq, prev);
 
         let mut f = fs::OpenOptions::new()
             .append(true)
@@ -735,11 +751,13 @@ fn check_session_id(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `$XDG_STATE_HOME/nd7`, default `~/.local/state/nd7`. Shared with
-/// [`crate::ship`], which keeps the vault's files in the same root, and with
-/// `nd7 run`, which hands it to [`crate::policy::Policy`] so the profiles can
-/// deny writes to all of it.
+/// `$XDG_STATE_HOME/nd7`, default `~/.local/state/nd7`, or `$ND7_STATE_DIR`
+/// when explicitly set (useful for isolating test state roots). Shared with
+/// [`crate::ship`], `nd7d`'s audit log, and `nd7 run`.
 pub fn state_root() -> Result<PathBuf> {
+    if let Some(dir) = env::var_os("ND7_STATE_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
     let state_home = env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -1333,5 +1351,89 @@ mod tests {
         let log = SessionLog::open_in(&root.0, "untouched").unwrap();
         assert!(!log.exists());
         assert!(!root.0.join("sessions").exists());
+    }
+
+    #[test]
+    fn server_events_chain_verify_and_detect_single_byte_tamper() {
+        use crate::hook::{
+            Invocation,
+            event::{Kind, ServerBody, ServerEvent},
+        };
+        use serde_json::json;
+
+        let root = TempRoot::new();
+        let sid = "nd7d-01940000-0000-7000-8000-000000000001";
+        let log = SessionLog::open_in(&root.0, sid).unwrap();
+        let inv = Invocation {
+            ts: 1_700_000_000_000_000_000,
+            host: "jupiter".into(),
+            hook_ppid: 1,
+        };
+
+        log.append_server_event(ServerEvent::new(
+            sid.into(),
+            inv.clone(),
+            Kind::ApiCall,
+            ServerBody::ApiCall {
+                principal: json!({"kind": "owner"}),
+                method: "session.create".into(),
+                params: json!({}),
+                result_code: "ok".into(),
+            },
+        ))
+        .unwrap();
+        log.append_server_event(ServerEvent::new(
+            sid.into(),
+            inv.clone(),
+            Kind::Spawn,
+            ServerBody::Spawn {
+                block: "block:test".into(),
+                creator: None,
+                argv: vec!["/bin/sh".into()],
+                cwd: "/tmp".into(),
+                policy_hash: "deadbeef".into(),
+                sandboxed: true,
+            },
+        ))
+        .unwrap();
+        log.append_server_event(ServerEvent::new(
+            sid.into(),
+            inv.clone(),
+            Kind::Input,
+            ServerBody::Input {
+                block: "block:test".into(),
+                principal: json!({"kind": "owner"}),
+                parts: json!([{"type": "paste", "text": "echo hi"}]),
+            },
+        ))
+        .unwrap();
+        log.append_server_event(ServerEvent::new(
+            sid.into(),
+            inv,
+            Kind::GrantChange,
+            ServerBody::GrantChange {
+                verb: "add".into(),
+                target_block: "block:a".into(),
+                grantee_block: "block:b".into(),
+                capabilities: vec!["read".into()],
+            },
+        ))
+        .unwrap();
+
+        let report = log.verify().unwrap();
+        assert_eq!(report.frames, 4);
+
+        // Mutate one byte in frame 1 ("spawn") and verify tamper detection names seq 1.
+        let mut bytes = fs::read(log.events_path()).unwrap();
+        let pos = bytes
+            .windows(b"deadbeef".len())
+            .position(|w| w == b"deadbeef")
+            .unwrap();
+        bytes[pos] = b'e';
+        fs::write(log.events_path(), &bytes).unwrap();
+        assert_eq!(
+            log.verify().unwrap_err(),
+            ChainError::HashMismatch { seq: 1 }
+        );
     }
 }

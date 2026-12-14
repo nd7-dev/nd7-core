@@ -1,7 +1,8 @@
-//! In-memory multiplexer state machine: sessions -> windows -> split trees -> blocks.
+//! In-memory multiplexer state machine: sessions -> windows -> split trees ->
+//! blocks, F4 capability grants, creator ownership, and audit log integration.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -16,9 +17,10 @@ use nd7_proto::{
     layout::{BlockView, FocusDirection, LayoutNode, SessionSummary, SessionView, WindowView},
     methods::{
         BlockCaptureParams, BlockCaptureResult, BlockCloseResult, BlockInputParams,
-        BlockInputResult, BlockRespawnParams, BlockSetLabelParams, InputPart, PrincipalInfo,
-        SessionCloseWindowResult, SessionCreateParams, SessionCreateResult, SessionListResult,
-        SessionNewSplitParams, SessionNewSplitResult, SessionNewWindowParams,
+        BlockInputResult, BlockRespawnParams, BlockSetLabelParams, Capability, GrantEntry,
+        GrantListParams, GrantListResult, GrantModifyParams, GrantRemoveResult, InputPart,
+        PrincipalInfo, SessionCloseWindowResult, SessionCreateParams, SessionCreateResult,
+        SessionListResult, SessionNewSplitParams, SessionNewSplitResult, SessionNewWindowParams,
         SessionNewWindowResult, SessionResizePaneParams, SessionSetLabelParams,
         SessionSwapBlocksParams, SessionZoomBlockParams,
     },
@@ -28,6 +30,8 @@ use serde_json::json;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
+    audit::AuditLog,
+    peer::ProcessIdentity,
     pty::{BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, SpawnSpec},
     tree,
 };
@@ -148,6 +152,20 @@ impl SessionEntry {
             block_count,
         }
     }
+
+    fn contains_block(&self, block_id: BlockId) -> bool {
+        self.windows
+            .iter()
+            .any(|w| w.blocks.contains_key(&block_id))
+    }
+
+    fn all_block_ids(&self) -> Vec<BlockId> {
+        let mut ids = Vec::new();
+        for w in &self.windows {
+            ids.extend(w.blocks.keys().copied());
+        }
+        ids
+    }
 }
 
 /// Shared daemon state synchronized across control and data connections.
@@ -156,6 +174,7 @@ pub struct ServerState {
     pub owner_sock: PathBuf,
     pub block_sock: PathBuf,
     pub nd7_bin: PathBuf,
+    pub audit: Arc<AuditLog>,
     inner: Mutex<InnerState>,
     next_seq: AtomicU64,
     event_tx: broadcast::Sender<EventFrame>,
@@ -165,12 +184,100 @@ pub struct ServerState {
 #[derive(Default)]
 struct InnerState {
     sessions: Vec<SessionEntry>,
-    /// Fast token -> (BlockId, root_pid) lookup for `nd7d.sock` authentication.
-    tokens: HashMap<String, (BlockId, u32)>,
+    /// Fast token -> (BlockId, ProcessIdentity) lookup for `nd7d.sock` authentication.
+    tokens: HashMap<String, (BlockId, ProcessIdentity)>,
+    /// Creator lineage (`child -> creator`), retained so transitive creator checks work
+    /// even if an intermediate block closes.
+    creators: HashMap<BlockId, Option<BlockId>>,
+    /// Explicit owner-issued grants keyed by `(target_block, grantee_block)`.
+    grants: BTreeMap<(BlockId, BlockId), BTreeSet<Capability>>,
+}
+
+impl InnerState {
+    fn block_exists(&self, block_id: BlockId) -> bool {
+        self.sessions.iter().any(|s| s.contains_block(block_id))
+    }
+
+    fn has_capability(&self, principal: Principal, target: BlockId, cap: Capability) -> bool {
+        match principal {
+            Principal::Owner => true,
+            Principal::Block(caller) => {
+                if caller == target || is_creator_ancestor(&self.creators, caller, target) {
+                    return true;
+                }
+                self.grants
+                    .get(&(target, caller))
+                    .is_some_and(|caps| caps.contains(&cap))
+            }
+        }
+    }
+
+    fn require_capability(
+        &self,
+        principal: Principal,
+        target: BlockId,
+        cap: Capability,
+    ) -> Result<(), RpcError> {
+        if self.has_capability(principal, target, cap) {
+            Ok(())
+        } else {
+            Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                format!("principal lacks `{cap}` capability on {target}"),
+            ))
+        }
+    }
+
+    /// Structural session read (`session.list`, `session.view`, `session.attach`):
+    /// allowed for the owner, for a block's own session, or for any session
+    /// containing a block the caller holds `Read` on.
+    fn has_structural_read(&self, principal: Principal, session: &SessionEntry) -> bool {
+        match principal {
+            Principal::Owner => true,
+            Principal::Block(caller) => {
+                session.contains_block(caller)
+                    || session.windows.iter().any(|w| {
+                        w.blocks
+                            .keys()
+                            .any(|&bid| self.has_capability(principal, bid, Capability::Read))
+                    })
+            }
+        }
+    }
+
+    fn cleanup_grants_for_blocks(&mut self, removed: &[BlockId]) {
+        if removed.is_empty() {
+            return;
+        }
+        self.grants
+            .retain(|(target, grantee), _| !removed.contains(target) && !removed.contains(grantee));
+    }
+}
+
+fn is_creator_ancestor(
+    creators: &HashMap<BlockId, Option<BlockId>>,
+    candidate_ancestor: BlockId,
+    target: BlockId,
+) -> bool {
+    let mut cur = target;
+    for _ in 0..256 {
+        let Some(Some(parent)) = creators.get(&cur) else {
+            return false;
+        };
+        if *parent == candidate_ancestor {
+            return true;
+        }
+        if *parent == cur {
+            return false;
+        }
+        cur = *parent;
+    }
+    false
 }
 
 struct SpawnOpts {
     block_id: BlockId,
+    creator: Option<BlockId>,
     argv: Option<Vec<String>>,
     cwd: Option<String>,
     cols: Option<u16>,
@@ -185,6 +292,7 @@ impl ServerState {
         owner_sock: PathBuf,
         block_sock: PathBuf,
         nd7_bin: PathBuf,
+        audit: Arc<AuditLog>,
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAP);
         let (shutdown_tx, _) = watch::channel(false);
@@ -193,6 +301,7 @@ impl ServerState {
             owner_sock,
             block_sock,
             nd7_bin,
+            audit,
             inner: Mutex::new(InnerState::default()),
             next_seq: AtomicU64::new(1),
             event_tx,
@@ -226,10 +335,32 @@ impl ServerState {
         let _ = self.event_tx.send(frame);
     }
 
-    /// Validates a block token on `nd7d.sock`, returning `(block_id, root_pid)`.
-    pub fn lookup_token(&self, token: &str) -> Option<(BlockId, u32)> {
+    /// Validates a block token on `nd7d.sock`, returning `(block_id, ProcessIdentity)`.
+    pub fn lookup_token(&self, token: &str) -> Option<(BlockId, ProcessIdentity)> {
         let inner = self.inner.lock().expect("state lock poisoned");
         inner.tokens.get(token).copied()
+    }
+
+    /// Checks whether `principal` currently holds `Read` on `block_id`.
+    pub fn can_read_block(&self, principal: Principal, block_id: BlockId) -> bool {
+        let inner = self.inner.lock().expect("state lock poisoned");
+        inner.has_capability(principal, block_id, Capability::Read)
+    }
+
+    /// Checks whether `principal` currently holds `Input` on `block_id`.
+    pub fn can_input_block(&self, principal: Principal, block_id: BlockId) -> bool {
+        let inner = self.inner.lock().expect("state lock poisoned");
+        inner.has_capability(principal, block_id, Capability::Input)
+    }
+
+    /// Checks whether `principal` holds structural read on `session_id`.
+    pub fn can_read_session(&self, principal: Principal, session_id: SessionId) -> bool {
+        let inner = self.inner.lock().expect("state lock poisoned");
+        inner
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .is_some_and(|s| inner.has_structural_read(principal, s))
     }
 
     /// Terminates every running block and clears all sessions (used on `server.stop` / signals).
@@ -245,6 +376,7 @@ impl ServerState {
                 }
             }
             inner.tokens.clear();
+            inner.grants.clear();
             rts
         };
         for rt in runtimes {
@@ -302,16 +434,24 @@ impl ServerState {
         let runtime = BlockRuntime::spawn(spec, on_exit).map_err(|e| {
             RpcError::new(ErrorCode::Internal, format!("failed to spawn block: {e}"))
         })?;
+
+        self.audit.record_spawn(
+            opts.block_id,
+            opts.creator,
+            &runtime.argv,
+            &runtime.cwd.to_string_lossy(),
+            runtime.policy_hash(),
+            runtime.sandboxed,
+        );
+
         Ok(Arc::new(runtime))
     }
 
     fn find_session_of_block(&self, block_id: BlockId) -> Option<SessionId> {
         let inner = self.inner.lock().expect("state lock poisoned");
         for s in &inner.sessions {
-            for w in &s.windows {
-                if w.blocks.contains_key(&block_id) {
-                    return Some(s.id);
-                }
+            if s.contains_block(block_id) {
+                return Some(s.id);
             }
         }
         None
@@ -346,6 +486,7 @@ impl ServerState {
 
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id,
+            creator,
             argv: params.argv,
             cwd: params.cwd,
             cols: params.cols,
@@ -353,7 +494,7 @@ impl ServerState {
             no_sandbox: params.no_sandbox,
             token: token.clone(),
         })?;
-        let pid = runtime.pid();
+        let proc_id = runtime.process_identity();
 
         let block_entry = BlockEntry {
             id: block_id,
@@ -391,7 +532,8 @@ impl ServerState {
                     format!("maximum of {MAX_SESSIONS} sessions reached"),
                 ));
             }
-            inner.tokens.insert(token, (block_id, pid));
+            inner.tokens.insert(token, (block_id, proc_id));
+            inner.creators.insert(block_id, creator);
             inner.sessions.push(session);
         }
 
@@ -412,29 +554,48 @@ impl ServerState {
         })
     }
 
-    pub fn session_list(&self) -> SessionListResult {
+    pub fn session_list(&self, principal: Principal) -> SessionListResult {
         let inner = self.inner.lock().expect("state lock poisoned");
         SessionListResult {
-            sessions: inner.sessions.iter().map(SessionEntry::summary).collect(),
+            sessions: inner
+                .sessions
+                .iter()
+                .filter(|s| inner.has_structural_read(principal, s))
+                .map(SessionEntry::summary)
+                .collect(),
         }
     }
 
-    pub fn session_view(&self, session_id: SessionId) -> Result<SessionView, RpcError> {
+    pub fn session_view(
+        &self,
+        principal: Principal,
+        session_id: SessionId,
+    ) -> Result<SessionView, RpcError> {
         let inner = self.inner.lock().expect("state lock poisoned");
-        inner
+        let session = inner
             .sessions
             .iter()
             .find(|s| s.id == session_id)
-            .map(SessionEntry::view)
             .ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
                     format!("session not found: {session_id}"),
                 )
-            })
+            })?;
+        if !inner.has_structural_read(principal, session) {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                format!("principal lacks `read` access to session {session_id}"),
+            ));
+        }
+        Ok(session.view())
     }
 
-    pub fn session_destroy(&self, session_id: SessionId) -> Result<bool, RpcError> {
+    pub fn session_destroy(
+        &self,
+        principal: Principal,
+        session_id: SessionId,
+    ) -> Result<bool, RpcError> {
         let removed = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let pos = inner
@@ -447,6 +608,10 @@ impl ServerState {
                         format!("session not found: {session_id}"),
                     )
                 })?;
+            let block_ids = inner.sessions[pos].all_block_ids();
+            for bid in &block_ids {
+                inner.require_capability(principal, *bid, Capability::Lifecycle)?;
+            }
             let session = inner.sessions.remove(pos);
             let mut rts = Vec::new();
             for w in session.windows {
@@ -455,6 +620,7 @@ impl ServerState {
                     rts.push(b.runtime);
                 }
             }
+            inner.cleanup_grants_for_blocks(&block_ids);
             rts
         };
 
@@ -467,21 +633,27 @@ impl ServerState {
 
     pub fn session_set_label(
         &self,
+        principal: Principal,
         params: SessionSetLabelParams,
     ) -> Result<SessionView, RpcError> {
         let label = normalize_label(params.label)?;
         let view = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
-            let session = inner
+            let si = inner
                 .sessions
-                .iter_mut()
-                .find(|s| s.id == params.session)
+                .iter()
+                .position(|s| s.id == params.session)
                 .ok_or_else(|| {
                     RpcError::new(
                         ErrorCode::NotFound,
                         format!("session not found: {}", params.session),
                     )
                 })?;
+            let block_ids = inner.sessions[si].all_block_ids();
+            for bid in block_ids {
+                inner.require_capability(principal, bid, Capability::Lifecycle)?;
+            }
+            let session = &mut inner.sessions[si];
             session.label = label;
             session.revision += 1;
             session.view()
@@ -513,6 +685,23 @@ impl ServerState {
                         format!("session not found: {}", params.session),
                     )
                 })?;
+            if let Principal::Block(caller) = principal {
+                let allowed = session.contains_block(caller)
+                    || session.windows.iter().any(|w| {
+                        w.blocks
+                            .keys()
+                            .any(|&bid| inner.has_capability(principal, bid, Capability::Lifecycle))
+                    });
+                if !allowed {
+                    return Err(RpcError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "principal lacks `lifecycle` access to session {}",
+                            params.session
+                        ),
+                    ));
+                }
+            }
             if session.windows.len() >= MAX_WINDOWS_PER_SESSION {
                 return Err(RpcError::new(
                     ErrorCode::LimitExceeded,
@@ -531,6 +720,7 @@ impl ServerState {
 
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id,
+            creator,
             argv: params.argv,
             cwd: params.cwd,
             cols: params.cols,
@@ -538,7 +728,7 @@ impl ServerState {
             no_sandbox: params.no_sandbox,
             token: token.clone(),
         })?;
-        let pid = runtime.pid();
+        let proc_id = runtime.process_identity();
 
         let view = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -580,7 +770,8 @@ impl ServerState {
             }
             session.revision += 1;
             let view = session.view();
-            inner.tokens.insert(token, (block_id, pid));
+            inner.tokens.insert(token, (block_id, proc_id));
+            inner.creators.insert(block_id, creator);
             view
         };
 
@@ -615,13 +806,14 @@ impl ServerState {
             None => tree::DEFAULT_RATIO,
         };
 
-        // Verify target block exists and window block limit is not exceeded before spawning.
+        // Verify target block exists, caller has `lifecycle` on it, and limit holds.
         let default_cwd = {
             let inner = self.inner.lock().expect("state lock poisoned");
             let mut found = None;
             for s in &inner.sessions {
                 for w in &s.windows {
                     if let Some(b) = w.blocks.get(&params.block) {
+                        inner.require_capability(principal, params.block, Capability::Lifecycle)?;
                         if w.blocks.len() >= MAX_BLOCKS_PER_WINDOW {
                             return Err(RpcError::new(
                                 ErrorCode::LimitExceeded,
@@ -654,6 +846,7 @@ impl ServerState {
 
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id: new_block_id,
+            creator,
             argv: params.argv,
             cwd,
             cols: params.cols,
@@ -661,7 +854,7 @@ impl ServerState {
             no_sandbox: params.no_sandbox,
             token: token.clone(),
         })?;
-        let pid = runtime.pid();
+        let proc_id = runtime.process_identity();
 
         let (view, window_id) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -723,7 +916,8 @@ impl ServerState {
             let wid = window.id;
             session.revision += 1;
             let view = session.view();
-            inner.tokens.insert(token, (new_block_id, pid));
+            inner.tokens.insert(token, (new_block_id, proc_id));
+            inner.creators.insert(new_block_id, creator);
             (view, wid)
         };
 
@@ -748,6 +942,7 @@ impl ServerState {
 
     pub fn session_close_window(
         &self,
+        principal: Principal,
         session_id: SessionId,
         window_id: WindowId,
     ) -> Result<SessionCloseWindowResult, RpcError> {
@@ -774,12 +969,22 @@ impl ServerState {
                     )
                 })?;
 
+            let win_blocks: Vec<BlockId> = inner.sessions[si].windows[wi]
+                .blocks
+                .keys()
+                .copied()
+                .collect();
+            for bid in &win_blocks {
+                inner.require_capability(principal, *bid, Capability::Lifecycle)?;
+            }
+
             let win = inner.sessions[si].windows.remove(wi);
             let mut rts = Vec::new();
             for (_, b) in win.blocks {
                 inner.tokens.remove(&b.token);
                 rts.push(b.runtime);
             }
+            inner.cleanup_grants_for_blocks(&win_blocks);
 
             if inner.sessions[si].windows.is_empty() {
                 inner.sessions.remove(si);
@@ -822,7 +1027,11 @@ impl ServerState {
         Ok(result)
     }
 
-    pub fn session_focus_block(&self, block_id: BlockId) -> Result<SessionView, RpcError> {
+    pub fn session_focus_block(
+        &self,
+        principal: Principal,
+        block_id: BlockId,
+    ) -> Result<SessionView, RpcError> {
         let view = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let mut found = None;
@@ -837,6 +1046,7 @@ impl ServerState {
             let (si, wi) = found.ok_or_else(|| {
                 RpcError::new(ErrorCode::NotFound, format!("block not found: {block_id}"))
             })?;
+            inner.require_capability(principal, block_id, Capability::Lifecycle)?;
             let session = &mut inner.sessions[si];
             let window = &mut session.windows[wi];
             window.focused_block = block_id;
@@ -856,33 +1066,38 @@ impl ServerState {
 
     pub fn session_focus_direction(
         &self,
+        principal: Principal,
         session_id: SessionId,
         window_id: Option<WindowId>,
         direction: FocusDirection,
     ) -> Result<SessionView, RpcError> {
         let view = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
-            let session = inner
+            let si = inner
                 .sessions
-                .iter_mut()
-                .find(|s| s.id == session_id)
+                .iter()
+                .position(|s| s.id == session_id)
                 .ok_or_else(|| {
                     RpcError::new(
                         ErrorCode::NotFound,
                         format!("session not found: {session_id}"),
                     )
                 })?;
-            let target_wid = window_id.unwrap_or(session.active_window);
-            let window = session
+            let target_wid = window_id.unwrap_or(inner.sessions[si].active_window);
+            let wi = inner.sessions[si]
                 .windows
-                .iter_mut()
-                .find(|w| w.id == target_wid)
+                .iter()
+                .position(|w| w.id == target_wid)
                 .ok_or_else(|| {
                     RpcError::new(
                         ErrorCode::NotFound,
                         format!("window not found: {target_wid}"),
                     )
                 })?;
+            let focused = inner.sessions[si].windows[wi].focused_block;
+            inner.require_capability(principal, focused, Capability::Lifecycle)?;
+            let session = &mut inner.sessions[si];
+            let window = &mut session.windows[wi];
             if let Some(next) =
                 tree::focus_direction(&window.layout, window.focused_block, direction)
             {
@@ -901,6 +1116,7 @@ impl ServerState {
 
     pub fn session_zoom_block(
         &self,
+        principal: Principal,
         params: SessionZoomBlockParams,
     ) -> Result<SessionView, RpcError> {
         let view = {
@@ -920,6 +1136,7 @@ impl ServerState {
                     format!("block not found: {}", params.block),
                 )
             })?;
+            inner.require_capability(principal, params.block, Capability::Lifecycle)?;
             let session = &mut inner.sessions[si];
             let window = &mut session.windows[wi];
             let zoom_on = match params.zoomed {
@@ -945,38 +1162,49 @@ impl ServerState {
 
     pub fn session_resize_pane(
         &self,
+        principal: Principal,
         params: SessionResizePaneParams,
     ) -> Result<SessionView, RpcError> {
         let view = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
-            let mut updated_view = None;
-            for session in &mut inner.sessions {
-                for window in &mut session.windows {
-                    match tree::resize_split(
-                        &mut window.layout,
-                        params.split,
-                        params.ratio,
-                        params.delta,
-                    ) {
-                        Ok(true) => {
-                            session.revision += 1;
-                            updated_view = Some(session.view());
-                            break;
-                        }
-                        Ok(false) => {}
-                        Err(msg) => return Err(RpcError::new(ErrorCode::InvalidParams, msg)),
+            let mut loc = None;
+            'outer: for (si, s) in inner.sessions.iter().enumerate() {
+                for (wi, w) in s.windows.iter().enumerate() {
+                    if layout_contains_split(&w.layout, params.split) {
+                        loc = Some((si, wi));
+                        break 'outer;
                     }
                 }
-                if updated_view.is_some() {
-                    break;
-                }
             }
-            updated_view.ok_or_else(|| {
+            let (si, wi) = loc.ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
                     format!("split not found: {}", params.split),
                 )
-            })?
+            })?;
+            let block_ids: Vec<BlockId> = inner.sessions[si].windows[wi]
+                .blocks
+                .keys()
+                .copied()
+                .collect();
+            for bid in block_ids {
+                inner.require_capability(principal, bid, Capability::Lifecycle)?;
+            }
+            let session = &mut inner.sessions[si];
+            let window = &mut session.windows[wi];
+            match tree::resize_split(&mut window.layout, params.split, params.ratio, params.delta) {
+                Ok(true) => {
+                    session.revision += 1;
+                    session.view()
+                }
+                Ok(false) => {
+                    return Err(RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("split not found: {}", params.split),
+                    ));
+                }
+                Err(msg) => return Err(RpcError::new(ErrorCode::InvalidParams, msg)),
+            }
         };
         self.emit_event(
             "session.updated",
@@ -987,28 +1215,21 @@ impl ServerState {
 
     pub fn session_swap_blocks(
         &self,
+        principal: Principal,
         params: SessionSwapBlocksParams,
     ) -> Result<SessionView, RpcError> {
         let view = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
-            let mut updated_view = None;
-            for session in &mut inner.sessions {
-                for window in &mut session.windows {
-                    if window.blocks.contains_key(&params.a)
-                        && window.blocks.contains_key(&params.b)
-                    {
-                        if tree::swap_blocks(&mut window.layout, params.a, params.b) {
-                            session.revision += 1;
-                            updated_view = Some(session.view());
-                        }
-                        break;
+            let mut loc = None;
+            'outer: for (si, s) in inner.sessions.iter().enumerate() {
+                for (wi, w) in s.windows.iter().enumerate() {
+                    if w.blocks.contains_key(&params.a) && w.blocks.contains_key(&params.b) {
+                        loc = Some((si, wi));
+                        break 'outer;
                     }
                 }
-                if updated_view.is_some() {
-                    break;
-                }
             }
-            updated_view.ok_or_else(|| {
+            let (si, wi) = loc.ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
                     format!(
@@ -1016,7 +1237,14 @@ impl ServerState {
                         params.a, params.b
                     ),
                 )
-            })?
+            })?;
+            inner.require_capability(principal, params.a, Capability::Lifecycle)?;
+            inner.require_capability(principal, params.b, Capability::Lifecycle)?;
+            let session = &mut inner.sessions[si];
+            let window = &mut session.windows[wi];
+            tree::swap_blocks(&mut window.layout, params.a, params.b);
+            session.revision += 1;
+            session.view()
         };
         self.emit_event(
             "session.updated",
@@ -1025,7 +1253,11 @@ impl ServerState {
         Ok(view)
     }
 
-    pub fn block_close(&self, block_id: BlockId) -> Result<BlockCloseResult, RpcError> {
+    pub fn block_close(
+        &self,
+        principal: Principal,
+        block_id: BlockId,
+    ) -> Result<BlockCloseResult, RpcError> {
         let (runtime, session_id, result) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let mut loc = None;
@@ -1040,6 +1272,7 @@ impl ServerState {
             let (si, wi) = loc.ok_or_else(|| {
                 RpcError::new(ErrorCode::NotFound, format!("block not found: {block_id}"))
             })?;
+            inner.require_capability(principal, block_id, Capability::Lifecycle)?;
 
             let session_id = inner.sessions[si].id;
             let entry = inner.sessions[si].windows[wi]
@@ -1047,6 +1280,7 @@ impl ServerState {
                 .remove(&block_id)
                 .expect("block verified present");
             inner.tokens.remove(&entry.token);
+            inner.cleanup_grants_for_blocks(&[block_id]);
 
             let old_layout = std::mem::replace(
                 &mut inner.sessions[si].windows[wi].layout,
@@ -1111,11 +1345,17 @@ impl ServerState {
         Ok(result)
     }
 
-    pub fn block_runtime(&self, block_id: BlockId) -> Result<Arc<BlockRuntime>, RpcError> {
+    pub fn block_runtime_with_cap(
+        &self,
+        principal: Principal,
+        block_id: BlockId,
+        cap: Capability,
+    ) -> Result<Arc<BlockRuntime>, RpcError> {
         let inner = self.inner.lock().expect("state lock poisoned");
         for s in &inner.sessions {
             for w in &s.windows {
                 if let Some(b) = w.blocks.get(&block_id) {
+                    inner.require_capability(principal, block_id, cap)?;
                     return Ok(Arc::clone(&b.runtime));
                 }
             }
@@ -1126,8 +1366,12 @@ impl ServerState {
         ))
     }
 
-    pub fn block_input(&self, params: BlockInputParams) -> Result<BlockInputResult, RpcError> {
-        let rt = self.block_runtime(params.block)?;
+    pub fn block_input(
+        &self,
+        principal: Principal,
+        params: BlockInputParams,
+    ) -> Result<BlockInputResult, RpcError> {
+        let rt = self.block_runtime_with_cap(principal, params.block, Capability::Input)?;
         let mut buf = Vec::new();
         for part in &params.parts {
             match part {
@@ -1151,6 +1395,11 @@ impl ServerState {
         let written = rt
             .write_raw(&buf)
             .map_err(|e| RpcError::new(ErrorCode::Internal, format!("PTY write failed: {e}")))?;
+
+        // Audit API-injected input verbatim (never interactive binary data-plane keystrokes).
+        self.audit
+            .record_input(principal, params.block, &params.parts);
+
         Ok(BlockInputResult {
             bytes_written: written,
         })
@@ -1158,9 +1407,10 @@ impl ServerState {
 
     pub fn block_capture(
         &self,
+        principal: Principal,
         params: BlockCaptureParams,
     ) -> Result<BlockCaptureResult, RpcError> {
-        let rt = self.block_runtime(params.block)?;
+        let rt = self.block_runtime_with_cap(principal, params.block, Capability::Read)?;
         let (content, cols, rows) = rt.capture(params.format, params.trim, params.unwrap);
         Ok(BlockCaptureResult {
             content,
@@ -1172,13 +1422,18 @@ impl ServerState {
 
     pub fn block_exit_watcher(
         &self,
+        principal: Principal,
         block_id: BlockId,
     ) -> Result<watch::Receiver<ExitState>, RpcError> {
-        let rt = self.block_runtime(block_id)?;
+        let rt = self.block_runtime_with_cap(principal, block_id, Capability::Read)?;
         Ok(rt.exit_watcher())
     }
 
-    pub fn block_set_label(&self, params: BlockSetLabelParams) -> Result<BlockView, RpcError> {
+    pub fn block_set_label(
+        &self,
+        principal: Principal,
+        params: BlockSetLabelParams,
+    ) -> Result<BlockView, RpcError> {
         let label = normalize_label(params.label)?;
         let (session_id, rev, view) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -1197,6 +1452,7 @@ impl ServerState {
                     format!("block not found: {}", params.block),
                 )
             })?;
+            inner.require_capability(principal, params.block, Capability::Lifecycle)?;
             let session = &mut inner.sessions[si];
             let block = session.windows[wi]
                 .blocks
@@ -1221,12 +1477,13 @@ impl ServerState {
     ) -> Result<BlockView, RpcError> {
         check_no_sandbox(principal, params.no_sandbox)?;
 
-        let (prev_argv, prev_cwd, cols, rows, prev_sandboxed, token) = {
+        let (prev_argv, prev_cwd, cols, rows, prev_sandboxed, token, creator) = {
             let inner = self.inner.lock().expect("state lock poisoned");
             let mut info = None;
             'outer: for s in &inner.sessions {
                 for w in &s.windows {
                     if let Some(b) = w.blocks.get(&params.block) {
+                        inner.require_capability(principal, params.block, Capability::Lifecycle)?;
                         let (c, r) = b.runtime.dims();
                         info = Some((
                             b.runtime.argv.clone(),
@@ -1235,6 +1492,7 @@ impl ServerState {
                             r,
                             b.runtime.sandboxed,
                             b.token.clone(),
+                            b.creator,
                         ));
                         break 'outer;
                     }
@@ -1258,6 +1516,7 @@ impl ServerState {
 
         let new_rt = self.spawn_block_runtime(SpawnOpts {
             block_id: params.block,
+            creator,
             argv,
             cwd,
             cols: Some(cols),
@@ -1265,7 +1524,7 @@ impl ServerState {
             no_sandbox: effective_no_sandbox,
             token: token.clone(),
         })?;
-        let new_pid = new_rt.pid();
+        let new_proc_id = new_rt.process_identity();
 
         let (old_rt, session_id, rev, view) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -1295,7 +1554,7 @@ impl ServerState {
             session.revision += 1;
             let sid = session.id;
             let rev = session.revision;
-            inner.tokens.insert(token, (params.block, new_pid));
+            inner.tokens.insert(token, (params.block, new_proc_id));
             (old, sid, rev, view)
         };
 
@@ -1306,6 +1565,147 @@ impl ServerState {
         );
         Ok(view)
     }
+
+    // --- Owner-only capability grants (F4) ---
+
+    pub fn grant_add(
+        &self,
+        principal: Principal,
+        params: GrantModifyParams,
+    ) -> Result<GrantEntry, RpcError> {
+        require_owner(principal, "grant.add")?;
+        if params.capabilities.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "grant.add requires at least one capability",
+            ));
+        }
+
+        let entry = {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
+            if !inner.block_exists(params.target_block) {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("target block not found: {}", params.target_block),
+                ));
+            }
+            if !inner.block_exists(params.grantee_block) {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("grantee block not found: {}", params.grantee_block),
+                ));
+            }
+            let set = inner
+                .grants
+                .entry((params.target_block, params.grantee_block))
+                .or_default();
+            for &cap in &params.capabilities {
+                set.insert(cap);
+            }
+            GrantEntry {
+                target_block: params.target_block,
+                grantee_block: params.grantee_block,
+                capabilities: set.iter().copied().collect(),
+            }
+        };
+
+        self.audit.record_grant_change(
+            "add",
+            params.target_block,
+            params.grantee_block,
+            &params.capabilities,
+        );
+        Ok(entry)
+    }
+
+    pub fn grant_remove(
+        &self,
+        principal: Principal,
+        params: GrantModifyParams,
+    ) -> Result<GrantRemoveResult, RpcError> {
+        require_owner(principal, "grant.remove")?;
+        if params.capabilities.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "grant.remove requires at least one capability",
+            ));
+        }
+
+        let remaining = {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
+            let key = (params.target_block, params.grantee_block);
+            if let Some(set) = inner.grants.get_mut(&key) {
+                for &cap in &params.capabilities {
+                    set.remove(&cap);
+                }
+                let rem: Vec<Capability> = set.iter().copied().collect();
+                if rem.is_empty() {
+                    inner.grants.remove(&key);
+                }
+                rem
+            } else {
+                Vec::new()
+            }
+        };
+
+        self.audit.record_grant_change(
+            "remove",
+            params.target_block,
+            params.grantee_block,
+            &params.capabilities,
+        );
+        Ok(GrantRemoveResult {
+            target_block: params.target_block,
+            grantee_block: params.grantee_block,
+            remaining,
+        })
+    }
+
+    pub fn grant_list(
+        &self,
+        principal: Principal,
+        params: GrantListParams,
+    ) -> Result<GrantListResult, RpcError> {
+        require_owner(principal, "grant.list")?;
+        let inner = self.inner.lock().expect("state lock poisoned");
+        let grants = inner
+            .grants
+            .iter()
+            .filter(|((t, g), _)| {
+                params.target_block.is_none_or(|want| *t == want)
+                    && params.grantee_block.is_none_or(|want| *g == want)
+            })
+            .map(|((target_block, grantee_block), caps)| GrantEntry {
+                target_block: *target_block,
+                grantee_block: *grantee_block,
+                capabilities: caps.iter().copied().collect(),
+            })
+            .collect();
+        Ok(GrantListResult { grants })
+    }
+}
+
+fn layout_contains_split(node: &LayoutNode, target: SplitId) -> bool {
+    match node {
+        LayoutNode::Leaf { .. } => false,
+        LayoutNode::Split {
+            id, first, second, ..
+        } => {
+            *id == target
+                || layout_contains_split(first, target)
+                || layout_contains_split(second, target)
+        }
+    }
+}
+
+fn require_owner(principal: Principal, action: &str) -> Result<(), RpcError> {
+    if principal != Principal::Owner {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            format!("{action} is only permitted on owner.sock"),
+        ));
+    }
+    Ok(())
 }
 
 fn check_no_sandbox(principal: Principal, no_sandbox: bool) -> Result<(), RpcError> {
@@ -1360,5 +1760,42 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn creator_chain_and_grants_enforce_least_privilege() {
+        let parent = BlockId::new_v7();
+        let sibling = BlockId::new_v7();
+        let child = BlockId::new_v7();
+        let grandchild = BlockId::new_v7();
+
+        let mut inner = InnerState::default();
+        inner.creators.insert(parent, None);
+        inner.creators.insert(sibling, None);
+        inner.creators.insert(child, Some(parent));
+        inner.creators.insert(grandchild, Some(child));
+
+        // Self and transitive created descendants have full capabilities.
+        for cap in [Capability::Read, Capability::Input, Capability::Lifecycle] {
+            assert!(inner.has_capability(Principal::Owner, sibling, cap));
+            assert!(inner.has_capability(Principal::Block(parent), parent, cap));
+            assert!(inner.has_capability(Principal::Block(parent), child, cap));
+            assert!(inner.has_capability(Principal::Block(parent), grandchild, cap));
+            // Sibling and parent are denied to child/parent respectively without grant.
+            assert!(!inner.has_capability(Principal::Block(parent), sibling, cap));
+            assert!(!inner.has_capability(Principal::Block(child), parent, cap));
+            assert!(!inner.has_capability(Principal::Block(child), sibling, cap));
+        }
+
+        // Explicit grant gives only the granted capability.
+        inner
+            .grants
+            .entry((sibling, parent))
+            .or_default()
+            .insert(Capability::Read);
+        assert!(inner.has_capability(Principal::Block(parent), sibling, Capability::Read));
+        assert!(!inner.has_capability(Principal::Block(parent), sibling, Capability::Input));
+        // Child does NOT inherit parent's grants (no-widening).
+        assert!(!inner.has_capability(Principal::Block(child), sibling, Capability::Read));
     }
 }
