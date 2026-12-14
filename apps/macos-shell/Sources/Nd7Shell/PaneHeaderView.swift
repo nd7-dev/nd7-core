@@ -365,7 +365,7 @@ public final class PaneHeaderView: NSView {
 /// shines cleanly through both header and terminal.
 @MainActor
 final class PaneCardView: NSView {
-    private static let cornerRadius: CGFloat = 11
+    static let cornerRadius: CGFloat = 11
 
     let header = PaneHeaderView()
     private let contentContainer = NSView()
@@ -429,7 +429,11 @@ final class PaneCardView: NSView {
         self.backgroundOpacity = clamped
         let isTranslucent = clamped < 0.999
 
-        layer?.shadowOpacity = theme.isDark ? (isTranslucent ? 0.32 : 0.42) : 0.16
+        // Core Animation fills `shadowPath` solid black *behind* the entire
+        // layer—which darkens translucent terminal cards into opaque mud.
+        // Drop the shadow in translucent mode and let the crisp 1 px specular
+        // rim define the floating card edge cleanly (matching Rex).
+        layer?.shadowOpacity = isTranslucent ? 0 : (theme.isDark ? 0.42 : 0.16)
         contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
         surroundFillView.layer?.backgroundColor = theme.backgroundNSColor
             .withAlphaComponent(CGFloat(clamped)).cgColor

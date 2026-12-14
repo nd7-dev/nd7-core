@@ -1,8 +1,44 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 import Nd7CoreModel
 import Nd7TerminalSurface
+
+/// Applies a pure, tint-free behind-window Gaussian blur radius via SkyLight's
+/// `CGSSetWindowBackgroundBlurRadius` (matching Ghostty, Alacritty, and Rex)
+/// without macOS `NSVisualEffectView`'s opaque grey vibrancy plate.
+private enum CGSWindowBlur {
+    private typealias MainConnFn = @convention(c) () -> UInt32
+    private typealias SetBlurFn = @convention(c) (UInt32, Int32, Int32) -> Int32
+
+    private static let symbols: (mainConn: MainConnFn, setBlur: SetBlurFn)? = {
+        let handle = dlopen(
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+            RTLD_LAZY
+        )
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard
+            let mainPtr = dlsym(handle, "CGSMainConnectionID")
+                ?? dlsym(rtldDefault, "CGSMainConnectionID"),
+            let blurPtr = dlsym(handle, "CGSSetWindowBackgroundBlurRadius")
+                ?? dlsym(rtldDefault, "CGSSetWindowBackgroundBlurRadius")
+        else {
+            return nil
+        }
+        return (
+            unsafeBitCast(mainPtr, to: MainConnFn.self),
+            unsafeBitCast(blurPtr, to: SetBlurFn.self)
+        )
+    }()
+
+    @discardableResult
+    static func apply(windowNumber: Int, radius: Int32) -> Bool {
+        guard windowNumber > 0, let symbols else { return false }
+        let conn = symbols.mainConn()
+        return symbols.setBlur(conn, Int32(windowNumber), max(0, radius)) == 0
+    }
+}
 
 /// The app's window: a translucent frosted-glass base layer carrying the
 /// session/window list directly on the back layer, with each terminal window
@@ -22,6 +58,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let rootView = NSView()
     private let baseEffectView = NSVisualEffectView()
     private let baseTintView = NSView()
+    private let baseTintMask = CAShapeLayer()
     private let titlebarDragStrip = TitlebarDragView()
     private let railResizeHandle = RailResizeHandleView()
     private let collapsedToggleButton = NSButton()
@@ -135,6 +172,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         registry.closeAll()
     }
 
+    public func windowDidResize(_ notification: Notification) {
+        updateBaseTintMask()
+        applyWindowBackdrop()
+    }
+
+    public func windowDidBecomeKey(_ notification: Notification) {
+        applyWindowBackdrop()
+        updateBaseTintMask()
+    }
+
     public func windowWillUseStandardFrame(
         _ window: NSWindow, defaultFrame newFrame: NSRect
     ) -> NSRect {
@@ -160,6 +207,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         baseTintView.wantsLayer = true
         baseTintView.translatesAutoresizingMaskIntoConstraints = false
+        baseTintMask.fillRule = .evenOdd
         rootView.addSubview(baseTintView)
 
         // Invisible drag strip along the top edge of the back layer so dragging
@@ -242,6 +290,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             self.backend.setRatio(ratio, ofSplit: split, in: self.shown.id)
         }
+        paneLayout.onLayoutChanged = { [weak self] in
+            self?.updateBaseTintMask()
+        }
         rootView.addSubview(paneLayout)
 
         // Invisible drag strip between the back-layer rail and front panes.
@@ -251,6 +302,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             let clamped = min(Self.maxRailWidth, max(Self.minRailWidth, x))
             self.railWidth = clamped
             self.railWidthConstraint?.constant = clamped
+            self.rootView.layoutSubtreeIfNeeded()
+            self.updateBaseTintMask()
         }
         rootView.addSubview(railResizeHandle)
 
@@ -324,6 +377,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         collapsedToggleButton.isHidden = !isRailCollapsed
         paneTopConstraint?.constant = isRailCollapsed ? 30 : 6
         paneLeadingConstraint?.constant = isRailCollapsed ? 6 : 2
+        rootView.layoutSubtreeIfNeeded()
+        updateBaseTintMask()
     }
 
     // MARK: - Window and pane actions
@@ -1455,6 +1510,52 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Following settings and workspace
 
+    private func applyWindowBackdrop() {
+        let theme = settings.theme
+        let isTranslucent = settings.opacity < 0.999
+        if isTranslucent {
+            let radius: Int32 = settings.backgroundBlur ? Int32(settings.blurRadius.rounded()) : 0
+            let appliedCGS = CGSWindowBlur.apply(windowNumber: host.windowNumber, radius: radius)
+            // Use tint-free CGS behind-window blur (matching Rex/Ghostty) so
+            // dark themes keep their true color and desktop wallpaper depth
+            // without macOS NSVisualEffectView's milky grey vibrancy plate.
+            baseEffectView.isHidden = appliedCGS || !settings.backgroundBlur
+            // Theme-blended translucent back layer (sidebar + outer rim) that
+            // matches Rex's `blendTheme` style; terminal cards are punched out
+            // of `baseTintView` via `baseTintMask` so they never double-blend.
+            let backAlpha = CGFloat(max(0.0, settings.opacity * 0.90))
+            baseTintView.layer?.backgroundColor = theme.backgroundNSColor
+                .withAlphaComponent(backAlpha).cgColor
+        } else {
+            CGSWindowBlur.apply(windowNumber: host.windowNumber, radius: 0)
+            baseEffectView.material = .underWindowBackground
+            baseEffectView.isHidden = !settings.backgroundBlur
+            baseTintView.layer?.backgroundColor = theme.baseLayerTintColor.cgColor
+        }
+    }
+
+    private func updateBaseTintMask() {
+        let isTranslucent = settings.opacity < 0.999
+        guard isTranslucent, baseTintView.bounds.width > 0, baseTintView.bounds.height > 0 else {
+            baseTintView.layer?.mask = nil
+            return
+        }
+        let path = CGMutablePath()
+        path.addRect(baseTintView.bounds)
+        for card in paneLayout.visibleCardRects(in: baseTintView) {
+            path.addRoundedRect(
+                in: card.rect,
+                cornerWidth: card.cornerRadius,
+                cornerHeight: card.cornerRadius
+            )
+        }
+        baseTintMask.frame = baseTintView.bounds
+        baseTintMask.path = path
+        if baseTintView.layer?.mask !== baseTintMask {
+            baseTintView.layer?.mask = baseTintMask
+        }
+    }
+
     /// Applies theme, typography, padding, cursor, keybinding, and lifecycle
     /// preferences live whenever `AppSettings` or `config.toml` changes.
     private func followSettings() {
@@ -1462,13 +1563,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             let theme = settings.theme
             let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
             host.appearance = NSAppearance(named: appearanceName)
-            baseEffectView.material = .underWindowBackground
-            baseEffectView.isHidden = !settings.backgroundBlur
-            let isTranslucent = settings.opacity < 0.999
-            let baseTint = isTranslucent
-                ? theme.backgroundNSColor.withAlphaComponent(theme.isDark ? 0.24 : 0.24)
-                : theme.baseLayerTintColor
-            baseTintView.layer?.backgroundColor = baseTint.cgColor
+            _ = settings.blurRadius
+            applyWindowBackdrop()
             collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)
             paneLayout.applyTheme(
                 theme,
@@ -1476,6 +1572,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 contentPadding: CGFloat(settings.padding),
                 backgroundOpacity: settings.opacity
             )
+            updateBaseTintMask()
             registry.applyAppearance(settings.terminalAppearance)
             if let renderFactory = factory as? Nd7RenderSurfaceFactory {
                 renderFactory.fontFamily = settings.fontFamily == "SF Mono" ? nil : settings.fontFamily

@@ -31,6 +31,17 @@ public final class PaneLayoutView: NSView {
     public var onToggleZoom: ((BlockID) -> Void)?
     public var onClose: ((BlockID) -> Void)?
     public var onResizeSplit: ((SplitID, Double) -> Void)?
+    public var onLayoutChanged: (() -> Void)?
+
+    /// Returns the frames and corner radii of all visible pane cards converted
+    /// into `targetView`'s coordinate space, used to punch translucent card
+    /// areas out of the window's back-layer tint so panes never double-blend.
+    func visibleCardRects(in targetView: NSView) -> [(rect: CGRect, cornerRadius: CGFloat)] {
+        cards.values.compactMap { card in
+            guard !card.isHidden, card.frame.width > 0, card.frame.height > 0 else { return nil }
+            return (convert(card.frame, to: targetView), PaneCardView.cornerRadius)
+        }
+    }
 
     private var layout: SplitNode?
     private var zoomedBlock: BlockID?
@@ -235,6 +246,7 @@ public final class PaneLayoutView: NSView {
                 addSubview(view)
             }
         }
+        onLayoutChanged?()
     }
 
     private func makeDividerView(for divider: SplitDivider) -> SplitDividerView {

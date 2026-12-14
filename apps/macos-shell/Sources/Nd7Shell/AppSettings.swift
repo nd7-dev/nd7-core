@@ -26,6 +26,7 @@ public final class AppSettings {
         static let padding = "aim.settings.padding"
         static let opacity = "aim.settings.opacity"
         static let backgroundBlur = "aim.settings.backgroundBlur"
+        static let blurRadius = "aim.settings.blurRadius"
         static let foldedSessionIDs = "aim.settings.foldedSessionIDs"
     }
 
@@ -111,6 +112,19 @@ public final class AppSettings {
         didSet {
             if !isApplyingConfig {
                 defaults.set(backgroundBlur, forKey: Keys.backgroundBlur)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+    public var blurRadius: Double {
+        didSet {
+            let clamped = Self.clampBlurRadius(blurRadius)
+            if clamped != blurRadius {
+                blurRadius = clamped
+                return
+            }
+            if !isApplyingConfig {
+                defaults.set(blurRadius, forKey: Keys.blurRadius)
                 syncAndScheduleConfigSave()
             }
         }
@@ -224,6 +238,7 @@ public final class AppSettings {
         if loaded.fileExisted {
             self.opacity = Self.clampOpacity(loaded.config.window.opacity)
             self.backgroundBlur = loaded.config.window.backgroundBlur
+            self.blurRadius = Self.clampBlurRadius(Double(loaded.config.window.blurRadius))
         } else {
             if let storedOpacity = defaults.object(forKey: Keys.opacity) as? Double {
                 self.opacity = Self.clampOpacity(storedOpacity)
@@ -232,6 +247,11 @@ public final class AppSettings {
             }
             self.backgroundBlur = defaults.object(forKey: Keys.backgroundBlur) as? Bool
                 ?? loaded.config.window.backgroundBlur
+            if let storedBlur = defaults.object(forKey: Keys.blurRadius) as? Double {
+                self.blurRadius = Self.clampBlurRadius(storedBlur)
+            } else {
+                self.blurRadius = Self.clampBlurRadius(Double(loaded.config.window.blurRadius))
+            }
         }
         self.quitOnLastWindowClose = loaded.config.window.quitOnLastWindowClose
         self.copyOnSelect = loaded.config.terminal.copyOnSelect
@@ -317,6 +337,7 @@ public final class AppSettings {
             padding = result.config.window.padding
             opacity = Self.clampOpacity(result.config.window.opacity)
             backgroundBlur = result.config.window.backgroundBlur
+            blurRadius = Self.clampBlurRadius(Double(result.config.window.blurRadius))
             quitOnLastWindowClose = result.config.window.quitOnLastWindowClose
             cursorStyle = Self.cursorStyle(from: result.config.terminal.cursorStyle)
             cursorBlink = result.config.terminal.cursorBlink
@@ -359,6 +380,7 @@ public final class AppSettings {
         config.window.padding = padding
         config.window.opacity = opacity
         config.window.backgroundBlur = backgroundBlur
+        config.window.blurRadius = Int(blurRadius.rounded())
         config.window.quitOnLastWindowClose = quitOnLastWindowClose
         config.terminal.cursorStyle = Self.aimCursorStyle(from: cursorStyle)
         config.terminal.cursorBlink = cursorBlink
@@ -451,6 +473,7 @@ public final class AppSettings {
         padding = AimConfig.Window().padding
         opacity = 1.0
         backgroundBlur = true
+        blurRadius = 20
         quitOnLastWindowClose = true
         cursorStyle = .block
         cursorBlink = false
@@ -467,6 +490,7 @@ public final class AppSettings {
         defaults.set(padding, forKey: Keys.padding)
         defaults.set(opacity, forKey: Keys.opacity)
         defaults.set(backgroundBlur, forKey: Keys.backgroundBlur)
+        defaults.set(blurRadius, forKey: Keys.blurRadius)
         defaults.set(cursorStyle.rawValue, forKey: Keys.cursorStyle)
         defaults.set(cursorBlink, forKey: Keys.cursorBlink)
         persistConfigNow()
@@ -505,6 +529,11 @@ public final class AppSettings {
     public static func clampOpacity(_ value: Double) -> Double {
         guard value.isFinite else { return 1.0 }
         return min(1.0, max(0.0, value))
+    }
+
+    public static func clampBlurRadius(_ value: Double) -> Double {
+        guard value.isFinite else { return 20 }
+        return min(100, max(0, value.rounded()))
     }
 
     private static func clampFontSize(_ value: Double) -> Double {

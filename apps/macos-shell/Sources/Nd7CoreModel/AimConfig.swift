@@ -74,6 +74,7 @@ public struct AimConfig: Equatable, Sendable {
         public var quitOnLastWindowClose: Bool
         public var opacity: Double
         public var backgroundBlur: Bool
+        public var blurRadius: Int
 
         public init(
             width: Double = 1100,
@@ -83,7 +84,8 @@ public struct AimConfig: Equatable, Sendable {
             sidebarWidth: Double = 240,
             quitOnLastWindowClose: Bool = true,
             opacity: Double = 1.0,
-            backgroundBlur: Bool = true
+            backgroundBlur: Bool = true,
+            blurRadius: Int = 20
         ) {
             self.width = width
             self.height = height
@@ -93,6 +95,7 @@ public struct AimConfig: Equatable, Sendable {
             self.quitOnLastWindowClose = quitOnLastWindowClose
             self.opacity = opacity
             self.backgroundBlur = backgroundBlur
+            self.blurRadius = blurRadius
         }
     }
 
@@ -349,6 +352,7 @@ extension AimConfig {
             ("window", "padding", "\(Int(config.window.padding.rounded()))"),
             ("window", "opacity", formatTOMLOpacity(config.window.opacity)),
             ("window", "background_blur", config.window.backgroundBlur ? "true" : "false"),
+            ("window", "blur_radius", "\(min(100, max(0, config.window.blurRadius)))"),
             (
                 "window",
                 "quit_on_last_window_close",
@@ -550,7 +554,7 @@ extension AimConfig {
     line_height = 1.15
 
     [colors]
-    # Built-in presets include "aim-dark", "aim-light", and all 41 Rex themes
+    # Built-in presets include "aim-dark", "aim-light", "nightowl", and all 41 Rex themes
     # (e.g. "ink-meridian", "cobalt-foundry", "whitby-bay", "alpine-milk").
     preset = "aim-dark"
     # Optional hex overrides (#RRGGBB):
@@ -573,10 +577,12 @@ extension AimConfig {
     sidebar_visible = true
     sidebar_width = 240
     quit_on_last_window_close = true
-    # Terminal background opacity (0.0 = fully transparent .. 1.0 = opaque; try 0.80 for frosted glass):
+    # Terminal background opacity (0.0 = fully transparent .. 1.0 = opaque; try 0.70 for frosted glass):
     opacity = 1.0
     # Blur the desktop behind translucent terminal panes (frosted glass effect):
     background_blur = true
+    # Behind-window Gaussian blur radius (0..100; 20 matches Rex/Ghostty):
+    blur_radius = 20
 
     [terminal]
     # shell = "/bin/zsh"
@@ -734,8 +740,21 @@ extension AimConfig {
             case "background_blur":
                 if let b = value.boolValue {
                     window.backgroundBlur = b
+                } else if let n = value.intValue, n >= 0, n <= 100 {
+                    window.backgroundBlur = n > 0
+                    if n > 0 {
+                        window.blurRadius = n
+                    }
                 } else {
-                    warnings.append("aim config: window.background_blur must be a boolean")
+                    warnings.append("aim config: window.background_blur must be a boolean or integer 0..100")
+                }
+            case "blur_radius":
+                if let n = value.intValue, n >= 0, n <= 100 {
+                    window.blurRadius = n
+                } else if let d = value.doubleValue, d.isFinite, d >= 0, d <= 100 {
+                    window.blurRadius = Int(d.rounded())
+                } else {
+                    warnings.append("aim config: window.blur_radius must be between 0 and 100")
                 }
             default:
                 warnings.append("aim config: unknown key 'window.\(key)' ignored")
