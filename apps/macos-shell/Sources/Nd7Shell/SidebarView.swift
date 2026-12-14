@@ -79,6 +79,7 @@ struct SidebarView: View {
             }
             .padding(.horizontal, 10)
             .frame(height: 28)
+            .padding(.top, 1)
             .padding(.bottom, 6)
 
             // Session list directly on the back layer (transparent canvas).
@@ -155,6 +156,7 @@ struct SidebarView: View {
             .padding(.vertical, 7)
         }
         .background(Color.clear)
+        .ignoresSafeArea(.container, edges: .top)
     }
 }
 
