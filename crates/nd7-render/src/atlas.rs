@@ -6,8 +6,12 @@
 
 use std::collections::HashMap;
 
-/// Initial width/height of each texture atlas in pixels.
-pub const INITIAL_ATLAS_SIZE: u32 = 1024;
+/// Initial width/height of the monochrome mask atlas in pixels (256 KiB CPU + GPU).
+/// Grows automatically on demand up to [`MAX_ATLAS_SIZE`].
+pub const INITIAL_ATLAS_SIZE: u32 = 512;
+/// Initial width/height of the RGBA color emoji atlas in pixels (16 KiB CPU + GPU).
+/// Stays tiny until the first color emoji is rasterized, then grows on demand.
+pub const INITIAL_COLOR_ATLAS_SIZE: u32 = 64;
 /// Maximum width/height an atlas may grow to before evicting and resetting.
 pub const MAX_ATLAS_SIZE: u32 = 4096;
 /// 1px transparent gutter around each glyph to prevent bilinear bleed.
@@ -102,6 +106,8 @@ impl TextureAtlas {
     pub fn new(initial_size: u32, bytes_per_pixel: u32) -> Self {
         let size = initial_size.clamp(64, MAX_ATLAS_SIZE);
         let pixels = vec![0u8; (size * size * bytes_per_pixel) as usize];
+        // Both CPU `pixels` and a freshly created `wgpu::Texture` start zero-initialized,
+        // so there is nothing dirty to upload until the first glyph is blitted.
         Self {
             size,
             bytes_per_pixel,
@@ -110,9 +116,9 @@ impl TextureAtlas {
             cursor_y: GLYPH_PADDING,
             shelf_height: 0,
             generation: 1,
-            dirty: true,
-            dirty_y_min: 0,
-            dirty_y_max: size,
+            dirty: false,
+            dirty_y_min: size,
+            dirty_y_max: 0,
         }
     }
 
@@ -281,7 +287,7 @@ impl GlyphAtlas {
     pub fn new() -> Self {
         Self {
             mask: TextureAtlas::new(INITIAL_ATLAS_SIZE, 1),
-            color: TextureAtlas::new(INITIAL_ATLAS_SIZE, 4),
+            color: TextureAtlas::new(INITIAL_COLOR_ATLAS_SIZE, 4),
             entries: HashMap::with_capacity(512),
             clear_count: 0,
         }
