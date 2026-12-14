@@ -200,8 +200,21 @@ fn record(inv: Invocation) -> Result<()> {
     io::stdin().read_to_string(&mut raw)?;
 
     let input: HookInput = raw.parse()?;
+    let hook_event_name = input.common.hook_event_name.clone();
+    let transcript_path = input.common.transcript_path.clone();
+    let raw_map = input.raw.clone();
     let event = Event::new(input, inv);
+    let session_id = event.session_id.clone();
     SessionLog::open(&event.session_id)?.append(event)?;
+
+    // Best-effort ~2 ms attention hint to nd7d.sock when running inside a block.
+    // Strictly time-bounded (50 ms) and errors are swallowed so hooks never block or fail.
+    mux::push_record_attention_hint(
+        &hook_event_name,
+        &raw_map,
+        transcript_path.as_deref(),
+        &session_id,
+    );
     Ok(())
 }
 

@@ -2700,3 +2700,141 @@ fn wait_for_sockets_removed(run_dir: &Path) {
         thread::sleep(Duration::from_millis(15));
     }
 }
+
+/// Maps a Claude Code / Codex hook event to an [`AgentAttentionState`] hint.
+pub fn attention_hint_for_hook(
+    hook_event_name: &str,
+    raw: &serde_json::Map<String, Value>,
+) -> Option<AgentAttentionState> {
+    match hook_event_name {
+        "SessionStart" | "SessionEnd" => Some(AgentAttentionState::Idle),
+        "UserPromptSubmit" | "PreToolUse" => Some(AgentAttentionState::Working),
+        "PermissionRequest" => Some(AgentAttentionState::Blocked),
+        "Notification" => {
+            // Treat permission/approval/elicitation notifications (or unspecified
+            // notifications without an explicit idle type) as `blocked`.
+            let ntype = raw
+                .get("notification_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if ntype.is_empty()
+                || ntype.eq_ignore_ascii_case("permission_prompt")
+                || ntype.eq_ignore_ascii_case("elicitation_dialog")
+                || ntype.to_ascii_lowercase().contains("permission")
+                || ntype.to_ascii_lowercase().contains("approval")
+            {
+                Some(AgentAttentionState::Blocked)
+            } else {
+                None
+            }
+        }
+        "Stop" => Some(AgentAttentionState::Done),
+        _ => None,
+    }
+}
+
+/// Best-effort, strictly time-bounded (50 ms) attention hint pushed from `nd7 record`
+/// to `nd7d.sock` when both `ND7_BLOCK` and `ND7_TOKEN` are present in the environment.
+/// Swallows all errors so `nd7 record` never slows down or fails if `nd7d` is unreachable.
+pub fn push_record_attention_hint(
+    hook_event_name: &str,
+    raw: &serde_json::Map<String, Value>,
+    transcript_path: Option<&str>,
+    agent_session_id: &str,
+) {
+    let Some(state) = attention_hint_for_hook(hook_event_name, raw) else {
+        return;
+    };
+    let Ok(block_str) = env::var("ND7_BLOCK") else {
+        return;
+    };
+    let Ok(block) = block_str.parse::<BlockId>() else {
+        return;
+    };
+    let Ok(token) = env::var("ND7_TOKEN") else {
+        return;
+    };
+    if token.is_empty() {
+        return;
+    }
+
+    let sock = match env::var_os("ND7_SERVER") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => match session::run_dir() {
+            Ok(dir) => dir.join("nd7d.sock"),
+            Err(_) => return,
+        },
+    };
+
+    let Ok(mut client) = ControlClient::connect(&sock, Some(token)) else {
+        return;
+    };
+    let timeout = Some(Duration::from_millis(50));
+    let _ = client.set_read_timeout(timeout);
+    let _ = client.set_write_timeout(timeout);
+
+    let agent = if hook_event_name == "SessionStart" {
+        if transcript_path.is_some_and(|p| p.contains(".codex")) {
+            Some("codex".to_owned())
+        } else {
+            Some("claude".to_owned())
+        }
+    } else {
+        None
+    };
+
+    let params = BlockReportStatusParams {
+        block,
+        state,
+        agent,
+        agent_session_id: (!agent_session_id.is_empty()).then(|| agent_session_id.to_owned()),
+    };
+    let _ = client.call::<_, nd7_proto::layout::BlockView>("block.report_status", &params);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_events_map_to_expected_attention_states() {
+        let empty = serde_json::Map::new();
+        assert_eq!(
+            attention_hint_for_hook("SessionStart", &empty),
+            Some(AgentAttentionState::Idle)
+        );
+        assert_eq!(
+            attention_hint_for_hook("UserPromptSubmit", &empty),
+            Some(AgentAttentionState::Working)
+        );
+        assert_eq!(
+            attention_hint_for_hook("PreToolUse", &empty),
+            Some(AgentAttentionState::Working)
+        );
+        assert_eq!(
+            attention_hint_for_hook("Stop", &empty),
+            Some(AgentAttentionState::Done)
+        );
+        assert_eq!(
+            attention_hint_for_hook("SessionEnd", &empty),
+            Some(AgentAttentionState::Idle)
+        );
+        assert_eq!(
+            attention_hint_for_hook("Notification", &empty),
+            Some(AgentAttentionState::Blocked)
+        );
+
+        let mut perm = serde_json::Map::new();
+        perm.insert("notification_type".into(), json!("permission_prompt"));
+        assert_eq!(
+            attention_hint_for_hook("Notification", &perm),
+            Some(AgentAttentionState::Blocked)
+        );
+
+        let mut idle_notice = serde_json::Map::new();
+        idle_notice.insert("notification_type".into(), json!("idle_prompt"));
+        assert_eq!(attention_hint_for_hook("Notification", &idle_notice), None);
+
+        assert_eq!(attention_hint_for_hook("PostToolUse", &empty), None);
+    }
+}
