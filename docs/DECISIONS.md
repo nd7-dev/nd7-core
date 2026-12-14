@@ -657,3 +657,73 @@ only has to keep confined processes out.
   [rex/first-five.md](rex/first-five.md) change accordingly.
 - F1 gains a second listener. F2 adds the explicit deny rule to both profiles,
   with a test.
+
+## ADR-0013: Blocks run allow-all with two deny rules until the sandbox tightens
+
+- Date: 2026-12-14
+- Status: accepted; defers most of F2 in ADR-0008, keeps ADR-0012's owner-socket deny
+
+### Context
+F2 in [rex/first-five.md](rex/first-five.md) gives every block the whole of
+ADR-0007: `render_floor()` with a project write root, the `nd7-exec`
+trampoline, a per-block sandbox directory, per-block `ssh-agent` and `open`
+brokers, and live widening through `nd7 allow`/`deny`. That is ADR-0007 rebuilt
+inside a daemon that does not exist yet, and it stands between us and a working
+multiplexer: F1 has no server, F3 has no CLI, F5 has no client.
+
+Two rules cannot wait for it. ADR-0012 rests the owner principal on the kernel
+refusing a confined process's `connect()` to `owner.sock`; without that refusal
+any agent in a block is the owner, free to approve its own requests, capture any
+pane, and spawn with `--no-sandbox`. And a block that can write under `~/.nd7`
+can delete `owner.sock` and bind its own socket in its place, so the macOS app
+talks to the agent without knowing it; it can also rewrite `nd7d`'s state.
+
+### Decision
+Until the sandbox tightens, `nd7d` spawns every block under this profile:
+
+```scheme
+(version 1)
+(allow default)
+(deny network-outbound (literal "<home>/.nd7/run/owner.sock"))
+(deny file-write* (subpath "<home>/.nd7"))
+```
+
+`<home>` is resolved from `session::home()` (passwd), never `$HOME`, as in the
+existing profiles. A block is still sandboxed, because a profile is applied: a
+nested `sandbox_init` inside a block still fails with `EPERM`, so `nd7 run`
+inside a block keeps execing the program with agent flags only rather than
+stacking a second profile. `--no-sandbox` stays owner-only, and now means no
+profile at all, so such a block can reach `owner.sock`.
+
+This covers blocks spawned by `nd7d`. `nd7 run` and its floor (ADR-0007,
+`render_floor()` / `render_policy()`) are unchanged.
+
+### Alternatives considered
+- **The full `render_floor()` + `nd7-exec` trampoline from day one**, as F2 was
+  originally written. Rejected for now: it front-loads the per-block brokers,
+  live widening, and the trampoline before the multiplexer they confine exists.
+- **Fully open, no deny rules.** Rejected: it hands the owner socket to every
+  agent in a block, and lets any block replace `owner.sock` with a socket of
+  its own.
+
+### Consequences
+- F1, F3, and F5 can be built against blocks that simply run. No per-block
+  sandbox directory, no `Session::create_for_pid`, no per-block `ssh-agent` or
+  `open` broker, and no live widening until the sandbox tightens.
+- A block can write anywhere its user can, except under `~/.nd7`. The profile
+  protects the owner boundary and `nd7d`'s own state, nothing else.
+- Under `(allow default)` a block can read another block's environment, so
+  `ND7_TOKEN` is not private between blocks. F4's descendant-pid check is what
+  stops a stolen token from being used.
+- F4's no-widening invariant now covers capabilities and `--no-sandbox` only:
+  every block gets the same profile, so there is no creator policy to inherit.
+- F5's sandbox badge shows two states, allow-all and unsandboxed, instead of
+  listing a block's grants.
+- S3 gains a check that writes under `~/.nd7` fail with `EPERM`; its remaining
+  checks (unconfined helpers, descriptor passing, reading another block's
+  environment) wait for the tightening.
+- Must revisit: when blocks run untrusted agents unattended, or before F6,
+  whichever comes first. F6 has nothing to request while blocks are allow-all.
+  Tightening means moving blocks onto `render_floor()` plus `nd7-exec`, and
+  ADR-0012's `owner.sock` deny rule then goes into those profiles as it already
+  specifies.

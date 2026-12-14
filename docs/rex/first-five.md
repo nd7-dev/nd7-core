@@ -1,6 +1,6 @@
 # First Five Features Specification
 
-Status: **accepted scope** (ADR-0008, updated by [ADR-0009](../DECISIONS.md), [ADR-0010](../DECISIONS.md), [ADR-0011](../DECISIONS.md), and [ADR-0012](../DECISIONS.md)); Spikes S1 (`libnd7term` @ `7e4fa6b`) and S2 (`nd7-render` + `apps/macos/` local MVP) are **complete**; `nd7d` wire-protocol choices below remain **proposed** until F1 settles them.
+Status: **accepted scope** (ADR-0008, updated by [ADR-0009](../DECISIONS.md), [ADR-0010](../DECISIONS.md), [ADR-0011](../DECISIONS.md), [ADR-0012](../DECISIONS.md), and [ADR-0013](../DECISIONS.md)); Spikes S1 (`libnd7term` @ `7e4fa6b`) and S2 (`nd7-render` + `apps/macos/` local MVP) are **complete**; `nd7d` wire-protocol choices below remain **proposed** until F1 settles them.
 
 Platform: **macOS only** for these five features. The server, CLI, sandbox, audit, `libnd7term`, and `nd7-render` are built in Rust; the macOS attach client (F5) is a native Swift/AppKit shell we write, hosting `nd7-render` (ADR-0009, superseding ADR-0008's client clause). We do not use `libghostty` or Zig anywhere in our stack.
 
@@ -9,7 +9,7 @@ Platform: **macOS only** for these five features. The server, CLI, sandbox, audi
 These five features form one vertical slice: a persistent terminal multiplexer whose panes are sandboxed and audited by default, which coding agents can script safely and humans can attach to natively.
 
 1. **F1 — Persistent server with sessions, windows, and blocks:** background daemon owning PTYs, tiled split layouts, immutable IDs, and a self-describing JSON API.
-2. **F2 — Every block runs in a sandbox:** per-block Seatbelt floor + `nd7-exec` trampoline, per-block `ssh-agent` and `open` brokers, and live `nd7 allow`/`deny` widening.
+2. **F2 — Every block runs in a sandbox:** every block spawns under an allow-all Seatbelt profile denying `owner.sock` and writes under `~/.nd7`; the floor, the `nd7-exec` trampoline, the brokers, and live widening wait until the sandbox tightens ([ADR-0013](../DECISIONS.md)).
 3. **F3 — CLI for scripting and agents:** Rex-style CLI (`new`, `ls`, `spawn`, `split`, `send`, `send-key`, `capture`, `wait`, `kill`, `events`, `api`, `server`, `grant`) with deterministic target resolution and `--json`.
 4. **F4 — Scoped permissions per block, with audit:** owner vs. tokenised block principals, capability classes, creator ownership, no-widening spawn invariant, and a hash-chained server audit log.
 5. **F5 — Native macOS attach client (Swift/AppKit shell + `nd7-render`, on `libnd7term`):** sidebar, tabs, splits, live updates, reattachable screens, and per-pane sandbox badges.
@@ -77,7 +77,6 @@ Rex-like dotted names:
 - **Sessions & windows:** `session.create`, `session.list`, `session.view`, `session.destroy`, `session.set_label`, `session.new_window`, `session.new_split`, `session.close_window`, `session.focus_block`, `session.focus_direction`, `session.zoom_block`, `session.resize_pane`, `session.attach`
 - **Blocks:** `block.close`, `block.input` (atomic `parts` of `paste` and `key`), `block.capture`, `block.wait`, `block.set_label`, `block.respawn`
 - **Data plane:** `data.attach`
-- **Sandbox policy:** `policy.allow`, `policy.deny`
 - **Capability grants:** `grant.add`, `grant.remove`, `grant.list`
 
 ## 4. Feature specifications
@@ -97,7 +96,6 @@ Runs a background `nd7d` server that owns PTYs and organizes them into multiplex
   - `ND7_BLOCK=<block_id>`
   - `ND7_SERVER=<nd7d.sock path>`
   - `ND7_TOKEN=<per-block token>` (F4)
-  - `ND7_SESSION=<block root pid>` (F2)
 - **Server-side terminal state:** maintains screen state plus capped scrollback (proposed default: 10,000 lines) so `block.capture` works and newly attached clients receive a `0x04` VT replay snapshot. Provided by `libnd7term` (see [libnd7term.md](libnd7term.md)); needs milestones T0–T3 and T6.
 - **Resource limits (proposed defaults):** 64 sessions, 64 windows per session, 64 blocks per window.
 - **Self-describing control API** via `help.all`.
@@ -129,23 +127,29 @@ Runs a background `nd7d` server that owns PTYs and organizes them into multiplex
 ### F2. Every block runs in a sandbox
 
 #### What it does
-Confines every block's process tree under a per-block Seatbelt floor profile using `nd7-core`'s existing floor + `nd7-exec` trampoline, with per-block `ssh-agent` and `open` brokers and live policy widening.
+Spawns every block under an allow-all Seatbelt profile with two deny rules — no connect to `owner.sock`, no writes under `~/.nd7` — until the sandbox tightens ([ADR-0013](../DECISIONS.md)).
 
 #### In scope
-- **Per-block floor:** `nd7d` spawns each block's root process under `Policy::render_floor()` via `sandbox::spawn_with_profile`:
-  - `project` = canonical working directory of the block at creation.
-  - `exit` = `nd7-exec` beside the binary (verified by `trusted()`).
-  - `ssh_agent` and `open_sock` served per block by `nd7d`, bound inside the block's sandbox directory.
-- **Per-block sandbox directory:** `~/.nd7/sessions/<block root pid>/` holding `record.json` and `policy.sb`, created immediately after spawn so `nd7-exec`'s existing parent-pid ancestry walk finds it unchanged. The brief window before creation fails closed (`nd7-exec` refuses with exit 126 when no session directory exists). Requires adding a `Session::create_for_pid(root, pid)` variant alongside `Session::create`.
-- **Control-socket rules:** both `render_floor()` and `render_policy()` gain two rules: `(allow network-outbound (literal "<nd7d.sock>"))` so tokenised clients inside blocks can talk to `nd7d`, and, placed last, `(deny network-outbound (literal "<owner.sock>"))`. Both profiles are already `(deny default)`; the explicit deny guards against a future broad allow rule opening the owner socket by accident, since the last matching SBPL rule wins ([ADR-0012](../DECISIONS.md)).
-- **Agent integration inside blocks:**
-  - When a block's argv resolves to `claude` or `codex` (`agent_of`), `nd7d` applies `claude_flags` / `codex_flags` (moved from `src/bin/nd7.rs` into `nd7_core`).
-  - When `nd7 run <program>` is invoked *inside* a block (`ND7_BLOCK` set and the calling process is already confined), `nd7 run` does not attempt to apply a second Seatbelt profile (which the kernel would refuse with `EPERM`); it execs the program with agent flags only. This keeps `nd7 init`'s shell aliases working seamlessly inside blocks.
-- **Live policy widening:**
-  - `nd7 allow <path> --block <id>` and `nd7 deny <path> --block <id>` update that block's `record.json` and `policy.sb`.
-  - Agent Bash commands routed through `nd7-exec` see the updated policy on the very next command.
-  - A plain interactive shell runs directly under the floor and cannot apply a new Seatbelt profile in place; for plain shells, policy changes take effect on `nd7 block respawn <id>` (the honest restart-to-widen fallback recorded in ADR-0007).
-- **Unsandboxed blocks:** `--no-sandbox` is accepted only on `owner.sock` (F4), never from a block. Unsandboxed status is displayed in the macOS app (F5) and recorded in the audit log (F4).
+- **The block profile:** `nd7d` spawns each block's root process via `sandbox::spawn_with_profile` under
+
+  ```scheme
+  (version 1)
+  (allow default)
+  (deny network-outbound (literal "<home>/.nd7/run/owner.sock"))
+  (deny file-write* (subpath "<home>/.nd7"))
+  ```
+
+  `<home>` is resolved from `session::home()` (passwd), never `$HOME`. The first deny keeps ADR-0012's owner/block split meaningful: an agent in a block cannot act as the owner. The second stops a block from deleting `owner.sock` and binding its own socket in its place, or rewriting `nd7d`'s state under `~/.nd7`. Blocks reach `nd7d.sock` because allow-all already permits it.
+- **Still sandboxed:** a profile is applied, so a nested `sandbox_init` inside a block fails with `EPERM`. When `nd7 run <program>` is invoked *inside* a block (`ND7_BLOCK` set and the calling process is already confined), `nd7 run` does not attempt a second profile; it execs the program with agent flags only. `nd7 init`'s shell aliases and `nd7 record`'s hooks work in blocks as they do elsewhere.
+- **Agent integration inside blocks:** when a block's argv resolves to `claude` or `codex` (`agent_of`), `nd7d` applies `claude_flags` / `codex_flags` (moved from `src/bin/nd7.rs` into `nd7_core`).
+- **Unsandboxed blocks:** `--no-sandbox` is accepted only on `owner.sock` (F4), never from a block. It now means no profile at all, so such a block can reach `owner.sock`. Unsandboxed status is displayed in the macOS app (F5) and recorded in the audit log (F4).
+
+#### Deferred until the sandbox tightens
+- The per-block `Policy::render_floor()` profile and the `nd7-exec` trampoline.
+- The per-block sandbox directory (`~/.nd7/sessions/<block root pid>/` holding `record.json` and `policy.sb`) and the `Session::create_for_pid(root, pid)` variant it needs.
+- Per-block `ssh-agent` and `open` brokers.
+- Live policy widening: `nd7 allow <path> --block <id>` and `nd7 deny <path> --block <id>`, the `policy.allow` and `policy.deny` methods, and `nd7 block respawn <id>` as the restart-to-widen fallback recorded in ADR-0007.
+- A control-socket allow rule for `nd7d.sock`; allow-all already permits it. ADR-0012's `(deny network-outbound (literal "<owner.sock>"))` goes into `render_floor()` and `render_policy()` as specified there once blocks run under them.
 
 #### Out of scope
 - Hostname-based network filtering and SSH port 22 policy (beyond existing `ssh_proxy`).
@@ -153,22 +157,22 @@ Confines every block's process tree under a per-block Seatbelt floor profile usi
 - Widening in-process `Write`/`Edit`/`apply_patch` tools without restarting the agent process.
 
 #### Reuses from `nd7-core`
-- `src/policy.rs` (`Policy`, `render_floor`, `render_policy`).
-- `src/sandbox.rs` (`spawn_with_profile`), `src/session.rs` (`Session`, `write_policy_at`, `sessions_root`).
-- `src/bin/nd7-exec.rs` (unchanged ancestry walk and trampoline).
-- `src/hook_prefix.rs`, `src/agent_config.rs`, `src/ssh_proxy.rs`, `src/ssh_agent.rs`, `src/open_proxy.rs`, and the GPG stand-in helper from `src/bin/nd7.rs`.
+- `src/policy.rs`: the block profile renders beside `render_floor` and `render_policy`, which `nd7 run` keeps using unchanged.
+- `src/sandbox.rs` (`spawn_with_profile`) and `session::home()` for the two denied paths.
+- `src/hook_prefix.rs` and `src/agent_config.rs` for `claude_flags` / `codex_flags`.
+- Deferred with the rest: `src/bin/nd7-exec.rs`, `src/session.rs` (`Session`, `write_policy_at`, `sessions_root`), `src/ssh_proxy.rs`, `src/ssh_agent.rs`, `src/open_proxy.rs`, and the GPG stand-in helper from `src/bin/nd7.rs`.
 
 #### Acceptance criteria
-- Inside a default block, `touch ~/outside` fails with `Operation not permitted` (`EPERM`) while `touch <project>/x` succeeds.
-- After `nd7 allow ~/data --block <id>`, a Bash command routed through `nd7-exec` writes under `~/data` immediately; a plain shell in that block writes there only after `nd7 block respawn <id>`.
-- Requesting `--no-sandbox` using a block token is refused (exit 5).
-- Both rendered profiles end with `(deny network-outbound (literal "<owner.sock>"))`, covered by a unit test on `render_floor()` and `render_policy()`.
-- Launching `claude` directly as a block command applies the Claude hook and system-prompt flags.
+- Inside a block, `touch ~/outside` succeeds.
+- `connect()` to `~/.nd7/run/owner.sock` from inside a block fails with `EPERM`.
+- Writing anywhere under `~/.nd7` from inside a block fails with `EPERM`.
 - Running `nd7 run claude` inside a block succeeds without a nested-profile `EPERM`.
-- Per-block `ssh.sock` and `open.sock` work inside a block (with `open.sock` reachable from the floor only, matching `policy.rs`).
+- Requesting `--no-sandbox` using a block token is refused (exit 5).
+- A unit test checks that the rendered block profile carries both deny rules, after `(allow default)`.
+- Launching `claude` directly as a block command applies the Claude hook and system-prompt flags.
 
 #### Open questions
-- Should a human's interactive shell blocks always default to sandboxed (yes in this spec), with a per-user config default added later?
+- Whether a human's interactive shell blocks default to sandboxed: settled by [ADR-0013](../DECISIONS.md) — every block gets the same profile.
 
 ---
 
@@ -251,21 +255,21 @@ Replaces Rex's ambient full-access model with socket-separated principals, per-b
 
 #### In scope
 - **Principals** ([ADR-0012](../DECISIONS.md)): which socket a peer reached `nd7d` on decides what it is.
-  - **Owner principal:** a peer on `~/.nd7/run/owner.sock` with `nd7d`'s own UID (`getpeereid`). Both sandbox profiles deny connecting to that socket, so a successful `connect()` is kernel proof that the peer is not confined. Gets full access. Covers the macOS app and `nd7` invoked from a plain terminal.
+  - **Owner principal:** a peer on `~/.nd7/run/owner.sock` with `nd7d`'s own UID (`getpeereid`). The block profile denies connecting to that socket, so a successful `connect()` is kernel proof that the peer is not confined. Gets full access. Covers the macOS app and `nd7` invoked from a plain terminal.
   - **Block principal:** every connection on `~/.nd7/run/nd7d.sock` must present a block's `ND7_TOKEN`, carry `nd7d`'s own UID, and come from a pid that descends from that block's root pid. A connection with a missing, invalid, or mismatched token is refused completely (exit `5`).
 - **Socket selection in the CLI:** `nd7` connects to `nd7d.sock` with the token when `ND7_TOKEN` is set, and to `owner.sock` otherwise. `EPERM` from `owner.sock` means `nd7` is running inside a sandboxed block without a token; it says so and exits `5`.
-- **Tokens:** 256-bit cryptographically random token per block, kept only in `nd7d` memory and in that block's environment, never written to disk or returned by any API. Whether that environment is private is not yet settled: the floor allows `sysctl-read`, and `KERN_PROCARGS2` can return another same-UID process's environment. The S3 checks decide it. Until then the descendant-pid check above is what stops a block that read a sibling's token from using it.
+- **Tokens:** 256-bit cryptographically random token per block, kept only in `nd7d` memory and in that block's environment, never written to disk or returned by any API. That environment is not private: under the allow-all block profile ([ADR-0013](../DECISIONS.md)) a block can read another block's environment, so tokens stay readable between blocks until the sandbox tightens. The descendant-pid check above is what stops a block that read a sibling's token from using it.
 - **Capability classes** (grantable):
   - `read` — `block.capture`, `session.view`, `session.list`, `events`
   - `input` — `block.input` (`send`, `send-key`)
   - `lifecycle` — `session.new_split` / `new_window` (`spawn`/`split`), `block.close`, `session.destroy` (`kill`), `block.respawn`
-- **Owner-only actions**, accepted on `owner.sock` and never granted to a block: `policy.allow`, `policy.deny`, `server.stop`, `grant.add`, `grant.remove`, `grant.list`, and spawning with `--no-sandbox`.
+- **Owner-only actions**, accepted on `owner.sock` and never granted to a block: `server.stop`, `grant.add`, `grant.remove`, `grant.list`, and spawning with `--no-sandbox`.
 - **Default permissions for a block principal:**
   - `read`, `input`, and `lifecycle` on its own block and on blocks it created (tracked via a `creator` field on every block).
   - Structural `read` (`session.view`, `session.list`) on its own session, never content (`block.capture`) of sibling blocks.
   - Everything else denied unless granted.
 - **Grants:** `nd7 grant add <target-block> --to <block> read|input|lifecycle`, `nd7 grant remove ...`, `nd7 grant list` — accepted on `owner.sock` only.
-- **No-widening invariant:** a block spawned by a block principal inherits the creator's `Policy` (including its `project` write root), even if `-c` requests another working directory, and can never pass `--no-sandbox`. A block can never create a child with more capabilities or a wider sandbox than it holds itself.
+- **No-widening invariant:** a block spawned by a block principal can never pass `--no-sandbox`, and can never hold more capabilities than its creator. Every block runs the same profile for now ([ADR-0013](../DECISIONS.md)), so there is no creator policy to inherit.
 - **Audit log:**
   - `nd7d` appends events using `nd7_core::session_log::SessionLog`, one hash-chained log per server instance under session ID `nd7d-<uuidv7>`.
   - New event `source`: `server:nd7d`.
@@ -273,7 +277,6 @@ Replaces Rex's ambient full-access model with socket-separated principals, per-b
     - `api_call` — principal, method, params, result code
     - `input` — target block, verbatim text/keys (API-injected input only; never interactive human keystrokes typed in the attach client)
     - `spawn` — block ID, creator, argv, cwd, policy hash, sandboxed flag
-    - `policy_change` — block ID, verb (`allow`/`deny`), path, new policy hash
     - `grant_change` — verb (`add`/`remove`), target block, grantee block, capabilities
   - `nd7 verify nd7d-<uuidv7>` and `nd7 ship` work on this log unchanged.
 
@@ -281,6 +284,7 @@ Replaces Rex's ambient full-access model with socket-separated principals, per-b
 - Remote authentication (mTLS, SSH keys, Tailscale identity).
 - Content redaction in `capture` or per-block `no-capture` flags (candidates for the next iteration).
 - Interactive GUI confirmation dialogs for cross-pane grants (CLI `nd7 grant` first).
+- `policy_change` audit events, deferred with live policy widening ([ADR-0013](../DECISIONS.md)).
 
 #### Reuses from `nd7-core`
 - `src/session_log.rs` (`SessionLog`, BLAKE3 hash chain, `flock`, `head` sidecar, `verify`).
@@ -294,8 +298,7 @@ Replaces Rex's ambient full-access model with socket-separated principals, per-b
 - A confined process presenting another block's token (not an ancestor) is refused (exit `5`).
 - A block principal can `capture` itself, receives exit `5` when attempting `capture` or `send` on a sibling block, and succeeds after the owner runs `nd7 grant add <sibling> --to <block> read` (or `input`).
 - A block principal can `capture`, `send`, and `close` a child block it spawned via `nd7 spawn`.
-- A child block spawned with `-c ~/other` by a block principal still cannot write under `~/other` (inherits creator's policy).
-- Every `api_call`, injected `input`, `spawn`, `policy_change`, and `grant_change` is recorded in `nd7d-<uuidv7>/events.ndjson`; `nd7 verify` passes, and mutating any byte causes `nd7 verify` to exit `1` naming that frame.
+- Every `api_call`, injected `input`, `spawn`, and `grant_change` is recorded in `nd7d-<uuidv7>/events.ndjson`; `nd7 verify` passes, and mutating any byte causes `nd7 verify` to exit `1` naming that frame.
 
 #### Open questions
 - Pid-reuse hardening for the block socket's descendant check on macOS (`LOCAL_PEERTOKEN` audit token vs. `LOCAL_PEERPID` + process start time). Owner identity no longer rests on it ([ADR-0012](../DECISIONS.md)).
@@ -311,10 +314,10 @@ Provides a native macOS GUI application (Swift/AppKit shell we build ourselves, 
 - Connects to `~/.nd7/run/owner.sock` as the owner principal (autostarting `nd7d` if needed).
 - Session sidebar, tab bar (windows), and tiled split tree rendered directly from `session.view`.
 - Create, close, and rename sessions, tabs, and splits; focus panes, toggle zoom, and drag split dividers (`session.resize_pane`).
-- Subscribes to server events (`session.attach`) so layout/label/policy changes made via CLI appear live in the UI.
+- Subscribes to server events (`session.attach`) so layout and label changes made via CLI appear live in the UI.
 - Each block's data connection (`data.attach`) feeds a client-side `libnd7term` instance inside an `nd7-render` surface (Swift → C ABI): `0x04` VT snapshot on attach, `0x01` output in; keyboard/mouse/paste input and resize are encoded by `libnd7term` and sent out as `0x02`/`0x03`.
 - Quitting and reopening the app reattaches to the same live sessions and screens.
-- Per-pane **sandbox badge** showing sandboxed vs. unsandboxed state and active `nd7 allow` grants.
+- Per-pane **sandbox badge** showing two states for now ([ADR-0013](../DECISIONS.md)): allow-all (sandboxed) and unsandboxed (`--no-sandbox`).
 - Local copy and paste; OSC 52 clipboard reads denied by default.
 - Core keyboard shortcuts:
   - `⌘T` new tab
@@ -336,7 +339,7 @@ Provides a native macOS GUI application (Swift/AppKit shell we build ourselves, 
 - Local keystroke echo latency p50 is under 10 ms.
 - Window and divider resizes propagate `0x03` and reflow terminal output cleanly.
 - Quitting and relaunching the app restores every live session's screen via the `0x04` snapshot.
-- Sandbox badges accurately reflect sandboxed vs. `--no-sandbox` state and update when `nd7 allow`/`deny` runs.
+- Sandbox badges accurately reflect sandboxed vs. `--no-sandbox` state.
 
 #### Open questions
 - Renderer and font stack: settled by [ADR-0011](../DECISIONS.md) (`wgpu`, `swash` + `fontdb`, `cbindgen` C ABI).
@@ -349,22 +352,27 @@ S1 and S2 are done. S3 is now a short verification checklist rather than a resea
 - **S1 — `libnd7term` design spike (Done):** completed in `https://github.com/nd7-dev/libnd7term` (all milestones `C0`, `T0`–`T6` shipped at `7e4fa6b`; 100% non-kitty `libghostty-vt` 1.1.0 parity, 972/972 tests).
 - **S2 — Swift ↔ Rust rendering spike (Done — [Spike S2 report](../spikes/2026-12-14-S2-rendering.md), ADR-0011):** built `crates/nd7-render` (`wgpu` on `CAMetalLayer` + `swash`/`fontdb` lazy `mmap` + `cbindgen` C ABI), `scripts/build-macos-xcframework.sh`, and `apps/macos/` Swift/AppKit local terminal MVP. Measured **0.455 ms p50** keystroke-to-present latency (target < 10 ms), 1.54 ms 80×24 SGR frame, 75.4 MB RSS, 7.0 MB Swift executable.
 - **S3 — owner-socket enforcement checks (about an hour; run before F4, not a parallel spike):**
-  1. A process under `render_floor()` and under `render_policy()` gets `EPERM` on `connect()` to `owner.sock` — its children and grandchildren too, and after `exec`.
-  2. A confined process cannot reach an unconfined helper that connects on its behalf through `open`, `launchd`/`launchctl`, or `osascript`, beyond what F2's `open` broker deliberately allows. This risk exists under any design; F2's broker must not become such a helper.
-  3. A confined process can hold an `owner.sock` descriptor only if an unconfined process passes it one, which is already owner-equivalent.
-  4. From inside a block, try to read another block's environment (`ps -E -p <pid>`, `sysctl` `KERN_PROCARGS2`). If it works, either deny it in the floor or keep the token out of the environment.
+  1. A process under the block profile gets `EPERM` on `connect()` to `owner.sock` — its children and grandchildren too, and after `exec`.
+  2. The same process gets `EPERM` writing anywhere under `~/.nd7` — children, grandchildren, and after `exec`.
+
+  When the sandbox tightens ([ADR-0013](../DECISIONS.md)), three more checks join them:
+
+  3. A confined process cannot reach an unconfined helper that connects on its behalf through `open`, `launchd`/`launchctl`, or `osascript`, beyond what F2's `open` broker deliberately allows. This risk exists under any design; F2's broker must not become such a helper.
+  4. A confined process can hold an `owner.sock` descriptor only if an unconfined process passes it one, which is already owner-equivalent.
+  5. From inside a block, try to read another block's environment (`ps -E -p <pid>`, `sysctl` `KERN_PROCARGS2`). If it works, either deny it in the floor or keep the token out of the environment.
 
 ## 6. Build order
 
 1. **Terminal core & visible local MVP (Done):** **S1** (`libnd7term` complete @ `7e4fa6b`) → **S2** (`crates/nd7-render` + `apps/macos/` local `/bin/zsh -l` terminal MVP + ADR-0011).
-2. **Server vertical slice (Next):** **F1** (`nd7d` + `nd7-proto` on `libnd7term`, both sockets) → **F2** (per-block Seatbelt sandbox) → **F3** (CLI) → **S3 checks** (owner-socket enforcement, ADR-0012) → **F4** (scoped principals + server audit).
-3. **Attach client & permissions:** wire **F5** (`apps/macos/` + `nd7-render` onto `nd7d` control/data sockets, sidebar, tabs, splits, sandbox badges), then **F6** (interactive permission requests via `nd7 mcp` + macOS notifications).
+2. **Server vertical slice (Next):** **F1** (`nd7d` + `nd7-proto` on `libnd7term`, both sockets) → **F2** (spawn blocks under the allow-all profile, ADR-0013) → **F3** (CLI) → **S3 checks** (owner socket and `~/.nd7` writes, ADR-0012 and ADR-0013) → **F4** (scoped principals + server audit).
+3. **Attach client:** wire **F5** (`apps/macos/` + `nd7-render` onto `nd7d` control/data sockets, sidebar, tabs, splits, sandbox badges).
+4. **Sandbox tightening, then F6:** move blocks onto `render_floor()` + `nd7-exec` (per-block floor, trampoline, brokers, live widening) and run the remaining S3 checks, then **F6** (interactive permission requests via `nd7 mcp` + macOS notifications). F6 comes last because a block running allow-all has nothing to request.
 
 ## 7. Open questions
 
 Not decided here; to settle during or after the spikes:
 
-1. Should a human's own interactive shell blocks default to sandboxed (yes in this spec), with a per-user config default added later?
+1. Whether a human's own interactive shell blocks default to sandboxed: settled by [ADR-0013](../DECISIONS.md) — every block gets the same profile.
 2. What should the default scrollback cap be (line count vs. byte cap)?
 3. How far beyond the first method set should wire/API names aim for compatibility with Rex?
 4. Which code-signing identity will be used for the macOS app?
