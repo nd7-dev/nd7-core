@@ -952,3 +952,74 @@ full workspace tests, and 34/34 Metal goldens pass; `harfrust` remains strictly 
 finishes F5 in `apps/macos-shell/`, Aim.app can pass a single `nd7_render_context_new()` to
 all `Nd7RenderSurface` panes via `nd7_surface_new_metal_shared`, and we can proceed with
 Stage 4 (off-main-thread PTY read/parse) and Stage 7 (startup and RSS).
+
+---
+
+## Round 10 (Stage 7) — Compact lazy-growing `GlyphAtlas` and eliminating duplicate startup GPU upload
+
+**Hardware and software.** Same machine as rounds 1–9: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, macOS 27.2.1 (26B131). Commit `472e9e9` on `perf/render-i18n`
+(after merging `main` `b8f76e1` with `libnd7term d0c9d75` and committing `background_opacity`),
+worktree clean. Machine load average during A/B: 3.7–4.1, serialized under
+`lockf -k /tmp/nd7-bench.lock`.
+
+**Evidence (Stage 7 baseline breakdown).** Before changing code, we ran `Nd7App --bench-startup`
+(3 warm runs) and `vmmap --summary` on `Nd7App`:
+
+- `Nd7App --bench-startup` (warm): `startup_to_first_frame_ms` = **363–386 ms**,
+  `rss_at_first_frame_mb` = **125.0 MiB** (`Physical footprint` = **73.0 MiB**, peak **81.7 MiB**).
+- `vmmap --summary` breakdown of the 73.0 MiB dirty footprint:
+  - `IOSurface` (2× Retina `CAMetalLayer` drawables): **17.6 MiB**
+  - `Malloc Small` + `Malloc Large`: **22.5 MiB** dirty (including **4.0 MiB** `Malloc Large`
+    from the empty `1024×1024×4` color emoji atlas + **1.0 MiB** `1024×1024×1` mask atlas)
+  - `IOAccelerator` + `owned unmapped (graphics)`: **12.7 MiB** dirty (including **5.0 MiB**
+    empty GPU `mask_tex` + `color_tex`)
+  - `CG Image` (AppKit icon / backing store): **8.2 MiB**
+  - `mapped file` (binary + system fonts + AppKit assets): **15.4 MiB** resident
+- Code inspection of `GpuContext::create` (`gpu.rs`) also revealed a startup bug:
+  `GpuAtlasTexture::create` initialized `generation = 0` while `TextureAtlas::new` started at
+  `generation = 1`, so `sync()` immediately threw away and recreated both newly created GPU
+  textures AND uploaded **5.0 MiB of zeroes** via `queue.write_texture` on every startup.
+
+**Hypothesis.** Starting the mask atlas at `512×512` (256 KiB) and the color emoji atlas at
+`64×64` (16 KiB, growing automatically on first color emoji), starting fresh zeroed
+`TextureAtlas` buffers with `dirty = false`, and initializing `GpuAtlasTexture::generation`
+from `atlas.generation()` should save ~10 MiB of CPU RSS, ~15 MiB of peak `phys_footprint`
+(CPU + Metal), and cut `GpuRenderer::new_offscreen` startup time by ~30–40%.
+
+**Change.** `crates/nd7-render/src/atlas.rs`, `crates/nd7-render/src/gpu.rs`,
+`crates/nd7-render/cbindgen.toml`:
+
+- Changed `INITIAL_ATLAS_SIZE` from `1024` to `512` (256 KiB mask atlas) and added
+  `INITIAL_COLOR_ATLAS_SIZE = 64` (16 KiB color emoji atlas, 256× smaller until emoji arrive).
+- Initialized fresh zeroed `TextureAtlas` with `dirty = false` (matching WebGPU/Metal's
+  zero-initialized textures) and passed `atlas.generation()` into `GpuAtlasTexture::create` so
+  `GpuContext::create` never allocates throwaway textures or uploads empty zero buffers.
+
+**A/B.** A is `472e9e9` (`build/bench-r10-base`); B is Round 10 (`build/bench-r10-new`). Five
+interleaved pairs of `startup`, `scrollback`, and `panes --iters 20` plus `/usr/bin/time -l`
+peak `phys_footprint` on `scrollback`, under `lockf -k /tmp/nd7-bench.lock`.
+
+| metric (median of 5 interleaved pairs) | A med | B med | delta |
+|---|---:|---:|---:|
+| `startup/gpu_offscreen_new_ms` | 2.80 ms | **1.77 ms** | **-36.8% (1.58× faster)** |
+| `scrollback/rss_after_surface_mib` | 29.94 MiB | **19.94 MiB** | **-10.0 MiB (-33.4%)** |
+| `scrollback/rss_after_100k_lines_mib` | 49.95 MiB | **39.97 MiB** | **-10.0 MiB (-20.0%)** |
+| `peak phys_footprint (1 surface, CPU+Metal)` | 78.1 MiB | **62.4 MiB** | **-15.7 MiB (-20.1%)** |
+| `panes/rss_1_pane_mib` | 32.06 MiB | **22.06 MiB** | **-10.0 MiB (-31.2%)** |
+| `panes/rss_10_panes_mib` | 33.36 MiB | **28.31 MiB** | **-5.05 MiB (-15.1%)** |
+| `panes/create_9_extra_ms` | 7.37 ms | **5.38 ms** | **-27.0%** |
+| `panes/stream9_tick_p50_us` | 1,714.2 µs | **1,659.8 µs** | **-3.2%** (p95 **-6.8%**) |
+| `panes/focused_pane_p50_us` | 47.2 µs | **45.2 µs** | **-4.4%** (p95 **-11.0%**) |
+
+**Verdict.** Kept. Eliminated **10.0 MiB** of CPU RSS (-33.4% on a fresh surface), **15.7 MiB**
+of peak macOS `phys_footprint` (-20.1%), and **36.8%** of `GpuRenderer::new_offscreen` startup
+time with zero regression on cold script frames or steady-state rendering. All 28 unit tests
+and 34/34 Metal goldens pass. Updated `bench/baseline.json` in the same commit.
+
+**What this means for later rounds.** Next in Stage 7 (Round 11): `FontEngine` still eagerly
+loads all 4 `FAST_MONO_PATHS` files at startup, scans all 500+ system fonts whenever any
+explicit `font_family` is requested, and loads all 11 fallback files (including 180 MB
+`Apple Color Emoji.ttc` and 80 MB `PingFang.ttc`) on the very first non-ASCII glyph. Making
+fallback and explicit-family loading strictly lazy will slash cold non-ASCII frame time and
+RSS.

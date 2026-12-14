@@ -41,7 +41,13 @@ struct GpuAtlasTexture {
 }
 
 impl GpuAtlasTexture {
-    fn create(device: &wgpu::Device, label: &str, size: u32, format: wgpu::TextureFormat) -> Self {
+    fn create(
+        device: &wgpu::Device,
+        label: &str,
+        size: u32,
+        format: wgpu::TextureFormat,
+        generation: u64,
+    ) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -60,7 +66,7 @@ impl GpuAtlasTexture {
         Self {
             texture,
             view,
-            generation: 0,
+            generation,
             format,
         }
     }
@@ -75,8 +81,7 @@ impl GpuAtlasTexture {
     ) -> bool {
         let mut recreated = false;
         if self.generation != atlas.generation() {
-            *self = Self::create(device, label, atlas.size(), self.format);
-            self.generation = atlas.generation();
+            *self = Self::create(device, label, atlas.size(), self.format, atlas.generation());
             recreated = true;
         }
 
@@ -304,12 +309,14 @@ impl GpuContext {
             "nd7-mask-atlas",
             atlas.mask_atlas().size(),
             wgpu::TextureFormat::R8Unorm,
+            atlas.mask_atlas().generation(),
         );
         let mut color_tex = GpuAtlasTexture::create(
             &device,
             "nd7-color-atlas",
             atlas.color_atlas().size(),
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            atlas.color_atlas().generation(),
         );
         mask_tex.sync(&device, &queue, "nd7-mask-atlas", atlas.mask_atlas_mut());
         color_tex.sync(&device, &queue, "nd7-color-atlas", atlas.color_atlas_mut());
