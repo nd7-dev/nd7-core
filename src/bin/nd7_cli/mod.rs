@@ -1,0 +1,1646 @@
+//! F3 CLI multiplexer commands (`new`, `ls`, `spawn`, `split`, `send`,
+//! `send-key`, `capture`, `wait`, `kill`, `events`, `block`, `api`, `server`)
+//! using `nd7-proto`'s blocking Unix-socket client (ADR-0003: zero `tokio`).
+
+pub mod target;
+
+use std::{
+    env,
+    io::{self, IsTerminal, Read, Write},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use nd7_core::session;
+use nd7_proto::{
+    client::{ClientError, ControlClient},
+    layout::SplitSide,
+    methods::{
+        BlockCaptureParams, BlockCaptureResult, BlockCloseParams, BlockCloseResult,
+        BlockInputParams, BlockInputResult, BlockRespawnParams, BlockSetLabelParams,
+        BlockWaitParams, BlockWaitResult, CaptureFormat, EmptyParams, HelpAllResult, InputPart,
+        ServerStopResult, ServerVersionResult, SessionAttachParams, SessionAttachResult,
+        SessionCreateParams, SessionCreateResult, SessionDestroyParams, SessionDestroyResult,
+        SessionListResult, SessionNewSplitParams, SessionNewSplitResult, SessionNewWindowParams,
+        SessionNewWindowResult,
+    },
+};
+use serde_json::{Value, json};
+
+use target::{
+    TargetError, format_summary_id, resolve_all_sessions, resolve_session_in, resolve_target,
+};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sigint(_sig: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    // `std::io::Read::read_exact` retries on EINTR; `_exit(130)` is POSIX
+    // async-signal-safe and ensures immediate exit 130 on Ctrl-C.
+    unsafe {
+        libc::_exit(130);
+    }
+}
+
+fn install_sigint_handler() {
+    INTERRUPTED.store(false, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_sigint as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        // Deliberately omit SA_RESTART so blocking socket reads return EINTR -> exit 130.
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+/// Resolves the socket path and optional block token according to ADR-0012.
+fn socket_and_token() -> Result<(PathBuf, Option<String>, bool), String> {
+    if let Ok(token) = env::var("ND7_TOKEN")
+        && !token.is_empty()
+    {
+        let sock = match env::var_os("ND7_SERVER") {
+            Some(p) if !p.is_empty() => PathBuf::from(p),
+            _ => session::run_dir()
+                .map_err(|e| format!("failed to resolve run dir: {e}"))?
+                .join("nd7d.sock"),
+        };
+        return Ok((sock, Some(token), false));
+    }
+    let sock = session::run_dir()
+        .map_err(|e| format!("failed to resolve run dir: {e}"))?
+        .join("owner.sock");
+    Ok((sock, None, true))
+}
+
+fn connect_client(autostart: bool) -> Result<ControlClient, ClientError> {
+    let (sock, token, is_owner) =
+        socket_and_token().map_err(|msg| ClientError::Io(io::Error::other(msg)))?;
+
+    match ControlClient::connect(&sock, token.clone()) {
+        Ok(c) => Ok(c),
+        Err(ClientError::PermissionDenied(_)) if is_owner => {
+            Err(ClientError::PermissionDenied(format!(
+                "cannot connect to {} (running inside a sandboxed block without ND7_TOKEN?)",
+                sock.display()
+            )))
+        }
+        Err(ClientError::Unreachable(e))
+            if autostart && is_owner && env::var_os("ND7_NO_AUTOSTART").is_none() =>
+        {
+            if let Err(start_err) = start_daemon_background() {
+                return Err(ClientError::Unreachable(io::Error::other(format!(
+                    "{e}; autostart failed: {start_err}"
+                ))));
+            }
+            ControlClient::connect(&sock, token)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn find_nd7d_binary() -> Result<PathBuf, String> {
+    if let Some(bin) = env::var_os("ND7D_BIN")
+        && !bin.is_empty()
+    {
+        return Ok(PathBuf::from(bin));
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Ok(canon) = exe.canonicalize()
+    {
+        let sibling = canon.with_file_name("nd7d");
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    if let Some(found) = nd7_core::agent_config::resolve("nd7d") {
+        return Ok(found);
+    }
+    Err("could not locate `nd7d` binary next to `nd7` or on PATH".to_owned())
+}
+
+fn start_daemon_background() -> Result<ServerVersionResult, String> {
+    let run_dir = session::run_dir().map_err(|e| format!("resolve run dir: {e}"))?;
+    let owner_sock = run_dir.join("owner.sock");
+
+    if let Ok(mut client) = ControlClient::connect(&owner_sock, None)
+        && let Ok(ver) = client.call::<_, ServerVersionResult>("server.version", &EmptyParams {})
+    {
+        return Ok(ver);
+    }
+
+    let nd7d = find_nd7d_binary()?;
+    let mut cmd = Command::new(&nd7d);
+    cmd.args(["--run-dir", &run_dir.to_string_lossy()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", nd7d.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("nd7d exited immediately with status {status}"));
+        }
+        if let Ok(mut client) = ControlClient::connect(&owner_sock, None)
+            && let Ok(ver) =
+                client.call::<_, ServerVersionResult>("server.version", &EmptyParams {})
+        {
+            return Ok(ver);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!(
+        "timed out waiting for nd7d to listen at {}",
+        owner_sock.display()
+    ))
+}
+
+fn emit_error(cmd: &str, msg: &str, code: u8, json_mode: bool) -> ExitCode {
+    if json_mode {
+        let obj = json!({ "error": msg, "exit_code": code });
+        eprintln!("{obj}");
+    } else {
+        eprintln!("nd7 {cmd}: {msg}");
+    }
+    ExitCode::from(code)
+}
+
+fn emit_client_error(cmd: &str, err: &ClientError, json_mode: bool) -> ExitCode {
+    if INTERRUPTED.load(Ordering::SeqCst) {
+        return ExitCode::from(130);
+    }
+    emit_error(cmd, &err.to_string(), err.exit_code(), json_mode)
+}
+
+fn emit_target_error(cmd: &str, err: &TargetError, json_mode: bool) -> ExitCode {
+    emit_error(cmd, &err.to_string(), err.exit_code(), json_mode)
+}
+
+fn print_json<T: serde::Serialize>(val: &T) -> ExitCode {
+    match serde_json::to_string_pretty(val) {
+        Ok(s) => {
+            println!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("nd7: failed to serialize JSON: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn parse_split_side(s: &str) -> Result<SplitSide, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "right" | "r" | "h" | "horizontal" => Ok(SplitSide::Right),
+        "left" | "l" => Ok(SplitSide::Left),
+        "down" | "d" | "v" | "vertical" => Ok(SplitSide::Down),
+        "up" | "u" => Ok(SplitSide::Up),
+        _ => Err(format!(
+            "invalid split direction `{s}` (expected right, left, down, or up)"
+        )),
+    }
+}
+
+fn parse_duration_ms(s: &str) -> Result<u64, String> {
+    if let Some(ms) = s.strip_suffix("ms") {
+        return ms
+            .parse::<u64>()
+            .map_err(|_| format!("invalid duration `{s}`"));
+    }
+    let unit_at = s.len().saturating_sub(1);
+    let (count, mult_ms) = match s.split_at_checked(unit_at) {
+        Some((n, "s")) => (n, 1_000u64),
+        Some((n, "m")) => (n, 60_000u64),
+        Some((n, "h")) => (n, 3_600_000u64),
+        Some((n, "d")) => (n, 86_400_000u64),
+        _ => {
+            return Err(format!(
+                "invalid duration `{s}` (expected e.g. 500ms, 5s, 2m)"
+            ));
+        }
+    };
+    let n = count
+        .parse::<u64>()
+        .map_err(|_| format!("invalid duration `{s}`"))?;
+    n.checked_mul(mult_ms)
+        .ok_or_else(|| format!("duration `{s}` is too large"))
+}
+
+fn default_cwd(explicit: Option<String>) -> Option<String> {
+    explicit.or_else(|| {
+        env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+}
+
+/// `nd7 new [LABEL] [-c DIR] [--no-sandbox] [--json] [-- CMD...]`
+pub fn cmd_new(args: impl Iterator<Item = String>) -> ExitCode {
+    let mut args = args.peekable();
+    let mut label = None;
+    let mut cwd = None;
+    let mut no_sandbox = false;
+    let mut json_mode = false;
+    let mut argv: Vec<String> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--" => {
+                argv.extend(args);
+                break;
+            }
+            "--json" => json_mode = true,
+            "--no-sandbox" => no_sandbox = true,
+            "-c" | "--cwd" => match args.next() {
+                Some(d) => cwd = Some(d),
+                None => return emit_error("new", "-c requires a directory", 2, json_mode),
+            },
+            "-l" | "--label" => match args.next() {
+                Some(l) => label = Some(l),
+                None => return emit_error("new", "--label requires a value", 2, json_mode),
+            },
+            s if s.starts_with('-') => {
+                return emit_error("new", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if label.is_none() => label = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "new",
+                    &format!("unexpected argument `{other}` (use `--` before command)"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("new", &e, json_mode),
+    };
+
+    let params = SessionCreateParams {
+        label,
+        argv: (!argv.is_empty()).then_some(argv),
+        cwd: default_cwd(cwd),
+        cols: None,
+        rows: None,
+        no_sandbox,
+    };
+
+    match client.call::<_, SessionCreateResult>("session.create", &params) {
+        Ok(res) => {
+            if json_mode {
+                print_json(&res)
+            } else {
+                println!("{}", res.session.id);
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("new", &e, json_mode),
+    }
+}
+
+/// `nd7 ls [-s S] [-q] [--short] [--json]`
+pub fn cmd_ls(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut quiet = false;
+    let mut short = false;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("ls", "-s requires a target", 2, json_mode),
+            },
+            "-q" | "--quiet" => quiet = true,
+            "--short" => short = true,
+            "--json" => json_mode = true,
+            other => return emit_error("ls", &format!("unknown argument `{other}`"), 2, json_mode),
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("ls", &e, json_mode),
+    };
+
+    if let Some(s_query) = session_arg {
+        let all = match target::load_all_sessions(&mut client) {
+            Ok(v) => v,
+            Err(e) => return emit_target_error("ls", &e, json_mode),
+        };
+        let sid = match resolve_session_in(&all, &s_query) {
+            Ok(id) => id,
+            Err(e) => return emit_target_error("ls", &e, json_mode),
+        };
+        let view = all.into_iter().find(|s| s.id == sid).unwrap();
+        if json_mode {
+            return print_json(&view);
+        }
+        for w in &view.windows {
+            for b in &w.blocks {
+                let id_str = if short {
+                    b.id.short()
+                } else {
+                    b.id.to_string()
+                };
+                if quiet {
+                    println!("{id_str}");
+                } else {
+                    let label = b.label.as_deref().unwrap_or("-");
+                    let state = if b.alive { "alive" } else { "exited" };
+                    let sb = if b.sandboxed {
+                        "sandboxed"
+                    } else {
+                        "unsandboxed"
+                    };
+                    println!("{id_str}\tw{}\t{label}\t{state}\t{sb}", w.index + 1);
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    match client.call::<_, SessionListResult>("session.list", &EmptyParams {}) {
+        Ok(list) => {
+            if json_mode {
+                return print_json(&list);
+            }
+            for s in &list.sessions {
+                let id_str = format_summary_id(s, short);
+                if quiet {
+                    println!("{id_str}");
+                } else {
+                    let label = s.label.as_deref().unwrap_or("-");
+                    println!(
+                        "{id_str}\t{label}\t{}w\t{}b\trev={}",
+                        s.window_count, s.block_count, s.revision
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => emit_client_error("ls", &e, json_mode),
+    }
+}
+
+/// Shared implementation for `nd7 spawn` and `nd7 split`.
+pub fn cmd_spawn_or_split(is_split: bool, args: impl Iterator<Item = String>) -> ExitCode {
+    let cmd_name = if is_split { "split" } else { "spawn" };
+    let mut args = args.peekable();
+    let mut split_dir: Option<SplitSide> = if is_split {
+        Some(SplitSide::Right)
+    } else {
+        None
+    };
+    let mut ratio: Option<f64> = None;
+    let mut label: Option<String> = None;
+    let mut focus = true;
+    let mut wait = false;
+    let mut cwd: Option<String> = None;
+    let mut session_arg: Option<String> = None;
+    let mut window_arg: Option<String> = None;
+    let mut block_arg: Option<String> = None;
+    let mut no_sandbox = false;
+    let mut json_mode = false;
+    let mut argv: Vec<String> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--" => {
+                argv.extend(args);
+                break;
+            }
+            "--split" => match args.next() {
+                Some(d) => match parse_split_side(&d) {
+                    Ok(s) => split_dir = Some(s),
+                    Err(e) => return emit_error(cmd_name, &e, 2, json_mode),
+                },
+                None => return emit_error(cmd_name, "--split requires a direction", 2, json_mode),
+            },
+            "--ratio" => match args.next().and_then(|v| v.parse::<f64>().ok()) {
+                Some(r) => ratio = Some(r),
+                None => {
+                    return emit_error(
+                        cmd_name,
+                        "--ratio requires a floating-point number",
+                        2,
+                        json_mode,
+                    );
+                }
+            },
+            "-l" | "--label" => match args.next() {
+                Some(l) => label = Some(l),
+                None => return emit_error(cmd_name, "--label requires a value", 2, json_mode),
+            },
+            "--focus" => focus = true,
+            "--focus=true" => focus = true,
+            "--focus=false" | "--no-focus" => focus = false,
+            "--wait" => wait = true,
+            "-c" | "--cwd" => match args.next() {
+                Some(d) => cwd = Some(d),
+                None => return emit_error(cmd_name, "-c requires a directory", 2, json_mode),
+            },
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error(cmd_name, "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error(cmd_name, "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error(cmd_name, "-b requires a target", 2, json_mode),
+            },
+            "--no-sandbox" => no_sandbox = true,
+            "--json" => json_mode = true,
+            other => {
+                return emit_error(
+                    cmd_name,
+                    &format!("unexpected argument `{other}` (use `-- CMD` for command)"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    if !is_split && argv.is_empty() {
+        return emit_error(cmd_name, "missing command (pass `-- CMD...`)", 2, json_mode);
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error(cmd_name, &e, json_mode),
+    };
+
+    let cwd_resolved = default_cwd(cwd);
+    let argv_opt = (!argv.is_empty()).then_some(argv);
+
+    let (block_id, output_json): (nd7_proto::id::BlockId, Value) =
+        if let Some(direction) = split_dir {
+            let tgt = match resolve_target(
+                &mut client,
+                session_arg.as_deref(),
+                window_arg.as_deref(),
+                block_arg.as_deref(),
+            ) {
+                Ok(t) => t,
+                Err(e) => return emit_target_error(cmd_name, &e, json_mode),
+            };
+            let params = SessionNewSplitParams {
+                block: tgt.block.id,
+                direction,
+                ratio,
+                label,
+                argv: argv_opt,
+                cwd: cwd_resolved,
+                cols: None,
+                rows: None,
+                focus,
+                no_sandbox,
+            };
+            match client.call::<_, SessionNewSplitResult>("session.new_split", &params) {
+                Ok(res) => (res.block_id, serde_json::to_value(&res).unwrap()),
+                Err(e) => return emit_client_error(cmd_name, &e, json_mode),
+            }
+        } else {
+            // `nd7 spawn` without `--split`: new window in resolved session, or new session if none exist.
+            match resolve_target(
+                &mut client,
+                session_arg.as_deref(),
+                window_arg.as_deref(),
+                block_arg.as_deref(),
+            ) {
+                Ok(tgt) => {
+                    let params = SessionNewWindowParams {
+                        session: tgt.session.id,
+                        label: label.clone(),
+                        argv: argv_opt,
+                        cwd: cwd_resolved,
+                        cols: None,
+                        rows: None,
+                        focus,
+                        no_sandbox,
+                    };
+                    match client.call::<_, SessionNewWindowResult>("session.new_window", &params) {
+                        Ok(res) => {
+                            if let Some(l) = label {
+                                let _ = client.call::<_, Value>(
+                                    "block.set_label",
+                                    &BlockSetLabelParams {
+                                        block: res.block_id,
+                                        label: Some(l),
+                                    },
+                                );
+                            }
+                            (res.block_id, serde_json::to_value(&res).unwrap())
+                        }
+                        Err(e) => return emit_client_error(cmd_name, &e, json_mode),
+                    }
+                }
+                Err(TargetError::NoSessions)
+                    if session_arg.is_none() && window_arg.is_none() && block_arg.is_none() =>
+                {
+                    let params = SessionCreateParams {
+                        label: label.clone(),
+                        argv: argv_opt,
+                        cwd: cwd_resolved,
+                        cols: None,
+                        rows: None,
+                        no_sandbox,
+                    };
+                    match client.call::<_, SessionCreateResult>("session.create", &params) {
+                        Ok(res) => {
+                            if let Some(l) = label {
+                                let _ = client.call::<_, Value>(
+                                    "block.set_label",
+                                    &BlockSetLabelParams {
+                                        block: res.block_id,
+                                        label: Some(l),
+                                    },
+                                );
+                            }
+                            (res.block_id, serde_json::to_value(&res).unwrap())
+                        }
+                        Err(e) => return emit_client_error(cmd_name, &e, json_mode),
+                    }
+                }
+                Err(e) => return emit_target_error(cmd_name, &e, json_mode),
+            }
+        };
+
+    if wait {
+        install_sigint_handler();
+        match client.call::<_, BlockWaitResult>(
+            "block.wait",
+            &BlockWaitParams {
+                block: block_id,
+                timeout_ms: None,
+            },
+        ) {
+            Ok(w) => {
+                if json_mode {
+                    let _ = print_json(&json!({
+                        "block_id": block_id,
+                        "exited": w.exited,
+                        "exit_code": w.exit_code,
+                    }));
+                }
+                let code = (w.exit_code.unwrap_or(0).rem_euclid(256)) as u8;
+                return ExitCode::from(code);
+            }
+            Err(e) => return emit_client_error(cmd_name, &e, json_mode),
+        }
+    }
+
+    if json_mode {
+        print_json(&output_json)
+    } else {
+        println!("{block_id}");
+        ExitCode::SUCCESS
+    }
+}
+
+/// `nd7 send [--submit] [-b B] [-s S] [-w W] [--json] [TEXT]`
+pub fn cmd_send(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut submit = false;
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut block_arg = None;
+    let mut json_mode = false;
+    let mut text: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--submit" => submit = true,
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("send", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("send", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("send", "-b requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            "--" => {
+                let rest: Vec<String> = args.collect();
+                if !rest.is_empty() {
+                    text = Some(rest.join(" "));
+                }
+                break;
+            }
+            s if s.starts_with('-') && text.is_none() => {
+                return emit_error("send", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos => match &mut text {
+                None => text = Some(pos.to_owned()),
+                Some(existing) => {
+                    existing.push(' ');
+                    existing.push_str(pos);
+                }
+            },
+        }
+    }
+
+    if text.is_none() && !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        if let Err(e) = io::stdin().read_to_string(&mut buf) {
+            return emit_error("send", &format!("read stdin: {e}"), 1, json_mode);
+        }
+        if !buf.is_empty() {
+            text = Some(buf);
+        }
+    }
+
+    let mut parts = Vec::new();
+    if let Some(t) = text {
+        parts.push(InputPart::Paste { text: t });
+    }
+    if submit {
+        parts.push(InputPart::Key {
+            key: "Enter".to_owned(),
+        });
+    }
+    if parts.is_empty() {
+        return emit_error(
+            "send",
+            "nothing to send (pass TEXT, stdin, or --submit)",
+            2,
+            json_mode,
+        );
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("send", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        block_arg.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("send", &e, json_mode),
+    };
+
+    match client.call::<_, BlockInputResult>(
+        "block.input",
+        &BlockInputParams {
+            block: tgt.block.id,
+            parts,
+        },
+    ) {
+        Ok(res) => {
+            if json_mode {
+                print_json(&res)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("send", &e, json_mode),
+    }
+}
+
+/// `nd7 send-key [-b B] [-s S] [-w W] [--json] KEY...`
+pub fn cmd_send_key(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut block_arg = None;
+    let mut json_mode = false;
+    let mut keys: Vec<String> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("send-key", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("send-key", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("send-key", "-b requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            "--" => {
+                keys.extend(args);
+                break;
+            }
+            s if s.starts_with('-') && keys.is_empty() => {
+                return emit_error("send-key", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            k => keys.push(k.to_owned()),
+        }
+    }
+
+    if keys.is_empty() {
+        return emit_error("send-key", "at least one KEY is required", 2, json_mode);
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("send-key", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        block_arg.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("send-key", &e, json_mode),
+    };
+
+    let parts = keys.into_iter().map(|key| InputPart::Key { key }).collect();
+    match client.call::<_, BlockInputResult>(
+        "block.input",
+        &BlockInputParams {
+            block: tgt.block.id,
+            parts,
+        },
+    ) {
+        Ok(res) => {
+            if json_mode {
+                print_json(&res)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("send-key", &e, json_mode),
+    }
+}
+
+/// `nd7 capture [--format text|vt] [--trim] [--unwrap] [-b B] [-s S] [-w W] [--json]`
+pub fn cmd_capture(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut format = CaptureFormat::Text;
+    let mut trim = false;
+    let mut unwrap = false;
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut block_arg = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--format" | "-f" => match args.next().as_deref() {
+                Some("text") => format = CaptureFormat::Text,
+                Some("vt") => format = CaptureFormat::Vt,
+                Some(other) => {
+                    return emit_error(
+                        "capture",
+                        &format!("unsupported format `{other}` (expected text or vt)"),
+                        2,
+                        json_mode,
+                    );
+                }
+                None => return emit_error("capture", "--format requires text or vt", 2, json_mode),
+            },
+            "--trim" => trim = true,
+            "--unwrap" => unwrap = true,
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("capture", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("capture", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("capture", "-b requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            other => {
+                return emit_error(
+                    "capture",
+                    &format!("unknown argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("capture", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        block_arg.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("capture", &e, json_mode),
+    };
+
+    match client.call::<_, BlockCaptureResult>(
+        "block.capture",
+        &BlockCaptureParams {
+            block: tgt.block.id,
+            format,
+            trim,
+            unwrap,
+        },
+    ) {
+        Ok(res) => {
+            if json_mode {
+                print_json(&res)
+            } else {
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(res.content.as_bytes());
+                if !res.content.is_empty() && !res.content.ends_with('\n') {
+                    let _ = out.write_all(b"\n");
+                }
+                let _ = out.flush();
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("capture", &e, json_mode),
+    }
+}
+
+/// `nd7 wait [--for DURATION] [-s S] [-w W] [-b B] [--json] [TARGET]`
+pub fn cmd_wait(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut timeout_ms: Option<u64> = None;
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut block_arg = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--for" => match args.next() {
+                Some(d) => match parse_duration_ms(&d) {
+                    Ok(ms) => timeout_ms = Some(ms),
+                    Err(e) => return emit_error("wait", &e, 2, json_mode),
+                },
+                None => return emit_error("wait", "--for requires a duration", 2, json_mode),
+            },
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("wait", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("wait", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("wait", "-b requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error("wait", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if block_arg.is_none() => block_arg = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "wait",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("wait", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        block_arg.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("wait", &e, json_mode),
+    };
+
+    install_sigint_handler();
+    match client.call::<_, BlockWaitResult>(
+        "block.wait",
+        &BlockWaitParams {
+            block: tgt.block.id,
+            timeout_ms,
+        },
+    ) {
+        Ok(res) => {
+            if json_mode {
+                let _ = print_json(&res);
+            }
+            if res.timed_out {
+                if !json_mode {
+                    eprintln!("nd7 wait: timed out waiting for {}", res.block);
+                }
+                return ExitCode::from(1);
+            }
+            let code = (res.exit_code.unwrap_or(0).rem_euclid(256)) as u8;
+            ExitCode::from(code)
+        }
+        Err(e) => emit_client_error("wait", &e, json_mode),
+    }
+}
+
+/// `nd7 kill [--json] SESSION...`
+pub fn cmd_kill(args: impl Iterator<Item = String>) -> ExitCode {
+    let mut json_mode = false;
+    let mut targets: Vec<String> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error("kill", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos => targets.push(pos.to_owned()),
+        }
+    }
+
+    if targets.is_empty() {
+        return emit_error(
+            "kill",
+            "at least one SESSION target is required",
+            2,
+            json_mode,
+        );
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("kill", &e, json_mode),
+    };
+
+    // Resolve EVERY target before destroying any session (F3 invariant).
+    let session_ids = match resolve_all_sessions(&mut client, &targets) {
+        Ok(ids) => ids,
+        Err(e) => return emit_target_error("kill", &e, json_mode),
+    };
+
+    let mut destroyed = Vec::with_capacity(session_ids.len());
+    for sid in session_ids {
+        match client.call::<_, SessionDestroyResult>(
+            "session.destroy",
+            &SessionDestroyParams { session: sid },
+        ) {
+            Ok(_) => destroyed.push(sid),
+            Err(e) => return emit_client_error("kill", &e, json_mode),
+        }
+    }
+
+    if json_mode {
+        print_json(&json!({ "destroyed": destroyed }))
+    } else {
+        for sid in destroyed {
+            println!("killed {sid}");
+        }
+        ExitCode::SUCCESS
+    }
+}
+
+/// `nd7 events [-s S] [--all] [--json]`
+pub fn cmd_events(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut all = false;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("events", "-s requires a target", 2, json_mode),
+            },
+            "--all" => all = true,
+            "--json" => json_mode = true,
+            other => {
+                return emit_error(
+                    "events",
+                    &format!("unknown argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("events", &e, json_mode),
+    };
+
+    let session_filter = if let Some(s_query) = session_arg {
+        let sessions = match target::load_all_sessions(&mut client) {
+            Ok(v) => v,
+            Err(e) => return emit_target_error("events", &e, json_mode),
+        };
+        match resolve_session_in(&sessions, &s_query) {
+            Ok(sid) => Some(sid),
+            Err(e) => return emit_target_error("events", &e, json_mode),
+        }
+    } else {
+        None
+    };
+
+    let params = SessionAttachParams {
+        session: session_filter,
+        all: all || session_filter.is_none(),
+    };
+    if let Err(e) = client.call::<_, SessionAttachResult>("session.attach", &params) {
+        return emit_client_error("events", &e, json_mode);
+    }
+
+    install_sigint_handler();
+    let stdout = io::stdout();
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return ExitCode::from(130);
+        }
+        match client.read_event() {
+            Ok(ev) => {
+                let mut out = stdout.lock();
+                if json_mode {
+                    if let Ok(line) = serde_json::to_string(&ev) {
+                        let _ = writeln!(out, "{line}");
+                    }
+                } else {
+                    let _ = writeln!(out, "[{}] {} {}", ev.seq, ev.event, ev.payload);
+                }
+                let _ = out.flush();
+            }
+            Err(_) if INTERRUPTED.load(Ordering::SeqCst) => return ExitCode::from(130),
+            Err(ClientError::Io(e))
+                if e.kind() == io::ErrorKind::UnexpectedEof
+                    || e.kind() == io::ErrorKind::BrokenPipe =>
+            {
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => return emit_client_error("events", &e, json_mode),
+        }
+    }
+}
+
+/// `nd7 block respawn|close|label ...`
+pub fn cmd_block(mut args: impl Iterator<Item = String>) -> ExitCode {
+    match args.next().as_deref() {
+        Some("respawn") => cmd_block_respawn(args),
+        Some("close") => cmd_block_close(args),
+        Some("label") => cmd_block_label(args),
+        Some(other) => emit_error(
+            "block",
+            &format!("unknown subcommand `{other}` (expected respawn, close, or label)"),
+            2,
+            false,
+        ),
+        None => emit_error(
+            "block",
+            "usage: nd7 block <respawn|close|label> [-b B] [-s S] [-w W]",
+            2,
+            false,
+        ),
+    }
+}
+
+fn cmd_block_respawn(args: impl Iterator<Item = String>) -> ExitCode {
+    let mut args = args.peekable();
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut block_arg = None;
+    let mut cwd = None;
+    let mut no_sandbox = false;
+    let mut json_mode = false;
+    let mut argv: Vec<String> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--" => {
+                argv.extend(args);
+                break;
+            }
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("block respawn", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("block respawn", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("block respawn", "-b requires a target", 2, json_mode),
+            },
+            "-c" | "--cwd" => match args.next() {
+                Some(d) => cwd = Some(d),
+                None => {
+                    return emit_error("block respawn", "-c requires a directory", 2, json_mode);
+                }
+            },
+            "--no-sandbox" => no_sandbox = true,
+            "--json" => json_mode = true,
+            other => {
+                return emit_error(
+                    "block respawn",
+                    &format!("unknown argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("block respawn", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        block_arg.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("block respawn", &e, json_mode),
+    };
+
+    match client.call::<_, nd7_proto::layout::BlockView>(
+        "block.respawn",
+        &BlockRespawnParams {
+            block: tgt.block.id,
+            argv: (!argv.is_empty()).then_some(argv),
+            cwd,
+            no_sandbox,
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                println!("{}", view.id);
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("block respawn", &e, json_mode),
+    }
+}
+
+fn cmd_block_close(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut block_arg = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("block close", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("block close", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("block close", "-b requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            other => {
+                return emit_error(
+                    "block close",
+                    &format!("unknown argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("block close", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        block_arg.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("block close", &e, json_mode),
+    };
+
+    match client.call::<_, BlockCloseResult>(
+        "block.close",
+        &BlockCloseParams {
+            block: tgt.block.id,
+        },
+    ) {
+        Ok(res) => {
+            if json_mode {
+                print_json(&res)
+            } else {
+                println!("closed {}", tgt.block.id);
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("block close", &e, json_mode),
+    }
+}
+
+fn cmd_block_label(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut block_arg = None;
+    let mut json_mode = false;
+    let mut label: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("block label", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("block label", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("block label", "-b requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error("block label", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if label.is_none() => label = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "block label",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("block label", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        block_arg.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("block label", &e, json_mode),
+    };
+
+    match client.call::<_, nd7_proto::layout::BlockView>(
+        "block.set_label",
+        &BlockSetLabelParams {
+            block: tgt.block.id,
+            label,
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                println!("{}", view.label.as_deref().unwrap_or(""));
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("block label", &e, json_mode),
+    }
+}
+
+/// `nd7 api list|describe|call`
+pub fn cmd_api(mut args: impl Iterator<Item = String>) -> ExitCode {
+    match args.next().as_deref() {
+        Some("list") => {
+            let mut json_mode = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--json" => json_mode = true,
+                    other => {
+                        return emit_error(
+                            "api list",
+                            &format!("unknown argument `{other}`"),
+                            2,
+                            json_mode,
+                        );
+                    }
+                }
+            }
+            let mut client = match connect_client(true) {
+                Ok(c) => c,
+                Err(e) => return emit_client_error("api list", &e, json_mode),
+            };
+            match client.call::<_, HelpAllResult>("help.all", &EmptyParams {}) {
+                Ok(help) => {
+                    if json_mode {
+                        print_json(&help)
+                    } else {
+                        for m in &help.methods {
+                            println!("{} — {}", m.name, m.description);
+                            println!("  params: {}", m.params_schema);
+                            println!("  result: {}", m.result_schema);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => emit_client_error("api list", &e, json_mode),
+            }
+        }
+        Some("describe") => {
+            let mut json_mode = false;
+            let mut method_name = None;
+            for arg in args {
+                match arg.as_str() {
+                    "--json" => json_mode = true,
+                    s if s.starts_with('-') => {
+                        return emit_error(
+                            "api describe",
+                            &format!("unknown flag `{s}`"),
+                            2,
+                            json_mode,
+                        );
+                    }
+                    pos if method_name.is_none() => method_name = Some(pos.to_owned()),
+                    other => {
+                        return emit_error(
+                            "api describe",
+                            &format!("unexpected argument `{other}`"),
+                            2,
+                            json_mode,
+                        );
+                    }
+                }
+            }
+            let Some(method_name) = method_name else {
+                return emit_error(
+                    "api describe",
+                    "usage: nd7 api describe <method> [--json]",
+                    2,
+                    json_mode,
+                );
+            };
+            let mut client = match connect_client(true) {
+                Ok(c) => c,
+                Err(e) => return emit_client_error("api describe", &e, json_mode),
+            };
+            match client.call::<_, HelpAllResult>("help.all", &EmptyParams {}) {
+                Ok(help) => match help.methods.into_iter().find(|m| m.name == method_name) {
+                    Some(doc) => {
+                        if json_mode {
+                            print_json(&doc)
+                        } else {
+                            println!("{} — {}", doc.name, doc.description);
+                            println!(
+                                "params schema:\n{}",
+                                serde_json::to_string_pretty(&doc.params_schema).unwrap()
+                            );
+                            println!(
+                                "result schema:\n{}",
+                                serde_json::to_string_pretty(&doc.result_schema).unwrap()
+                            );
+                            ExitCode::SUCCESS
+                        }
+                    }
+                    None => emit_error(
+                        "api describe",
+                        &format!("method not found: `{method_name}`"),
+                        3,
+                        json_mode,
+                    ),
+                },
+                Err(e) => emit_client_error("api describe", &e, json_mode),
+            }
+        }
+        Some("call") => {
+            let mut json_mode = false;
+            let mut method_name = None;
+            let mut raw_params = None;
+            for arg in args {
+                match arg.as_str() {
+                    "--json" => json_mode = true,
+                    s if s.starts_with('-') && method_name.is_none() => {
+                        return emit_error(
+                            "api call",
+                            &format!("unknown flag `{s}`"),
+                            2,
+                            json_mode,
+                        );
+                    }
+                    pos if method_name.is_none() => method_name = Some(pos.to_owned()),
+                    pos if raw_params.is_none() => raw_params = Some(pos.to_owned()),
+                    other => {
+                        return emit_error(
+                            "api call",
+                            &format!("unexpected argument `{other}`"),
+                            2,
+                            json_mode,
+                        );
+                    }
+                }
+            }
+            let Some(method_name) = method_name else {
+                return emit_error(
+                    "api call",
+                    "usage: nd7 api call <method> [json-params]",
+                    2,
+                    json_mode,
+                );
+            };
+            let params: Value = match raw_params {
+                Some(s) => match serde_json::from_str(&s) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return emit_error(
+                            "api call",
+                            &format!("invalid JSON params: {e}"),
+                            2,
+                            json_mode,
+                        );
+                    }
+                },
+                None if !io::stdin().is_terminal() => {
+                    let mut s = String::new();
+                    if let Err(e) = io::stdin().read_to_string(&mut s) {
+                        return emit_error("api call", &format!("read stdin: {e}"), 1, json_mode);
+                    }
+                    if s.trim().is_empty() {
+                        json!({})
+                    } else {
+                        match serde_json::from_str(&s) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return emit_error(
+                                    "api call",
+                                    &format!("invalid stdin JSON: {e}"),
+                                    2,
+                                    json_mode,
+                                );
+                            }
+                        }
+                    }
+                }
+                None => json!({}),
+            };
+
+            let mut client = match connect_client(true) {
+                Ok(c) => c,
+                Err(e) => return emit_client_error("api call", &e, json_mode),
+            };
+            match client.call_raw(&method_name, params) {
+                Ok(val) => print_json(&val),
+                Err(e) => emit_client_error("api call", &e, json_mode),
+            }
+        }
+        Some(other) => emit_error(
+            "api",
+            &format!("unknown subcommand `{other}` (expected list, describe, or call)"),
+            2,
+            false,
+        ),
+        None => emit_error("api", "usage: nd7 api <list|describe|call>", 2, false),
+    }
+}
+
+/// `nd7 server start|stop|status [--json]`
+pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let Some(sub) = args.next() else {
+        return emit_error(
+            "server",
+            "usage: nd7 server <start|stop|status> [--json]",
+            2,
+            false,
+        );
+    };
+    let mut json_mode = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_mode = true,
+            other => {
+                return emit_error(
+                    "server",
+                    &format!("unknown argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    match sub.as_str() {
+        "start" => match start_daemon_background() {
+            Ok(ver) => {
+                if json_mode {
+                    print_json(&json!({
+                        "running": true,
+                        "version": ver.version,
+                        "protocol_version": ver.protocol_version,
+                        "pid": ver.pid,
+                    }))
+                } else {
+                    println!("nd7d running (pid {}, version {})", ver.pid, ver.version);
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => emit_error("server start", &e, 1, json_mode),
+        },
+        "stop" => {
+            let mut client = match connect_client(false) {
+                Ok(c) => c,
+                Err(e) => return emit_client_error("server stop", &e, json_mode),
+            };
+            match client.call::<_, ServerStopResult>("server.stop", &EmptyParams {}) {
+                Ok(res) => {
+                    // Wait briefly for the daemon to unlink both sockets cleanly.
+                    if let Ok(run_dir) = session::run_dir() {
+                        wait_for_sockets_removed(&run_dir);
+                    }
+                    if json_mode {
+                        print_json(&res)
+                    } else {
+                        println!("nd7d stopped");
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => emit_client_error("server stop", &e, json_mode),
+            }
+        }
+        "status" => {
+            let mut client = match connect_client(false) {
+                Ok(c) => c,
+                Err(e) => return emit_client_error("server status", &e, json_mode),
+            };
+            match client.call::<_, ServerVersionResult>("server.version", &EmptyParams {}) {
+                Ok(ver) => {
+                    if json_mode {
+                        print_json(&json!({
+                            "running": true,
+                            "version": ver.version,
+                            "protocol_version": ver.protocol_version,
+                            "pid": ver.pid,
+                        }))
+                    } else {
+                        println!(
+                            "nd7d running (pid {}, version {}, proto v{})",
+                            ver.pid, ver.version, ver.protocol_version
+                        );
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => emit_client_error("server status", &e, json_mode),
+            }
+        }
+        other => emit_error(
+            "server",
+            &format!("unknown subcommand `{other}` (expected start, stop, or status)"),
+            2,
+            json_mode,
+        ),
+    }
+}
+
+fn wait_for_sockets_removed(run_dir: &Path) {
+    let owner = run_dir.join("owner.sock");
+    let block = run_dir.join("nd7d.sock");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !owner.exists() && !block.exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}

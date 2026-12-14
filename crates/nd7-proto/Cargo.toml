@@ -1,0 +1,18 @@
+[package]
+name = "nd7-proto"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Wire protocol types, JSON schemas, and blocking Unix socket client for nd7d"
+repository = "https://github.com/nd7-dev/nd7-core"
+homepage = "https://nd7.dev"
+
+[lib]
+name = "nd7_proto"
+path = "src/lib.rs"
+
+[dependencies]
+schemars = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }

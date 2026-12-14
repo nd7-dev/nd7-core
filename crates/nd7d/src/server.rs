@@ -1,0 +1,719 @@
+//! Dual Unix-socket server (`owner.sock` + `nd7d.sock`), JSON-RPC control
+//! plane, monotonic event streaming, and batched binary data plane.
+
+use std::{
+    fs, io,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use bytes::Bytes;
+use nd7_proto::{
+    PROTOCOL_VERSION,
+    control::{ErrorCode, EventFrame, MAX_CONTROL_FRAME_BYTES, Request, Response, RpcError},
+    data::{
+        FRAME_INPUT, FRAME_PTY_OUTPUT, FRAME_RESIZE, FRAME_VT_SNAPSHOT, MAX_DATA_FRAME_BYTES,
+        ResizePayload, encode_data_header,
+    },
+    id::{BlockId, SessionId},
+    methods::{
+        BlockCaptureParams, BlockCloseParams, BlockInputParams, BlockRespawnParams,
+        BlockSetLabelParams, BlockWaitParams, BlockWaitResult, DataAttachParams, DataAttachResult,
+        HelpAllResult, ServerStopResult, ServerVersionResult, ServerWhoamiResult,
+        SessionAttachParams, SessionAttachResult, SessionCloseWindowParams, SessionCreateParams,
+        SessionDestroyParams, SessionDestroyResult, SessionFocusBlockParams,
+        SessionFocusDirectionParams, SessionNewSplitParams, SessionNewWindowParams,
+        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams,
+        SessionZoomBlockParams, all_method_docs,
+    },
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    sync::{broadcast, mpsc},
+};
+
+use crate::{
+    peer::{current_uid, is_descendant_of, peer_cred},
+    state::{Principal, ServerState},
+};
+
+/// Maximum batched bytes coalesced into a single `0x01` data-plane frame.
+const DATA_BATCH_MAX_BYTES: usize = 256 * 1024;
+
+/// Which listener socket accepted a peer connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketKind {
+    Owner,
+    Block,
+}
+
+/// Bound listeners for `owner.sock` and `nd7d.sock`, cleaned up on drop.
+pub struct SocketListeners {
+    pub run_dir: PathBuf,
+    pub owner_sock: PathBuf,
+    pub block_sock: PathBuf,
+    owner_listener: UnixListener,
+    block_listener: UnixListener,
+}
+
+impl SocketListeners {
+    /// Creates `run_dir` (`0700`) and binds `owner.sock` (`0600`) and `nd7d.sock` (`0600`).
+    /// Refuses to overwrite a live socket; cleans up stale sockets left by a dead process.
+    pub fn bind(run_dir: &Path) -> io::Result<Self> {
+        if !run_dir.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(run_dir)?;
+        }
+        fs::set_permissions(run_dir, fs::Permissions::from_mode(0o700))?;
+
+        let owner_sock = run_dir.join("owner.sock");
+        let block_sock = run_dir.join("nd7d.sock");
+
+        prepare_socket_path(&owner_sock)?;
+        prepare_socket_path(&block_sock)?;
+
+        let owner_listener = UnixListener::bind(&owner_sock)?;
+        fs::set_permissions(&owner_sock, fs::Permissions::from_mode(0o600))?;
+
+        let block_listener = match UnixListener::bind(&block_sock) {
+            Ok(l) => {
+                fs::set_permissions(&block_sock, fs::Permissions::from_mode(0o600))?;
+                l
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&owner_sock);
+                return Err(e);
+            }
+        };
+
+        Ok(Self {
+            run_dir: run_dir.to_path_buf(),
+            owner_sock,
+            block_sock,
+            owner_listener,
+            block_listener,
+        })
+    }
+
+    pub fn unlink_sockets(&self) {
+        let _ = fs::remove_file(&self.owner_sock);
+        let _ = fs::remove_file(&self.block_sock);
+    }
+}
+
+impl Drop for SocketListeners {
+    fn drop(&mut self) {
+        self.unlink_sockets();
+    }
+}
+
+fn prepare_socket_path(path: &Path) -> io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    // Probe whether a live daemon is already listening on this socket.
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("nd7d is already listening on {}", path.display()),
+        )),
+        Err(_) => {
+            fs::remove_file(path)?;
+            Ok(())
+        }
+    }
+}
+
+/// Runs the `nd7d` accept loops until `server.stop` or `SIGINT`/`SIGTERM`,
+/// then terminates all blocks and removes both sockets.
+pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> io::Result<()> {
+    let expected_uid = current_uid();
+    let mut shutdown_rx = state.shutdown_receiver();
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
+    loop {
+        tokio::select! {
+            res = listeners.owner_listener.accept() => {
+                match res {
+                    Ok((stream, _)) => {
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _ = handle_connection(stream, SocketKind::Owner, expected_uid, st).await;
+                        });
+                    }
+                    Err(e) => eprintln!("nd7d: owner.sock accept error: {e}"),
+                }
+            }
+            res = listeners.block_listener.accept() => {
+                match res {
+                    Ok((stream, _)) => {
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _ = handle_connection(stream, SocketKind::Block, expected_uid, st).await;
+                        });
+                    }
+                    Err(e) => eprintln!("nd7d: nd7d.sock accept error: {e}"),
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = sigterm.recv() => {
+                break;
+            }
+            _ = sigint.recv() => {
+                break;
+            }
+        }
+    }
+
+    state.shutdown_all_blocks();
+    listeners.unlink_sockets();
+    Ok(())
+}
+
+async fn handle_connection(
+    mut stream: UnixStream,
+    socket_kind: SocketKind,
+    expected_uid: u32,
+    state: Arc<ServerState>,
+) -> io::Result<()> {
+    // Enforce kernel UID check (`getpeereid` / `SO_PEERCRED`) on BOTH sockets (ADR-0012).
+    let cred = peer_cred(&stream)?;
+    if cred.uid != expected_uid {
+        return Ok(());
+    }
+
+    let mut frame_buf = Vec::with_capacity(4096);
+    let Some(first_req) = read_control_request(&mut stream, &mut frame_buf).await? else {
+        return Ok(());
+    };
+
+    let principal = match authenticate(socket_kind, cred.pid, first_req.token.as_deref(), &state) {
+        Ok(p) => p,
+        Err(err) => {
+            let resp = Response::err(first_req.id, err);
+            let _ = write_control_response(&mut stream, &resp).await;
+            return Ok(());
+        }
+    };
+
+    // Data plane upgrade on `data.attach`.
+    if first_req.method == "data.attach" {
+        return handle_data_plane(stream, first_req, principal, state).await;
+    }
+
+    // Control plane connection (supports interleaved requests + `session.attach` events).
+    let (mut reader, mut writer) = stream.into_split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            let header = (frame.len() as u32).to_be_bytes();
+            if writer.write_all(&header).await.is_err() {
+                break;
+            }
+            if writer.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut event_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    // Handle the first request, then loop for subsequent requests on this connection.
+    let mut current_req = Some(first_req);
+    while let Some(req) = current_req {
+        let req_principal = match authenticate(socket_kind, cred.pid, req.token.as_deref(), &state)
+        {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
+                break;
+            }
+        };
+
+        if req.method == "session.attach" {
+            match parse_params::<SessionAttachParams>(req.params) {
+                Ok(params) => {
+                    if let Some(handle) = event_task.take() {
+                        handle.abort();
+                    }
+                    let mut rx = state.subscribe_events();
+                    let current_seq = state.current_seq();
+                    let resp = Response::ok(
+                        req.id,
+                        serde_json::to_value(SessionAttachResult {
+                            subscribed: true,
+                            current_seq,
+                        })
+                        .expect("serializes"),
+                    );
+                    if send_json(&out_tx, &resp).await.is_err() {
+                        break;
+                    }
+                    let ev_tx = out_tx.clone();
+                    let filter_session = if params.all { None } else { params.session };
+                    event_task = Some(tokio::spawn(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(ev) => {
+                                    if matches_session_filter(&ev, filter_session)
+                                        && send_json(&ev_tx, &ev).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }));
+                }
+                Err(err) => {
+                    let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
+                }
+            }
+        } else {
+            let stop_after = req.method == "server.stop" && req_principal == Principal::Owner;
+            let resp = dispatch_rpc(req, req_principal, cred.uid, &state).await;
+            let _ = send_json(&out_tx, &resp).await;
+            if stop_after {
+                state.trigger_shutdown();
+                break;
+            }
+        }
+
+        current_req = read_control_request(&mut reader, &mut frame_buf)
+            .await
+            .unwrap_or_default();
+    }
+
+    if let Some(handle) = event_task {
+        handle.abort();
+    }
+    drop(out_tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+fn matches_session_filter(ev: &EventFrame, filter: Option<SessionId>) -> bool {
+    let Some(want) = filter else {
+        return true;
+    };
+    let want_str = want.to_string();
+    ev.payload
+        .get("session")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == want_str)
+}
+
+fn authenticate(
+    socket_kind: SocketKind,
+    peer_pid: Option<u32>,
+    token: Option<&str>,
+    state: &ServerState,
+) -> Result<Principal, RpcError> {
+    match socket_kind {
+        SocketKind::Owner => Ok(Principal::Owner),
+        SocketKind::Block => {
+            let Some(tok) = token else {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "missing ND7_TOKEN on nd7d.sock",
+                ));
+            };
+            let Some((block_id, root_pid)) = state.lookup_token(tok) else {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "invalid ND7_TOKEN",
+                ));
+            };
+            let Some(pid) = peer_pid else {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "could not verify peer PID for block token",
+                ));
+            };
+            if !is_descendant_of(pid, root_pid) {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "peer process does not descend from token's block",
+                ));
+            }
+            Ok(Principal::Block(block_id))
+        }
+    }
+}
+
+async fn handle_data_plane(
+    mut stream: UnixStream,
+    req: Request,
+    _principal: Principal,
+    state: Arc<ServerState>,
+) -> io::Result<()> {
+    let params = match parse_params::<DataAttachParams>(req.params) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+            return Ok(());
+        }
+    };
+
+    let rt = match state.block_runtime(params.block) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+            return Ok(());
+        }
+    };
+
+    // Subscribe BEFORE snapshotting so we don't drop output emitted during handshake.
+    let mut output_rx = rt.subscribe_output();
+    let (cols, rows) = rt.dims();
+    let snapshot = rt.snapshot_vt();
+
+    let ack = Response::ok(
+        req.id,
+        serde_json::to_value(DataAttachResult {
+            block: params.block,
+            cols,
+            rows,
+        })
+        .expect("serializes"),
+    );
+    write_control_response(&mut stream, &ack).await?;
+    write_data_frame_async(&mut stream, FRAME_VT_SNAPSHOT, &snapshot).await?;
+
+    let (mut reader, mut writer) = stream.into_split();
+    let rt_in = Arc::clone(&rt);
+
+    // Server -> client: batched 0x01 PTY output frames.
+    let out_task = tokio::spawn(async move {
+        let mut batch: Vec<Bytes> = Vec::with_capacity(16);
+        loop {
+            let first = match output_rx.recv().await {
+                Ok(chunk) => chunk,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            batch.clear();
+            let mut total_len = first.len();
+            batch.push(first);
+
+            // Coalesce immediately available chunks into a single 0x01 frame.
+            while total_len < DATA_BATCH_MAX_BYTES {
+                match output_rx.try_recv() {
+                    Ok(chunk) => {
+                        total_len += chunk.len();
+                        batch.push(chunk);
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            let Ok(header) = encode_data_header(FRAME_PTY_OUTPUT, total_len) else {
+                break;
+            };
+            if writer.write_all(&header).await.is_err() {
+                break;
+            }
+            let mut failed = false;
+            for chunk in &batch {
+                if writer.write_all(chunk).await.is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+    });
+
+    // Client -> server: 0x02 input and 0x03 resize frames.
+    let mut in_buf = Vec::with_capacity(4096);
+    while let Some(frame_type) = read_data_frame_async(&mut reader, &mut in_buf).await? {
+        match frame_type {
+            FRAME_INPUT => {
+                let _ = rt_in.write_raw(&in_buf);
+            }
+            FRAME_RESIZE => {
+                if let Ok(r) = ResizePayload::decode(&in_buf) {
+                    let cell_px = match (r.cell_width_px, r.cell_height_px) {
+                        (Some(cw), Some(ch)) => Some((u32::from(cw), u32::from(ch))),
+                        _ => None,
+                    };
+                    let _ = rt_in.resize(r.cols, r.rows, cell_px);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out_task.abort();
+    Ok(())
+}
+
+async fn dispatch_rpc(
+    req: Request,
+    principal: Principal,
+    uid: u32,
+    state: &Arc<ServerState>,
+) -> Response {
+    let id = req.id;
+    let res: Result<Value, RpcError> = match req.method.as_str() {
+        "server.version" => to_val(ServerVersionResult {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            pid: std::process::id(),
+        }),
+        "server.whoami" => to_val(ServerWhoamiResult {
+            principal: principal.to_info(),
+            uid,
+        }),
+        "server.stop" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "server.stop is only permitted on owner.sock",
+                ))
+            } else {
+                to_val(ServerStopResult { stopped: true })
+            }
+        }
+        "help.all" => to_val(HelpAllResult {
+            methods: all_method_docs(),
+        }),
+        "session.create" => parse_params::<SessionCreateParams>(req.params)
+            .and_then(|p| state.session_create(principal, p))
+            .and_then(to_val),
+        "session.list" => to_val(state.session_list()),
+        "session.view" => parse_params::<SessionViewParams>(req.params)
+            .and_then(|p| state.session_view(p.session))
+            .and_then(to_val),
+        "session.destroy" => parse_params::<SessionDestroyParams>(req.params)
+            .and_then(|p| state.session_destroy(p.session))
+            .and_then(|destroyed| to_val(SessionDestroyResult { destroyed })),
+        "session.set_label" => parse_params::<SessionSetLabelParams>(req.params)
+            .and_then(|p| state.session_set_label(p))
+            .and_then(to_val),
+        "session.new_window" => parse_params::<SessionNewWindowParams>(req.params)
+            .and_then(|p| state.session_new_window(principal, p))
+            .and_then(to_val),
+        "session.new_split" => parse_params::<SessionNewSplitParams>(req.params)
+            .and_then(|p| state.session_new_split(principal, p))
+            .and_then(to_val),
+        "session.close_window" => parse_params::<SessionCloseWindowParams>(req.params)
+            .and_then(|p| state.session_close_window(p.session, p.window))
+            .and_then(to_val),
+        "session.focus_block" => parse_params::<SessionFocusBlockParams>(req.params)
+            .and_then(|p| state.session_focus_block(p.block))
+            .and_then(to_val),
+        "session.focus_direction" => parse_params::<SessionFocusDirectionParams>(req.params)
+            .and_then(|p| state.session_focus_direction(p.session, p.window, p.direction))
+            .and_then(to_val),
+        "session.zoom_block" => parse_params::<SessionZoomBlockParams>(req.params)
+            .and_then(|p| state.session_zoom_block(p))
+            .and_then(to_val),
+        "session.resize_pane" => parse_params::<SessionResizePaneParams>(req.params)
+            .and_then(|p| state.session_resize_pane(p))
+            .and_then(to_val),
+        "session.swap_blocks" => parse_params::<SessionSwapBlocksParams>(req.params)
+            .and_then(|p| state.session_swap_blocks(p))
+            .and_then(to_val),
+        "block.close" => parse_params::<BlockCloseParams>(req.params)
+            .and_then(|p| state.block_close(p.block))
+            .and_then(to_val),
+        "block.input" => parse_params::<BlockInputParams>(req.params)
+            .and_then(|p| state.block_input(p))
+            .and_then(to_val),
+        "block.capture" => parse_params::<BlockCaptureParams>(req.params)
+            .and_then(|p| state.block_capture(p))
+            .and_then(to_val),
+        "block.wait" => match parse_params::<BlockWaitParams>(req.params) {
+            Ok(p) => wait_for_block(state, p.block, p.timeout_ms)
+                .await
+                .and_then(to_val),
+            Err(e) => Err(e),
+        },
+        "block.set_label" => parse_params::<BlockSetLabelParams>(req.params)
+            .and_then(|p| state.block_set_label(p))
+            .and_then(to_val),
+        "block.respawn" => parse_params::<BlockRespawnParams>(req.params)
+            .and_then(|p| state.block_respawn(principal, p))
+            .and_then(to_val),
+        other => Err(RpcError::new(
+            ErrorCode::MethodNotFound,
+            format!("unknown method `{other}`"),
+        )),
+    };
+
+    match res {
+        Ok(val) => Response::ok(id, val),
+        Err(err) => Response::err(id, err),
+    }
+}
+
+async fn wait_for_block(
+    state: &ServerState,
+    block_id: BlockId,
+    timeout_ms: Option<u64>,
+) -> Result<BlockWaitResult, RpcError> {
+    let mut rx = state.block_exit_watcher(block_id)?;
+    let current = *rx.borrow();
+    if current.exited {
+        return Ok(BlockWaitResult {
+            block: block_id,
+            exited: true,
+            exit_code: current.exit_code,
+            timed_out: false,
+        });
+    }
+
+    let wait_fut = async move {
+        loop {
+            if rx.changed().await.is_err() {
+                let st = *rx.borrow();
+                return BlockWaitResult {
+                    block: block_id,
+                    exited: true,
+                    exit_code: st.exit_code,
+                    timed_out: false,
+                };
+            }
+            let st = *rx.borrow();
+            if st.exited {
+                return BlockWaitResult {
+                    block: block_id,
+                    exited: true,
+                    exit_code: st.exit_code,
+                    timed_out: false,
+                };
+            }
+        }
+    };
+
+    match timeout_ms {
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), wait_fut).await {
+            Ok(res) => Ok(res),
+            Err(_) => Ok(BlockWaitResult {
+                block: block_id,
+                exited: false,
+                exit_code: None,
+                timed_out: true,
+            }),
+        },
+        None => Ok(wait_fut.await),
+    }
+}
+
+fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    let normalized = if params.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        params
+    };
+    serde_json::from_value(normalized)
+        .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))
+}
+
+fn to_val<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
+    serde_json::to_value(value).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+}
+
+async fn send_json<T: serde::Serialize>(tx: &mpsc::Sender<Vec<u8>>, msg: &T) -> Result<(), ()> {
+    let bytes = serde_json::to_vec(msg).map_err(|_| ())?;
+    tx.send(bytes).await.map_err(|_| ())
+}
+
+async fn read_control_request<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<Request>> {
+    let mut header = [0u8; 4];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_CONTROL_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("control frame size {len} exceeds max {MAX_CONTROL_FRAME_BYTES}"),
+        ));
+    }
+    buf.resize(len, 0);
+    reader.read_exact(buf).await?;
+    let req =
+        serde_json::from_slice(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(req))
+}
+
+async fn write_control_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    resp: &Response,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(resp).map_err(io::Error::other)?;
+    let header = (bytes.len() as u32).to_be_bytes();
+    writer.write_all(&header).await?;
+    writer.write_all(&bytes).await?;
+    Ok(())
+}
+
+async fn write_data_frame_async<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    frame_type: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    let header = encode_data_header(frame_type, payload.len())?;
+    writer.write_all(&header).await?;
+    if !payload.is_empty() {
+        writer.write_all(payload).await?;
+    }
+    Ok(())
+}
+
+async fn read_data_frame_async<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<u8>> {
+    let mut header = [0u8; 5];
+    match reader.read_exact(&mut header[..4]).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let total_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if total_len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "data frame length must be >= 1",
+        ));
+    }
+    let payload_len = total_len - 1;
+    if payload_len > MAX_DATA_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("data frame size {payload_len} exceeds max {MAX_DATA_FRAME_BYTES}"),
+        ));
+    }
+    reader.read_exact(&mut header[4..5]).await?;
+    buf.resize(payload_len, 0);
+    if payload_len > 0 {
+        reader.read_exact(buf).await?;
+    }
+    Ok(Some(header[4]))
+}

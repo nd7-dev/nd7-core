@@ -5,6 +5,9 @@
 //!
 //! `sessions` and `show` arrive with milestone M5.
 
+#[path = "nd7_cli/mod.rs"]
+mod mux;
+
 use std::{
     env,
     io::{self, Read},
@@ -49,7 +52,22 @@ commands:
                              that session's nd7 run, which opens it outside the sandbox
   allow <path>               let the running session write under <path>, from the next
                              command on; --session <pid> picks one when several run
-  deny <path>                take that grant back";
+  deny <path>                take that grant back
+
+multiplexer commands (nd7d):
+  new [LABEL] [-- CMD]       create a new multiplexer session
+  ls [-s S] [-q] [--short]   list sessions (or blocks in a session)
+  spawn [OPTS] -- CMD        spawn a command in a new window or split (--split, --wait)
+  split [OPTS] [-- CMD]      split a block (--split right|left|down|up, --ratio, --wait)
+  send [--submit] [TEXT]     send text (and optional Enter atomically) to a block
+  send-key KEY...            send named terminal keys to a block
+  capture [OPTS]             capture a block's scrollback and screen (--format text|vt, --trim)
+  wait [--for DUR] [TARGET]  wait for a block to exit and return its exit code
+  kill SESSION...            destroy one or more sessions (resolves all targets first)
+  events [-s S] [--all]      stream monotonic server events (--json emits flushed NDJSON)
+  block <respawn|close|label> manage an individual block
+  api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
+  server <start|stop|status> manage the background nd7d daemon";
 
 /// What a clean verify does and does not prove. Printed with every success so
 /// nobody reads it as more than it is.
@@ -143,6 +161,19 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("new") => mux::cmd_new(args),
+        Some("ls") => mux::cmd_ls(args),
+        Some("spawn") => mux::cmd_spawn_or_split(false, args),
+        Some("split") => mux::cmd_spawn_or_split(true, args),
+        Some("send") => mux::cmd_send(args),
+        Some("send-key") => mux::cmd_send_key(args),
+        Some("capture") => mux::cmd_capture(args),
+        Some("wait") => mux::cmd_wait(args),
+        Some("kill") => mux::cmd_kill(args),
+        Some("events") => mux::cmd_events(args),
+        Some("block") => mux::cmd_block(args),
+        Some("api") => mux::cmd_api(args),
+        Some("server") => mux::cmd_server(args),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -198,6 +229,13 @@ fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    // Inside a sandboxed multiplexer block (`ND7_BLOCK` set and already
+    // Seatbelt-confined), Seatbelt refuses a second `sandbox_init` with EPERM.
+    // Exec the program directly with agent flags only (ADR-0013).
+    if profile.is_none() && env::var_os("ND7_BLOCK").is_some() && nd7_core::sandbox::is_confined() {
+        return exec_in_block(&program, args);
+    }
+
     let status = match profile {
         Some(path) => spawn_raw(&path, &program, args),
         None => spawn(&program, args),
@@ -214,6 +252,29 @@ fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Execs `program` inside an already-confined `nd7d` block without attempting
+/// a nested `sandbox_init`, applying agent flags when `program` resolves to
+/// `claude` or `codex`.
+#[cfg(target_os = "macos")]
+fn exec_in_block(program: &str, args: impl Iterator<Item = String>) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+
+    let args: Vec<String> = args.collect();
+    let final_args = match (
+        agent_config::agent_of(program),
+        nd7_core::session::home(),
+        nd7_binary(),
+    ) {
+        (Some(agent), Ok(home), Ok(nd7)) => {
+            agent_config::apply_agent_args(agent, &home, &nd7, &args)
+        }
+        _ => args,
+    };
+    let err = std::process::Command::new(program).args(&final_args).exec();
+    eprintln!("nd7 run: exec {program}: {err}");
+    ExitCode::from(126)
 }
 
 /// Seatbelt takes its parameters as strings, so a path that is not UTF-8
@@ -282,7 +343,7 @@ fn spawn(program: &str, args: impl Iterator<Item = String>) -> Result<ExitStatus
     )?;
     let gnupg = gpg_stand_in(&policy.home);
 
-    let agent = agent_of(program);
+    let agent = agent_config::agent_of(program);
     eprintln!(
         "nd7 run: session {} under nd7's policy; a sandbox the program applies itself is refused{}",
         std::process::id(),
@@ -308,23 +369,13 @@ fn spawn(program: &str, args: impl Iterator<Item = String>) -> Result<ExitStatus
 
     let args: Vec<String> = args.collect();
     match agent {
-        Some(Agent::Claude) => {
-            cmd.args(claude_flags(&policy.home, &nd7)).args(&args);
-        }
-        Some(Agent::Codex) => {
-            // Codex applies a `-c` override to a subcommand only when it
-            // follows the subcommand: `codex -c hooks.… exec` accepts the
-            // flag and never runs the hook, `codex exec -c hooks.…` does
-            // (measured, 0.155.1). So the flags go after `exec` or
-            // `resume` when that is how codex was invoked, and first
-            // otherwise, for the TUI.
-            let (sub, rest) = match args.first().map(String::as_str) {
-                Some("exec" | "e" | "resume") => (&args[..1], &args[1..]),
-                _ => (&args[..0], &args[..]),
-            };
-            cmd.args(sub)
-                .args(codex_flags(&policy.home, &nd7))
-                .args(rest);
+        Some(agent) => {
+            cmd.args(agent_config::apply_agent_args(
+                agent,
+                &policy.home,
+                &nd7,
+                &args,
+            ));
         }
         None => {
             cmd.args(&args);
@@ -412,126 +463,16 @@ fn gpg_stand_in(home: &Path) -> Option<PathBuf> {
 fn hooks_note(agent: Option<Agent>, home: &Path, nd7: &Path) -> &'static str {
     match agent {
         Some(Agent::Codex)
-            if installed(Agent::Codex, home, nd7)
+            if agent_config::installed(Agent::Codex, home, nd7)
                 && !agent_config::codex_hooks_trusted(&Agent::Codex.config_path(home), nd7) =>
         {
             " (hooks: installed, not yet trusted; run `nd7 init codex` to record Codex's approval)"
         }
-        Some(agent) if installed(agent, home, nd7) => " (hooks: installed)",
+        Some(agent) if agent_config::installed(agent, home, nd7) => " (hooks: installed)",
         Some(_) => " (hooks: per-invocation; run `nd7 init` to install them)",
         None => "",
     }
 }
-
-/// `program` resolved the way `Command` will resolve it — as a path when it
-/// contains a `/`, on PATH otherwise — and then canonicalized, because an
-/// installed agent is often a chain of symlinks (`~/.local/bin/codex` is two
-/// hops from the real file).
-fn resolve(program: &str) -> Option<PathBuf> {
-    if program.contains('/') {
-        Path::new(program).canonicalize().ok()
-    } else {
-        let path = env::var_os("PATH").unwrap_or_default();
-        env::split_paths(&path).find_map(|dir| dir.join(program).canonicalize().ok())
-    }
-}
-
-/// Which agent `program` names, if it names one. A shim under another name is
-/// common, so the resolved file's name decides; if nothing resolves, the name
-/// as given is all there is to go on.
-#[cfg(target_os = "macos")]
-fn agent_of(program: &str) -> Option<Agent> {
-    let resolved = resolve(program);
-    let name = resolved.as_deref().unwrap_or(Path::new(program));
-    match name.file_name()?.to_str()? {
-        "claude" => Some(Agent::Claude),
-        "codex" => Some(Agent::Codex),
-        _ => None,
-    }
-}
-
-/// Whether this agent's own configuration already runs this nd7 as its
-/// `PreToolUse` hook, in which case the flags leave the hook out.
-#[cfg(target_os = "macos")]
-fn installed(agent: Agent, home: &Path, nd7: &Path) -> bool {
-    let config = agent.config_path(home);
-    match agent {
-        Agent::Claude => agent_config::claude_has_hook(&config, nd7),
-        Agent::Codex => agent_config::codex_has_hook(&config, nd7),
-    }
-}
-
-/// What `claude` needs to work with the floor: its own sandbox off, since
-/// the floor refuses any other profile anyway and the failure would cost
-/// one broken tool call; the hook that routes every Bash command through
-/// `nd7-exec`, unless `nd7 init` has already put it in the settings; and one
-/// line in the system prompt so a denial is read as nd7's and not as Claude
-/// Code's own rules.
-#[cfg(target_os = "macos")]
-fn claude_flags(home: &Path, nd7: &Path) -> Vec<String> {
-    let mut settings = serde_json::json!({ "sandbox": { "enabled": false } });
-    if !installed(Agent::Claude, home, nd7) {
-        settings["hooks"] = serde_json::json!({
-            "PreToolUse": [ agent_config::claude_prefix_hook(nd7) ]
-        });
-    }
-    vec![
-        "--settings".to_owned(),
-        settings.to_string(),
-        "--append-system-prompt".to_owned(),
-        SYSTEM_PROMPT.to_owned(),
-    ]
-}
-
-/// The same three things for `codex`, in its own spelling.
-/// `-s danger-full-access` keeps it from applying its own Seatbelt profile,
-/// which the kernel refuses under the floor anyway; unlike
-/// `--dangerously-bypass-approvals-and-sandbox` it leaves `approval_policy`
-/// alone, so the TUI still asks before it runs a command.
-/// `--dangerously-bypass-hook-trust` is what lets a hook given with `-c` run
-/// at all: only hooks discovered from a config file carry the trust hash Codex
-/// checks — which is why an installed hook needs neither that flag nor the
-/// warning it prints at every start. And `developer_instructions` is Codex's
-/// `--append-system-prompt`.
-///
-/// `-c approval_policy="never"` is deliberately not here: an interactive user
-/// should keep the approvals. `codex exec` runs unattended, so add it there.
-#[cfg(target_os = "macos")]
-fn codex_flags(home: &Path, nd7: &Path) -> Vec<String> {
-    let mut flags = vec!["-s".to_owned(), "danger-full-access".to_owned()];
-    let config = Agent::Codex.config_path(home);
-    if !installed(Agent::Codex, home, nd7) {
-        let hook = agent_config::toml_string(&agent_config::prefix_hook_command(nd7));
-        let timeout = agent_config::CODEX_PREFIX_TIMEOUT;
-        flags.push("--dangerously-bypass-hook-trust".to_owned());
-        flags.push("-c".to_owned());
-        flags.push(format!(
-            r#"hooks.PreToolUse=[{{matcher="", hooks=[{{type="command", command={hook}, timeout={timeout}}}]}}]"#
-        ));
-    } else if !agent_config::codex_hooks_trusted(&config, nd7) {
-        // Installed, but the approval `nd7 init` writes is not there any more.
-        // Codex records approval by writing config.toml, which the floor
-        // forbids, so it cannot be given back from here.
-        flags.push("--dangerously-bypass-hook-trust".to_owned());
-    }
-    flags.push("-c".to_owned());
-    flags.push(format!(
-        "developer_instructions={}",
-        agent_config::toml_string(SYSTEM_PROMPT)
-    ));
-    flags
-}
-
-/// The note both agents get: a denial under nd7 is the policy, not the
-/// agent's own permission rules, and `nd7 allow` is how it is widened.
-#[cfg(target_os = "macos")]
-const SYSTEM_PROMPT: &str = "This session runs under nd7's kernel sandbox. Bash commands are \
-routed through nd7-exec by a hook and run under the session's policy: the project directory is \
-writable, most of the rest of the filesystem is not, and only HTTPS egress is open. An \
-'operation not permitted' error is that policy, not the agent's own permission rules. Do not try \
-to route around it; tell the user what was denied. `nd7 allow <path>` widens the policy for \
-Bash commands from the next call on; file-editing tools (Write, Edit, apply_patch) and Read see \
-only the fixed policy, so for those the user must restart under a wider one.";
 
 /// `nd7 hook-prefix`: Claude Code's PreToolUse hook. Reads the payload on
 /// stdin and, for a Bash command, replies with the same command routed through
@@ -703,7 +644,7 @@ fn init_agents(args: impl Iterator<Item = String>) -> Result<()> {
 fn write_aliases(home: &Path, agents: &[Agent]) -> Result<()> {
     let mut on_path = Vec::new();
     for &agent in agents {
-        if resolve(agent.name()).is_some() {
+        if agent_config::resolve(agent.name()).is_some() {
             on_path.push(agent);
         } else {
             println!("{agent}: not on PATH; no alias written");
@@ -927,15 +868,18 @@ mod tests {
         // SAFETY: the one test in this binary that touches the environment.
         unsafe { env::set_var("PATH", &bin) };
 
-        assert_eq!(agent_of("codex"), Some(Agent::Codex));
-        assert_eq!(agent_of("my-agent"), Some(Agent::Claude));
+        assert_eq!(agent_config::agent_of("codex"), Some(Agent::Codex));
+        assert_eq!(agent_config::agent_of("my-agent"), Some(Agent::Claude));
         assert_eq!(
-            agent_of(bin.join("codex").to_str().unwrap()),
+            agent_config::agent_of(bin.join("codex").to_str().unwrap()),
             Some(Agent::Codex)
         );
-        assert_eq!(agent_of("zsh"), None);
+        assert_eq!(agent_config::agent_of("zsh"), None);
         // Nothing to resolve: the name as given is all there is.
-        assert_eq!(agent_of("/nowhere/claude"), Some(Agent::Claude));
+        assert_eq!(
+            agent_config::agent_of("/nowhere/claude"),
+            Some(Agent::Claude)
+        );
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -949,17 +893,17 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let nd7 = home.join("nd7");
 
-        let claude = claude_flags(&home, &nd7);
+        let claude = agent_config::claude_flags(&home, &nd7);
         assert!(claude.join(" ").contains("hook-prefix"));
         assert!(claude.contains(&"--append-system-prompt".to_owned()));
-        let codex = codex_flags(&home, &nd7);
+        let codex = agent_config::codex_flags(&home, &nd7);
         assert!(codex.join(" ").contains("hook-prefix"));
         assert!(codex.contains(&"--dangerously-bypass-hook-trust".to_owned()));
 
         nd7_core::agent_config::install_claude(&home.join(".claude/settings.json"), &nd7).unwrap();
         nd7_core::agent_config::install_codex(&home.join(".codex/config.toml"), &nd7).unwrap();
 
-        let claude = claude_flags(&home, &nd7);
+        let claude = agent_config::claude_flags(&home, &nd7);
         assert!(!claude.join(" ").contains("hook-prefix"));
         assert!(
             claude
@@ -968,7 +912,7 @@ mod tests {
         );
         // Installed, and `nd7 init` wrote the approval with it: no hook on the
         // command line, and no trust bypass either.
-        let codex = codex_flags(&home, &nd7);
+        let codex = agent_config::codex_flags(&home, &nd7);
         assert!(!codex.join(" ").contains("hook-prefix"));
         assert!(!codex.contains(&"--dangerously-bypass-hook-trust".to_owned()));
         assert!(codex.join(" ").contains("developer_instructions="));
@@ -979,7 +923,7 @@ mod tests {
             .unwrap()
             .replace("trusted_hash", "was_trusted_hash");
         fs::write(&config, edited).unwrap();
-        let codex = codex_flags(&home, &nd7);
+        let codex = agent_config::codex_flags(&home, &nd7);
         assert!(!codex.join(" ").contains("hook-prefix"));
         assert!(codex.contains(&"--dangerously-bypass-hook-trust".to_owned()));
 

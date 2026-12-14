@@ -11,6 +11,17 @@ unsafe extern "C" {
         errorbuf: *mut *mut c_char,
     ) -> c_int;
     unsafe fn sandbox_free_error(errorbuf: *mut c_char);
+    unsafe fn sandbox_check(
+        pid: libc::pid_t,
+        operation: *const c_char,
+        r#type: c_int,
+        ...
+    ) -> c_int;
+}
+
+/// Whether the calling process is already confined by a Seatbelt profile.
+pub fn is_confined() -> bool {
+    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) != 0 }
 }
 
 /// Applies profile to the calling process. Irreversible.

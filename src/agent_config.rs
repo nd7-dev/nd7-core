@@ -596,6 +596,117 @@ pub fn source_aliases(rc: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// `program` resolved the way `Command` will resolve it — as a path when it
+/// contains a `/`, on `PATH` otherwise — and then canonicalized, because an
+/// installed agent is often a chain of symlinks (`~/.local/bin/codex` is two
+/// hops from the real file).
+pub fn resolve(program: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        Path::new(program).canonicalize().ok()
+    } else {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path).find_map(|dir| dir.join(program).canonicalize().ok())
+    }
+}
+
+/// Which agent `program` names, if it names one. A shim under another name is
+/// common, so the resolved file's name decides; if nothing resolves, the name
+/// as given is all there is to go on.
+pub fn agent_of(program: &str) -> Option<Agent> {
+    let resolved = resolve(program);
+    let name = resolved.as_deref().unwrap_or(Path::new(program));
+    match name.file_name()?.to_str()? {
+        "claude" => Some(Agent::Claude),
+        "codex" => Some(Agent::Codex),
+        _ => None,
+    }
+}
+
+/// Whether this agent's own configuration already runs this nd7 as its
+/// `PreToolUse` hook, in which case the flags leave the hook out.
+pub fn installed(agent: Agent, home: &Path, nd7: &Path) -> bool {
+    let config = agent.config_path(home);
+    match agent {
+        Agent::Claude => claude_has_hook(&config, nd7),
+        Agent::Codex => codex_has_hook(&config, nd7),
+    }
+}
+
+/// The note both agents get: a denial under nd7 is the policy, not the
+/// agent's own permission rules, and `nd7 allow` is how it is widened.
+pub const SYSTEM_PROMPT: &str = "This session runs under nd7's kernel sandbox. Bash commands are \
+routed through nd7-exec by a hook and run under the session's policy: the project directory is \
+writable, most of the rest of the filesystem is not, and only HTTPS egress is open. An \
+'operation not permitted' error is that policy, not the agent's own permission rules. Do not try \
+to route around it; tell the user what was denied. `nd7 allow <path>` widens the policy for \
+Bash commands from the next call on; file-editing tools (Write, Edit, apply_patch) and Read see \
+only the fixed policy, so for those the user must restart under a wider one.";
+
+/// What `claude` needs to work with nd7's sandbox: its own sandbox off, since
+/// Seatbelt refuses any nested profile anyway; the hook that routes Bash
+/// commands through `nd7-exec`, unless `nd7 init` has already put it in the
+/// settings; and one line in the system prompt so a denial is read as nd7's.
+pub fn claude_flags(home: &Path, nd7: &Path) -> Vec<String> {
+    let mut settings = json!({ "sandbox": { "enabled": false } });
+    if !installed(Agent::Claude, home, nd7) {
+        settings["hooks"] = json!({
+            "PreToolUse": [ claude_prefix_hook(nd7) ]
+        });
+    }
+    vec![
+        "--settings".to_owned(),
+        settings.to_string(),
+        "--append-system-prompt".to_owned(),
+        SYSTEM_PROMPT.to_owned(),
+    ]
+}
+
+/// The same three things for `codex`, in its own spelling.
+pub fn codex_flags(home: &Path, nd7: &Path) -> Vec<String> {
+    let mut flags = vec!["-s".to_owned(), "danger-full-access".to_owned()];
+    let config = Agent::Codex.config_path(home);
+    if !installed(Agent::Codex, home, nd7) {
+        let hook = toml_string(&prefix_hook_command(nd7));
+        let timeout = CODEX_PREFIX_TIMEOUT;
+        flags.push("--dangerously-bypass-hook-trust".to_owned());
+        flags.push("-c".to_owned());
+        flags.push(format!(
+            r#"hooks.PreToolUse=[{{matcher="", hooks=[{{type="command", command={hook}, timeout={timeout}}}]}}]"#
+        ));
+    } else if !codex_hooks_trusted(&config, nd7) {
+        flags.push("--dangerously-bypass-hook-trust".to_owned());
+    }
+    flags.push("-c".to_owned());
+    flags.push(format!(
+        "developer_instructions={}",
+        toml_string(SYSTEM_PROMPT)
+    ));
+    flags
+}
+
+/// Builds the full argument vector for an agent invocation, placing Codex's
+/// `-c` overrides after `exec`/`e`/`resume` when those subcommands are used.
+pub fn apply_agent_args(agent: Agent, home: &Path, nd7: &Path, args: &[String]) -> Vec<String> {
+    match agent {
+        Agent::Claude => {
+            let mut out = claude_flags(home, nd7);
+            out.extend_from_slice(args);
+            out
+        }
+        Agent::Codex => {
+            let (sub, rest) = match args.first().map(String::as_str) {
+                Some("exec" | "e" | "resume") => (&args[..1], &args[1..]),
+                _ => (&args[..0], args),
+            };
+            let mut out = Vec::with_capacity(args.len() + 8);
+            out.extend_from_slice(sub);
+            out.extend(codex_flags(home, nd7));
+            out.extend_from_slice(rest);
+            out
+        }
+    }
+}
+
 /// `s` as a TOML basic string: wrapped in `"`, with `\` and `"` escaped and
 /// every control character written as an escape. Codex parses its
 /// configuration and each `-c` override as TOML, so this is the one place a
