@@ -257,6 +257,19 @@ impl Surface {
         Self::from_parts(config, atlas, gpu, host)
     }
 
+    /// Headless surface whose renderer times each frame on the GPU, readable
+    /// through [`Surface::last_gpu_timestamp_us`].
+    ///
+    /// For benchmarks: it needs a `TIMESTAMP_QUERY` adapter and adds a query
+    /// resolve and a buffer copy to every frame. Everything it draws, and the
+    /// order it draws it in, is unchanged.
+    pub fn new_headless_timed(config: SurfaceConfig, host: Box<dyn SurfaceHost>) -> Self {
+        let mut atlas = GlyphAtlas::new();
+        let gpu =
+            GpuRenderer::new_offscreen_timed(config.width_px, config.height_px, &mut atlas).ok();
+        Self::from_parts(config, atlas, gpu, host)
+    }
+
     fn from_parts(
         config: SurfaceConfig,
         atlas: GlyphAtlas,
@@ -359,6 +372,13 @@ impl Surface {
         if let Some(gpu) = &self.gpu {
             gpu.wait_idle();
         }
+    }
+
+    /// GPU time of the last frame in microseconds, from the renderer's
+    /// timestamp queries. `None` unless the surface came from
+    /// [`Surface::new_headless_timed`]. Call it after [`Surface::wait_gpu_idle`].
+    pub fn last_gpu_timestamp_us(&self) -> Option<f64> {
+        self.gpu.as_ref()?.last_gpu_us()
     }
 
     /// Feed raw PTY / socket bytes into `libnd7term`, dispatching policy callbacks.

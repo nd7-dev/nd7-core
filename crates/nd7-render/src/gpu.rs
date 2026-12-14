@@ -136,6 +136,45 @@ impl GpuAtlasTexture {
     }
 }
 
+/// GPU timestamps taken at the render pass boundaries, for benchmarks only.
+///
+/// Off by default: only [`GpuRenderer::new_offscreen_timed`] creates this, so
+/// the window and FFI paths record nothing and submit the same commands.
+struct Timestamps {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    period_ns: f32,
+}
+
+/// Bytes two 64-bit timestamps occupy.
+const TIMESTAMP_BYTES: u64 = 16;
+
+impl Timestamps {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("nd7-frame-timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nd7-timestamp-resolve"),
+                size: TIMESTAMP_BYTES,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            readback: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nd7-timestamp-readback"),
+                size: TIMESTAMP_BYTES,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            period_ns: queue.get_timestamp_period(),
+        }
+    }
+}
+
 /// Instanced `wgpu` renderer targeting either a `CAMetalLayer` or an offscreen texture.
 pub struct GpuRenderer {
     device: wgpu::Device,
@@ -155,6 +194,7 @@ pub struct GpuRenderer {
     rect_cap: usize,
     glyph_buf: wgpu::Buffer,
     glyph_cap: usize,
+    timestamps: Option<Timestamps>,
 }
 
 impl GpuRenderer {
@@ -229,6 +269,28 @@ impl GpuRenderer {
 
     /// Create a headless offscreen GPU renderer (for unit tests and benchmarks).
     pub fn new_offscreen(width: u32, height: u32, atlas: &mut GlyphAtlas) -> Result<Self, String> {
+        Self::offscreen(width, height, atlas, wgpu::Features::empty())
+    }
+
+    /// Offscreen renderer that also records a GPU timestamp at each end of the
+    /// render pass, readable through [`GpuRenderer::last_gpu_us`]. Benchmarks
+    /// only: the queries add a resolve and a buffer copy to every frame.
+    pub(crate) fn new_offscreen_timed(
+        width: u32,
+        height: u32,
+        atlas: &mut GlyphAtlas,
+    ) -> Result<Self, String> {
+        let mut gpu = Self::offscreen(width, height, atlas, wgpu::Features::TIMESTAMP_QUERY)?;
+        gpu.timestamps = Some(Timestamps::new(&gpu.device, &gpu.queue));
+        Ok(gpu)
+    }
+
+    fn offscreen(
+        width: u32,
+        height: u32,
+        atlas: &mut GlyphAtlas,
+        required_features: wgpu::Features,
+    ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..Default::default()
@@ -240,9 +302,14 @@ impl GpuRenderer {
         }))
         .ok_or_else(|| "no GPU adapter available for offscreen rendering".to_owned())?;
 
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
-                .map_err(|e| format!("request_device failed: {e}"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                required_features,
+                ..wgpu::DeviceDescriptor::default()
+            },
+            None,
+        ))
+        .map_err(|e| format!("request_device failed: {e}"))?;
 
         let format = wgpu::TextureFormat::Bgra8UnormSrgb;
         let w = width.max(1);
@@ -511,6 +578,7 @@ impl GpuRenderer {
             rect_cap,
             glyph_buf,
             glyph_cap,
+            timestamps: None,
         }
     }
 
@@ -668,6 +736,10 @@ impl GpuRenderer {
             }
             GpuTarget::Offscreen { view, .. } => {
                 self.record_pass(&mut encoder, view, clear, scene);
+                if let Some(ts) = &self.timestamps {
+                    encoder.resolve_query_set(&ts.set, 0..2, &ts.resolve, 0);
+                    encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.readback, 0, TIMESTAMP_BYTES);
+                }
                 self.queue.submit(Some(encoder.finish()));
             }
         }
@@ -676,8 +748,32 @@ impl GpuRenderer {
     }
 
     /// Block until all submitted GPU work completes (used by offscreen benchmarks/readback).
+    ///
+    /// On Metal, `wgpu-hal` polls the command buffer's status in a loop with a
+    /// 1 ms `thread::sleep` between checks, so this costs at least one sleep
+    /// tick whenever the frame has not already finished. Timing a frame with
+    /// it measures that tick, not the GPU; use the timestamps a timed
+    /// offscreen renderer records instead.
     pub fn wait_idle(&self) {
         self.device.poll(wgpu::Maintain::Wait);
+    }
+
+    /// GPU time of the last rendered frame in microseconds, measured by the
+    /// timestamps written at the render pass boundaries.
+    ///
+    /// `None` unless the renderer came from [`GpuRenderer::new_offscreen_timed`].
+    /// Call it after [`GpuRenderer::wait_idle`], or it reads the frame before.
+    pub(crate) fn last_gpu_us(&self) -> Option<f64> {
+        let ts = self.timestamps.as_ref()?;
+        let slice = ts.readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::Maintain::Wait);
+        let view = slice.get_mapped_range();
+        let start = u64::from_le_bytes(view[0..8].try_into().ok()?);
+        let end = u64::from_le_bytes(view[8..16].try_into().ok()?);
+        drop(view);
+        ts.readback.unmap();
+        Some(end.saturating_sub(start) as f64 * f64::from(ts.period_ns) / 1000.0)
     }
 
     /// Read back the offscreen target as tightly packed BGRA8 rows.
@@ -769,7 +865,14 @@ impl GpuRenderer {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: self
+                .timestamps
+                .as_ref()
+                .map(|ts| wgpu::RenderPassTimestampWrites {
+                    query_set: &ts.set,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                }),
             occlusion_query_set: None,
         });
 

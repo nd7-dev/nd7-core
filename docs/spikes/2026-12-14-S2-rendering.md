@@ -49,9 +49,9 @@ Measured with a live AppKit window (960×600 pt @ 2× Retina = 1920×1200 px) dr
 | CPU `scene.build` p50 | — | **91.0 µs** | — |
 | Metal `render` + `present()` p50 / p95 | — | **252.0 / 906.0 µs** | — |
 
-### 2. Rust GPU & font microbenchmarks (`cargo run -p nd7-render --release --example bench_s2`)
+### 2. Rust GPU & font microbenchmarks
 
-Measured with real Metal offscreen rendering (`wait_idle` synchronized per frame, 200 iterations after 10 warmup frames, 2× Retina `16×32 px` cells):
+Measured with `examples/bench_s2`, the ad-hoc spike bench that `examples/bench` has since replaced, against real Metal offscreen rendering (`wait_idle` synchronized per frame, 200 iterations after 10 warmup frames, 2× Retina `16×32 px` cells):
 
 | Workload | CPU `scene.build` p50 | Metal encode+submit p50 | GPU `wait_idle` p50 | Total p50 (p95) | Primitives |
 |---|---:|---:|---:|---:|---|

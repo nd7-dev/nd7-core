@@ -1104,10 +1104,12 @@ dependencies = [
  "bytemuck",
  "cbindgen",
  "fontdb",
+ "libc",
  "memmap2",
  "nd7term",
  "png",
  "pollster",
+ "serde_json",
  "swash",
  "wgpu",
 ]
