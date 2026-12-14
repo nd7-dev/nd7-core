@@ -115,6 +115,37 @@ pub fn home() -> io::Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
 }
 
+/// The user's login shell, from the passwd database. Never `$SHELL`.
+/// Falls back to `/bin/sh` if the passwd entry has an empty shell.
+pub fn login_shell() -> io::Result<PathBuf> {
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
+    let pw = unsafe { libc::getpwuid(libc::getuid()) };
+    if pw.is_null() {
+        return Err(io::Error::other("no passwd entry for the current user"));
+    }
+    if unsafe { (*pw).pw_shell.is_null() } {
+        return Ok(PathBuf::from("/bin/sh"));
+    }
+    let shell = unsafe { CStr::from_ptr((*pw).pw_shell) };
+    if shell.to_bytes().is_empty() {
+        return Ok(PathBuf::from("/bin/sh"));
+    }
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(shell.to_bytes())))
+}
+
+/// The runtime directory holding `nd7d`'s Unix sockets (`owner.sock` and
+/// `nd7d.sock`). Defaults to `<passwd-home>/.nd7/run`, never `$HOME`.
+/// Overridden by `ND7_RUN_DIR` when explicitly set (for example, to keep
+/// temporary test socket paths under macOS's 104-byte `SUN_LEN` limit).
+pub fn run_dir() -> io::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("ND7_RUN_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
+    }
+    Ok(home()?.join(".nd7/run"))
+}
+
 /// `~/.nd7/sessions`, with `~` from passwd. Never `$HOME`, for the reason
 /// [`home`] gives. `ND7_SESSIONS_DIR` overrides it for the tests, and is
 /// compiled in only under the `test-seams` feature, never in a release build.
