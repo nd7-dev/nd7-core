@@ -1,0 +1,849 @@
+//! High-level terminal rendering [`Surface`] tying together `nd7term::Terminal`,
+//! `RenderState`, `SelectionGesture`, `FontEngine`, `GlyphAtlas`, `Scene`, and `GpuRenderer`.
+
+use std::time::Instant;
+
+use nd7term::clipboard::{ClipboardReadRequest, ClipboardWriteReply, ClipboardWriteRequest};
+use nd7term::formatter::{Format, FormatterOptions, extras, format_terminal};
+use nd7term::grid::{ColorScheme, Effects, MouseEventMode};
+use nd7term::input::focus::FocusEvent;
+use nd7term::input::key::{KeyEncoderOptions, KeyEvent, OptionAsAlt};
+use nd7term::input::mouse::{
+    MouseAction, MouseButton, MouseEncoder, MouseEncoderSize, MouseEvent, MousePosition, mod_bits,
+};
+use nd7term::selection::{
+    DEFAULT_GESTURE_BEHAVIORS, DEFAULT_WORD_BOUNDARIES, GestureDrag, GestureGeometry, GesturePress,
+    GestureRelease, ScreenPoint, Selection, SelectionGesture,
+};
+use nd7term::size_report::Size as SizeReportSize;
+use nd7term::{Config, Mode, RenderDirty, RenderState, Rgb, ScreenId, ScrollViewport, Terminal};
+
+use crate::atlas::GlyphAtlas;
+use crate::font::FontEngine;
+use crate::gpu::GpuRenderer;
+use crate::scene::Scene;
+
+/// Default modern dark terminal colors (overridable by OSC 10/11/12).
+const DEFAULT_BG: Rgb = Rgb::new(0x11, 0x13, 0x18);
+const DEFAULT_FG: Rgb = Rgb::new(0xE6, 0xEA, 0xF2);
+const DEFAULT_CURSOR: Rgb = Rgb::new(0x7A, 0xA2, 0xF7);
+
+/// Default logical padding around the cell grid (multiplied by `scale_factor`).
+const DEFAULT_PADDING_PT: f32 = 8.0;
+
+/// Multi-click repeat window in nanoseconds (400 ms, standard macOS double-click interval).
+const MULTI_CLICK_INTERVAL_NS: u64 = 400_000_000;
+
+/// Configuration for creating a [`Surface`].
+#[derive(Debug, Clone)]
+pub struct SurfaceConfig {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale_factor: f32,
+    pub font_size_pt: f32,
+    pub font_family: Option<String>,
+    pub scrollback_bytes: usize,
+    pub option_as_alt: OptionAsAlt,
+}
+
+impl Default for SurfaceConfig {
+    fn default() -> Self {
+        Self {
+            width_px: 1280,
+            height_px: 800,
+            scale_factor: 2.0,
+            font_size_pt: 13.0,
+            font_family: None,
+            scrollback_bytes: 10 * 1024 * 1024,
+            option_as_alt: OptionAsAlt::False,
+        }
+    }
+}
+
+/// Grid dimensions and cell metrics reported back to the host window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellGridSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+}
+
+/// Telemetry captured on each rendered frame (used by Spike S2 benchmarks and HUDs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    pub last_build_us: u64,
+    pub last_gpu_us: u64,
+    pub frames_rendered: u64,
+    pub rects_drawn: u32,
+    pub glyphs_drawn: u32,
+    pub atlas_glyphs: u32,
+}
+
+/// Embedder callbacks invoked synchronously during `feed`, `resize`, or input calls.
+pub trait SurfaceHost {
+    /// Deliver encoded terminal input or VT query replies back to the PTY / socket.
+    fn write_pty(&mut self, _bytes: &[u8]) {}
+    /// Window title changed via OSC 0 / OSC 2.
+    fn title_changed(&mut self, _title: &str) {}
+    /// Working directory changed via OSC 7.
+    fn pwd_changed(&mut self, _pwd: &str) {}
+    /// Audible or visual bell (`BEL`).
+    fn bell(&mut self) {}
+    /// Desktop notification (OSC 9 / OSC 777).
+    fn desktop_notification(&mut self, _title: &[u8], _body: &[u8]) {}
+    /// Policy-gated clipboard write (OSC 52 / OSC 1337 / Kitty OSC 5522).
+    /// Returns `true` if the host allowed and applied the write.
+    fn clipboard_write(&mut self, _location: u8, _utf8: &[u8]) -> bool {
+        false
+    }
+    /// Policy-gated clipboard read (OSC 52 `?`). Denied by default for security.
+    fn clipboard_read(&mut self, _location: u8) -> bool {
+        false
+    }
+    /// Synchronized output (DEC mode 2026) hold state changed.
+    fn render_hold(&mut self, _held: bool) {}
+    /// Progress report (OSC 9;4): `state` (0..=4), `progress` (-1 if none, else 0..=100).
+    fn progress_report(&mut self, _state: u8, _progress: i16) {}
+    /// Terminal requested a window resize (`CSI 8 ; rows ; cols t`).
+    fn resize_request(&mut self, _rows: u16, _cols: u16) {}
+}
+
+/// No-op host implementation for tests and benchmarks.
+pub struct NullHost;
+impl SurfaceHost for NullHost {}
+
+/// Adapter bridging `nd7term::Effects` to [`SurfaceHost`] with safe policy defaults.
+struct HostEffects<'a> {
+    host: &'a mut dyn SurfaceHost,
+    size: SizeReportSize,
+    render_held: &'a mut bool,
+}
+
+impl Effects for HostEffects<'_> {
+    fn write_pty(&mut self, bytes: &[u8]) {
+        self.host.write_pty(bytes);
+    }
+
+    fn has_write_pty(&self) -> bool {
+        true
+    }
+
+    fn xtversion(&mut self) -> Option<String> {
+        Some(format!("nd7-render {}", crate::VERSION))
+    }
+
+    fn device_attributes(&mut self) -> Option<nd7term::grid::DeviceAttributes> {
+        Some(nd7term::grid::DeviceAttributes::default())
+    }
+
+    fn color_scheme(&mut self) -> Option<ColorScheme> {
+        Some(ColorScheme::Dark)
+    }
+
+    fn size(&mut self) -> Option<SizeReportSize> {
+        Some(self.size)
+    }
+
+    fn bell(&mut self) {
+        self.host.bell();
+    }
+
+    fn render_hold(&mut self, held: bool) {
+        *self.render_held = held;
+        self.host.render_hold(held);
+    }
+
+    fn resize_window(&mut self, req: nd7term::action::ResizeWindow) {
+        self.host.resize_request(req.rows, req.columns);
+    }
+
+    fn title_changed(&mut self, title: &str) {
+        self.host.title_changed(title);
+    }
+
+    fn pwd_changed(&mut self, pwd: &str) {
+        self.host.pwd_changed(pwd);
+    }
+
+    fn desktop_notification(&mut self, title: &[u8], body: &[u8]) {
+        self.host.desktop_notification(title, body);
+    }
+
+    fn progress_report(&mut self, state: nd7term::osc::ProgressState, progress: Option<u8>) {
+        let p = progress.map_or(-1i16, i16::from);
+        self.host.progress_report(state as u8, p);
+    }
+
+    fn has_clipboard_read(&self) -> bool {
+        // OSC 52 clipboard reads remain denied by default (security policy).
+        false
+    }
+
+    fn has_clipboard_write(&self) -> bool {
+        true
+    }
+
+    fn clipboard_write(&mut self, req: &ClipboardWriteRequest<'_>) -> Option<ClipboardWriteReply> {
+        let mut allowed = false;
+        for item in req.contents {
+            if item.mime.is_empty() || item.mime == b"text/plain" {
+                allowed = self.host.clipboard_write(req.location as u8, item.data);
+                break;
+            }
+        }
+        if allowed {
+            Some(ClipboardWriteReply::Success { remember: false })
+        } else {
+            Some(ClipboardWriteReply::Denied)
+        }
+    }
+
+    fn clipboard_read(
+        &mut self,
+        req: &ClipboardReadRequest<'_>,
+    ) -> Option<nd7term::clipboard::ClipboardReadReply> {
+        let _ = self.host.clipboard_read(req.location as u8);
+        Some(nd7term::clipboard::ClipboardReadReply::Denied)
+    }
+}
+
+/// Complete terminal surface owning VT state, fonts, glyph atlas, scene, and GPU renderer.
+pub struct Surface {
+    terminal: Terminal,
+    render_state: RenderState,
+    fonts: FontEngine,
+    atlas: GlyphAtlas,
+    scene: Scene,
+    gpu: Option<GpuRenderer>,
+    host: Box<dyn SurfaceHost>,
+    mouse_encoder: MouseEncoder,
+    selection_gesture: SelectionGesture,
+    width_px: u32,
+    height_px: u32,
+    scale_factor: f32,
+    padding_px: (f32, f32),
+    focused: bool,
+    render_held: bool,
+    force_redraw: bool,
+    option_as_alt: OptionAsAlt,
+    origin_instant: Instant,
+    left_button_down: bool,
+    stats: FrameStats,
+}
+
+impl Surface {
+    /// Create a surface bound to a macOS `CAMetalLayer`.
+    ///
+    /// # Safety
+    /// `layer` must be a valid, non-null `CAMetalLayer*` that outlives this [`Surface`].
+    #[cfg(target_os = "macos")]
+    pub unsafe fn new_metal(
+        layer: *mut core::ffi::c_void,
+        config: SurfaceConfig,
+        host: Box<dyn SurfaceHost>,
+    ) -> Result<Self, String> {
+        let mut atlas = GlyphAtlas::new();
+        let gpu = unsafe {
+            GpuRenderer::new_metal_layer(layer, config.width_px, config.height_px, &mut atlas)?
+        };
+        Ok(Self::from_parts(config, atlas, Some(gpu), host))
+    }
+
+    /// Create a headless surface (attempts offscreen GPU, falls back to CPU-only if no adapter).
+    pub fn new_headless(config: SurfaceConfig, host: Box<dyn SurfaceHost>) -> Self {
+        let mut atlas = GlyphAtlas::new();
+        let gpu = GpuRenderer::new_offscreen(config.width_px, config.height_px, &mut atlas).ok();
+        Self::from_parts(config, atlas, gpu, host)
+    }
+
+    fn from_parts(
+        config: SurfaceConfig,
+        atlas: GlyphAtlas,
+        gpu: Option<GpuRenderer>,
+        host: Box<dyn SurfaceHost>,
+    ) -> Self {
+        let scale = config.scale_factor.clamp(0.5, 4.0);
+        let fonts = FontEngine::new(config.font_size_pt, scale, config.font_family.as_deref());
+        let pad = (DEFAULT_PADDING_PT * scale).round();
+        let padding_px = (pad, pad);
+        let grid = compute_grid_size(
+            config.width_px,
+            config.height_px,
+            padding_px,
+            fonts.metrics(),
+        );
+
+        let mut term = Terminal::new(Config::new(grid.cols, grid.rows));
+        term.set_scrollback_max_bytes(Some(config.scrollback_bytes));
+        term.set_default_background(Some(DEFAULT_BG));
+        term.set_default_foreground(Some(DEFAULT_FG));
+        term.set_default_cursor(Some(DEFAULT_CURSOR));
+        // Clear initial colors_dirty flag so RenderState's first uninitialized
+        // capture does not leave colors_dirty set for a redundant second frame.
+        let _ = term.take_colors_dirty();
+        let _ = term.resize(
+            grid.cols,
+            grid.rows,
+            Some((grid.cell_width_px, grid.cell_height_px)),
+        );
+
+        let mut mouse_encoder = MouseEncoder::new();
+        mouse_encoder.set_track_last_cell(true);
+        let mut surface = Self {
+            terminal: term,
+            render_state: RenderState::new(),
+            fonts,
+            atlas,
+            scene: Scene::new(),
+            gpu,
+            host,
+            mouse_encoder,
+            selection_gesture: SelectionGesture::new(),
+            width_px: config.width_px.max(1),
+            height_px: config.height_px.max(1),
+            scale_factor: scale,
+            padding_px,
+            focused: true,
+            render_held: false,
+            force_redraw: true,
+            option_as_alt: config.option_as_alt,
+            origin_instant: Instant::now(),
+            left_button_down: false,
+            stats: FrameStats::default(),
+        };
+        surface.sync_mouse_encoder_geometry();
+        surface
+    }
+
+    /// Return current grid dimensions and physical cell pixel size.
+    pub fn cell_grid_size(&self) -> CellGridSize {
+        let m = self.fonts.metrics();
+        CellGridSize {
+            cols: self.terminal.cols(),
+            rows: self.terminal.rows(),
+            cell_width_px: m.width_px.round().max(1.0) as u32,
+            cell_height_px: m.height_px.round().max(1.0) as u32,
+        }
+    }
+
+    /// Return latest frame timing and primitive statistics.
+    pub fn stats(&self) -> FrameStats {
+        self.stats
+    }
+
+    /// Access the underlying `nd7term::Terminal` (read-only).
+    pub fn terminal(&self) -> &Terminal {
+        &self.terminal
+    }
+
+    /// Wait for submitted GPU work (useful in offscreen benchmarks).
+    pub fn wait_gpu_idle(&self) {
+        if let Some(gpu) = &self.gpu {
+            gpu.wait_idle();
+        }
+    }
+
+    /// Feed raw PTY / socket bytes into `libnd7term`, dispatching policy callbacks.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let size = self.size_report_size();
+        let mut effects = HostEffects {
+            host: self.host.as_mut(),
+            size,
+            render_held: &mut self.render_held,
+        };
+        self.terminal.feed_with_effects(bytes, &mut effects);
+    }
+
+    /// Resize the surface in physical pixels and reflow the terminal grid.
+    pub fn resize(&mut self, width_px: u32, height_px: u32, scale_factor: f32) -> CellGridSize {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        let scale = scale_factor.clamp(0.5, 4.0);
+        if (scale - self.scale_factor).abs() > f32::EPSILON {
+            self.scale_factor = scale;
+            let pt = self.fonts.metrics().font_size_pt;
+            self.fonts.set_size(pt, scale);
+            self.atlas.clear();
+            let pad = (DEFAULT_PADDING_PT * scale).round();
+            self.padding_px = (pad, pad);
+        }
+        self.width_px = w;
+        self.height_px = h;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.resize(w, h);
+        }
+        self.apply_grid_resize()
+    }
+
+    /// Update font size in logical points, clearing the glyph atlas and resizing the grid.
+    pub fn set_font_size(&mut self, font_size_pt: f32) -> CellGridSize {
+        let pt = font_size_pt.clamp(6.0, 96.0);
+        self.fonts.set_size(pt, self.scale_factor);
+        self.atlas.clear();
+        self.apply_grid_resize()
+    }
+
+    fn apply_grid_resize(&mut self) -> CellGridSize {
+        let grid = compute_grid_size(
+            self.width_px,
+            self.height_px,
+            self.padding_px,
+            self.fonts.metrics(),
+        );
+        let size = SizeReportSize {
+            rows: grid.rows,
+            columns: grid.cols,
+            cell_width: grid.cell_width_px,
+            cell_height: grid.cell_height_px,
+        };
+        let mut effects = HostEffects {
+            host: self.host.as_mut(),
+            size,
+            render_held: &mut self.render_held,
+        };
+        let _ = self.terminal.resize_with_effects(
+            grid.cols,
+            grid.rows,
+            Some((grid.cell_width_px, grid.cell_height_px)),
+            &mut effects,
+        );
+        self.sync_mouse_encoder_geometry();
+        self.force_redraw = true;
+        grid
+    }
+
+    /// Render a frame if dirty (or if `force` is true). Returns `true` if a frame was rendered.
+    pub fn render(&mut self, force: bool) -> Result<bool, String> {
+        if self.render_held && !force {
+            return Ok(false);
+        }
+        self.render_state.update(&mut self.terminal);
+        let dirty = self.render_state.dirty() != RenderDirty::False || self.force_redraw || force;
+        if !dirty {
+            return Ok(false);
+        }
+
+        let t0 = Instant::now();
+        self.scene.build(
+            &self.render_state,
+            &mut self.fonts,
+            &mut self.atlas,
+            self.focused,
+            self.padding_px,
+        );
+        let t1 = Instant::now();
+
+        if let Some(gpu) = &mut self.gpu {
+            gpu.render(&self.scene, &mut self.atlas)?;
+        }
+        let t2 = Instant::now();
+
+        self.render_state.clean();
+        self.force_redraw = false;
+
+        self.stats.last_build_us = (t1 - t0).as_micros() as u64;
+        self.stats.last_gpu_us = (t2 - t1).as_micros() as u64;
+        self.stats.frames_rendered += 1;
+        self.stats.rects_drawn = self.scene.rects.len() as u32;
+        self.stats.glyphs_drawn = self.scene.glyphs.len() as u32;
+        self.stats.atlas_glyphs = self.atlas.len() as u32;
+        Ok(true)
+    }
+
+    /// Encode a key event via `libnd7term` and forward any bytes to `host.write_pty`.
+    /// Returns `true` if bytes were produced.
+    pub fn handle_key(&mut self, event: &KeyEvent<'_>) -> bool {
+        let mut opts = KeyEncoderOptions::from_terminal(&self.terminal);
+        opts.macos_option_as_alt = self.option_as_alt;
+        let mut out = Vec::with_capacity(16);
+        nd7term::input::key::encode_into(event, &opts, &mut out);
+        if out.is_empty() {
+            return false;
+        }
+        // Typing snaps viewport back to bottom if scrolled up.
+        if !self.terminal.viewport_active() {
+            self.terminal.scroll_viewport(ScrollViewport::Bottom);
+            self.force_redraw = true;
+        }
+        self.host.write_pty(&out);
+        true
+    }
+
+    /// Encode pasted UTF-8 bytes honoring bracketed paste mode and send to `host.write_pty`.
+    pub fn handle_paste(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let encoded = self.terminal.encode_paste(bytes);
+        if encoded.is_empty() {
+            return false;
+        }
+        if !self.terminal.viewport_active() {
+            self.terminal.scroll_viewport(ScrollViewport::Bottom);
+            self.force_redraw = true;
+        }
+        self.host.write_pty(&encoded);
+        true
+    }
+
+    /// Update window focus state and emit focus reporting (`CSI I` / `CSI O`) if enabled.
+    pub fn handle_focus(&mut self, focused: bool) {
+        if self.focused != focused {
+            self.focused = focused;
+            self.force_redraw = true;
+        }
+        let ev = if focused {
+            FocusEvent::Gained
+        } else {
+            FocusEvent::Lost
+        };
+        let bytes = self.terminal.encode_focus(ev);
+        if !bytes.is_empty() {
+            self.host.write_pty(bytes);
+        }
+    }
+
+    /// Handle a pointer event in physical surface pixels.
+    ///
+    /// Routes to terminal mouse reporting when active (unless Shift bypasses it),
+    /// otherwise drives `nd7term::SelectionGesture` for click/double-click/triple-click/drag.
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> bool {
+        let shift_held = (event.mods & mod_bits::SHIFT) != 0;
+        let mouse_mode = self.terminal.mouse_event_mode();
+
+        if mouse_mode != MouseEventMode::None && !shift_held {
+            self.mouse_encoder.set_from_terminal(&self.terminal);
+            match event.action {
+                MouseAction::Press => self.mouse_encoder.set_any_button_pressed(true),
+                MouseAction::Release => self.mouse_encoder.set_any_button_pressed(false),
+                MouseAction::Motion => {}
+            }
+            let mut out = Vec::with_capacity(32);
+            self.mouse_encoder.encode_into(&event, &mut out);
+            if !out.is_empty() {
+                self.host.write_pty(&out);
+                return true;
+            }
+            return false;
+        }
+
+        // Local selection gesture handling (Left button press / drag / release).
+        let Some(pin) = self.pixel_to_screen_point(event.pos) else {
+            return false;
+        };
+        let geom = self.gesture_geometry();
+        match event.action {
+            MouseAction::Press if event.button == Some(MouseButton::Left) => {
+                self.left_button_down = true;
+                let now_ns = self.origin_instant.elapsed().as_nanos() as i128;
+                let sel = self.selection_gesture.press(
+                    &mut self.terminal,
+                    GesturePress {
+                        time_ns: Some(now_ns),
+                        pin,
+                        xpos: f64::from(event.pos.x),
+                        ypos: f64::from(event.pos.y),
+                        max_distance: f64::from(self.fonts.metrics().width_px),
+                        repeat_interval_ns: MULTI_CLICK_INTERVAL_NS,
+                        word_boundary_codepoints: DEFAULT_WORD_BOUNDARIES,
+                        behaviors: DEFAULT_GESTURE_BEHAVIORS,
+                    },
+                );
+                if let Some(s) = sel {
+                    self.terminal.set_selection(s);
+                } else {
+                    self.terminal.clear_selection();
+                }
+                self.force_redraw = true;
+                true
+            }
+            MouseAction::Motion if self.left_button_down => {
+                let rect_mode = (event.mods & mod_bits::ALT) != 0;
+                if let Some(s) = self.selection_gesture.drag(
+                    &self.terminal,
+                    GestureDrag {
+                        pin,
+                        xpos: f64::from(event.pos.x),
+                        ypos: f64::from(event.pos.y),
+                        rectangle: rect_mode,
+                        word_boundary_codepoints: DEFAULT_WORD_BOUNDARIES,
+                        geometry: geom,
+                    },
+                ) {
+                    self.terminal.set_selection(s);
+                    self.force_redraw = true;
+                }
+                true
+            }
+            MouseAction::Release if event.button == Some(MouseButton::Left) => {
+                self.left_button_down = false;
+                self.selection_gesture
+                    .release(&self.terminal, GestureRelease { pin: Some(pin) });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Scroll the terminal viewport (positive = down/newer, negative = up/scrollback),
+    /// or send mouse wheel / arrow sequences when mouse tracking or alternate scroll is active.
+    pub fn handle_scroll(&mut self, delta_lines: i32, mods: u16, pos: MousePosition) -> bool {
+        if delta_lines == 0 {
+            return false;
+        }
+        let mouse_mode = self.terminal.mouse_event_mode();
+        if mouse_mode != MouseEventMode::None {
+            self.mouse_encoder.set_from_terminal(&self.terminal);
+            let btn = if delta_lines < 0 {
+                MouseButton::Four
+            } else {
+                MouseButton::Five
+            };
+            let steps = delta_lines.unsigned_abs().min(10);
+            let mut out = Vec::new();
+            for _ in 0..steps {
+                self.mouse_encoder.encode_into(
+                    &MouseEvent {
+                        action: MouseAction::Press,
+                        button: Some(btn),
+                        mods,
+                        pos,
+                    },
+                    &mut out,
+                );
+            }
+            if !out.is_empty() {
+                self.host.write_pty(&out);
+                return true;
+            }
+        }
+
+        // In alternate screen, map scroll wheel to up/down arrows for pagers (less, man, etc.).
+        if self.terminal.active_screen() == ScreenId::Alternate {
+            let seq: &[u8] = if self.terminal.get_mode(Mode::CursorKeys) {
+                if delta_lines < 0 {
+                    b"\x1bOA"
+                } else {
+                    b"\x1bOB"
+                }
+            } else if delta_lines < 0 {
+                b"\x1b[A"
+            } else {
+                b"\x1b[B"
+            };
+            let steps = delta_lines.unsigned_abs().min(10);
+            let mut out = Vec::with_capacity(seq.len() * steps as usize);
+            for _ in 0..steps {
+                out.extend_from_slice(seq);
+            }
+            self.host.write_pty(&out);
+            return true;
+        }
+
+        self.terminal.scroll_viewport(ScrollViewport::Delta(
+            isize::try_from(delta_lines).unwrap_or(0),
+        ));
+        self.force_redraw = true;
+        true
+    }
+
+    /// Extract currently selected text as UTF-8, or `None` if no selection is active.
+    pub fn selection_text(&self) -> Option<String> {
+        let sel = self.terminal.selection()?;
+        let opts = FormatterOptions {
+            emit: Format::Plain,
+            unwrap: true,
+            trim: false,
+            selection: Some(sel),
+            extras: extras::NONE,
+            ..FormatterOptions::default()
+        };
+        let bytes = format_terminal(&self.terminal, &opts);
+        Some(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into()),
+        )
+    }
+
+    /// Clear any active text selection.
+    pub fn clear_selection(&mut self) {
+        self.terminal.clear_selection();
+        self.selection_gesture.reset(&mut self.terminal);
+        self.force_redraw = true;
+    }
+
+    /// Select all visible and scrollback content on the active screen.
+    pub fn select_all(&mut self) {
+        let total = self.terminal.total_rows();
+        let cols = self.terminal.cols();
+        if total == 0 || cols == 0 {
+            return;
+        }
+        let sel = Selection::new(
+            ScreenPoint::new(0, 0),
+            ScreenPoint::new(total - 1, cols - 1),
+            false,
+        );
+        if self.terminal.set_selection(sel) {
+            self.force_redraw = true;
+        }
+    }
+
+    fn size_report_size(&self) -> SizeReportSize {
+        let g = self.cell_grid_size();
+        SizeReportSize {
+            rows: g.rows,
+            columns: g.cols,
+            cell_width: g.cell_width_px,
+            cell_height: g.cell_height_px,
+        }
+    }
+
+    fn sync_mouse_encoder_geometry(&mut self) {
+        let m = self.fonts.metrics();
+        let pad_x = self.padding_px.0.round() as u32;
+        let pad_y = self.padding_px.1.round() as u32;
+        let _ = self.mouse_encoder.set_size(MouseEncoderSize {
+            screen_width: self.width_px,
+            screen_height: self.height_px,
+            cell_width: m.width_px.round().max(1.0) as u32,
+            cell_height: m.height_px.round().max(1.0) as u32,
+            padding_top: pad_y,
+            padding_bottom: pad_y,
+            padding_left: pad_x,
+            padding_right: pad_x,
+        });
+    }
+
+    fn gesture_geometry(&self) -> GestureGeometry {
+        let m = self.fonts.metrics();
+        GestureGeometry {
+            columns: u32::from(self.terminal.cols()),
+            cell_width: m.width_px.round().max(1.0) as u32,
+            padding_left: self.padding_px.0.round() as u32,
+            screen_height: self.height_px,
+        }
+    }
+
+    fn pixel_to_screen_point(&self, pos: MousePosition) -> Option<ScreenPoint> {
+        let cols = self.terminal.cols();
+        let rows = self.terminal.rows();
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        let m = self.fonts.metrics();
+        let tx = (pos.x - self.padding_px.0).max(0.0);
+        let ty = (pos.y - self.padding_px.1).max(0.0);
+        let col = ((tx / m.width_px) as u16).min(cols - 1);
+        let vp_row = ((ty / m.height_px) as u16).min(rows - 1);
+        let sy = self.terminal.viewport_row_offset() + usize::from(vp_row);
+        Some(ScreenPoint::new(
+            sy.min(self.terminal.total_rows() - 1),
+            col,
+        ))
+    }
+}
+
+fn compute_grid_size(
+    width_px: u32,
+    height_px: u32,
+    padding_px: (f32, f32),
+    metrics: crate::font::CellMetrics,
+) -> CellGridSize {
+    let cw = metrics.width_px.round().max(1.0);
+    let ch = metrics.height_px.round().max(1.0);
+    let usable_w = (width_px as f32 - padding_px.0 * 2.0).max(cw);
+    let usable_h = (height_px as f32 - padding_px.1 * 2.0).max(ch);
+    let cols = (usable_w / cw).floor().clamp(1.0, f32::from(u16::MAX)) as u16;
+    let rows = (usable_h / ch).floor().clamp(1.0, f32::from(u16::MAX)) as u16;
+    CellGridSize {
+        cols,
+        rows,
+        cell_width_px: cw as u32,
+        cell_height_px: ch as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nd7term::input::key::{Key, KeyAction};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RecordedHost {
+        pty: Arc<Mutex<Vec<u8>>>,
+        titles: Arc<Mutex<Vec<String>>>,
+        bells: Arc<Mutex<u32>>,
+        clip_read_calls: Arc<Mutex<u32>>,
+    }
+
+    impl SurfaceHost for RecordedHost {
+        fn write_pty(&mut self, bytes: &[u8]) {
+            self.pty.lock().unwrap().extend_from_slice(bytes);
+        }
+        fn title_changed(&mut self, title: &str) {
+            self.titles.lock().unwrap().push(title.to_owned());
+        }
+        fn bell(&mut self) {
+            *self.bells.lock().unwrap() += 1;
+        }
+        fn clipboard_read(&mut self, _location: u8) -> bool {
+            *self.clip_read_calls.lock().unwrap() += 1;
+            false
+        }
+    }
+
+    #[test]
+    fn surface_feeds_renders_encodes_input_and_selects_text() {
+        let pty = Arc::new(Mutex::new(Vec::new()));
+        let titles = Arc::new(Mutex::new(Vec::new()));
+        let bells = Arc::new(Mutex::new(0u32));
+        let host = RecordedHost {
+            pty: pty.clone(),
+            titles: titles.clone(),
+            bells: bells.clone(),
+            clip_read_calls: Arc::new(Mutex::new(0)),
+        };
+
+        let mut surface = Surface::new_headless(SurfaceConfig::default(), Box::new(host));
+        // Feed title, bell, colored text, and a DA1 query.
+        surface.feed(b"\x1b]0;nd7-test\x07Hello world\x07\x1b[c");
+        assert_eq!(titles.lock().unwrap().as_slice(), &["nd7-test"]);
+        assert_eq!(*bells.lock().unwrap(), 1);
+        assert!(
+            !pty.lock().unwrap().is_empty(),
+            "DA1 query should emit PTY reply"
+        );
+
+        // First render draws a frame; second render skips cleanly (O(1) dirty check).
+        assert!(surface.render(false).unwrap());
+        assert!(!surface.render(false).unwrap());
+        assert_eq!(surface.stats().frames_rendered, 1);
+
+        // Key encoding delivers bytes via write_pty.
+        pty.lock().unwrap().clear();
+        let key = KeyEvent {
+            action: KeyAction::Press,
+            key: Key::KeyC,
+            mods: mod_bits::CTRL,
+            unshifted_codepoint: 'c' as u32,
+            ..KeyEvent::default()
+        };
+        assert!(surface.handle_key(&key));
+        assert_eq!(pty.lock().unwrap().as_slice(), &[0x03]);
+
+        // Select all extracts plain text.
+        surface.select_all();
+        assert_eq!(surface.selection_text().as_deref(), Some("Hello world"));
+
+        // OSC 52 clipboard read is denied by default (must never leak clipboard to PTY).
+        pty.lock().unwrap().clear();
+        surface.feed(b"\x1b]52;c;?\x07");
+        assert!(pty.lock().unwrap().is_empty());
+    }
+}
