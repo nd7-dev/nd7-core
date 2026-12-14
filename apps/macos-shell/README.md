@@ -32,6 +32,19 @@ swift test --package-path apps/macos-shell
 swift run --package-path apps/macos-shell Nd7App
 ```
 
+## Benchmark modes
+
+`Nd7App` carries the end-to-end macOS benchmark modes formerly in `apps/macos/` (which is now deleted), driving the unified `Nd7RenderSurface` + `PtyProcess` stack directly and emitting the same human-readable summary plus single JSON line per run. Wrap benchmark invocations in `lockf -k /tmp/nd7-bench.lock` so only one benchmark runs at a time, sharing `bench/baseline.json` and `make bench` with the renderer worker:
+
+```sh
+swift build -c release --package-path apps/macos-shell
+BIN="$(swift build -c release --package-path apps/macos-shell --show-bin-path)/Nd7App"
+
+lockf -k /tmp/nd7-bench.lock "$BIN" --bench-latency 200
+lockf -k /tmp/nd7-bench.lock "$BIN" --bench-scroll /path/to/fixture.txt
+lockf -k /tmp/nd7-bench.lock "$BIN" --bench-startup
+```
+
 ## Module layout
 
 - `Nd7TerminalSurface` — Plain Swift terminal surface contract (`TerminalSurface`, `TerminalSurfaceDelegate`, `TerminalSurfaceFactory`), `Nd7RenderSurface` over `CNd7Render` (Metal layer, display-link render pacing, keyboard/mouse/clipboard, `NSTextInputClient` with cursor-rect IME anchoring). This is the only target that imports `CNd7Render`.

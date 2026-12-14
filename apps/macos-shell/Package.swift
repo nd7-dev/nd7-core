@@ -30,7 +30,10 @@ let package = Package(
             name: "Nd7Shell",
             dependencies: ["Nd7TerminalSurface", "Nd7CoreModel"]
         ),
-        .executableTarget(name: "Nd7App", dependencies: ["Nd7Shell", "Nd7TerminalSurface"]),
+        .executableTarget(
+            name: "Nd7App",
+            dependencies: ["Nd7Shell", "Nd7TerminalSurface", "Nd7CoreModel"]
+        ),
         .testTarget(
             name: "Nd7ShellTests",
             dependencies: ["CNd7Render", "Nd7TerminalSurface", "Nd7CoreModel", "Nd7Shell"]

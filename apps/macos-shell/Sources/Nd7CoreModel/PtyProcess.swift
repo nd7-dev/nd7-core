@@ -7,13 +7,15 @@ import Foundation
 /// reach `onOutput` and `onExit` on the main actor, in the order the process
 /// wrote them. Everything else happens where the owner calls it.
 @MainActor
-final class PtyProcess {
+public final class PtyProcess {
     /// Handed every chunk the process writes.
-    var onOutput: ((Data) -> Void)?
+    public var onOutput: ((Data) -> Void)?
 
     /// Handed the exit code once, when the process is gone and reaped.
     /// A process `stop()` kills never gets here.
-    var onExit: ((Int32) -> Void)?
+    public var onExit: ((Int32) -> Void)?
+
+    public init() {}
 
     private var masterFd: Int32 = -1
     private var childPid: pid_t = -1
@@ -21,8 +23,15 @@ final class PtyProcess {
     private let ioQueue = DispatchQueue(label: "dev.nd7.pty.io", qos: .userInteractive)
 
     /// Opens a pseudo-terminal of `grid` cells and starts `executable` in
-    /// `directory` on the far side of it, as a login shell.
-    func start(executable: String, directory: String, grid: GridSize) throws {
+    /// `directory` on the far side of it. When `arguments` is `nil`, the
+    /// process is invoked as a login shell (`-<basename>`); otherwise it runs
+    /// with the given argument vector.
+    public func start(
+        executable: String,
+        arguments: [String]? = nil,
+        directory: String,
+        grid: GridSize
+    ) throws {
         var master: Int32 = -1
         var slave: Int32 = -1
         var slaveName = [CChar](repeating: 0, count: 256)
@@ -38,10 +47,15 @@ final class PtyProcess {
         _ = fcntl(master, F_SETFD, FD_CLOEXEC)
         _ = fcntl(slave, F_SETFD, FD_CLOEXEC)
 
-        // The leading dash is how a shell is told that it is a login shell,
-        // so it reads the profile that sets the user's PATH.
-        let argv0 = "-" + URL(fileURLWithPath: executable).lastPathComponent
-        var argv: [UnsafeMutablePointer<CChar>?] = [strdup(argv0), nil]
+        var argv: [UnsafeMutablePointer<CChar>?]
+        if let arguments {
+            argv = [strdup(executable)] + arguments.map { strdup($0) } + [nil]
+        } else {
+            // The leading dash is how a shell is told that it is a login shell,
+            // so it reads the profile that sets the user's PATH.
+            let argv0 = "-" + URL(fileURLWithPath: executable).lastPathComponent
+            argv = [strdup(argv0), nil]
+        }
         var environment = ProcessInfo.processInfo.environment
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
@@ -93,7 +107,7 @@ final class PtyProcess {
     }
 
     /// Writes bytes to the terminal, which is what the process reads.
-    func write(_ data: Data) {
+    public func write(_ data: Data) {
         guard masterFd >= 0, !data.isEmpty else { return }
         data.withUnsafeBytes { buffer in
             guard let base = buffer.baseAddress else { return }
@@ -113,7 +127,7 @@ final class PtyProcess {
 
     /// Tells the terminal driver how many cells it now holds, which sends the
     /// process a `SIGWINCH`.
-    func resize(to grid: GridSize) {
+    public func resize(to grid: GridSize) {
         guard masterFd >= 0 else { return }
         var size = windowSize(grid)
         _ = ioctl(masterFd, UInt(TIOCSWINSZ), &size)
@@ -121,7 +135,7 @@ final class PtyProcess {
 
     /// Hangs the process up, reaps it and closes the terminal. Stopping twice
     /// does nothing the second time.
-    func stop() {
+    public func stop() {
         stopReading()
         guard childPid > 0 else { return }
         let pid = childPid

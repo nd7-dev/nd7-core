@@ -3,6 +3,71 @@ import CNd7Render
 import Foundation
 import QuartzCore
 
+/// Frame timing and primitive counters reported by `nd7-render` for a rendered
+/// frame, exposed as a plain Swift value so callers outside `Nd7TerminalSurface`
+/// never need to import `CNd7Render`.
+public struct SurfaceFrameStats: Equatable, Sendable {
+    public var lastBuildUs: UInt64
+    public var lastGpuUs: UInt64
+    public var framesRendered: UInt64
+    public var rectsDrawn: UInt32
+    public var glyphsDrawn: UInt32
+    public var atlasGlyphs: UInt32
+
+    public init(
+        lastBuildUs: UInt64 = 0,
+        lastGpuUs: UInt64 = 0,
+        framesRendered: UInt64 = 0,
+        rectsDrawn: UInt32 = 0,
+        glyphsDrawn: UInt32 = 0,
+        atlasGlyphs: UInt32 = 0
+    ) {
+        self.lastBuildUs = lastBuildUs
+        self.lastGpuUs = lastGpuUs
+        self.framesRendered = framesRendered
+        self.rectsDrawn = rectsDrawn
+        self.glyphsDrawn = glyphsDrawn
+        self.atlasGlyphs = atlasGlyphs
+    }
+
+    init(_ raw: Nd7FrameStats) {
+        self.lastBuildUs = raw.last_build_us
+        self.lastGpuUs = raw.last_gpu_us
+        self.framesRendered = raw.frames_rendered
+        self.rectsDrawn = raw.rects_drawn
+        self.glyphsDrawn = raw.glyphs_drawn
+        self.atlasGlyphs = raw.atlas_glyphs
+    }
+}
+
+/// `CAMetalLayer` that timestamps the moment each frame reaches the screen.
+///
+/// `wgpu` acquires every frame's `CAMetalDrawable` via `nextDrawable()`, and
+/// keeps that drawable private, so overriding the method here is the only way
+/// to register a presented handler on the frame `nd7-render` is about to
+/// present. Outside benchmark modes `onPresented` is nil and a frame costs one
+/// increment and one nil check.
+private final class TimedMetalLayer: CAMetalLayer {
+    /// Drawables handed out so far. The count at the end of a render
+    /// identifies the frame that render presented.
+    nonisolated(unsafe) private(set) var framesAcquired: UInt64 = 0
+
+    /// Called with `(frame id, presentedTime)` once a frame is on screen.
+    /// `presentedTime` is in the `CACurrentMediaTime` timebase and is `0` if
+    /// the frame never reached the screen. Runs on a Core Animation thread.
+    nonisolated(unsafe) var onPresented: (@Sendable (UInt64, CFTimeInterval) -> Void)?
+
+    override func nextDrawable() -> CAMetalDrawable? {
+        guard let drawable = super.nextDrawable() else { return nil }
+        framesAcquired += 1
+        if let onPresented {
+            let id = framesAcquired
+            drawable.addPresentedHandler { onPresented(id, $0.presentedTime) }
+        }
+        return drawable
+    }
+}
+
 /// A terminal drawn by `nd7-render` into a `CAMetalLayer`.
 ///
 /// The view owns the native surface and nothing else: output arrives through
@@ -14,7 +79,26 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public var view: NSView { self }
 
-    private let metalLayer = CAMetalLayer()
+    /// Invoked after each rendered frame with the chunk that triggered it, the
+    /// frame stats, and the drawable frame id. Used by the benchmark modes.
+    public var onFramePresented: ((Data, SurfaceFrameStats, UInt64) -> Void)?
+
+    /// Invoked on a Core Animation thread when a presented drawable reaches the
+    /// screen; see `TimedMetalLayer.onPresented`.
+    public var onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)? {
+        get { metalLayer.onPresented }
+        set { metalLayer.onPresented = newValue }
+    }
+
+    /// Current terminal grid dimensions in cells.
+    public var gridSize: (columns: Int, rows: Int) {
+        (Int(grid.cols), Int(grid.rows))
+    }
+
+    private let metalLayer = TimedMetalLayer()
+
+    /// The chunk last fed when `onFramePresented` is active.
+    private var lastFedChunk = Data()
 
     /// The native surface. Every use but `deinit` runs on the main actor with
     /// the rest of the view, and `deinit` runs when nothing else holds the view.
@@ -60,11 +144,19 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// pasteboard of its own so it leaves the user's clipboard alone.
     var pasteboard: NSPasteboard = .general
 
-    public override init(frame frameRect: NSRect) {
+    public init(
+        frame frameRect: NSRect,
+        onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)?
+    ) {
         super.init(frame: frameRect)
+        metalLayer.onPresented = onFrameOnScreen
         wantsLayer = true
         layerContentsRedrawPolicy = .duringViewResize
         createSurface()
+    }
+
+    public override convenience init(frame frameRect: NSRect) {
+        self.init(frame: frameRect, onFrameOnScreen: nil)
     }
 
     @available(*, unavailable)
@@ -180,6 +272,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public func feed(_ vtBytes: Data) {
         guard let surface, !vtBytes.isEmpty else { return }
+        if onFramePresented != nil {
+            lastFedChunk = vtBytes
+        }
         vtBytes.withUnsafeBytes { raw in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             _ = nd7_surface_feed(surface, base, UInt(vtBytes.count))
@@ -521,7 +616,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     private func renderFrame() {
         guard let surface else { return }
         lastRenderStart = DispatchTime.now().uptimeNanoseconds
-        _ = nd7_surface_render(surface)
+        guard nd7_surface_render(surface) else { return }
+        if let onFramePresented {
+            onFramePresented(
+                lastFedChunk,
+                SurfaceFrameStats(nd7_surface_stats(surface)),
+                metalLayer.framesAcquired
+            )
+        }
     }
 
     private func updateRefreshInterval() {
@@ -529,6 +631,49 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             ?? NSScreen.main?.maximumFramesPerSecond
             ?? 60
         refreshIntervalNs = UInt64(1_000_000_000 / max(1, hz))
+    }
+
+    // MARK: - Benchmark support
+
+    /// The `nd7-render` version string reported by the native library.
+    public static func rendererVersion() -> String {
+        String(cString: nd7_render_version())
+    }
+
+    /// Injects a synthetic key press directly into `nd7_surface_key`, routing
+    /// the encoded VT bytes through the delegate just like a real keystroke.
+    public func injectKeyPress(key: Int32, ascii: UInt8) {
+        guard let surface else { return }
+        var byte = ascii
+        withUnsafePointer(to: &byte) { ptr in
+            var event = Nd7KeyEvent(
+                action: Nd7KeyAction_Press,
+                key: key,
+                mods: 0,
+                consumed_mods: 0,
+                composing: false,
+                utf8: ptr,
+                utf8_len: 1,
+                unshifted_codepoint: UInt32(ascii)
+            )
+            _ = nd7_surface_key(surface, &event)
+        }
+    }
+
+    /// Feeds raw VT bytes directly into the terminal without scheduling a
+    /// render, for measuring bulk scrollback ingest separately from present.
+    public func injectOutput(_ bytes: [UInt8]) {
+        guard let surface, !bytes.isEmpty else { return }
+        bytes.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            _ = nd7_surface_feed(surface, base, UInt(buffer.count))
+        }
+    }
+
+    /// Forces a render even when the terminal reports clean.
+    public func renderForced() {
+        guard let surface else { return }
+        _ = nd7_surface_render_force(surface)
     }
 }
 
