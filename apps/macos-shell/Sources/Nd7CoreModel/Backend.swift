@@ -27,7 +27,7 @@ public final class OutputSubscription {
     }
 }
 
-/// What the UI asks the server for. `MockNd7Backend` stands in for `nd7d`
+/// What the UI asks the server for. `LocalNd7Backend` stands in for `nd7d`
 /// until the real client exists.
 ///
 /// The structure half holds the sessions, windows and blocks the user sees,

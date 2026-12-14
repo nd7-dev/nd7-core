@@ -1,24 +1,40 @@
 import Foundation
 import Observation
 
-/// A backend that keeps the whole workspace in memory, so the UI can be built
-/// and tested before `nd7d` is on the other end.
+/// A backend that keeps the whole workspace in memory and runs each block in
+/// a local shell, so the UI can be built and tested before `nd7d` is on the
+/// other end.
 ///
 /// Only the operations that change what runs are audited. Moving the focus,
 /// zooming a pane or dragging a divider is not, so a drag cannot flood the
-/// timeline.
+/// timeline, and neither keystrokes nor output are audited at all.
 @Observable
 @MainActor
-public final class MockNd7Backend: Nd7Backend {
+public final class LocalNd7Backend: Nd7Backend {
     public private(set) var sessions: [Session] = []
     public private(set) var auditEntries: [AuditEntry] = []
 
     private let now: () -> Date
+    private let shell: String
 
-    /// - Parameter now: the clock audit entries are stamped from. Tests hand
-    ///   in a clock they control.
-    public init(now: @escaping () -> Date = Date.init) {
+    /// - Parameters:
+    ///   - now: the clock audit entries are stamped from. Tests hand in a
+    ///     clock they control.
+    ///   - shellPath: the program every block runs. Nil is the user's login
+    ///     shell; tests hand in one that suits them.
+    public init(now: @escaping () -> Date = Date.init, shellPath: String? = nil) {
         self.now = now
+        self.shell = shellPath ?? Self.loginShell()
+    }
+
+    /// The user's login shell, as the password database holds it, falling
+    /// back to the environment.
+    private static func loginShell() -> String {
+        if let entry = getpwuid(getuid()) {
+            let path = String(cString: entry.pointee.pw_shell)
+            if !path.isEmpty { return path }
+        }
+        return ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
     }
 
     @discardableResult
@@ -93,6 +109,7 @@ public final class MockNd7Backend: Nd7Backend {
         guard let place = place(ofBlock: block) else { return }
 
         record(.apiCall, ["method": "close_block", "block": block.rawValue])
+        ptys.removeValue(forKey: block)?.stop()
 
         if let remaining = window(at: place).closing(block) {
             sessions[place.session].windows[place.window] = remaining
@@ -145,33 +162,29 @@ public final class MockNd7Backend: Nd7Backend {
 
     // MARK: - Data plane
 
-    /// The size each block's terminal last reported, as the PTY would hold it.
+    /// The size each block's terminal last reported, as its pseudo-terminal
+    /// holds it.
     public private(set) var grids: [BlockID: GridSize] = [:]
 
-    /// Echoes the input back as the block's output, the way a shell with echo
-    /// on would. Enter comes back as a carriage return and a line feed, so the
-    /// cursor starts the next line.
     public func sendInput(_ data: Data, to block: BlockID) {
-        guard place(ofBlock: block) != nil else { return }
-        var echo = Data()
-        for byte in data {
-            echo.append(byte)
-            if byte == 0x0d { echo.append(0x0a) }
-        }
-        emit(echo, from: block)
+        ptys[block]?.write(data)
     }
 
     public func resizeBlock(_ block: BlockID, to grid: GridSize) {
         guard place(ofBlock: block) != nil else { return }
         grids[block] = grid
+        ptys[block]?.resize(to: grid)
     }
 
+    /// Subscribing is what starts a block's shell, so seeding the workspace
+    /// and the structure tests leave the machine alone.
     public func subscribeToOutput(
         of block: BlockID, handler: @escaping (Data) -> Void
     ) -> OutputSubscription {
         let id = nextListenerID
         nextListenerID += 1
         listeners.append(Listener(id: id, block: block, handler: handler))
+        startShell(for: block)
         return OutputSubscription { [weak self] in
             self?.listeners.removeAll { $0.id == id }
         }
@@ -192,60 +205,50 @@ public final class MockNd7Backend: Nd7Backend {
         }
     }
 
-    // MARK: - Simulation
+    // MARK: - Shells
 
-    /// Starts the make-believe: every so often the agent blocks change between
-    /// working and waiting, and a working block prints a line. Tests drive
-    /// `advanceSimulation()` instead.
-    public func startSimulation() {
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.advanceSimulation() }
+    @ObservationIgnored private var ptys: [BlockID: PtyProcess] = [:]
+
+    /// Starts the block's shell, unless it already has one, its shell has
+    /// already exited, or the workspace no longer holds the block. The grid is
+    /// the one the terminal reported, when it already has, and the usual
+    /// eighty by twenty-four otherwise.
+    private func startShell(for block: BlockID) {
+        guard ptys[block] == nil,
+              let place = place(ofBlock: block),
+              let subject = window(at: place).blocks[block]
+        else { return }
+        if case .exited = subject.activity { return }
+
+        let pty = PtyProcess()
+        pty.onOutput = { [weak self] data in self?.emit(data, from: block) }
+        pty.onExit = { [weak self] code in self?.shellExited(block, code: code) }
+        ptys[block] = pty
+        do {
+            try pty.start(
+                executable: shell,
+                directory: directoryToStartIn(subject.workingDirectory),
+                grid: grids[block] ?? GridSize(columns: 80, rows: 24)
+            )
+        } catch {
+            shellExited(block, code: 1)
         }
     }
 
-    /// Stops the make-believe.
-    public func stopSimulation() {
-        timer?.invalidate()
-        timer = nil
+    /// A block's working directory need not exist: the sample workspace names
+    /// directories this machine may never have had. Home stands in for them.
+    private func directoryToStartIn(_ path: String) -> String {
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+        return exists && isDirectory.boolValue ? path : NSHomeDirectory()
     }
 
-    /// One step of the make-believe.
-    public func advanceSimulation() {
-        for session in sessions.indices {
-            for window in sessions[session].windows.indices {
-                for block in sessions[session].windows[window].blocks.keys {
-                    flipActivity(ofBlock: block, at: (session, window))
-                }
-            }
-        }
-        for block in Set(listeners.map(\.block)) where activity(ofBlock: block) == .busy {
-            emit(Data("· working…\r\n".utf8), from: block)
-        }
-    }
-
-    @ObservationIgnored private var timer: Timer?
-
-    /// Turns one agent block from waiting to working or back. A shell block is
-    /// left alone: nothing is typing in it.
-    private func flipActivity(ofBlock block: BlockID, at place: Place) {
-        update(at: place) {
-            guard var subject = $0.blocks[block], subject.program != .shell else { return }
-            switch subject.activity {
-            case .idle:
-                subject.activity = .busy
-            case .busy:
-                subject.activity = .idle
-            case .exited:
-                return
-            }
-            $0.blocks[block] = subject
-        }
-    }
-
-    private func activity(ofBlock block: BlockID) -> ActivityState? {
-        guard let place = place(ofBlock: block) else { return nil }
-        return window(at: place).blocks[block]?.activity
+    /// A shell that ends leaves its block behind, so what it printed stays on
+    /// screen and the user can read why it went.
+    private func shellExited(_ block: BlockID, code: Int32) {
+        ptys[block] = nil
+        guard let place = place(ofBlock: block) else { return }
+        update(at: place) { $0.blocks[block]?.activity = .exited(code: code) }
     }
 
     // MARK: - Sample data

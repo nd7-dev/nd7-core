@@ -4,15 +4,15 @@ import Testing
 import Nd7CoreModel
 
 @MainActor
-struct MockBackendTests {
+struct LocalBackendTests {
     private let clock = Date(timeIntervalSince1970: 1_700_000_000)
 
-    private func makeBackend() -> MockNd7Backend {
-        MockNd7Backend(now: { self.clock })
+    private func makeBackend() -> LocalNd7Backend {
+        LocalNd7Backend(now: { self.clock })
     }
 
     /// A backend holding one session with one window and one shell block.
-    private func backendWithOneBlock() -> (MockNd7Backend, Window) {
+    private func backendWithOneBlock() -> (LocalNd7Backend, Window) {
         let backend = makeBackend()
         backend.createSession(label: "Caffeine", workingDirectory: "/work", program: .claude)
         return (backend, backend.sessions[0].windows[0])
