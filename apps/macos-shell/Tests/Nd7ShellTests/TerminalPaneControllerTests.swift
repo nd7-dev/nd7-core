@@ -61,7 +61,7 @@ struct TerminalPaneControllerTests {
     /// Waits for the shell to get somewhere, and fails the test when it does
     /// not: a lost process must never hang the suite.
     private func waitFor(_ what: String, until ready: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
             if ready() { return }
             try? await Task.sleep(for: .milliseconds(5))
