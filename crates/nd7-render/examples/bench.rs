@@ -21,9 +21,11 @@
 
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Instant;
 
 use nd7_render::atlas::GlyphAtlas;
+use nd7_render::context::RenderContext;
 use nd7_render::font::FontEngine;
 use nd7_render::gpu::GpuRenderer;
 use nd7_render::surface::{NullHost, Surface, SurfaceConfig};
@@ -806,28 +808,27 @@ fn run_panes(metrics: &mut Metrics, iters: usize) {
     let cfg = pane_surface_config(COLS, ROWS, SCALE);
     let warm_line = "ls -la مَرْحَبًا 日本語 🦀\r\n";
 
-    // 1. Create pane 0 and warm its initial frame + fallback fonts.
+    // 1. Create one shared RenderContext, attach pane 0, and warm its initial frame + fallback fonts.
+    let ctx = RenderContext::new();
     let mut panes: Vec<Surface> = Vec::with_capacity(TOTAL_PANES);
-    let mut p0 = Surface::new_headless(cfg.clone(), Box::new(NullHost));
+    let mut p0 = Surface::new_headless_shared(Arc::clone(&ctx), cfg.clone(), Box::new(NullHost));
     p0.feed(MODE_2027);
     p0.feed(warm_line.as_bytes());
     assert!(p0.render(true).expect("pane 0 warmup render failed"));
-    p0.wait_gpu_idle();
+    ctx.wait_gpu_idle();
     panes.push(p0);
     let rss_1 = mib(rss_bytes());
 
-    // 2. Time creating 9 additional panes and measure incremental RSS per pane.
+    // 2. Time creating 9 additional panes sharing `ctx` and measure incremental RSS per pane.
     let t_create = Instant::now();
     for i in 1..TOTAL_PANES {
-        let mut p = Surface::new_headless(cfg.clone(), Box::new(NullHost));
+        let mut p = Surface::new_headless_shared(Arc::clone(&ctx), cfg.clone(), Box::new(NullHost));
         p.feed(MODE_2027);
         p.feed(format!("pane {i}: {warm_line}").as_bytes());
         assert!(p.render(true).expect("pane warmup render failed"));
         panes.push(p);
     }
-    if let Some(last) = panes.last() {
-        last.wait_gpu_idle();
-    }
+    ctx.wait_gpu_idle();
     let create_9_ms = t_create.elapsed().as_secs_f64() * 1e3;
     let rss_10 = mib(rss_bytes());
     let rss_per_extra = (rss_10 - rss_1).max(0.0) / STREAMING_PANES as f64;
@@ -885,9 +886,7 @@ fn run_panes(metrics: &mut Metrics, iters: usize) {
             focus_us.push(f_us);
         }
     }
-    for pane in &panes {
-        pane.wait_gpu_idle();
-    }
+    ctx.wait_gpu_idle();
 
     let tick_sorted = sorted(tick_us);
     let focus_sorted = sorted(focus_us);

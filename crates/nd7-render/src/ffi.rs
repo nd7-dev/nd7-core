@@ -6,11 +6,18 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::slice;
+use std::sync::Arc;
 
 use nd7term::input::key::{Key, KeyAction, KeyEvent, OptionAsAlt};
 use nd7term::input::mouse::{MouseAction, MouseButton, MouseEvent, MousePosition};
 
+use crate::context::RenderContext;
 use crate::surface::{CellGridSize, FrameStats, Surface, SurfaceConfig, SurfaceHost};
+
+/// Opaque shared rendering context handle (GPU device, queue, pipelines, atlas, fonts).
+pub struct Nd7RenderContext {
+    inner: Arc<RenderContext>,
+}
 
 /// Opaque terminal rendering surface handle.
 pub struct Nd7Surface {
@@ -339,6 +346,95 @@ fn parse_callbacks(cb: *const Nd7Callbacks) -> Box<dyn SurfaceHost> {
 #[unsafe(no_mangle)]
 pub extern "C" fn nd7_render_version() -> *const c_char {
     c"0.1.0".as_ptr()
+}
+
+/// Create a shared rendering context (one GPU device, queue, pipelines, glyph atlas,
+/// and font cache) to be passed to `nd7_surface_new_metal_shared` or
+/// `nd7_surface_new_headless_shared`.
+///
+/// The handle is reference-counted internally; freeing it before its child surfaces
+/// is safe.
+#[unsafe(no_mangle)]
+pub extern "C" fn nd7_render_context_new() -> *mut Nd7RenderContext {
+    Box::into_raw(Box::new(Nd7RenderContext {
+        inner: RenderContext::new(),
+    }))
+}
+
+/// Destroy a shared rendering context created by `nd7_render_context_new`.
+///
+/// # Safety
+/// `ctx` must be `NULL` or a pointer returned by `nd7_render_context_new` and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_render_context_free(ctx: *mut Nd7RenderContext) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller transfers ownership back to Rust for deallocation.
+    drop(unsafe { Box::from_raw(ctx) });
+}
+
+/// Create a surface bound to a macOS `CAMetalLayer*` sharing `ctx`'s GPU device,
+/// queue, pipelines, glyph atlas, and font cache.
+/// If `ctx` is `NULL`, falls back to a private rendering context.
+///
+/// # Safety
+/// `ctx` must be `NULL` or valid; `metal_layer` must be a live `CAMetalLayer*`
+/// that outlives the returned handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_new_metal_shared(
+    ctx: *const Nd7RenderContext,
+    metal_layer: *mut c_void,
+    config: *const Nd7SurfaceConfig,
+    callbacks: *const Nd7Callbacks,
+) -> *mut Nd7Surface {
+    #[cfg(target_os = "macos")]
+    {
+        if metal_layer.is_null() {
+            return std::ptr::null_mut();
+        }
+        let shared = if ctx.is_null() {
+            RenderContext::new()
+        } else {
+            // SAFETY: Caller promises `ctx` is a valid `Nd7RenderContext*`.
+            Arc::clone(unsafe { &(*ctx).inner })
+        };
+        let cfg = parse_config(config);
+        let host = parse_callbacks(callbacks);
+        // SAFETY: Forwarded from caller's `CAMetalLayer*` invariant.
+        match unsafe { Surface::new_metal_shared(shared, metal_layer, cfg, host) } {
+            Ok(inner) => Box::into_raw(Box::new(Nd7Surface { inner })),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ctx, metal_layer, config, callbacks);
+        std::ptr::null_mut()
+    }
+}
+
+/// Create a headless surface sharing `ctx`'s GPU device, queue, pipelines, glyph atlas,
+/// and font cache. If `ctx` is `NULL`, falls back to a private rendering context.
+///
+/// # Safety
+/// `ctx`, `config`, and `callbacks` may be `NULL`; if non-null they must point to valid structs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_new_headless_shared(
+    ctx: *const Nd7RenderContext,
+    config: *const Nd7SurfaceConfig,
+    callbacks: *const Nd7Callbacks,
+) -> *mut Nd7Surface {
+    let shared = if ctx.is_null() {
+        RenderContext::new()
+    } else {
+        // SAFETY: Caller promises `ctx` is a valid `Nd7RenderContext*`.
+        Arc::clone(unsafe { &(*ctx).inner })
+    };
+    let cfg = parse_config(config);
+    let host = parse_callbacks(callbacks);
+    let inner = Surface::new_headless_shared(shared, cfg, host);
+    Box::into_raw(Box::new(Nd7Surface { inner }))
 }
 
 /// Create a surface bound to a macOS `CAMetalLayer*`.
@@ -911,6 +1007,44 @@ mod tests {
             );
 
             nd7_surface_free(surf);
+        }
+    }
+
+    #[test]
+    fn c_abi_shared_context_serves_multiple_surfaces_and_survives_early_free() {
+        let cfg = Nd7SurfaceConfig {
+            width_px: 640,
+            height_px: 320,
+            scale_factor: 2.0,
+            font_size_pt: 13.0,
+            font_family: ptr::null(),
+            scrollback_bytes: 0,
+            option_as_alt: 0,
+        };
+        unsafe {
+            let ctx = nd7_render_context_new();
+            assert!(!ctx.is_null());
+
+            let s1 = nd7_surface_new_headless_shared(ctx, &cfg, ptr::null());
+            let s2 = nd7_surface_new_headless_shared(ctx, &cfg, ptr::null());
+            assert!(!s1.is_null() && !s2.is_null());
+
+            // Freeing the C context handle early must remain safe while surfaces live.
+            nd7_render_context_free(ctx);
+
+            let msg = "shared pane مَرْحَبًا".as_bytes();
+            assert!(nd7_surface_feed(s1, msg.as_ptr(), msg.len()));
+            assert!(nd7_surface_feed(s2, msg.as_ptr(), msg.len()));
+            assert!(nd7_surface_render(s1));
+            assert!(nd7_surface_render(s2));
+
+            let st1 = nd7_surface_stats(s1);
+            let st2 = nd7_surface_stats(s2);
+            assert!(st1.atlas_glyphs > 0);
+            assert_eq!(st1.atlas_glyphs, st2.atlas_glyphs);
+
+            nd7_surface_free(s1);
+            nd7_surface_free(s2);
         }
     }
 }
