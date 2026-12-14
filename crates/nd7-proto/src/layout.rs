@@ -64,6 +64,94 @@ pub enum LayoutNode {
     },
 }
 
+/// 5-state server-side agent attention model (`blocked > working > done > idle > unknown`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAttentionState {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl AgentAttentionState {
+    /// Priority rank for window/session rollup (`blocked > working > done > idle > unknown`).
+    pub const fn priority(self) -> u8 {
+        match self {
+            AgentAttentionState::Unknown => 0,
+            AgentAttentionState::Idle => 1,
+            AgentAttentionState::Done => 2,
+            AgentAttentionState::Working => 3,
+            AgentAttentionState::Blocked => 4,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AgentAttentionState::Unknown => "unknown",
+            AgentAttentionState::Idle => "idle",
+            AgentAttentionState::Working => "working",
+            AgentAttentionState::Done => "done",
+            AgentAttentionState::Blocked => "blocked",
+        }
+    }
+
+    /// Rolls up an iterator of block/window attention states to the highest-priority state.
+    pub fn rollup(states: impl IntoIterator<Item = Self>) -> Self {
+        states
+            .into_iter()
+            .max_by_key(|s| s.priority())
+            .unwrap_or(AgentAttentionState::Unknown)
+    }
+}
+
+impl std::fmt::Display for AgentAttentionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AgentAttentionState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "unknown" => Ok(AgentAttentionState::Unknown),
+            "idle" => Ok(AgentAttentionState::Idle),
+            "working" => Ok(AgentAttentionState::Working),
+            "done" => Ok(AgentAttentionState::Done),
+            "blocked" => Ok(AgentAttentionState::Blocked),
+            _ => Err(format!(
+                "unknown attention state `{s}` (expected unknown, idle, working, done, or blocked)"
+            )),
+        }
+    }
+}
+
+impl JsonSchema for AgentAttentionState {
+    fn schema_name() -> String {
+        "AgentAttentionState".to_owned()
+    }
+
+    fn json_schema(_gen: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut obj = schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::String.into()),
+            ..Default::default()
+        };
+        obj.enum_values = Some(vec![
+            serde_json::Value::String("unknown".to_owned()),
+            serde_json::Value::String("idle".to_owned()),
+            serde_json::Value::String("working".to_owned()),
+            serde_json::Value::String("done".to_owned()),
+            serde_json::Value::String("blocked".to_owned()),
+        ]);
+        schemars::schema::Schema::Object(obj)
+    }
+}
+
 /// Read-only view of a single block (pane).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BlockView {
@@ -84,6 +172,16 @@ pub struct BlockView {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creator: Option<BlockId>,
+    #[serde(default)]
+    pub attention_state: AgentAttentionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
+    #[serde(default)]
+    pub state_change_seq: u64,
+    #[serde(default)]
+    pub completion_seq: u64,
 }
 
 /// Read-only view of a single window (tab) and its tiled split layout.
@@ -98,6 +196,10 @@ pub struct WindowView {
     pub focused_block: BlockId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zoomed_block: Option<BlockId>,
+    #[serde(default)]
+    pub attention_state: AgentAttentionState,
+    #[serde(default)]
+    pub completion_seq: u64,
     pub blocks: Vec<BlockView>,
 }
 
@@ -110,6 +212,10 @@ pub struct SessionView {
     /// Monotonic structural revision counter bumped on every layout/label/lifecycle mutation.
     pub revision: u64,
     pub active_window: WindowId,
+    #[serde(default)]
+    pub attention_state: AgentAttentionState,
+    #[serde(default)]
+    pub completion_seq: u64,
     pub windows: Vec<WindowView>,
 }
 
@@ -122,4 +228,32 @@ pub struct SessionSummary {
     pub revision: u64,
     pub window_count: usize,
     pub block_count: usize,
+    #[serde(default)]
+    pub attention_state: AgentAttentionState,
+    #[serde(default)]
+    pub completion_seq: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attention_state_rollup_follows_priority_order() {
+        use AgentAttentionState::*;
+        assert_eq!(AgentAttentionState::rollup([]), Unknown);
+        assert_eq!(AgentAttentionState::rollup([Unknown, Idle]), Idle);
+        assert_eq!(AgentAttentionState::rollup([Idle, Done]), Done);
+        assert_eq!(AgentAttentionState::rollup([Done, Working]), Working);
+        assert_eq!(
+            AgentAttentionState::rollup([Working, Done, Blocked, Idle]),
+            Blocked
+        );
+    }
+
+    #[test]
+    fn attention_state_unknown_string_deserializes_forward_compatibly() {
+        let parsed: AgentAttentionState = serde_json::from_str(r#""future_state_v9""#).unwrap();
+        assert_eq!(parsed, AgentAttentionState::Unknown);
+    }
 }

@@ -18,16 +18,19 @@ use std::{
 use nd7_core::session;
 use nd7_proto::{
     client::{ClientError, ControlClient},
-    layout::SplitSide,
+    id::{BlockId, SessionId},
+    layout::{AgentAttentionState, SplitSide},
     methods::{
         BlockCaptureParams, BlockCaptureResult, BlockCloseParams, BlockCloseResult,
-        BlockInputParams, BlockInputResult, BlockRespawnParams, BlockSetLabelParams,
-        BlockWaitParams, BlockWaitResult, Capability, CaptureFormat, EmptyParams, GrantEntry,
-        GrantListParams, GrantListResult, GrantModifyParams, GrantRemoveResult, HelpAllResult,
-        InputPart, ServerStopResult, ServerVersionResult, SessionAttachParams, SessionAttachResult,
-        SessionCreateParams, SessionCreateResult, SessionDestroyParams, SessionDestroyResult,
-        SessionListResult, SessionNewSplitParams, SessionNewSplitResult, SessionNewWindowParams,
-        SessionNewWindowResult,
+        BlockInputParams, BlockInputResult, BlockReportStatusParams, BlockRespawnParams,
+        BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability, CaptureFormat,
+        EmptyParams, GrantEntry, GrantListParams, GrantListResult, GrantModifyParams,
+        GrantRemoveResult, HelpAllResult, InputPart, ServerStopResult, ServerVersionResult,
+        SessionAttachParams, SessionAttachResult, SessionCloseWindowParams,
+        SessionCloseWindowResult, SessionCreateParams, SessionCreateResult, SessionDestroyParams,
+        SessionDestroyResult, SessionListResult, SessionNewSplitParams, SessionNewSplitResult,
+        SessionNewWindowParams, SessionNewWindowResult, SessionSetLabelParams,
+        WindowSetLabelParams,
     },
 };
 use serde_json::{Value, json};
@@ -810,15 +813,23 @@ pub fn cmd_capture(mut args: impl Iterator<Item = String>) -> ExitCode {
             "--format" | "-f" => match args.next().as_deref() {
                 Some("text") => format = CaptureFormat::Text,
                 Some("vt") => format = CaptureFormat::Vt,
+                Some("unwrapped") => format = CaptureFormat::Unwrapped,
                 Some(other) => {
                     return emit_error(
                         "capture",
-                        &format!("unsupported format `{other}` (expected text or vt)"),
+                        &format!("unsupported format `{other}` (expected text, vt, or unwrapped)"),
                         2,
                         json_mode,
                     );
                 }
-                None => return emit_error("capture", "--format requires text or vt", 2, json_mode),
+                None => {
+                    return emit_error(
+                        "capture",
+                        "--format requires text, vt, or unwrapped",
+                        2,
+                        json_mode,
+                    );
+                }
             },
             "--trim" => trim = true,
             "--unwrap" => unwrap = true,
@@ -1107,24 +1118,854 @@ pub fn cmd_events(mut args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-/// `nd7 block respawn|close|label ...`
+/// `nd7 session new|ls|inspect|rename|kill ...`
+pub fn cmd_session(mut args: impl Iterator<Item = String>) -> ExitCode {
+    match args.next().as_deref() {
+        Some("new") => cmd_new(args),
+        Some("ls") => cmd_ls(args),
+        Some("inspect") => cmd_session_inspect(args),
+        Some("rename") => cmd_session_rename(args),
+        Some("kill") => cmd_kill(args),
+        Some(other) => emit_error(
+            "session",
+            &format!("unknown subcommand `{other}` (expected new, ls, inspect, rename, or kill)"),
+            2,
+            false,
+        ),
+        None => emit_error(
+            "session",
+            "usage: nd7 session <new|ls|inspect|rename|kill>",
+            2,
+            false,
+        ),
+    }
+}
+
+fn cmd_session_inspect(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("session inspect", "-s requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error(
+                    "session inspect",
+                    &format!("unknown flag `{s}`"),
+                    2,
+                    json_mode,
+                );
+            }
+            pos if session_arg.is_none() => session_arg = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "session inspect",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("session inspect", &e, json_mode),
+    };
+    let tgt = match resolve_target(&mut client, session_arg.as_deref(), None, None) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("session inspect", &e, json_mode),
+    };
+
+    if json_mode {
+        print_json(&tgt.session)
+    } else {
+        let label = tgt.session.label.as_deref().unwrap_or("-");
+        println!(
+            "{}\tlabel={label}\trev={}\twindows={}\tattention={}\tcompletion_seq={}",
+            tgt.session.id,
+            tgt.session.revision,
+            tgt.session.windows.len(),
+            tgt.session.attention_state,
+            tgt.session.completion_seq,
+        );
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_session_rename(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut label: Option<String> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("session rename", "-s requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error(
+                    "session rename",
+                    &format!("unknown flag `{s}`"),
+                    2,
+                    json_mode,
+                );
+            }
+            pos if label.is_none() => label = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "session rename",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let Some(new_label) = label else {
+        return emit_error(
+            "session rename",
+            "usage: nd7 session rename <LABEL> [-s SESSION] [--json]",
+            2,
+            json_mode,
+        );
+    };
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("session rename", &e, json_mode),
+    };
+
+    // If `-s` is an explicit `session:<uuid>` ID, pass it directly to the server
+    // so cross-session attempts from a block principal hit nd7d's F4 permission
+    // check (exit 5 + audit log) rather than failing local lookup.
+    let session_id: SessionId = if let Some(s_query) = session_arg.as_deref()
+        && let Ok(sid) = s_query.parse::<SessionId>()
+    {
+        sid
+    } else {
+        match resolve_target(&mut client, session_arg.as_deref(), None, None) {
+            Ok(t) => t.session.id,
+            Err(e) => return emit_target_error("session rename", &e, json_mode),
+        }
+    };
+
+    match client.call::<_, nd7_proto::layout::SessionView>(
+        "session.set_label",
+        &SessionSetLabelParams {
+            session: session_id,
+            label: Some(new_label),
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                println!("{}", view.label.as_deref().unwrap_or(""));
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("session rename", &e, json_mode),
+    }
+}
+
+/// `nd7 window new|ls|inspect|rename|close ...`
+pub fn cmd_window(mut args: impl Iterator<Item = String>) -> ExitCode {
+    match args.next().as_deref() {
+        Some("new") => cmd_window_new(args),
+        Some("ls") => cmd_window_ls(args),
+        Some("inspect") => cmd_window_inspect(args),
+        Some("rename") => cmd_window_rename(args),
+        Some("close") => cmd_window_close(args),
+        Some(other) => emit_error(
+            "window",
+            &format!("unknown subcommand `{other}` (expected new, ls, inspect, rename, or close)"),
+            2,
+            false,
+        ),
+        None => emit_error(
+            "window",
+            "usage: nd7 window <new|ls|inspect|rename|close>",
+            2,
+            false,
+        ),
+    }
+}
+
+fn cmd_window_new(args: impl Iterator<Item = String>) -> ExitCode {
+    let mut args = args.peekable();
+    let mut label = None;
+    let mut session_arg = None;
+    let mut cwd = None;
+    let mut focus = true;
+    let mut no_sandbox = false;
+    let mut json_mode = false;
+    let mut argv: Vec<String> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--" => {
+                argv.extend(args);
+                break;
+            }
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("window new", "-s requires a target", 2, json_mode),
+            },
+            "-c" | "--cwd" => match args.next() {
+                Some(d) => cwd = Some(d),
+                None => return emit_error("window new", "-c requires a directory", 2, json_mode),
+            },
+            "-l" | "--label" => match args.next() {
+                Some(l) => label = Some(l),
+                None => return emit_error("window new", "--label requires a value", 2, json_mode),
+            },
+            "--focus" | "--focus=true" => focus = true,
+            "--focus=false" | "--no-focus" => focus = false,
+            "--no-sandbox" => no_sandbox = true,
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error("window new", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if label.is_none() => label = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "window new",
+                    &format!("unexpected argument `{other}` (use `--` before command)"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("window new", &e, json_mode),
+    };
+    let tgt = match resolve_target(&mut client, session_arg.as_deref(), None, None) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("window new", &e, json_mode),
+    };
+
+    let params = SessionNewWindowParams {
+        session: tgt.session.id,
+        label,
+        argv: (!argv.is_empty()).then_some(argv),
+        cwd: default_cwd(cwd),
+        cols: None,
+        rows: None,
+        focus,
+        no_sandbox,
+    };
+
+    match client.call::<_, SessionNewWindowResult>("session.new_window", &params) {
+        Ok(res) => {
+            if json_mode {
+                print_json(&res)
+            } else {
+                println!("{}", res.window_id);
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("window new", &e, json_mode),
+    }
+}
+
+fn cmd_window_ls(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut quiet = false;
+    let mut short = false;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("window ls", "-s requires a target", 2, json_mode),
+            },
+            "-q" | "--quiet" => quiet = true,
+            "--short" => short = true,
+            "--json" => json_mode = true,
+            other => {
+                return emit_error(
+                    "window ls",
+                    &format!("unknown argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("window ls", &e, json_mode),
+    };
+    let tgt = match resolve_target(&mut client, session_arg.as_deref(), None, None) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("window ls", &e, json_mode),
+    };
+
+    if json_mode {
+        return print_json(&json!({
+            "session": tgt.session.id,
+            "windows": tgt.session.windows,
+        }));
+    }
+    for w in &tgt.session.windows {
+        let id_str = if short {
+            w.id.short()
+        } else {
+            w.id.to_string()
+        };
+        if quiet {
+            println!("{id_str}");
+        } else {
+            let label = w.label.as_deref().unwrap_or("-");
+            let active = if w.id == tgt.session.active_window {
+                "*"
+            } else {
+                ""
+            };
+            println!(
+                "{id_str}\tw{}{active}\t{label}\t{}b\t{}",
+                w.index + 1,
+                w.blocks.len(),
+                w.attention_state
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_window_inspect(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("window inspect", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("window inspect", "-w requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error(
+                    "window inspect",
+                    &format!("unknown flag `{s}`"),
+                    2,
+                    json_mode,
+                );
+            }
+            pos if window_arg.is_none() => window_arg = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "window inspect",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("window inspect", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        None,
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("window inspect", &e, json_mode),
+    };
+
+    if json_mode {
+        print_json(&tgt.window)
+    } else {
+        let label = tgt.window.label.as_deref().unwrap_or("-");
+        println!(
+            "{}\tindex={}\tlabel={label}\tblocks={}\tattention={}\tcompletion_seq={}",
+            tgt.window.id,
+            tgt.window.index + 1,
+            tgt.window.blocks.len(),
+            tgt.window.attention_state,
+            tgt.window.completion_seq,
+        );
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_window_rename(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut label: Option<String> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("window rename", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("window rename", "-w requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error(
+                    "window rename",
+                    &format!("unknown flag `{s}`"),
+                    2,
+                    json_mode,
+                );
+            }
+            pos if label.is_none() => label = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "window rename",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let Some(new_label) = label else {
+        return emit_error(
+            "window rename",
+            "usage: nd7 window rename <LABEL> [-s SESSION] [-w WINDOW] [--json]",
+            2,
+            json_mode,
+        );
+    };
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("window rename", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        None,
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("window rename", &e, json_mode),
+    };
+
+    match client.call::<_, nd7_proto::layout::SessionView>(
+        "window.set_label",
+        &WindowSetLabelParams {
+            session: tgt.session.id,
+            window: tgt.window.id,
+            label: Some(new_label),
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                let updated = view
+                    .windows
+                    .iter()
+                    .find(|w| w.id == tgt.window.id)
+                    .and_then(|w| w.label.as_deref())
+                    .unwrap_or("");
+                println!("{updated}");
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("window rename", &e, json_mode),
+    }
+}
+
+fn cmd_window_close(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("window close", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("window close", "-w requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error("window close", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if window_arg.is_none() => window_arg = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "window close",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("window close", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        None,
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("window close", &e, json_mode),
+    };
+
+    match client.call::<_, SessionCloseWindowResult>(
+        "session.close_window",
+        &SessionCloseWindowParams {
+            session: tgt.session.id,
+            window: tgt.window.id,
+        },
+    ) {
+        Ok(res) => {
+            if json_mode {
+                print_json(&res)
+            } else {
+                println!("closed {}", tgt.window.id);
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("window close", &e, json_mode),
+    }
+}
+
+/// `nd7 block ls|inspect|rename|status|respawn|close|label ...`
 pub fn cmd_block(mut args: impl Iterator<Item = String>) -> ExitCode {
     match args.next().as_deref() {
+        Some("ls") => cmd_block_ls(args),
+        Some("inspect") => cmd_block_inspect(args),
+        Some("rename" | "label") => cmd_block_label(args),
+        Some("status") => cmd_block_status(args),
         Some("respawn") => cmd_block_respawn(args),
         Some("close") => cmd_block_close(args),
-        Some("label") => cmd_block_label(args),
         Some(other) => emit_error(
             "block",
-            &format!("unknown subcommand `{other}` (expected respawn, close, or label)"),
+            &format!(
+                "unknown subcommand `{other}` (expected ls, inspect, rename, status, respawn, close, or label)"
+            ),
             2,
             false,
         ),
         None => emit_error(
             "block",
-            "usage: nd7 block <respawn|close|label> [-b B] [-s S] [-w W]",
+            "usage: nd7 block <ls|inspect|rename|status|respawn|close|label> [-b B] [-s S] [-w W]",
             2,
             false,
         ),
+    }
+}
+
+fn cmd_block_ls(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut quiet = false;
+    let mut short = false;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("block ls", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("block ls", "-w requires a target", 2, json_mode),
+            },
+            "-q" | "--quiet" => quiet = true,
+            "--short" => short = true,
+            "--json" => json_mode = true,
+            other => {
+                return emit_error(
+                    "block ls",
+                    &format!("unknown argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("block ls", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        None,
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("block ls", &e, json_mode),
+    };
+
+    let windows: Vec<&nd7_proto::layout::WindowView> = if window_arg.is_some() {
+        vec![&tgt.window]
+    } else {
+        tgt.session.windows.iter().collect()
+    };
+
+    if json_mode {
+        let blocks: Vec<&nd7_proto::layout::BlockView> =
+            windows.iter().flat_map(|w| w.blocks.iter()).collect();
+        return print_json(&json!({
+            "session": tgt.session.id,
+            "blocks": blocks,
+        }));
+    }
+    for w in windows {
+        for b in &w.blocks {
+            let id_str = if short {
+                b.id.short()
+            } else {
+                b.id.to_string()
+            };
+            if quiet {
+                println!("{id_str}");
+            } else {
+                let label = b.label.as_deref().unwrap_or("-");
+                let state = if b.alive { "alive" } else { "exited" };
+                let sb = if b.sandboxed {
+                    "sandboxed"
+                } else {
+                    "unsandboxed"
+                };
+                println!(
+                    "{id_str}\tw{}\t{label}\t{state}\t{}\t{sb}",
+                    w.index + 1,
+                    b.attention_state
+                );
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_block_inspect(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut block_arg = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("block inspect", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("block inspect", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("block inspect", "-b requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error(
+                    "block inspect",
+                    &format!("unknown flag `{s}`"),
+                    2,
+                    json_mode,
+                );
+            }
+            pos if block_arg.is_none() => block_arg = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "block inspect",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("block inspect", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        block_arg.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("block inspect", &e, json_mode),
+    };
+
+    if json_mode {
+        print_json(&tgt.block)
+    } else {
+        let label = tgt.block.label.as_deref().unwrap_or("-");
+        let state = if tgt.block.alive { "alive" } else { "exited" };
+        println!(
+            "{}\tlabel={label}\t{state}\tattention={}\tstate_seq={}\tcompletion_seq={}\tcwd={}",
+            tgt.block.id,
+            tgt.block.attention_state,
+            tgt.block.state_change_seq,
+            tgt.block.completion_seq,
+            tgt.block.cwd,
+        );
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_block_status(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg = None;
+    let mut window_arg = None;
+    let mut block_arg = None;
+    let mut agent = None;
+    let mut agent_session_id = None;
+    let mut state_arg: Option<String> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("block status", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("block status", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("block status", "-b requires a target", 2, json_mode),
+            },
+            "--agent" => match args.next() {
+                Some(a) => agent = Some(a),
+                None => return emit_error("block status", "--agent requires a name", 2, json_mode),
+            },
+            "--agent-session-id" => match args.next() {
+                Some(id) => agent_session_id = Some(id),
+                None => {
+                    return emit_error(
+                        "block status",
+                        "--agent-session-id requires a value",
+                        2,
+                        json_mode,
+                    );
+                }
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error("block status", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if state_arg.is_none() => state_arg = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "block status",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let Some(raw_state) = state_arg else {
+        return emit_error(
+            "block status",
+            "usage: nd7 block status <unknown|idle|working|done|blocked> [--agent NAME] [--agent-session-id ID] [-b BLOCK] [--json]",
+            2,
+            json_mode,
+        );
+    };
+    let state: AgentAttentionState = match raw_state.parse() {
+        Ok(s) => s,
+        Err(e) => return emit_error("block status", &e, 2, json_mode),
+    };
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("block status", &e, json_mode),
+    };
+
+    // If an explicit `block:<uuid>` was given (or ND7_BLOCK is set with no flags),
+    // send it directly to `block.report_status` (avoiding extra RPCs and ensuring
+    // cross-block attempts hit nd7d's F4 permission check with exit 5).
+    let block_id: BlockId = if let Some(b_query) = block_arg.as_deref()
+        && let Ok(bid) = b_query.parse::<BlockId>()
+    {
+        bid
+    } else if session_arg.is_none()
+        && window_arg.is_none()
+        && block_arg.is_none()
+        && let Ok(env_b) = env::var("ND7_BLOCK")
+        && let Ok(bid) = env_b.parse::<BlockId>()
+    {
+        bid
+    } else {
+        match resolve_target(
+            &mut client,
+            session_arg.as_deref(),
+            window_arg.as_deref(),
+            block_arg.as_deref(),
+        ) {
+            Ok(t) => t.block.id,
+            Err(e) => return emit_target_error("block status", &e, json_mode),
+        }
+    };
+
+    match client.call::<_, nd7_proto::layout::BlockView>(
+        "block.report_status",
+        &BlockReportStatusParams {
+            block: block_id,
+            state,
+            agent,
+            agent_session_id,
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                println!(
+                    "{}\t{}\tstate_seq={}\tcompletion_seq={}",
+                    view.id, view.attention_state, view.state_change_seq, view.completion_seq
+                );
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("block status", &e, json_mode),
     }
 }
 
@@ -1857,5 +2698,143 @@ fn wait_for_sockets_removed(run_dir: &Path) {
             return;
         }
         thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// Maps a Claude Code / Codex hook event to an [`AgentAttentionState`] hint.
+pub fn attention_hint_for_hook(
+    hook_event_name: &str,
+    raw: &serde_json::Map<String, Value>,
+) -> Option<AgentAttentionState> {
+    match hook_event_name {
+        "SessionStart" | "SessionEnd" => Some(AgentAttentionState::Idle),
+        "UserPromptSubmit" | "PreToolUse" => Some(AgentAttentionState::Working),
+        "PermissionRequest" => Some(AgentAttentionState::Blocked),
+        "Notification" => {
+            // Treat permission/approval/elicitation notifications (or unspecified
+            // notifications without an explicit idle type) as `blocked`.
+            let ntype = raw
+                .get("notification_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if ntype.is_empty()
+                || ntype.eq_ignore_ascii_case("permission_prompt")
+                || ntype.eq_ignore_ascii_case("elicitation_dialog")
+                || ntype.to_ascii_lowercase().contains("permission")
+                || ntype.to_ascii_lowercase().contains("approval")
+            {
+                Some(AgentAttentionState::Blocked)
+            } else {
+                None
+            }
+        }
+        "Stop" => Some(AgentAttentionState::Done),
+        _ => None,
+    }
+}
+
+/// Best-effort, strictly time-bounded (50 ms) attention hint pushed from `nd7 record`
+/// to `nd7d.sock` when both `ND7_BLOCK` and `ND7_TOKEN` are present in the environment.
+/// Swallows all errors so `nd7 record` never slows down or fails if `nd7d` is unreachable.
+pub fn push_record_attention_hint(
+    hook_event_name: &str,
+    raw: &serde_json::Map<String, Value>,
+    transcript_path: Option<&str>,
+    agent_session_id: &str,
+) {
+    let Some(state) = attention_hint_for_hook(hook_event_name, raw) else {
+        return;
+    };
+    let Ok(block_str) = env::var("ND7_BLOCK") else {
+        return;
+    };
+    let Ok(block) = block_str.parse::<BlockId>() else {
+        return;
+    };
+    let Ok(token) = env::var("ND7_TOKEN") else {
+        return;
+    };
+    if token.is_empty() {
+        return;
+    }
+
+    let sock = match env::var_os("ND7_SERVER") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => match session::run_dir() {
+            Ok(dir) => dir.join("nd7d.sock"),
+            Err(_) => return,
+        },
+    };
+
+    let Ok(mut client) = ControlClient::connect(&sock, Some(token)) else {
+        return;
+    };
+    let timeout = Some(Duration::from_millis(50));
+    let _ = client.set_read_timeout(timeout);
+    let _ = client.set_write_timeout(timeout);
+
+    let agent = if hook_event_name == "SessionStart" {
+        if transcript_path.is_some_and(|p| p.contains(".codex")) {
+            Some("codex".to_owned())
+        } else {
+            Some("claude".to_owned())
+        }
+    } else {
+        None
+    };
+
+    let params = BlockReportStatusParams {
+        block,
+        state,
+        agent,
+        agent_session_id: (!agent_session_id.is_empty()).then(|| agent_session_id.to_owned()),
+    };
+    let _ = client.call::<_, nd7_proto::layout::BlockView>("block.report_status", &params);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_events_map_to_expected_attention_states() {
+        let empty = serde_json::Map::new();
+        assert_eq!(
+            attention_hint_for_hook("SessionStart", &empty),
+            Some(AgentAttentionState::Idle)
+        );
+        assert_eq!(
+            attention_hint_for_hook("UserPromptSubmit", &empty),
+            Some(AgentAttentionState::Working)
+        );
+        assert_eq!(
+            attention_hint_for_hook("PreToolUse", &empty),
+            Some(AgentAttentionState::Working)
+        );
+        assert_eq!(
+            attention_hint_for_hook("Stop", &empty),
+            Some(AgentAttentionState::Done)
+        );
+        assert_eq!(
+            attention_hint_for_hook("SessionEnd", &empty),
+            Some(AgentAttentionState::Idle)
+        );
+        assert_eq!(
+            attention_hint_for_hook("Notification", &empty),
+            Some(AgentAttentionState::Blocked)
+        );
+
+        let mut perm = serde_json::Map::new();
+        perm.insert("notification_type".into(), json!("permission_prompt"));
+        assert_eq!(
+            attention_hint_for_hook("Notification", &perm),
+            Some(AgentAttentionState::Blocked)
+        );
+
+        let mut idle_notice = serde_json::Map::new();
+        idle_notice.insert("notification_type".into(), json!("idle_prompt"));
+        assert_eq!(attention_hint_for_hook("Notification", &idle_notice), None);
+
+        assert_eq!(attention_hint_for_hook("PostToolUse", &empty), None);
     }
 }
