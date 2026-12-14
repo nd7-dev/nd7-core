@@ -3,7 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "Nd7Terminal",
-    platforms: [.macOS(.v13)],
+    // macOS 14 for `NSView.displayLink(target:selector:)`, which paces renders
+    // during a burst of terminal output; `CVDisplayLink` is deprecated since macOS 15.
+    platforms: [.macOS(.v14)],
     products: [
         .executable(name: "Nd7Terminal", targets: ["Nd7Terminal"]),
     ],

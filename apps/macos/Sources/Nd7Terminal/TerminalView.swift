@@ -38,9 +38,15 @@ final class TerminalView: NSView {
     private let pty = PtyProcess()
     private var fontSizePt: Float = 13.0
     private var lastGrid = Nd7CellSize(cols: 80, rows: 24, cell_width_px: 0, cell_height_px: 0)
-    private var renderScheduled = false
-    private var lastRenderTime: UInt64 = 0
     private var ptyStarted = false
+    /// Output has been fed but not yet drawn, so the next display-link tick owes a frame.
+    private var needsRender = false
+    /// `DispatchTime` at which the last render began, the reference for the pacing gate.
+    private var lastRenderStart: UInt64 = 0
+    /// Paces renders during a burst; alive only while output is arriving. See `scheduleRender`.
+    private var renderLink: CADisplayLink?
+    /// One refresh of the view's display, in nanoseconds: the shortest gap between renders.
+    private var refreshIntervalNs: UInt64 = 8_333_333
 
     /// Optional command override (defaults to login shell `/bin/zsh -l`).
     var shellExecutable: String = "/bin/zsh"
@@ -104,6 +110,7 @@ final class TerminalView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
+        updateRefreshInterval()
         if surface == nil {
             initializeSurface()
         }
@@ -115,6 +122,7 @@ final class TerminalView: NSView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        updateRefreshInterval()
         syncSizeAndRender()
     }
 
@@ -254,34 +262,52 @@ final class TerminalView: NSView {
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             _ = nd7_surface_feed(surface, ptr, UInt(data.count))
         }
-        renderNowOrCoalesce()
+        scheduleRender()
     }
 
-    private func renderNowOrCoalesce() {
-        guard let surface else { return }
-        let now = DispatchTime.now().uptimeNanoseconds
-        // Immediate present if idle (> 2 ms since last render) for minimal keystroke echo latency;
-        // coalesce rapid burst chunks within 2 ms to stay responsive under heavy output.
-        if !renderScheduled && (now &- lastRenderTime) >= 2_000_000 {
-            lastRenderTime = now
-            if nd7_surface_render(surface) {
-                let stats = nd7_surface_stats(surface)
-                onFramePresented?(lastFedChunk, stats, metalLayer.framesAcquired)
-            }
+    /// Decide when the bytes just fed reach the screen.
+    ///
+    /// A render blocks in `nextDrawable` until the compositor hands back a drawable, which
+    /// can take a whole refresh, so rendering every chunk pins the main thread to the
+    /// refresh rate and leaves PTY output queueing behind it. Render on the spot only when
+    /// a refresh has passed since the last render began and nothing is already waiting —
+    /// the idle case, where a drawable is free and keystroke echo must not wait. Otherwise
+    /// the display link renders it, at most one frame per tick.
+    private func scheduleRender() {
+        if !needsRender, DispatchTime.now().uptimeNanoseconds &- lastRenderStart >= refreshIntervalNs {
+            renderFrame()
             return
         }
-        if !renderScheduled {
-            renderScheduled = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let s = self.surface else { return }
-                self.renderScheduled = false
-                self.lastRenderTime = DispatchTime.now().uptimeNanoseconds
-                if nd7_surface_render(s) {
-                    let stats = nd7_surface_stats(s)
-                    self.onFramePresented?(self.lastFedChunk, stats, self.metalLayer.framesAcquired)
-                }
-            }
+        needsRender = true
+        if renderLink == nil {
+            let link = displayLink(target: self, selector: #selector(renderLinkFired))
+            link.add(to: .main, forMode: .common)
+            renderLink = link
         }
+    }
+
+    /// A tick with nothing to draw ends the burst: the link holds a strong reference to
+    /// this view, so it exists only while output is arriving.
+    @objc private func renderLinkFired() {
+        guard needsRender else {
+            renderLink?.invalidate()
+            renderLink = nil
+            return
+        }
+        needsRender = false
+        renderFrame()
+    }
+
+    private func renderFrame() {
+        guard let surface else { return }
+        lastRenderStart = DispatchTime.now().uptimeNanoseconds
+        guard nd7_surface_render(surface) else { return }
+        onFramePresented?(lastFedChunk, nd7_surface_stats(surface), metalLayer.framesAcquired)
+    }
+
+    private func updateRefreshInterval() {
+        let hz = window?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
+        refreshIntervalNs = UInt64(1_000_000_000 / max(1, hz))
     }
 
     private func syncSizeAndRender() {

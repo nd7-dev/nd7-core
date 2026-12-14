@@ -133,3 +133,187 @@ tested yet: `CAMetalLayer.displaySyncEnabled`, `presentsWithTransaction`,
 implicit `CATransaction` commit at the end of the run-loop pass adds a refresh, and
 pacing frames against a display link so one is ready just before the compositor's
 deadline. Round 2 covers pacing; the layer settings get their own round.
+
+---
+
+## Round 2 — Does one render per PTY chunk cap scroll throughput?
+
+**Hardware and software.** Same machine as round 1: MacBook Pro 16" (`MacBookPro18,1`),
+Apple M1 Pro, 16-core GPU, built-in Liquid Retina XDR at 120 Hz. macOS 27.2.1 (26B131).
+Commit `a0e81b0` on `perf/render-i18n`, worktree clean. The machine is shared and was
+busy throughout: load average 5.5–14.4 across the session.
+
+**Hypothesis.** `TerminalView.renderNowOrCoalesce` rendered whenever 2 ms had passed
+since the last render *started*. A render blocks in `wgpu`'s `get_current_texture`, which
+sends `nextDrawable` to the `CAMetalLayer` and waits up to a full refresh for a free
+drawable. The render therefore outlasts its own 2 ms guard, so the test passed again for
+the next chunk, and every chunk got its own blocking render on the main thread. If that
+is true, scroll throughput is not set by how fast we parse and draw bytes but by how the
+kernel happens to chunk PTY output, and the run lasts one refresh per chunk.
+
+**Evidence.** Divide `frames_presented` by `spawn_to_last_frame_s` for the seven
+unmodified runs of each file (the A column of the tables below):
+
+| file | slowest run | frames / s | fastest run | frames / s |
+|---|---:|---:|---:|---:|
+| ascii-50mb | 11.058 s, 1302 frames | 117.7 | 0.744 s, 74 frames | 99.5 |
+| sgr-20mb | 44.127 s, 5249 frames | 118.9 | 0.895 s, 80 frames | 89.4 |
+| mixed-20mb | 47.217 s, 5271 frames | 111.6 | 0.795 s, 76 frames | 95.6 |
+
+Every slow run sits within a few percent of the 120 Hz refresh rate. A 47-second run of
+`mixed-20mb` and a 0.795-second run of the same bytes differ by a factor of 59, and the
+only thing that changed is the frame count: 5271 against 76. The duration is the frame
+count divided by the refresh rate. Bytes per second is a by-product.
+
+**Change.** `apps/macos/Sources/Nd7Terminal/TerminalView.swift` — feed every chunk as it
+arrives, but render at most once per display refresh:
+
+- `scheduleRender()` renders on the spot only when nothing is already waiting *and* a
+  full refresh has passed since the last render began. That is the idle case: the
+  compositor has freed a drawable, `nextDrawable` returns at once, and keystroke echo
+  does not wait for a tick.
+- Otherwise the chunk sets `needsRender` and a `CADisplayLink`, built by
+  `NSView.displayLink(target:selector:)`, draws it on the next tick — one frame per tick,
+  whatever the chunk rate. A tick with nothing to draw invalidates the link, so the link
+  exists only while output is arriving (and, because it retains the view, so does the
+  retain cycle).
+- `refreshIntervalNs` comes from the view's screen, so the gate is one refresh on a
+  60 Hz display too.
+
+The main thread cannot sit blocked on `nextDrawable` with PTY data queueing behind it
+because both paths into `nd7_surface_render` are spaced a refresh apart: the display link
+fires on the vsync boundary, by which point the previous frame has been presented and its
+drawable returned, and the immediate path refuses to run until a refresh has elapsed since
+the last render started. Under a burst the display link owns rendering outright; the
+immediate path cannot fire, because `needsRender` is already set.
+
+`apps/macos/Package.swift` — deployment target raised from macOS 13 to macOS 14, which is
+what `NSView.displayLink(target:selector:)` needs. The alternative, `CVDisplayLink`, has
+been deprecated since macOS 15 and would have to hop to the main thread by hand.
+
+No Rust, no C ABI, no `libnd7term`. `cargo test -p nd7-render --test golden`: 21 ok,
+10 known broken, 0 failed, unchanged.
+
+**A/B.** A is the `a0e81b0` binary saved before the change; B is the same tree with the
+change. Runs alternate A, B, A, B on the same file so a load spike hits both sides:
+
+```
+$ ./scripts/build-macos-xcframework.sh --release
+$ swift build -c release --package-path apps/macos
+$ cp apps/macos/.build/release/Nd7Terminal build/Nd7Terminal-r2-base   # A, at a0e81b0
+$ ./scripts/gen-bench-files.sh build/bench-data
+# apply the change
+$ swift build -c release --package-path apps/macos
+$ cp apps/macos/.build/release/Nd7Terminal build/Nd7Terminal-r2-new    # B
+
+$ for i in $(seq 1 7); do
+    for n in ascii-50mb sgr-20mb mixed-20mb; do
+      for s in base new; do
+        build/Nd7Terminal-r2-$s --bench-scroll build/bench-data/$n.txt
+      done
+    done
+  done
+$ for i in 1 2 3 4; do
+    for s in base new; do build/Nd7Terminal-r2-$s --bench-latency 200; done
+  done
+$ for i in 1 2 3 4; do
+    for s in base new; do build/Nd7Terminal-r2-$s --bench-startup; done
+  done
+```
+
+*Scroll, `ascii-50mb.txt` (52 428 825 bytes), 7 runs per side:*
+
+| run | A wall s | A MiB/s | A frames | A dropped | B wall s | B MiB/s | B frames | B dropped |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 11.058 | 4.5 | 1302 | 15 | 0.480 | 104.2 | 44 | 3 |
+| 2 | 9.710 | 5.1 | 1145 | 11 | 0.702 | 71.3 | 70 | 4 |
+| 3 | 0.879 | 56.9 | 88 | 7 | 0.573 | 87.2 | 57 | 1 |
+| 4 | 4.279 | 11.7 | 490 | 11 | 0.683 | 73.2 | 70 | 2 |
+| 5 | 1.386 | 36.1 | 145 | 11 | 1.035 | 48.3 | 106 | 8 |
+| 6 | 1.246 | 40.1 | 115 | 19 | 0.830 | 60.3 | 82 | 7 |
+| 7 | 0.744 | 67.2 | 74 | 5 | 0.670 | 74.6 | 69 | 1 |
+| **median** | **1.386** | **36.1** | **145** | **11** | **0.683** | **73.2** | **70** | **3** |
+| **min–max** | 0.744–11.058 | 4.5–67.2 | 74–1302 | 5–19 | 0.480–1.035 | 48.3–104.2 | 44–106 | 1–8 |
+
+*Scroll, `sgr-20mb.txt` (20 971 587 bytes), 7 runs per side:*
+
+| run | A wall s | A MiB/s | A frames | A dropped | B wall s | B MiB/s | B frames | B dropped |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1.696 | 11.8 | 186 | 7 | 0.335 | 59.7 | 28 | 2 |
+| 2 | 44.127 | 0.5 | 5249 | 35 | 0.353 | 56.7 | 20 | 7 |
+| 3 | 1.319 | 15.2 | 137 | 11 | 0.318 | 62.8 | 25 | 3 |
+| 4 | 2.344 | 8.5 | 260 | 10 | 0.317 | 63.1 | 25 | 3 |
+| 5 | 3.172 | 6.3 | 342 | 24 | 0.598 | 33.4 | 40 | 9 |
+| 6 | 0.895 | 22.3 | 80 | 14 | 0.459 | 43.5 | 29 | 4 |
+| 7 | 1.444 | 13.9 | 155 | 8 | 0.296 | 67.5 | 22 | 3 |
+| **median** | **1.696** | **11.8** | **186** | **11** | **0.335** | **59.7** | **25** | **3** |
+| **min–max** | 0.895–44.127 | 0.5–22.3 | 80–5249 | 7–35 | 0.296–0.598 | 33.4–67.5 | 20–40 | 2–9 |
+
+*Scroll, `mixed-20mb.txt` (20 971 525 bytes), 7 runs per side:*
+
+| run | A wall s | A MiB/s | A frames | A dropped | B wall s | B MiB/s | B frames | B dropped |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 38.465 | 0.5 | 4554 | 48 | 0.268 | 74.6 | 13 | 7 |
+| 2 | 2.679 | 7.5 | 282 | 19 | 0.302 | 66.2 | 22 | 5 |
+| 3 | 0.795 | 25.1 | 76 | 9 | 0.253 | 79.1 | 11 | 7 |
+| 4 | 8.620 | 2.3 | 1002 | 22 | 0.293 | 68.3 | 19 | 5 |
+| 5 | 0.891 | 22.4 | 53 | 17 | 0.441 | 45.3 | 24 | 14 |
+| 6 | 3.077 | 6.5 | 344 | 15 | 0.296 | 67.5 | 20 | 5 |
+| 7 | 47.217 | 0.4 | 5271 | 382 | 0.248 | 80.8 | 6 | 13 |
+| **median** | **3.077** | **6.5** | **344** | **19** | **0.293** | **68.3** | **19** | **7** |
+| **min–max** | 0.795–47.217 | 0.4–25.1 | 53–5271 | 9–382 | 0.248–0.441 | 45.3–80.8 | 6–24 | 5–14 |
+
+*Keystroke latency, `--bench-latency 200`, 4 runs per side, all figures in ms:*
+
+| side | run | present p50 | present p95 | on-screen p50 | on-screen p95 | on-screen min | on-screen max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A | 1 | 0.448 | 0.706 | 21.649 | 24.975 | 16.600 | 31.627 |
+| B | 1 | 0.445 | 0.666 | 21.735 | 24.943 | 17.055 | 32.167 |
+| A | 2 | 0.523 | 8.512 | 23.104 | 32.282 | 17.042 | 77.514 |
+| B | 2 | 0.507 | 8.362 | 22.256 | 32.259 | 16.870 | 33.087 |
+| A | 3 | 0.470 | 1.503 | 21.099 | 24.938 | 16.609 | 26.291 |
+| B | 3 | 0.721 | 2.702 | 21.753 | 24.945 | 16.608 | 30.417 |
+| A | 4 | 0.450 | 0.793 | 21.167 | 24.932 | 16.608 | 33.271 |
+| B | 4 | 0.447 | 0.841 | 21.177 | 24.935 | 16.588 | 33.266 |
+| **A median** | | **0.460** | **1.148** | **21.408** | **24.956** | | |
+| **B median** | | **0.477** | **1.772** | **21.744** | **24.944** | | |
+
+Run 2 is the loaded outlier on both sides; its 8.4 ms p95 appears in A and B alike.
+
+*Startup, `--bench-startup`, 4 runs per side:*
+
+| side | run | startup to first frame ms | RSS at first frame MB | 100k-line feed+render ms | RSS after MB |
+|---|---:|---:|---:|---:|---:|
+| A | 1 | 283.69 | 93.11 | 21.56 | 102.69 |
+| B | 1 | 302.62 | 93.69 | 17.95 | 102.44 |
+| A | 2 | 271.13 | 94.11 | 19.76 | 103.86 |
+| B | 2 | 257.69 | 93.75 | 17.97 | 101.64 |
+| A | 3 | 258.58 | 93.28 | 16.72 | 103.05 |
+| B | 3 | 238.66 | 92.56 | 18.34 | 102.16 |
+| A | 4 | 256.80 | 93.84 | 18.65 | 103.66 |
+| B | 4 | 258.19 | 94.06 | 19.40 | 101.89 |
+| **A median** | | **264.86** | | | |
+| **B median** | | **257.94** | | | |
+
+**Verdict.** Kept. Median wall time falls 2.0× on `ascii-50mb`, 5.1× on `sgr-20mb` and
+10.5× on `mixed-20mb`, and the worst run of all 21 goes from 47.2 s to 1.04 s. The number
+that decided it is not the median but the spread: A's runs of one file range over a factor
+of 15 to 59, B's over 1.8 to 2.2. Throughput now depends on the bytes, not on how the
+kernel sliced them. Keystroke latency does not move — on-screen p50 21.41 → 21.74 ms,
+inside the 21.1–23.1 ms spread of A's own four runs — and startup does not either,
+264.9 → 257.9 ms.
+
+**What this means for later rounds.**
+
+Pacing did not touch the wait after `present()`. On-screen p50 minus present p50 is
+20.95 ms on A and 21.27 ms on B: the same three refreshes round 1 found, whether frames
+are handed over on a vsync boundary or at an arbitrary phase. Arriving on the boundary
+buys nothing, which strengthens round 1's reading that the cost sits in the Core Animation
+commit and the WindowServer composite. The layer settings round still owns that number.
+
+`frames_dropped` now means something, and it says the main thread is still the bottleneck.
+B presents 6 to 106 frames in runs lasting 0.25 to 1.0 s — well under the 30 to 124
+refreshes those runs span. The display link is not being starved of work; it is being
+starved of the main thread, which is inside `nd7_surface_feed` parsing the next 64 KiB.
+`mixed-20mb` is the clearest case: 6 frames and 13 dropped refreshes in 0.248 s. The next
+thing to measure is where feed time goes, and whether parsing belongs off the main thread.
