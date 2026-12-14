@@ -27,6 +27,10 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     private var renderScheduled = false
     private var lastRenderTime: UInt64 = 0
 
+    /// The clipboard `copy(_:)` and `paste(_:)` use. A test points it at a
+    /// pasteboard of its own so it leaves the user's clipboard alone.
+    var pasteboard: NSPasteboard = .general
+
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -81,12 +85,53 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                     surface.delegate?.surface(surface, didProduceInput: data)
                 }
             },
-            title_changed: nil,
+            title_changed: { userData, utf8, length in
+                guard let userData, let utf8 else { return }
+                MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    let title = String(
+                        decoding: UnsafeBufferPointer(start: utf8, count: Int(length)),
+                        as: UTF8.self
+                    )
+                    surface.delegate?.surface(surface, didChangeTitle: title)
+                }
+            },
             pwd_changed: nil,
-            bell: nil,
+            bell: { userData in
+                guard let userData else { return }
+                MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    surface.delegate?.surfaceDidRingBell(surface)
+                }
+            },
             desktop_notification: nil,
-            clipboard_write: nil,
-            clipboard_read: nil,
+            // The shell decides what reaches the clipboard. Answering `true`
+            // tells the terminal its request was taken, which is as much as
+            // the surface knows: the shell may still refuse it.
+            clipboard_write: { userData, _, utf8, length in
+                guard let userData, let utf8 else { return false }
+                return MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    guard let delegate = surface.delegate else { return false }
+                    let text = String(
+                        decoding: UnsafeBufferPointer(start: utf8, count: Int(length)),
+                        as: UTF8.self
+                    )
+                    delegate.surface(surface, didRequestClipboardWrite: text)
+                    return true
+                }
+            },
+            clipboard_read: { userData, _ in
+                guard let userData else { return false }
+                return MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    return surface.delegate?.surfaceDidRequestClipboardRead(surface) != nil
+                }
+            },
             render_hold: nil,
             progress_report: nil,
             resize_request: nil
@@ -181,6 +226,137 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             )
             _ = nd7_surface_key(surface, &keyEvent)
         }
+    }
+
+    // MARK: - Mouse input
+
+    public override func mouseDown(with event: NSEvent) {
+        // The pane has no other way to learn it was clicked: the surface sits
+        // over the whole pane, so the click stops here.
+        delegate?.surfaceDidReceiveClick(self)
+        sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Left)
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Motion, button: Nd7MouseButton_Left)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Release, button: Nd7MouseButton_Left)
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Motion, button: Nd7MouseButton_None)
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Right)
+    }
+
+    public override func rightMouseUp(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Release, button: Nd7MouseButton_Right)
+    }
+
+    public override func otherMouseDown(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Middle)
+    }
+
+    public override func otherMouseUp(with event: NSEvent) {
+        sendMouse(event, action: Nd7MouseAction_Release, button: Nd7MouseButton_Middle)
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        guard let surface else { return }
+        // A trackpad reports pixels and a wheel reports lines, so the precise
+        // deltas are scaled down; either way a gesture small enough to round
+        // to nothing still moves one line, in its own direction.
+        let delta = event.hasPreciseScrollingDeltas
+            ? event.scrollingDeltaY / 10
+            : event.scrollingDeltaY
+        let lines = Int32((-delta).rounded(.towardZero))
+        let scrolled = lines != 0 ? lines : (delta > 0 ? -1 : (delta < 0 ? 1 : 0))
+        guard scrolled != 0 else { return }
+
+        let point = pixelPoint(of: event)
+        let mods = KeyMapping.modifiers(from: event.modifierFlags)
+        if nd7_surface_scroll(surface, scrolled, mods, point.x, point.y) {
+            scheduleRender()
+        }
+    }
+
+    /// Follows the pointer even when no button is down, so a program that
+    /// asked for motion reporting hears about it.
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero,
+                options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                owner: self
+            )
+        )
+    }
+
+    /// Hands the pointer event to `nd7-render`, which reports it to whatever
+    /// runs in the terminal, or moves the selection itself when nothing asked
+    /// for mouse reporting.
+    private func sendMouse(_ event: NSEvent, action: Nd7MouseAction, button: Nd7MouseButton) {
+        guard let surface else { return }
+        let point = pixelPoint(of: event)
+        var mouseEvent = Nd7MouseEvent(
+            action: action,
+            button: button,
+            mods: KeyMapping.modifiers(from: event.modifierFlags),
+            x_px: point.x,
+            y_px: point.y
+        )
+        if nd7_surface_mouse(surface, &mouseEvent) {
+            scheduleRender()
+        }
+    }
+
+    /// Where the pointer is in the surface's pixels, counted from the top-left
+    /// corner. AppKit counts y up from the bottom of the view.
+    private func pixelPoint(of event: NSEvent) -> (x: Float, y: Float) {
+        let local = convert(event.locationInWindow, from: nil)
+        let scale = currentScale()
+        return (Float(local.x * scale), Float((bounds.height - local.y) * scale))
+    }
+
+    // MARK: - Clipboard
+
+    /// Puts the selected text on the clipboard. Text a program asks to copy
+    /// takes the other road, through the delegate.
+    @objc public func copy(_ sender: Any?) {
+        guard let surface else { return }
+        var length: UInt = 0
+        guard let bytes = nd7_surface_selection_text(surface, &length), length > 0 else { return }
+        let text = String(
+            decoding: UnsafeBufferPointer(start: bytes, count: Int(length)),
+            as: UTF8.self
+        )
+        nd7_bytes_free(bytes, length)
+
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    /// Sends the clipboard's text to the terminal, bracketed when the program
+    /// running in it asked for that.
+    @objc public func paste(_ sender: Any?) {
+        guard let surface, let text = pasteboard.string(forType: .string) else { return }
+        Array(text.utf8).withUnsafeBufferPointer { buffer in
+            _ = nd7_surface_paste(surface, buffer.baseAddress, UInt(buffer.count))
+        }
+    }
+
+    public override func selectAll(_ sender: Any?) {
+        guard let surface else { return }
+        nd7_surface_select_all(surface)
+        scheduleRender()
     }
 
     // MARK: - AppKit geometry

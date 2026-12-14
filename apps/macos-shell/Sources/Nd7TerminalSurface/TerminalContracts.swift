@@ -49,6 +49,10 @@ public protocol TerminalSurfaceDelegate: AnyObject {
     /// The surface rang the bell.
     func surfaceDidRingBell(_ surface: any TerminalSurface)
 
+    /// The user clicked in the surface. The surface handles the click itself;
+    /// it says so because only the shell can move the focus to this pane.
+    func surfaceDidReceiveClick(_ surface: any TerminalSurface)
+
     /// The surface asks the shell to put text on the clipboard.
     func surface(_ surface: any TerminalSurface, didRequestClipboardWrite text: String)
 

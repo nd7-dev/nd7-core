@@ -18,6 +18,10 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     /// The view to put in the pane.
     public var view: NSView { surface.view }
 
+    /// Called when the user clicks in the pane. Giving the pane the focus
+    /// takes it from the others, so whoever holds all of them does it.
+    public var onClick: (() -> Void)?
+
     private let backend: any Nd7Backend
     private let surface: any TerminalSurface
     private var subscription: OutputSubscription?
@@ -76,6 +80,10 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
 
     public func surfaceDidRingBell(_ surface: any TerminalSurface) {
         NSSound.beep()
+    }
+
+    public func surfaceDidReceiveClick(_ surface: any TerminalSurface) {
+        onClick?()
     }
 
     /// Only the pane the user is in may set the clipboard, and only up to

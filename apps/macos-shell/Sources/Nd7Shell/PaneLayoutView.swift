@@ -29,7 +29,8 @@ public final class PaneLayoutView: NSView {
         })
         super.init(frame: frame)
 
-        for pane in panes.values {
+        for (block, pane) in panes {
+            pane.onClick = { [weak self] in self?.focus(block) }
             addSubview(pane.view)
         }
         layOutPanes()
@@ -76,13 +77,6 @@ public final class PaneLayoutView: NSView {
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         layOutPanes()
-    }
-
-    public override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        let frames = Self.paneFrames(of: layout, in: bounds, gap: Self.gap)
-        guard let clicked = frames.first(where: { $0.value.contains(point) })?.key else { return }
-        focus(clicked)
     }
 
     private func layOutPanes() {

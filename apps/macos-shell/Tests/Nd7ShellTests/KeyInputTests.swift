@@ -20,6 +20,7 @@ struct KeyInputTests {
         ) {}
         func surface(_ surface: any TerminalSurface, didChangeTitle title: String) {}
         func surfaceDidRingBell(_ surface: any TerminalSurface) {}
+        func surfaceDidReceiveClick(_ surface: any TerminalSurface) {}
         func surface(_ surface: any TerminalSurface, didRequestClipboardWrite text: String) {}
         func surfaceDidRequestClipboardRead(_ surface: any TerminalSurface) -> String? { nil }
         func surface(_ surface: any TerminalSurface, didClickLink url: URL) {}
