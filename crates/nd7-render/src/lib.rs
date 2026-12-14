@@ -4,6 +4,7 @@
 //! never linked into `nd7d` (ADR-0009).
 
 pub mod atlas;
+mod builtin;
 pub mod ffi;
 pub mod font;
 pub mod gpu;

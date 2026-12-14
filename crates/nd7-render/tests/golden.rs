@@ -28,7 +28,9 @@ const FONT_PT: f32 = 13.0;
 const SCALE: f32 = 2.0;
 
 /// DEC mode 2027: store one grapheme cluster per cell. The VT core splits
-/// emoji sequences across cells without it, and nothing enables it yet.
+/// emoji sequences across cells without it. [`Surface`] now sets it by default,
+/// so the cases that send it only state what they depend on; `mode-2027-default`
+/// is the case that leaves it out on purpose.
 const M2027: &str = "\x1b[?2027h";
 /// Hide the cursor. Property checks crop single cells, and a cursor block
 /// parked on one of them would drown the glyph it is comparing.
@@ -56,11 +58,11 @@ const INK_DELTA: u8 = 24;
 
 /// Rendered once into a throwaway surface so the fingerprint lists every font
 /// the suite can reach, whichever cases happen to be in the table: Latin,
-/// Arabic, Hebrew, Persian, Urdu, Devanagari, Thai, CJK, emoji, box drawing,
-/// blocks and Powerline.
+/// Arabic, Hebrew, Persian, Urdu, Devanagari, Thai, CJK and emoji. Box drawing,
+/// blocks and Powerline are left out: the renderer draws those itself, so they
+/// reach no font and the pixels they produce do not depend on one.
 const FINGERPRINT_PROBE: &str = "A \u{645} \u{5E9} \u{633} \u{6C1} \u{928} \u{E2A} \u{65E5} \
-     \u{1F642}\u{1F44D}\u{1F3FD}\u{1F1EA}\u{1F1EC}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \
-     \u{2500}\u{2588}\u{E0B0}";
+     \u{1F642}\u{1F44D}\u{1F3FD}\u{1F1EA}\u{1F1EC}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
 
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
@@ -375,11 +377,7 @@ fn cases() -> Vec<Case> {
              |ascii-----|\r\n\
              |\u{65E5}\u{672C}\u{8A9E}\u{6F22}\u{5B57}|"
                 .to_owned(),
-            Some(
-                "the Powerline row is wrong: U+E0B0..U+E0B3 fall back to unrelated \
-                 Arabic marks or draw nothing. Box drawing, arrows and the alignment \
-                 rows below them are right",
-            ),
+            None,
         ),
         pixel(
             "arabic",
@@ -570,7 +568,7 @@ fn cases() -> Vec<Case> {
             format!("{HIDE_CURSOR}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"),
             &[Check {
                 name: "zwj-sequence-is-one-cluster",
-                known_broken: true,
+                known_broken: false,
                 run: check_2027_default,
             }],
         ),
@@ -603,20 +601,45 @@ fn cases() -> Vec<Case> {
             format!("{HIDE_CURSOR}\u{2588}\u{2588}"),
             &[Check {
                 name: "fills-the-cell-edge-to-edge",
-                known_broken: true,
+                known_broken: false,
                 run: check_block,
             }],
+        ),
+        property(
+            "half-blocks",
+            8,
+            1,
+            format!("{HIDE_CURSOR}\u{2580}\u{2590}"),
+            &[
+                Check {
+                    name: "upper-half-covers-the-top-half",
+                    known_broken: false,
+                    run: check_upper_half,
+                },
+                Check {
+                    name: "right-half-covers-the-right-half",
+                    known_broken: false,
+                    run: check_right_half,
+                },
+            ],
         ),
         property(
             "powerline",
             8,
             1,
-            format!("{HIDE_CURSOR}\u{E0B0}"),
-            &[Check {
-                name: "e0b0-is-a-solid-triangle",
-                known_broken: true,
-                run: check_powerline,
-            }],
+            format!("{HIDE_CURSOR}\u{E0B0}\u{E0B2}"),
+            &[
+                Check {
+                    name: "e0b0-is-a-solid-triangle",
+                    known_broken: false,
+                    run: check_powerline,
+                },
+                Check {
+                    name: "e0b2-mirrors-e0b0",
+                    known_broken: false,
+                    run: check_powerline_mirror,
+                },
+            ],
         ),
         property(
             "cjk-width",
@@ -804,7 +827,7 @@ fn check_zwj_differs(shot: &Shot) -> Result<(), String> {
 }
 
 /// Without `CSI ? 2027 h` the VT core splits a ZWJ sequence over one cell per
-/// emoji. The surface should turn the mode on by default so it does not.
+/// emoji. The surface turns the mode on by default so it does not.
 fn check_2027_default(shot: &Shot) -> Result<(), String> {
     let head = shot.cell(0, 0);
     if head.wide() != CellWide::Wide {
@@ -866,6 +889,65 @@ fn check_block(shot: &Shot) -> Result<(), String> {
         return Err(format!(
             "the block covers {ink} of the cell's {area} pixels"
         ));
+    }
+    Ok(())
+}
+
+/// Inked pixels of cell `col` inside `[x0, x1) x [y0, y1)`, in pixels measured
+/// from the cell's own top-left corner.
+fn ink_in(shot: &Shot, col: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> u32 {
+    let (ox, oy) = shot.cell_origin(col, 0);
+    (y0..y1)
+        .map(|y| (x0..x1).filter(|&x| shot.inked(ox + x, oy + y)).count() as u32)
+        .sum()
+}
+
+/// `▀` inks the whole top half of its cell and nothing below the halfway line.
+fn check_upper_half(shot: &Shot) -> Result<(), String> {
+    let (cw, ch) = (shot.geom.cw, shot.geom.ch);
+    let half = ch / 2;
+    let top = ink_in(shot, 0, 0, 0, cw, half);
+    if top != cw * half {
+        return Err(format!(
+            "the top half holds {top} inked pixels of {}",
+            cw * half
+        ));
+    }
+    let below = ink_in(shot, 0, 0, half, cw, ch);
+    if below != 0 {
+        return Err(format!("{below} inked pixels fall below the halfway line"));
+    }
+    Ok(())
+}
+
+/// `▐` inks the whole right half of its cell and nothing to the left of it.
+fn check_right_half(shot: &Shot) -> Result<(), String> {
+    let (cw, ch) = (shot.geom.cw, shot.geom.ch);
+    let half = cw / 2;
+    let right = ink_in(shot, 1, half, 0, cw, ch);
+    if right != (cw - half) * ch {
+        return Err(format!(
+            "the right half holds {right} inked pixels of {}",
+            (cw - half) * ch
+        ));
+    }
+    let left = ink_in(shot, 1, 0, 0, half, ch);
+    if left != 0 {
+        return Err(format!("{left} inked pixels fall left of the halfway line"));
+    }
+    Ok(())
+}
+
+/// `U+E0B2` points the other way: it must be `U+E0B0` mirrored left to right.
+fn check_powerline_mirror(shot: &Shot) -> Result<(), String> {
+    let row = (shot.geom.cw * 4) as usize;
+    let right = shot.crop(1, 0, 1);
+    let mut mirrored = Vec::with_capacity(right.len());
+    for line in right.chunks_exact(row) {
+        mirrored.extend(line.as_chunks::<4>().0.iter().rev().flatten());
+    }
+    if !same_crop(&shot.crop(0, 0, 1), &mirrored) {
+        return Err("U+E0B2 is not the mirror image of U+E0B0".into());
     }
     Ok(())
 }

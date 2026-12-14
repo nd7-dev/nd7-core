@@ -288,6 +288,11 @@ impl Surface {
         );
 
         let mut term = Terminal::new(Config::new(grid.cols, grid.rows));
+        // DEC mode 2027 stores a whole grapheme cluster in one cell. Without it an
+        // emoji sequence is split over one cell per codepoint. Set it as the reset
+        // default, not just the current value, so a full reset (RIS, `\x1bc`) leaves
+        // it on: `Terminal::full_reset` restores mode values from their defaults.
+        term.set_mode_default(Mode::GraphemeCluster, true);
         term.set_scrollback_max_bytes(Some(config.scrollback_bytes));
         term.set_default_background(Some(DEFAULT_BG));
         term.set_default_foreground(Some(DEFAULT_FG));
@@ -842,6 +847,19 @@ mod tests {
             *self.clip_read_calls.lock().unwrap() += 1;
             false
         }
+    }
+
+    #[test]
+    fn grapheme_clustering_is_on_and_survives_a_full_reset() {
+        let mut surface = Surface::new_headless(SurfaceConfig::default(), Box::new(NullHost));
+        assert!(surface.terminal().get_mode(Mode::GraphemeCluster));
+        surface.feed(b"\x1bc");
+        assert!(surface.terminal().get_mode(Mode::GraphemeCluster));
+        // An application that turns it off keeps it off until the next reset.
+        surface.feed(b"\x1b[?2027l");
+        assert!(!surface.terminal().get_mode(Mode::GraphemeCluster));
+        surface.feed(b"\x1bc");
+        assert!(surface.terminal().get_mode(Mode::GraphemeCluster));
     }
 
     #[test]

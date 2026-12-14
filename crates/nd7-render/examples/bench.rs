@@ -372,15 +372,17 @@ enum Content {
     Truecolor,
     Arabic,
     Mixed,
+    Box,
 }
 
 impl Content {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Ascii,
         Self::Sgr256,
         Self::Truecolor,
         Self::Arabic,
         Self::Mixed,
+        Self::Box,
     ];
 
     fn label(self) -> &'static str {
@@ -390,9 +392,18 @@ impl Content {
             Self::Truecolor => "truecolor",
             Self::Arabic => "arabic",
             Self::Mixed => "mixed",
+            Self::Box => "box",
         }
     }
 }
+
+/// Box drawing, block elements and Powerline separators, one cell each: the
+/// characters a status line or a TUI frame is built from.
+const BOX_GLYPHS: [char; 24] = [
+    '\u{2500}', '\u{2502}', '\u{250C}', '\u{2510}', '\u{2514}', '\u{2518}', '\u{251C}', '\u{2524}',
+    '\u{252C}', '\u{2534}', '\u{253C}', '\u{2550}', '\u{2551}', '\u{256D}', '\u{2571}', '\u{2580}',
+    '\u{2584}', '\u{2588}', '\u{258C}', '\u{2592}', '\u{2596}', '\u{E0B0}', '\u{E0B1}', '\u{E0B2}',
+];
 
 /// Append one screen row of `content` at `row` (0-based), filling `cols`
 /// cells. `tick` shifts the text so every cell changes between frames.
@@ -424,6 +435,13 @@ fn paint_row(content: Content, row: u16, cols: u16, tick: usize, out: &mut Vec<u
         }
         Content::Arabic => fill_cells(ARABIC, cols, r + tick, out),
         Content::Mixed => fill_cells(MIXED, cols, r + tick, out),
+        Content::Box => {
+            let mut utf8 = [0u8; 4];
+            for c in 0..usize::from(cols) {
+                let ch = BOX_GLYPHS[(r + c + tick) % BOX_GLYPHS.len()];
+                out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+            }
+        }
     }
     out.extend_from_slice(b"\x1b[0m");
 }

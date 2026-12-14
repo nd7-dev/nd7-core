@@ -8,7 +8,6 @@ font 192120460 /System/Library/Fonts/Apple Color Emoji.ttc
 font 895440 /System/Library/Fonts/Apple Symbols.ttf
 font 23510656 /System/Library/Fonts/Hiragino Sans GB.ttc
 font 2134132 /System/Library/Fonts/Menlo.ttc
-font 180172 /System/Library/Fonts/Supplemental/AlBayan.ttc
 font 23278008 /System/Library/Fonts/Supplemental/Arial Unicode.ttf
 
 # `known-wrong` marks a reference that records output we know is wrong.
@@ -16,7 +15,7 @@ case sgr-styles ok
 case colors-256 ok
 case colors-truecolor ok
 case cjk-emoji-combining ok
-case box-powerline-arrows known-wrong the Powerline row is wrong: U+E0B0..U+E0B3 fall back to unrelated Arabic marks or draw nothing. Box drawing, arrows and the alignment rows below them are right
+case box-powerline-arrows ok
 case arabic known-wrong Arabic is wrong in every line: isolated letter forms, left to right, no lam-alef ligature, harakat drawn after the base letter
 case scripts known-wrong Hebrew, Persian and Urdu run left to right, and the Persian and Urdu letters keep their isolated forms. Devanagari shapes each cell on its own, so the conjunct of स्त never forms. Thai is right
 case selection-overlay ok

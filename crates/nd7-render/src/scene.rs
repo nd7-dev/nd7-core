@@ -342,6 +342,18 @@ impl Scene {
                     continue;
                 }
 
+                // Box drawing, block elements and Powerline separators are drawn
+                // at the cell size by this crate instead of taken from a font, so
+                // they tile and do not depend on what the font happens to cover.
+                // No ASCII codepoint is among them, so the fast path above runs
+                // first.
+                if tag == 0
+                    && let Some(cached) = crate::builtin::builtin_glyph(cp, metrics, atlas)
+                {
+                    self.push_cached_glyph(cached, cell_x, row_y, metrics, fg_linear, 0.0, 0.0);
+                    continue;
+                }
+
                 // General Unicode / wide / grapheme cluster path.
                 self.cluster_buf.clear();
                 if let Some(ch) = char::from_u32(cp) {
