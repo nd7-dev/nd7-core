@@ -1,18 +1,20 @@
 //! `nd7d`: persistent terminal multiplexer daemon.
 
-use std::{env, path::PathBuf, process::ExitCode};
+use std::{env, path::PathBuf, process::ExitCode, sync::Arc};
 
-use nd7_core::{agent_config, session};
+use nd7_core::{agent_config, session, session_log};
 use nd7d::{
+    audit::AuditLog,
     server::{SocketListeners, run_server},
     state::ServerState,
 };
 
-const USAGE: &str = "usage: nd7d [--run-dir <dir>] [--version] [--help]";
+const USAGE: &str = "usage: nd7d [--run-dir <dir>] [--state-dir <dir>] [--version] [--help]";
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let mut run_dir_override: Option<PathBuf> = None;
+    let mut state_dir_override: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -20,6 +22,13 @@ fn main() -> ExitCode {
                 Some(dir) if !dir.is_empty() => run_dir_override = Some(PathBuf::from(dir)),
                 _ => {
                     eprintln!("nd7d: --run-dir requires a directory path\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--state-dir" => match args.next() {
+                Some(dir) if !dir.is_empty() => state_dir_override = Some(PathBuf::from(dir)),
+                _ => {
+                    eprintln!("nd7d: --state-dir requires a directory path\n{USAGE}");
                     return ExitCode::from(2);
                 }
             },
@@ -57,6 +66,25 @@ fn main() -> ExitCode {
         },
     };
 
+    let state_dir = match state_dir_override {
+        Some(dir) => dir,
+        None => match session_log::state_root() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("nd7d: failed to resolve state root: {e}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+
+    let audit = match AuditLog::open_in(&state_dir) {
+        Ok(log) => Arc::new(log),
+        Err(e) => {
+            eprintln!("nd7d: failed to open audit log: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
     let nd7_bin = env::current_exe()
         .ok()
         .and_then(|p| p.canonicalize().ok())
@@ -90,6 +118,7 @@ fn main() -> ExitCode {
             listeners.owner_sock.clone(),
             listeners.block_sock.clone(),
             nd7_bin,
+            audit,
         );
 
         match run_server(listeners, state).await {

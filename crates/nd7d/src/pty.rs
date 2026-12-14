@@ -80,6 +80,7 @@ pub struct BlockRuntime {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub sandboxed: bool,
+    policy_hash: String,
 }
 
 impl BlockRuntime {
@@ -96,7 +97,7 @@ impl BlockRuntime {
 
         let (program, args, display_argv) = resolve_spawn_argv(&spec)?;
 
-        let mut cmd = build_command(&program, &spec)?;
+        let (mut cmd, policy_hash) = build_command(&program, &spec)?;
         cmd.args(&args)
             .current_dir(&spec.cwd)
             .stdin(Stdio::from(stdin_fd))
@@ -204,7 +205,12 @@ impl BlockRuntime {
             argv: display_argv,
             cwd: spec.cwd,
             sandboxed: spec.sandboxed,
+            policy_hash,
         })
+    }
+
+    pub fn policy_hash(&self) -> &str {
+        &self.policy_hash
     }
 
     pub fn pid(&self) -> u32 {
@@ -514,23 +520,31 @@ fn resolve_spawn_argv(spec: &SpawnSpec) -> io::Result<(String, Vec<String>, Vec<
 }
 
 #[cfg(target_os = "macos")]
-fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<Command> {
+fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, String)> {
     if !spec.sandboxed {
-        return Ok(Command::new(program));
+        return Ok((Command::new(program), "none".to_owned()));
     }
     let nd7_dir = canonical_or_join(&spec.home.join(".nd7"));
     let owner_sock = canonical_or_join(&spec.owner_sock);
     let profile = nd7_core::policy::render_block_profile_paths(&nd7_dir, &owner_sock);
-    Ok(nd7_core::sandbox::spawn_with_profile(
-        &profile,
-        program,
-        &[],
+    let hash = nd7_core::policy::profile_hash(&profile);
+    Ok((
+        nd7_core::sandbox::spawn_with_profile(&profile, program, &[]),
+        hash,
     ))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn build_command(program: &str, _spec: &SpawnSpec) -> io::Result<Command> {
-    Ok(Command::new(program))
+fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, String)> {
+    let hash = if spec.sandboxed {
+        let nd7_dir = canonical_or_join(&spec.home.join(".nd7"));
+        let owner_sock = canonical_or_join(&spec.owner_sock);
+        let profile = nd7_core::policy::render_block_profile_paths(&nd7_dir, &owner_sock);
+        nd7_core::policy::profile_hash(&profile)
+    } else {
+        "none".to_owned()
+    };
+    Ok((Command::new(program), hash))
 }
 
 /// Resolves symlinks on existing prefixes (e.g. `/var` -> `/private/var` on macOS)

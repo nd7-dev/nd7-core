@@ -45,6 +45,7 @@ impl DaemonGuard {
 
         let mut child = Command::new(ND7D)
             .args(["--run-dir", &run_dir.to_string_lossy()])
+            .env("ND7_STATE_DIR", run_dir.join("state"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
