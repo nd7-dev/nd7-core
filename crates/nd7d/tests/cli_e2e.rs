@@ -1,0 +1,485 @@
+//! End-to-end tests driving the real `nd7` CLI binary against a real `nd7d`
+//! daemon over a short temporary Unix socket directory (covering F1, F2, F3).
+
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::Value;
+
+const ND7D: &str = env!("CARGO_BIN_EXE_nd7d");
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn nd7_bin() -> PathBuf {
+    let sibling = Path::new(ND7D).with_file_name("nd7");
+    assert!(
+        sibling.is_file(),
+        "expected `nd7` binary next to `nd7d` at {} (build with `cargo build --bin nd7` or `cargo test --workspace`)",
+        sibling.display()
+    );
+    sibling
+}
+
+struct TestEnv {
+    run_dir: PathBuf,
+}
+
+impl TestEnv {
+    fn new(tag: &str) -> Self {
+        let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let run_dir = PathBuf::from(format!(
+            "/private/tmp/nd7c-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&run_dir);
+        Self { run_dir }
+    }
+
+    fn nd7(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(nd7_bin());
+        cmd.args(args)
+            .env("ND7_RUN_DIR", &self.run_dir)
+            .env("ND7D_BIN", ND7D)
+            .env_remove("ND7_BLOCK")
+            .env_remove("ND7_TOKEN")
+            .env_remove("ND7_SERVER")
+            .env_remove("ND7_NO_AUTOSTART");
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.nd7(args).output().expect("run nd7")
+    }
+
+    fn stop_server(&self) {
+        let _ = self.run(&["server", "stop"]);
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        self.stop_server();
+        let _ = fs::remove_dir_all(&self.run_dir);
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn cli_server_lifecycle_autostart_api_and_exit_code_4() {
+    let env = TestEnv::new("srv");
+
+    // Server not running -> status and stop exit 4.
+    let status = env.run(&["server", "status"]);
+    assert_eq!(status.status.code(), Some(4), "stderr: {}", stderr(&status));
+    let stop = env.run(&["server", "stop"]);
+    assert_eq!(stop.status.code(), Some(4), "stderr: {}", stderr(&stop));
+
+    // `nd7 api list --json` autostarts nd7d and returns all methods with schemas.
+    let api_list = env.run(&["api", "list", "--json"]);
+    assert!(api_list.status.success(), "stderr: {}", stderr(&api_list));
+    let parsed: Value = serde_json::from_str(&stdout(&api_list)).unwrap();
+    let methods = parsed["methods"].as_array().unwrap();
+    assert!(methods.len() >= 20);
+    assert!(methods.iter().any(|m| m["name"] == "help.all"));
+    assert!(methods.iter().any(|m| m["name"] == "block.input"));
+    assert!(methods[0]["params_schema"].is_object());
+    assert!(methods[0]["result_schema"].is_object());
+
+    // `nd7 api describe` works and exits 3 on unknown method.
+    let desc = env.run(&["api", "describe", "session.create", "--json"]);
+    assert!(desc.status.success(), "stderr: {}", stderr(&desc));
+    let desc_val: Value = serde_json::from_str(&stdout(&desc)).unwrap();
+    assert_eq!(desc_val["name"], "session.create");
+    let missing = env.run(&["api", "describe", "no.such.method"]);
+    assert_eq!(missing.status.code(), Some(3));
+
+    // `nd7 api call server.version` works.
+    let ver = env.run(&["api", "call", "server.version"]);
+    assert!(ver.status.success(), "stderr: {}", stderr(&ver));
+    let ver_val: Value = serde_json::from_str(&stdout(&ver)).unwrap();
+    assert_eq!(ver_val["protocol_version"], 1);
+
+    // `nd7 server status --json` succeeds.
+    let st = env.run(&["server", "status", "--json"]);
+    assert!(st.status.success(), "stderr: {}", stderr(&st));
+    let st_val: Value = serde_json::from_str(&stdout(&st)).unwrap();
+    assert_eq!(st_val["running"], true);
+
+    // `nd7 server stop` cleanly removes both sockets and subsequent status exits 4.
+    let stop = env.run(&["server", "stop"]);
+    assert!(stop.status.success(), "stderr: {}", stderr(&stop));
+    assert!(!env.run_dir.join("owner.sock").exists());
+    assert!(!env.run_dir.join("nd7d.sock").exists());
+    assert_eq!(env.run(&["server", "status"]).status.code(), Some(4));
+}
+
+#[test]
+fn cli_sessions_splits_send_submit_capture_wait_and_exit_codes() {
+    let env = TestEnv::new("mux");
+
+    // Invalid CLI usage exits 2.
+    assert_eq!(env.run(&["spawn"]).status.code(), Some(2));
+    assert_eq!(env.run(&["new", "--bogus-flag"]).status.code(), Some(2));
+
+    // Create a session labeled `alpha`.
+    let created = env.run(&[
+        "new",
+        "alpha",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf 'ALPHA_READY\\n'; sleep 30",
+    ]);
+    assert!(created.status.success(), "stderr: {}", stderr(&created));
+    let created_val: Value = serde_json::from_str(&stdout(&created)).unwrap();
+    let session_id = created_val["session"]["id"].as_str().unwrap().to_owned();
+    let block1_id = created_val["block_id"].as_str().unwrap().to_owned();
+    assert!(session_id.starts_with("session:"));
+    assert!(block1_id.starts_with("block:"));
+
+    // `nd7 ls` formats: default, --json, -q, --short, and -s.
+    let ls_json = env.run(&["ls", "--json"]);
+    assert!(ls_json.status.success());
+    let ls_val: Value = serde_json::from_str(&stdout(&ls_json)).unwrap();
+    assert_eq!(ls_val["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(ls_val["sessions"][0]["label"], "alpha");
+
+    let ls_short = env.run(&["ls", "-q", "--short"]);
+    assert!(ls_short.status.success());
+    assert_eq!(stdout(&ls_short).trim().len(), 8);
+
+    // Split right with a labeled block that reads a line and exits 42.
+    let spawned = env.run(&[
+        "spawn",
+        "--split",
+        "right",
+        "--ratio",
+        "0.4",
+        "--label",
+        "echo-pane",
+        "-s",
+        "alpha",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        "read line; printf 'GOT:%s\\n' \"$line\"; exit 42",
+    ]);
+    assert!(spawned.status.success(), "stderr: {}", stderr(&spawned));
+
+    // Deliver text + Enter in one atomic `block.input` via `nd7 send --submit`.
+    let sent = env.run(&["send", "--submit", "-b", "echo-pane", "hello-atomic"]);
+    assert!(sent.status.success(), "stderr: {}", stderr(&sent));
+
+    // `nd7 wait` returns the child process's exit code (42).
+    let waited = env.run(&["wait", "-b", "echo-pane"]);
+    assert_eq!(
+        waited.status.code(),
+        Some(42),
+        "stderr: {}",
+        stderr(&waited)
+    );
+
+    // `nd7 capture` returns text and vt formats.
+    let cap_text = env.run(&["capture", "--format", "text", "--trim", "-b", "echo-pane"]);
+    assert!(cap_text.status.success(), "stderr: {}", stderr(&cap_text));
+    assert!(
+        stdout(&cap_text).contains("GOT:hello-atomic"),
+        "capture: {}",
+        stdout(&cap_text)
+    );
+
+    let cap_vt = env.run(&[
+        "capture",
+        "--format",
+        "vt",
+        "--trim",
+        "-b",
+        "echo-pane",
+        "--json",
+    ]);
+    assert!(cap_vt.status.success(), "stderr: {}", stderr(&cap_vt));
+    let cap_vt_val: Value = serde_json::from_str(&stdout(&cap_vt)).unwrap();
+    assert_eq!(cap_vt_val["format"], "vt");
+    assert!(
+        cap_vt_val["content"]
+            .as_str()
+            .unwrap()
+            .contains("GOT:hello-atomic")
+    );
+
+    // `nd7 spawn --wait` propagates child exit code (7).
+    let spawn_wait = env.run(&[
+        "spawn", "--wait", "-s", "alpha", "--", "/bin/sh", "-c", "exit 7",
+    ]);
+    assert_eq!(spawn_wait.status.code(), Some(7));
+
+    // `nd7 wait --for` times out with exit code 1.
+    let timeout = env.run(&["wait", "--for", "100ms", "-b", &block1_id]);
+    assert_eq!(timeout.status.code(), Some(1));
+
+    // `nd7 send-key` sends Ctrl+C to terminate a `cat` pane.
+    let cat_split = env.run(&[
+        "split", "--split", "down", "--label", "cat-pane", "-s", "alpha", "--", "/bin/cat",
+    ]);
+    assert!(cat_split.status.success(), "stderr: {}", stderr(&cat_split));
+    thread::sleep(Duration::from_millis(50));
+    let ctrl_c = env.run(&["send-key", "-b", "cat-pane", "C-c"]);
+    assert!(ctrl_c.status.success(), "stderr: {}", stderr(&ctrl_c));
+    let cat_wait = env.run(&["wait", "--for", "3s", "-b", "cat-pane"]);
+    assert_ne!(cat_wait.status.code(), Some(1), "cat should exit on C-c");
+}
+
+#[test]
+fn cli_target_resolution_ambiguity_exits_3_without_mutating_state() {
+    let env = TestEnv::new("ambig");
+
+    for label in ["dup", "dup", "unique"] {
+        let out = env.run(&["new", label, "--", "/bin/sleep", "30"]);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+    }
+
+    // `nd7 kill dup unique` must fail with exit 3 on ambiguous `dup` and destroy NOTHING.
+    let bad_kill = env.run(&["kill", "dup", "unique"]);
+    assert_eq!(
+        bad_kill.status.code(),
+        Some(3),
+        "stderr: {}",
+        stderr(&bad_kill)
+    );
+    assert!(stderr(&bad_kill).contains("ambiguous"));
+
+    // Verify all 3 sessions still exist.
+    let ls = env.run(&["ls", "-q"]);
+    assert_eq!(stdout(&ls).lines().count(), 3);
+
+    // Case-insensitive label resolves `UNIQUE` cleanly.
+    let ok_kill = env.run(&["kill", "UNIQUE"]);
+    assert!(ok_kill.status.success(), "stderr: {}", stderr(&ok_kill));
+    assert_eq!(stdout(&env.run(&["ls", "-q"])).lines().count(), 2);
+
+    // 1-based position resolves session 1.
+    let ls1 = env.run(&["ls", "-s", "1", "-q"]);
+    assert!(ls1.status.success(), "stderr: {}", stderr(&ls1));
+    let b1 = stdout(&ls1).trim().to_owned();
+    assert!(b1.starts_with("block:"));
+
+    // Full block ID works where a session is expected (`nd7 ls -s <block_id>`).
+    let ls_by_block = env.run(&["ls", "-s", &b1, "-q"]);
+    assert!(
+        ls_by_block.status.success(),
+        "stderr: {}",
+        stderr(&ls_by_block)
+    );
+    assert_eq!(stdout(&ls_by_block).trim(), b1);
+
+    // Unknown target exits 3.
+    assert_eq!(env.run(&["kill", "nonexistent"]).status.code(), Some(3));
+}
+
+#[test]
+fn cli_events_streams_flushed_ndjson_and_exits_130_on_sigint() {
+    let env = TestEnv::new("ev");
+    assert!(env.run(&["server", "start"]).status.success());
+
+    let mut ev_child = env
+        .nd7(&["events", "--all", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn nd7 events");
+    let ev_stdout = ev_child.stdout.take().unwrap();
+
+    // Give `events` a moment to complete `session.attach`.
+    thread::sleep(Duration::from_millis(120));
+
+    let created = env.run(&["new", "ev-sess", "--", "/bin/sleep", "30"]);
+    assert!(created.status.success(), "stderr: {}", stderr(&created));
+    let killed = env.run(&["kill", "ev-sess"]);
+    assert!(killed.status.success(), "stderr: {}", stderr(&killed));
+
+    // Read flushed NDJSON event lines until `session.destroyed` arrives (without closing stdout).
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader_handle = thread::spawn(move || {
+        let mut reader = BufReader::new(ev_stdout);
+        let mut events = Vec::new();
+        for _ in 0..8 {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let val: Value = serde_json::from_str(&line).expect("valid NDJSON event");
+            let done = val["event"] == "session.destroyed";
+            events.push(val);
+            if done {
+                break;
+            }
+        }
+        let _ = tx.send(events);
+    });
+
+    let events = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out waiting for flushed NDJSON events");
+    assert!(events.len() >= 2, "got events: {events:?}");
+    assert_eq!(events[0]["event"], "session.created");
+    assert_eq!(events.last().unwrap()["event"], "session.destroyed");
+    for pair in events.windows(2) {
+        assert!(
+            pair[1]["seq"].as_u64().unwrap() > pair[0]["seq"].as_u64().unwrap(),
+            "seqs must be strictly monotonic: {events:?}"
+        );
+    }
+
+    // Interrupt with SIGINT -> must exit 130.
+    unsafe {
+        libc::kill(ev_child.id() as libc::pid_t, libc::SIGINT);
+    }
+    let status = ev_child.wait().unwrap();
+    let _ = reader_handle.join();
+    assert_eq!(status.code(), Some(130));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cli_f2_sandbox_inside_block_blocks_owner_sock_no_sandbox_nd7_writes_and_allows_nested_run_and_claude_flags()
+ {
+    let env = TestEnv::new("f2");
+    assert!(env.run(&["server", "start"]).status.success());
+
+    let nd7 = nd7_bin();
+    let home = nd7_core::session::home().unwrap();
+    let nd7_probe = home.join(format!(".nd7/.nd7-cli-e2e-probe-{}", std::process::id()));
+    let outside = PathBuf::from(format!(
+        "/private/tmp/nd7-cli-e2e-out-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&outside);
+
+    // Run a comprehensive F2 verification script inside a sandboxed block:
+    // 1. touch outside succeeds
+    // 2. writing under ~/.nd7 fails with EPERM
+    // 3. nd7 api call server.whoami with ND7_TOKEN succeeds and reports block principal
+    // 4. nd7 spawn --no-sandbox with ND7_TOKEN is refused (exit 5)
+    // 5. nd7 server stop with ND7_TOKEN is refused (exit 5)
+    // 6. nd7 ls without ND7_TOKEN hits EPERM on owner.sock and exits 5
+    // 7. nested `nd7 run /bin/sh -c "echo NESTED_OK"` succeeds without Seatbelt EPERM
+    let script = format!(
+        r#"
+export ND7_RUN_DIR="{run_dir}"
+touch "{outside}" && echo "OUTSIDE=ok" || echo "OUTSIDE=fail"
+(echo x > "{nd7_probe}") 2>/dev/null && echo "ND7WRITE=allowed" || echo "ND7WRITE=denied"
+"{nd7}" api call server.whoami | tr '\n' ' '; echo ""
+"{nd7}" spawn --no-sandbox -- /usr/bin/true >/dev/null 2>&1; echo "NOSANDBOX_RC=$?"
+"{nd7}" server stop >/dev/null 2>&1; echo "STOP_RC=$?"
+env -u ND7_TOKEN "{nd7}" ls >/dev/null 2>&1; echo "NOTOKEN_RC=$?"
+"{nd7}" run /bin/sh -c "echo NESTED_OK"; echo "NESTED_RC=$?"
+"#,
+        run_dir = env.run_dir.display(),
+        outside = outside.display(),
+        nd7_probe = nd7_probe.display(),
+        nd7 = nd7.display(),
+    );
+
+    let created = env.run(&["new", "f2-block", "--json", "--", "/bin/sh", "-c", &script]);
+    assert!(created.status.success(), "stderr: {}", stderr(&created));
+    let block_id = serde_json::from_str::<Value>(&stdout(&created)).unwrap()["block_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let waited = env.run(&["wait", "--for", "10s", "-b", &block_id]);
+    assert_eq!(waited.status.code(), Some(0), "stderr: {}", stderr(&waited));
+
+    let cap = env.run(&[
+        "capture", "--format", "text", "--trim", "--unwrap", "-b", &block_id,
+    ]);
+    assert!(cap.status.success(), "stderr: {}", stderr(&cap));
+    let text = stdout(&cap);
+    assert!(text.contains("OUTSIDE=ok"), "capture:\n{text}");
+    assert!(text.contains("ND7WRITE=denied"), "capture:\n{text}");
+    assert!(text.contains("\"kind\": \"block\""), "capture:\n{text}");
+    assert!(text.contains("NOSANDBOX_RC=5"), "capture:\n{text}");
+    assert!(text.contains("STOP_RC=5"), "capture:\n{text}");
+    assert!(text.contains("NOTOKEN_RC=5"), "capture:\n{text}");
+    assert!(text.contains("NESTED_OK"), "capture:\n{text}");
+    assert!(text.contains("NESTED_RC=0"), "capture:\n{text}");
+    assert!(outside.exists());
+    assert!(!nd7_probe.exists());
+
+    // Launching a binary named `claude` directly as a block command applies
+    // `--settings` and `--append-system-prompt`.
+    let fake_dir = PathBuf::from(format!(
+        "/private/tmp/nd7-fake-claude-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&fake_dir);
+    fs::create_dir_all(&fake_dir).unwrap();
+    let fake_claude = fake_dir.join("claude");
+    fs::write(&fake_claude, "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n").unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let claude_spawn = env.run(&[
+        "new",
+        "claude-test",
+        "--json",
+        "--",
+        &fake_claude.to_string_lossy(),
+        "-p",
+        "hello",
+    ]);
+    assert!(
+        claude_spawn.status.success(),
+        "stderr: {}",
+        stderr(&claude_spawn)
+    );
+    let claude_block = serde_json::from_str::<Value>(&stdout(&claude_spawn)).unwrap()["block_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wait_claude = env.run(&["wait", "--for", "5s", "-b", &claude_block]);
+    assert_eq!(wait_claude.status.code(), Some(0));
+
+    let cap_claude = env.run(&[
+        "capture",
+        "--format",
+        "text",
+        "--trim",
+        "--unwrap",
+        "-b",
+        &claude_block,
+    ]);
+    let claude_out = stdout(&cap_claude);
+    assert!(
+        claude_out.contains("--settings") && claude_out.contains("--append-system-prompt"),
+        "expected claude flags in capture:\n{claude_out}"
+    );
+
+    let _ = fs::remove_file(&outside);
+    let _ = fs::remove_dir_all(&fake_dir);
+
+    // Wait briefly to confirm daemon is still healthy after blocked stop attempt.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if env.run(&["server", "status"]).status.success() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(env.run(&["server", "status"]).status.success());
+}

@@ -39,6 +39,11 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_sigint(_sig: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
+    // `std::io::Read::read_exact` retries on EINTR; `_exit(130)` is POSIX
+    // async-signal-safe and ensures immediate exit 130 on Ctrl-C.
+    unsafe {
+        libc::_exit(130);
+    }
 }
 
 fn install_sigint_handler() {
