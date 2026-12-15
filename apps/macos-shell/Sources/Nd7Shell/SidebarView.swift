@@ -500,18 +500,22 @@ private struct SessionHeaderRow: View {
     var body: some View {
         let showAddButton = hovered && !isEditing
         HStack(spacing: 5) {
-            Image(systemName: "chevron.right")
-                .font(.system(size: 8.5, weight: .bold))
-                .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.65 : 0.38))
-                .animation(hoverAnimation, value: hovered)
-                .rotationEffect(.degrees(folded ? 0 : 90))
-                .animation(
-                    animationStyle.isEnabled
-                        ? .easeOut(duration: 0.14 * animationStyle.durationMultiplier)
-                        : nil,
-                    value: folded
-                )
-                .frame(width: 11, height: 11)
+            Button(action: onToggleFold) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.65 : 0.38))
+                    .animation(hoverAnimation, value: hovered)
+                    .rotationEffect(.degrees(folded ? 0 : 90))
+                    .animation(
+                        animationStyle.isEnabled
+                            ? .easeOut(duration: 0.14 * animationStyle.durationMultiplier)
+                            : nil,
+                        value: folded
+                    )
+                    .frame(width: 14, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
             if isEditing {
                 FocusableTextField(
@@ -777,11 +781,13 @@ private struct WindowRow: View {
         }
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
-        .onTapGesture(count: 2) {
-            editing.beginRenaming(window: window)
-        }
-        .onTapGesture(count: 1) {
-            if !isEditing {
+        // Use a single tap gesture instead of pairing count:1 + count:2 so
+        // SwiftUI never waits for macOS's doubleClickInterval (~0.4–0.5 s)
+        // before selecting the clicked window.
+        .onTapGesture {
+            if (NSApp.currentEvent?.clickCount ?? 1) >= 2 {
+                editing.beginRenaming(window: window)
+            } else if !isEditing {
                 onSelect()
             }
         }
