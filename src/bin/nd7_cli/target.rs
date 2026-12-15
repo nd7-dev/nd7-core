@@ -596,6 +596,8 @@ mod tests {
                     agent_session_id: None,
                     state_change_seq: 0,
                     completion_seq: 0,
+                    foreground_process: None,
+                    process_ancestors: Vec::new(),
                 }],
             }],
         }
