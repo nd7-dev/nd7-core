@@ -120,11 +120,11 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         cwd: String? = nil,
         homeDirectory: String = NSHomeDirectory()
     ) -> (kind: ProgramKind, displayName: String, isAtShellPrompt: Bool) {
-        if let agentName, let agent = classifyAgentToken(agentName) {
-            return (agent.kind, agent.label, false)
-        }
-
-        // Check foreground first, then walk ancestors for an owning agent.
+        // Live foreground + ancestor process tree is authoritative: walk
+        // foreground first, then ancestors for an owning agent (so child
+        // `zsh`/`git`/`cargo` tool calls keep the agent icon/name), and never
+        // let a stale `agentName` from an exited agent override a live shell
+        // or editor.
         if let fg = foreground {
             if let agent = classifyAgent(fg) {
                 return (agent.kind, agent.label, false)
@@ -135,6 +135,10 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
                 }
             }
             return classifyForegroundNonAgent(fg, cwd: fg.cwd ?? cwd, homeDirectory: homeDirectory)
+        }
+
+        if let agentName, let agent = classifyAgentToken(agentName) {
+            return (agent.kind, agent.label, false)
         }
 
         // Fallback when no live foreground info is present (e.g. local backend or tests).
