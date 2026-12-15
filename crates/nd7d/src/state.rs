@@ -592,7 +592,16 @@ impl ServerState {
             }
         });
 
-        let runtime = BlockRuntime::spawn(spec, on_exit).map_err(|e| {
+        let weak_status = Arc::downgrade(self);
+        let on_status = Box::new(
+            move |bid: BlockId, attention_state: AgentAttentionState, agent: Option<String>| {
+                if let Some(state) = weak_status.upgrade() {
+                    state.apply_terminal_status(bid, attention_state, agent);
+                }
+            },
+        );
+
+        let runtime = BlockRuntime::spawn(spec, on_exit, on_status).map_err(|e| {
             RpcError::new(ErrorCode::Internal, format!("failed to spawn block: {e}"))
         })?;
 
@@ -2152,6 +2161,82 @@ impl ServerState {
             }),
         );
         Ok(view)
+    }
+
+    /// Applies an in-band terminal status transition (`OSC 7501` program status
+    /// or `OSC 9;4` progress pause fallback) observed on a block's PTY stream.
+    /// Emits `block.status_changed` only when state or agent identity actually
+    /// changes so repeated TUI redraws never flood subscribers.
+    pub fn apply_terminal_status(
+        &self,
+        block_id: BlockId,
+        new_state: AgentAttentionState,
+        agent: Option<String>,
+    ) {
+        let changed = {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
+            let mut found = None;
+            'outer: for (si, s) in inner.sessions.iter().enumerate() {
+                for (wi, w) in s.windows.iter().enumerate() {
+                    if w.blocks.contains_key(&block_id) {
+                        found = Some((si, wi));
+                        break 'outer;
+                    }
+                }
+            }
+            let Some((si, wi)) = found else {
+                return;
+            };
+            let session = &mut inner.sessions[si];
+            let window_id = session.windows[wi].id;
+            let block = session.windows[wi]
+                .blocks
+                .get_mut(&block_id)
+                .expect("block present");
+
+            let prev_state = block.attention_state;
+            let state_changed = new_state != prev_state;
+            let agent_changed = match agent {
+                Some(ref a) if !a.is_empty() && block.agent_name.as_deref() != Some(a.as_str()) => {
+                    block.agent_name = Some(a.clone());
+                    true
+                }
+                _ => false,
+            };
+            if !state_changed && !agent_changed {
+                None
+            } else {
+                if state_changed {
+                    block.attention_state = new_state;
+                    block.state_change_seq += 1;
+                    if prev_state == AgentAttentionState::Working
+                        && matches!(
+                            new_state,
+                            AgentAttentionState::Done | AgentAttentionState::Idle
+                        )
+                    {
+                        block.completion_seq += 1;
+                    }
+                }
+                session.revision += 1;
+                Some((session.id, window_id, block.view()))
+            }
+        };
+
+        if let Some((session_id, window_id, view)) = changed {
+            self.emit_event(
+                "block.status_changed",
+                json!({
+                    "session": session_id,
+                    "window": window_id,
+                    "block": view.id,
+                    "state": view.attention_state,
+                    "agent": view.agent_name,
+                    "state_change_seq": view.state_change_seq,
+                    "completion_seq": view.completion_seq,
+                }),
+            );
+        }
     }
 
     // --- Owner-only capability grants (F4) ---

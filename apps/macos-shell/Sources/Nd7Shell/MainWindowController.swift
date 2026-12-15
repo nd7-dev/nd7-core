@@ -255,7 +255,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     public func windowDidBecomeKey(_ notification: Notification) {
         applyWindowBackdrop()
         updateBaseTintMask()
+        paneLayout.setWindowFocused(true)
         notifications.markWindowViewed(shown.id, in: backend.sessions)
+    }
+
+    public func windowDidResignKey(_ notification: Notification) {
+        paneLayout.setWindowFocused(false)
     }
 
     public func windowWillUseStandardFrame(
@@ -1917,12 +1922,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             transition: transition,
             pendingPermissionsByBlock: pendingByBlock
         )
+        let isKeyAndActive = NSApp.isActive && host.isKeyWindow
+        paneLayout.setWindowFocused(isKeyAndActive)
         if switcherView == nil && quickActionsView == nil && railEditing.target == nil,
            let focused = target.focusedBlock
         {
             paneLayout.focus(focused)
         }
-        let isKeyAndActive = NSApp.isActive && host.isKeyWindow
         notifications.reconcile(
             sessions: backend.sessions,
             activeWindowID: shown.id,

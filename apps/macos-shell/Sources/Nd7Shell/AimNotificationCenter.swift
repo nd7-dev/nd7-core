@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import UserNotifications
 
 import Nd7CoreModel
@@ -76,6 +77,7 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
 
     private let isBundledApp: Bool
     private var authorizationRequested = false
+    private let logger = Logger(subsystem: "dev.nd7.aim", category: "notifications")
 
     public override init() {
         self.isBundledApp = Bundle.main.bundleURL.pathExtension == "app"
@@ -128,9 +130,16 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
     public func requestAuthorizationIfNeeded() {
         guard isBundledApp, !authorizationRequested else { return }
         authorizationRequested = true
+        let logger = self.logger
         UNUserNotificationCenter.current().requestAuthorization(
             options: [.alert, .sound, .badge]
-        ) { _, _ in }
+        ) { granted, error in
+            if let error {
+                logger.error("UNUserNotificationCenter authorization error: \(error.localizedDescription, privacy: .public)")
+            } else if !granted {
+                logger.warning("macOS notifications not granted for Aim — check System Settings > Notifications > Aim")
+            }
+        }
     }
 
     public func deliver(_ payload: AimNotificationPayload) {
@@ -169,7 +178,12 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(request) { _ in }
+        let logger = self.logger
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                logger.error("Failed to deliver notification \(payload.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     public func removeDeliveredNotifications(identifiers: [String]) {
@@ -254,10 +268,19 @@ public final class AimNotificationCenter {
     private var pendingPermissionBlocks: Set<BlockID> = []
     private var pendingPermissionCount: Int = 0
     private var lastNotificationTime: [String: Date] = [:]
+    private var lastBellTime: [BlockID: Date] = [:]
     private let now: () -> Date
 
     /// Minimum interval between repeated notifications for the same `(block, kind)`.
     private static let dedupCooldownSeconds: TimeInterval = 3.0
+    /// Window during which a richer `OSC 9`/`777` payload upgrades an immediately
+    /// preceding generic `BEL` banner in-place without re-chiming (e.g. `agy`
+    /// emitting `\x07\x1b]9;Antigravity CLI needs tool confirmation\x07`).
+    private static let bellUpgradeWindowSeconds: TimeInterval = 0.5
+
+    private static func attentionNotificationID(for blockID: BlockID) -> String {
+        "attention:\(blockID.rawValue)"
+    }
 
     public init(
         settings: AppSettings,
@@ -299,9 +322,14 @@ public final class AimNotificationCenter {
         )
     }
 
-    /// Marks any unread completion badge for `windowID` as read and refreshes the Dock badge.
+    /// Marks any unread completion badge for `windowID` as read, clears stale
+    /// delivered attention banners for that window, and refreshes the Dock badge.
     public func markWindowViewed(_ windowID: WindowID, in sessions: [Session]) {
         if let window = sessions.flatMap(\.windows).first(where: { $0.id == windowID }) {
+            let clearIDs = window.blocks.keys.map { Self.attentionNotificationID(for: $0) }
+            if !clearIDs.isEmpty {
+                sink.removeDeliveredNotifications(identifiers: clearIDs)
+            }
             for bid in window.blocks.keys {
                 unreadDoneBlocks.remove(bid)
             }
@@ -319,7 +347,20 @@ public final class AimNotificationCenter {
     ) {
         guard settings.notificationsEnabled, settings.notificationsOnOsc else { return }
         guard !isBlockActivelyFocused || settings.notificationsWhenFocused else { return }
-        guard allowAfterCooldown(key: "\(blockID.rawValue):osc") else { return }
+
+        // If a generic BEL fired milliseconds earlier in the same burst (e.g.
+        // `agy` sending `\x07\x1b]9;...`), silently upgrade the delivered banner
+        // in-place with the richer OSC text instead of stacking a second chime.
+        let upgradingBell: Bool
+        if let bellAt = lastBellTime[blockID],
+           now().timeIntervalSince(bellAt) <= Self.bellUpgradeWindowSeconds
+        {
+            upgradingBell = true
+            lastBellTime.removeValue(forKey: blockID)
+        } else {
+            upgradingBell = false
+            guard allowAfterCooldown(key: "\(blockID.rawValue):attention") else { return }
+        }
 
         let context = locate(blockID: blockID, in: sessions)
         let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -332,11 +373,12 @@ public final class AimNotificationCenter {
 
         sink.deliver(
             AimNotificationPayload(
+                id: Self.attentionNotificationID(for: blockID),
                 kind: .osc,
                 title: resolvedTitle,
                 subtitle: subtitle,
                 body: resolvedBody,
-                sound: settings.notificationsSound,
+                sound: upgradingBell ? false : settings.notificationsSound,
                 windowID: context?.windowID,
                 blockID: blockID
             )
@@ -365,14 +407,15 @@ public final class AimNotificationCenter {
             .compactMap { $0.blocks[blockID] }
             .first
 
-        // Ignore interactive shell-prompt bells (e.g., zsh tab-completion / backspace).
-        if let block, block.program == .shell && block.isAtShellPrompt {
+        // Ignore interactive shell-prompt bells (e.g., zsh/bash/fish tab-completion / backspace).
+        if let block, block.program.isShell && block.isAtShellPrompt {
             return false
         }
 
-        guard allowAfterCooldown(key: "\(blockID.rawValue):bell") else {
+        guard allowAfterCooldown(key: "\(blockID.rawValue):attention") else {
             return true
         }
+        lastBellTime[blockID] = now()
 
         if !isBlockActivelyFocused {
             unreadDoneBlocks.insert(blockID)
@@ -389,6 +432,7 @@ public final class AimNotificationCenter {
 
         sink.deliver(
             AimNotificationPayload(
+                id: Self.attentionNotificationID(for: blockID),
                 kind: .bell,
                 title: "\(programTitle) needs attention",
                 subtitle: subtitle,
@@ -444,10 +488,11 @@ public final class AimNotificationCenter {
                         if settings.notificationsEnabled
                             && settings.notificationsOnBlocked
                             && (!isBlockFocused || settings.notificationsWhenFocused)
-                            && allowAfterCooldown(key: "\(blockID.rawValue):blocked")
+                            && allowAfterCooldown(key: "\(blockID.rawValue):attention")
                         {
                             sink.deliver(
                                 AimNotificationPayload(
+                                    id: Self.attentionNotificationID(for: blockID),
                                     kind: .blocked,
                                     title: "\(programTitle) needs attention",
                                     subtitle: subtitle,
@@ -458,7 +503,13 @@ public final class AimNotificationCenter {
                                 )
                             )
                         }
-                    } else if block.completionSeq > prevCompletion
+                    } else if prevAttention == .blocked && block.attentionState != .blocked {
+                        sink.removeDeliveredNotifications(
+                            identifiers: [Self.attentionNotificationID(for: blockID)]
+                        )
+                    }
+
+                    if block.completionSeq > prevCompletion
                         && (block.attentionState == .done || prevAttention == .working)
                     {
                         if !isWindowFocused {
@@ -491,6 +542,7 @@ public final class AimNotificationCenter {
         unreadDoneBlocks = unreadDoneBlocks.intersection(liveBlockIDs)
         lastAttention = lastAttention.filter { liveBlockIDs.contains($0.key) }
         lastCompletionSeq = lastCompletionSeq.filter { liveBlockIDs.contains($0.key) }
+        lastBellTime = lastBellTime.filter { liveBlockIDs.contains($0.key) }
 
         updateDockBadge(sessions: sessions)
     }

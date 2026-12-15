@@ -20,11 +20,12 @@ use std::{
 
 use bytes::Bytes;
 use nd7_core::agent_config;
-use nd7_proto::{id::BlockId, methods::CaptureFormat};
+use nd7_proto::{id::BlockId, layout::AgentAttentionState, methods::CaptureFormat};
 use nd7term::{
     Config as TermConfig, Event as TermEvent, EventCollector, Terminal,
     formatter::{Format, FormatterOptions, extras, format_terminal},
-    grid::{ColorScheme, DeviceAttributes},
+    grid::{ColorScheme, DeviceAttributes, ProgramStatusReport, ProgramStatusState},
+    osc::ProgressState,
     size_report::Size as SizeReportSize,
 };
 use tokio::sync::{broadcast, watch};
@@ -79,6 +80,11 @@ pub struct SpawnSpec {
 /// Callback invoked when the block's root process exits (after PTY output has drained).
 pub type OnExitCallback = Box<dyn FnOnce(BlockId, Option<i32>) + Send + 'static>;
 
+/// Callback invoked when a block's PTY emits a semantic terminal status signal
+/// (`OSC 7501` program status or `OSC 9;4` progress pause/error fallback).
+pub type OnStatusCallback =
+    Box<dyn Fn(BlockId, AgentAttentionState, Option<String>) + Send + 'static>;
+
 /// Owns a block's live PTY master, child PID, `nd7term::Terminal` screen state,
 /// output broadcast channel, and exit watcher.
 pub struct BlockRuntime {
@@ -101,7 +107,11 @@ pub struct BlockRuntime {
 impl BlockRuntime {
     /// Spawns a new PTY-backed block process (confined under the ADR-0013
     /// Seatbelt block profile on macOS unless `spec.sandboxed == false`).
-    pub fn spawn(spec: SpawnSpec, on_exit: OnExitCallback) -> io::Result<Self> {
+    pub fn spawn(
+        spec: SpawnSpec,
+        on_exit: OnExitCallback,
+        on_status: OnStatusCallback,
+    ) -> io::Result<Self> {
         let cols = spec.cols.max(1);
         let rows = spec.rows.max(1);
 
@@ -231,6 +241,7 @@ impl BlockRuntime {
                     output_tx_reader,
                     exit_tx,
                     on_exit,
+                    on_status,
                 );
             })?;
 
@@ -470,6 +481,44 @@ fn daemon_event_collector(cols: u16, rows: u16) -> EventCollector {
     collector
 }
 
+/// Maps an `OSC 7501` [`ProgramStatusReport`] (emitted by `agy` and other
+/// status-aware TUIs) into `nd7d`'s 5-state [`AgentAttentionState`] and an
+/// optional normalized agent name.
+fn map_program_status(report: &ProgramStatusReport) -> (AgentAttentionState, Option<String>) {
+    let state = match report.state {
+        ProgramStatusState::Idle => AgentAttentionState::Idle,
+        ProgramStatusState::Working => AgentAttentionState::Working,
+        ProgramStatusState::Done => AgentAttentionState::Done,
+        ProgramStatusState::Blocked | ProgramStatusState::Error => AgentAttentionState::Blocked,
+        ProgramStatusState::Clear => AgentAttentionState::Unknown,
+    };
+    let agent = std::str::from_utf8(&report.app)
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| {
+            let lower = raw.to_ascii_lowercase();
+            match lower.as_str() {
+                "agy" | "antigravity" | "antigravity-cli" | "jetski" => {
+                    Some("antigravity".to_owned())
+                }
+                "claude" | "claude-code" => Some("claude".to_owned()),
+                "codex" => Some("codex".to_owned()),
+                "opencode" => Some("opencode".to_owned()),
+                "gemini" | "gemini-cli" => Some("gemini".to_owned()),
+                _ => {
+                    let clean: String = lower
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .take(64)
+                        .collect();
+                    (!clean.is_empty()).then_some(clean)
+                }
+            }
+        });
+    (state, agent)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pty_reader_loop(
     block_id: BlockId,
@@ -482,6 +531,7 @@ fn pty_reader_loop(
     output_tx: broadcast::Sender<(u64, Bytes)>,
     exit_tx: watch::Sender<ExitState>,
     on_exit: OnExitCallback,
+    on_status: OnStatusCallback,
 ) {
     let mut buf = vec![0u8; PTY_READ_BUF_BYTES];
     let mut coalesced = Vec::with_capacity(PTY_READ_BUF_BYTES);
@@ -489,14 +539,17 @@ fn pty_reader_loop(
     let mut signaled = false;
     let mut on_exit = Some(on_exit);
     let mut reply_file = File::from(reply_fd);
+    let mut saw_program_status = false;
+    let mut progress_blocked = false;
 
-    let flush_coalesced = |coalesced: &mut Vec<u8>, reply_file: &mut File| {
+    let mut flush_coalesced = |coalesced: &mut Vec<u8>, reply_file: &mut File| {
         if coalesced.is_empty() {
             return;
         }
         let chunk = Bytes::copy_from_slice(coalesced);
         coalesced.clear();
         let mut pty_replies = Vec::new();
+        let mut status_updates: Vec<(AgentAttentionState, Option<String>)> = Vec::new();
         {
             let mut state = terminal.lock().expect("terminal lock poisoned");
             let mut collector = daemon_event_collector(
@@ -514,6 +567,26 @@ fn pty_reader_loop(
                     TermEvent::WritePty(bytes) => {
                         pty_replies.extend_from_slice(&bytes);
                     }
+                    TermEvent::ProgramStatus(report) => {
+                        saw_program_status = true;
+                        progress_blocked = false;
+                        status_updates.push(map_program_status(&report));
+                    }
+                    TermEvent::ProgressReport { state, .. } if !saw_program_status => match state {
+                        ProgressState::Pause | ProgressState::Error => {
+                            progress_blocked = true;
+                            status_updates.push((AgentAttentionState::Blocked, None));
+                        }
+                        ProgressState::Indeterminate if progress_blocked => {
+                            progress_blocked = false;
+                            status_updates.push((AgentAttentionState::Working, None));
+                        }
+                        ProgressState::Remove if progress_blocked => {
+                            progress_blocked = false;
+                            status_updates.push((AgentAttentionState::Idle, None));
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
@@ -525,6 +598,9 @@ fn pty_reader_loop(
         }
         if !pty_replies.is_empty() {
             let _ = write_all_nonblocking(reply_file, &pty_replies);
+        }
+        for (attention_state, agent) in status_updates {
+            on_status(block_id, attention_state, agent);
         }
     };
 
@@ -866,6 +942,38 @@ mod tests {
         let s = String::from_utf8_lossy(&replied);
         assert!(s.contains("\x1b[1;1R"), "expected DSR CPR reply, got {s:?}");
         assert!(s.contains("\x1b[?") && s.ends_with('c'), "expected DA1 reply, got {s:?}");
+    }
+
+    #[test]
+    fn daemon_event_collector_answers_osc_7501_and_maps_program_status() {
+        let mut term = Terminal::new(TermConfig::new(80, 24));
+        let mut collector = daemon_event_collector(80, 24);
+        term.feed_with_effects(
+            b"\x1b]7501;?\x07\x1b]7501;state=blocked:kind=permission:app=agy\x07\x1b]7501;state=done\x07\x1b]7501;state=clear\x07",
+            &mut collector,
+        );
+        let mut replied = Vec::new();
+        let mut statuses = Vec::new();
+        for ev in collector.take_events() {
+            match ev {
+                TermEvent::WritePty(bytes) => replied.extend_from_slice(&bytes),
+                TermEvent::ProgramStatus(report) => statuses.push(map_program_status(&report)),
+                _ => {}
+            }
+        }
+        let reply = String::from_utf8_lossy(&replied);
+        assert!(
+            reply.contains("\x1b]7501;?:states=") && reply.contains("blocked"),
+            "expected OSC 7501 capability reply, got {reply:?}"
+        );
+        assert_eq!(
+            statuses,
+            vec![
+                (AgentAttentionState::Blocked, Some("antigravity".to_owned())),
+                (AgentAttentionState::Done, None),
+                (AgentAttentionState::Unknown, None),
+            ]
+        );
     }
 
     #[test]

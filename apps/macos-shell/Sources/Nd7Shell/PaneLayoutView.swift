@@ -58,6 +58,7 @@ public final class PaneLayoutView: NSView {
     private var layout: SplitNode?
     private var zoomedBlock: BlockID?
     private var focusedBlock: BlockID?
+    private var isWindowFocused: Bool = true
     private var theme: AppTheme = ThemeCatalog.defaultTheme
     private var showHeaders: Bool = true
     private var panes: [BlockID: TerminalPaneController] = [:]
@@ -287,14 +288,25 @@ public final class PaneLayoutView: NSView {
         return nil
     }
 
+    /// Updates whether the enclosing Aim window is currently key & active so
+    /// DECSET 1004 focus reporting (`CSI I` / `CSI O`) accurately reflects when
+    /// the user switches to another app (e.g., Chrome) and back.
+    public func setWindowFocused(_ focused: Bool) {
+        guard isWindowFocused != focused else { return }
+        isWindowFocused = focused
+        for (id, pane) in panes {
+            pane.setSurfaceFocus(focused && id == focusedBlock)
+        }
+    }
+
     /// Gives one pane the focus and takes it from the rest.
     public func focus(_ block: BlockID) {
         focusedBlock = block
         for (id, pane) in panes {
-            pane.setFocus(id == block)
+            pane.setFocus(id == block, windowActive: isWindowFocused)
         }
         updateFocusAppearance()
-        if let pane = panes[block] {
+        if isWindowFocused, let pane = panes[block] {
             window?.makeFirstResponder(pane.view)
         }
     }

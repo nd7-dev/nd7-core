@@ -773,3 +773,76 @@ printf '\033[1;1HFINAL_CLEAN_LINE_1\033[K\r\n\033[2;1HFINAL_CLEAN_LINE_2\033[K\r
     drop(owner);
     daemon.stop_via_rpc();
 }
+
+#[test]
+fn osc_7501_program_status_updates_attention_and_emits_block_status_changed() {
+    let daemon = DaemonGuard::start("osc7501-status");
+    let mut owner = ControlClient::connect(&daemon.owner_sock(), None).unwrap();
+    let mut events = ControlClient::connect(&daemon.owner_sock(), None).unwrap();
+    events.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let _: serde_json::Value = events
+        .call("session.attach", &serde_json::json!({}))
+        .unwrap();
+
+    // Simulate an `agy` turn: working -> blocked (command approval) -> working -> done.
+    let script = concat!(
+        "printf '\\033]7501;state=working:app=agy\\007'; sleep 0.05; ",
+        "printf '\\033]7501;state=blocked:kind=permission:app=agy\\007'; sleep 0.05; ",
+        "printf '\\033]7501;state=working:app=agy\\007'; sleep 0.05; ",
+        "printf '\\033]7501;state=done:app=agy\\007'; sleep 0.1"
+    );
+    let created: SessionCreateResult = owner
+        .call(
+            "session.create",
+            &SessionCreateParams {
+                label: Some("agy-osc7501".to_owned()),
+                argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()]),
+                cwd: Some("/private/tmp".to_owned()),
+                cols: Some(80),
+                rows: Some(24),
+                no_sandbox: true,
+            },
+        )
+        .unwrap();
+
+    let mut observed_states: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match events.read_event() {
+            Ok(ev) if ev.event == "block.status_changed" => {
+                if ev.payload.get("block").and_then(|v| v.as_str())
+                    == Some(&created.block_id.to_string())
+                    && let Some(st) = ev.payload.get("state").and_then(|v| v.as_str())
+                {
+                    observed_states.push(st.to_owned());
+                    if st == "done" {
+                        break;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    assert_eq!(
+        observed_states,
+        vec!["working", "blocked", "working", "done"],
+        "expected OSC 7501 status transitions to emit block.status_changed events"
+    );
+
+    let view: SessionView = owner
+        .call(
+            "session.view",
+            &serde_json::json!({ "session": created.session.id }),
+        )
+        .unwrap();
+    let blk = &view.windows[0].blocks[0];
+    assert_eq!(blk.attention_state, nd7_proto::layout::AgentAttentionState::Done);
+    assert_eq!(blk.agent_name.as_deref(), Some("antigravity"));
+    assert_eq!(blk.completion_seq, 1);
+
+    drop(events);
+    drop(owner);
+    daemon.stop_via_rpc();
+}

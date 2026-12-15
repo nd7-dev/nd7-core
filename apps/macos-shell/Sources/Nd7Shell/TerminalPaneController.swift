@@ -32,6 +32,7 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     private let backend: any Nd7Backend
     private let surface: any TerminalSurface
     private var subscription: OutputSubscription?
+    private var lastSurfaceFocus: Bool?
 
     public init(backend: any Nd7Backend, block: BlockID, factory: any TerminalSurfaceFactory) {
         self.backend = backend
@@ -50,10 +51,18 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
         }
     }
 
+    /// Updates the terminal surface's DECSET 1004 focus state only when it
+    /// actually changes so background layout passes never spam `CSI I`/`CSI O`.
+    public func setSurfaceFocus(_ focused: Bool) {
+        guard lastSurfaceFocus != focused else { return }
+        lastSurfaceFocus = focused
+        surface.setFocus(focused)
+    }
+
     /// Gives the pane the focus or takes it away, and tells the backend when
     /// it is the pane the user is in.
-    public func setFocus(_ focused: Bool) {
-        surface.setFocus(focused)
+    public func setFocus(_ focused: Bool, windowActive: Bool = true) {
+        setSurfaceFocus(focused && windowActive)
         if focused {
             backend.focusBlock(block)
         }

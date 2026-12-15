@@ -469,4 +469,85 @@ struct NotificationCenterTests {
         #expect(center.handleBell(blockID: agyBid, sessions: sessions, isBlockActivelyFocused: false))
         #expect(spy.delivered.count == 1)
     }
+
+    @Test func zshShellPromptBellIsIgnoredAndOverlappingAttentionSignalsDeduplicate() throws {
+        let (settings, suite) = try makeSettings()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var clock = Date(timeIntervalSince1970: 6_000)
+        let spy = SpySink()
+        let center = AimNotificationCenter(settings: settings, sink: spy, now: { clock })
+
+        let zshBid = BlockID(rawValue: "blk_zsh")
+        let zshWid = WindowID(rawValue: "win_zsh")
+        let agyBid = BlockID(rawValue: "blk_agy_burst")
+        let agyWid = WindowID(rawValue: "win_agy_burst")
+        let otherWin = WindowID(rawValue: "win_other")
+
+        func makeSessions(agyAttention: AgentAttentionState) -> [Session] {
+            let zshBlock = Block(
+                id: zshBid,
+                label: "zsh",
+                workingDirectory: "/tmp/proj",
+                program: .zsh,
+                isAtShellPrompt: true
+            )
+            let agyBlock = Block(
+                id: agyBid,
+                label: "agy",
+                workingDirectory: "/tmp/proj",
+                program: .antigravity,
+                attentionState: agyAttention
+            )
+            return [
+                Session(
+                    label: "Session 1",
+                    windows: [
+                        Window(id: zshWid, label: "zsh", layout: .leaf(zshBid), blocks: [zshBid: zshBlock], focusedBlock: zshBid),
+                        Window(id: agyWid, label: "Antigravity", layout: .leaf(agyBid), blocks: [agyBid: agyBlock], focusedBlock: agyBid),
+                    ]
+                )
+            ]
+        }
+
+        let initial = makeSessions(agyAttention: .working)
+        center.reconcile(sessions: initial, activeWindowID: otherWin, isAppKeyAndActive: false)
+
+        // Idle zsh prompt bell is ignored just like generic .shell.
+        #expect(!center.handleBell(blockID: zshBid, sessions: initial, isBlockActivelyFocused: false))
+        #expect(spy.delivered.isEmpty)
+
+        // Simulating agy with notifications enabled: BEL + OSC 9 + OSC 7501 blocked in one burst.
+        #expect(center.handleBell(blockID: agyBid, sessions: initial, isBlockActivelyFocused: false))
+        #expect(spy.delivered.count == 1)
+        #expect(spy.delivered[0].kind == .bell)
+        #expect(spy.delivered[0].sound == true)
+        let attentionID = spy.delivered[0].id
+
+        // OSC 9 arriving 50ms later upgrades the same notification ID silently (no double sound).
+        clock = clock.addingTimeInterval(0.05)
+        center.handleOSCNotification(
+            title: "",
+            body: "Antigravity CLI needs tool confirmation",
+            blockID: agyBid,
+            sessions: initial,
+            isBlockActivelyFocused: false
+        )
+        #expect(spy.delivered.count == 2)
+        #expect(spy.delivered[1].kind == .osc)
+        #expect(spy.delivered[1].id == attentionID)
+        #expect(spy.delivered[1].sound == false)
+        #expect(spy.delivered[1].body == "Antigravity CLI needs tool confirmation")
+
+        // OSC 7501 blocked arriving right after does NOT fire a third duplicate banner.
+        clock = clock.addingTimeInterval(0.05)
+        let blockedSessions = makeSessions(agyAttention: .blocked)
+        center.reconcile(sessions: blockedSessions, activeWindowID: otherWin, isAppKeyAndActive: false)
+        #expect(spy.delivered.count == 2)
+
+        // Approving the command (blocked -> working) clears the delivered attention banner.
+        clock = clock.addingTimeInterval(1.0)
+        center.reconcile(sessions: initial, activeWindowID: otherWin, isAppKeyAndActive: false)
+        #expect(spy.removedIDs.contains(attentionID))
+    }
 }
