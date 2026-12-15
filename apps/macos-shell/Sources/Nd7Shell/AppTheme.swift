@@ -201,9 +201,28 @@ public enum ThemeCatalog {
         ]
     )
 
-    /// All built-in themes: Aim Dark, Aim Light, and all 41 bundled Rex themes.
+    /// Night Owl dark theme (midnight navy `#011627`, crisp ice-blue foreground).
+    public static let nightOwl = AppTheme(
+        id: "nightowl",
+        name: "Night Owl",
+        appearance: .dark,
+        background: "#011627",
+        foreground: "#D6DEEB",
+        cursor: "#80A4C2",
+        cursorText: "#011627",
+        selectionBackground: "#1D3B53",
+        selectionForeground: "#D6DEEB",
+        ansi: [
+            "#E0E0E0", "#EF5350", "#22DA6E", "#C5E478",
+            "#82AAFF", "#C792EA", "#21C7A8", "#FFFFFF",
+            "#575656", "#EF5350", "#22DA6E", "#FFEB95",
+            "#82AAFF", "#C792EA", "#7FDBCA", "#FFFFFF",
+        ]
+    )
+
+    /// All built-in themes: Aim Dark, Aim Light, Night Owl, and all 41 bundled Rex themes.
     public static let all: [AppTheme] = {
-        var themes = [aimDark, aimLight]
+        var themes = [aimDark, aimLight, nightOwl]
         if let url = Bundle.module.url(forResource: "themes", withExtension: "json"),
            let data = try? Data(contentsOf: url),
            let decoded = try? JSONDecoder().decode([AppTheme].self, from: data)

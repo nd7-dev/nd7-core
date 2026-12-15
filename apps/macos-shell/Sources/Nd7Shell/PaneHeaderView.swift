@@ -365,7 +365,7 @@ public final class PaneHeaderView: NSView {
 /// shines cleanly through both header and terminal.
 @MainActor
 final class PaneCardView: NSView {
-    private static let cornerRadius: CGFloat = 11
+    static let cornerRadius: CGFloat = 11
 
     let header = PaneHeaderView()
     private let contentContainer = NSView()
@@ -378,6 +378,7 @@ final class PaneCardView: NSView {
     private var headerVisible = true
     private var contentPadding: CGFloat = 8
     private var backgroundOpacity: Double = 1.0
+    private var animationStyle: AimAnimationStyle = .snappy
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -429,7 +430,11 @@ final class PaneCardView: NSView {
         self.backgroundOpacity = clamped
         let isTranslucent = clamped < 0.999
 
-        layer?.shadowOpacity = theme.isDark ? (isTranslucent ? 0.32 : 0.42) : 0.16
+        // Core Animation fills `shadowPath` solid black *behind* the entire
+        // layer—which darkens translucent terminal cards into opaque mud.
+        // Drop the shadow in translucent mode and let the crisp 1 px specular
+        // rim define the floating card edge cleanly (matching Rex).
+        layer?.shadowOpacity = isTranslucent ? 0 : (theme.isDark ? 0.42 : 0.16)
         contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
         surroundFillView.layer?.backgroundColor = theme.backgroundNSColor
             .withAlphaComponent(CGFloat(clamped)).cgColor
@@ -453,11 +458,16 @@ final class PaneCardView: NSView {
         layOutChildren()
     }
 
+    func setAnimationStyle(_ style: AimAnimationStyle) {
+        animationStyle = style
+    }
+
     func setFocused(_ focused: Bool, showRing: Bool) {
+        let changed = isFocusedState != focused || showRingState != showRing
         isFocusedState = focused
         showRingState = showRing
         header.setEmphasized(!showRing || focused, showFocusBar: false)
-        updateBorderAppearance()
+        updateBorderAppearance(animated: changed && window != nil && animationStyle.isEnabled)
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -465,14 +475,30 @@ final class PaneCardView: NSView {
         layOutChildren()
     }
 
-    private func updateBorderAppearance() {
-        if showRingState && isFocusedState {
-            contentContainer.layer?.borderWidth = 1.5
-            contentContainer.layer?.borderColor = theme.focusRingColor.cgColor
-        } else {
-            contentContainer.layer?.borderWidth = 1
-            contentContainer.layer?.borderColor = theme.cardBorderColor.cgColor
+    private func updateBorderAppearance(animated: Bool = false) {
+        let targetWidth: CGFloat = (showRingState && isFocusedState) ? 1.5 : 1.0
+        let targetColor: CGColor = (showRingState && isFocusedState)
+            ? theme.focusRingColor.cgColor
+            : theme.cardBorderColor.cgColor
+
+        if animated, let containerLayer = contentContainer.layer {
+            let duration = 0.14 * animationStyle.durationMultiplier
+            let colorAnim = CABasicAnimation(keyPath: "borderColor")
+            colorAnim.fromValue = containerLayer.borderColor
+            colorAnim.toValue = targetColor
+            colorAnim.duration = duration
+            colorAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            containerLayer.add(colorAnim, forKey: "borderColor")
+
+            let widthAnim = CABasicAnimation(keyPath: "borderWidth")
+            widthAnim.fromValue = containerLayer.borderWidth
+            widthAnim.toValue = targetWidth
+            widthAnim.duration = duration
+            widthAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            containerLayer.add(widthAnim, forKey: "borderWidth")
         }
+        contentContainer.layer?.borderWidth = targetWidth
+        contentContainer.layer?.borderColor = targetColor
     }
 
     private func layOutChildren() {

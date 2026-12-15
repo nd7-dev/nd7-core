@@ -61,11 +61,13 @@ multiplexer commands (nd7d):
   split [OPTS] [-- CMD]      split a block (--split right|left|down|up, --ratio, --wait)
   send [--submit] [TEXT]     send text (and optional Enter atomically) to a block
   send-key KEY...            send named terminal keys to a block
-  capture [OPTS]             capture a block's scrollback and screen (--format text|vt, --trim)
+  capture [OPTS]             capture a block's scrollback and screen (--format text|vt|unwrapped, --trim)
   wait [--for DUR] [TARGET]  wait for a block to exit and return its exit code
   kill SESSION...            destroy one or more sessions (resolves all targets first)
   events [-s S] [--all]      stream monotonic server events (--json emits flushed NDJSON)
-  block <respawn|close|label> manage an individual block
+  session <new|ls|inspect|rename|kill>  manage multiplexer sessions
+  window <new|ls|inspect|rename|close>  manage windows (tabs)
+  block <ls|inspect|rename|status|respawn|close|label> manage blocks (panes)
   grant <add|remove|list>    manage cross-block capability grants (owner only)
   api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
   server <start|stop|status> manage the background nd7d daemon";
@@ -172,6 +174,8 @@ fn main() -> ExitCode {
         Some("wait") => mux::cmd_wait(args),
         Some("kill") => mux::cmd_kill(args),
         Some("events") => mux::cmd_events(args),
+        Some("session") => mux::cmd_session(args),
+        Some("window") => mux::cmd_window(args),
         Some("block") => mux::cmd_block(args),
         Some("grant") => mux::cmd_grant(args),
         Some("api") => mux::cmd_api(args),
@@ -196,8 +200,21 @@ fn record(inv: Invocation) -> Result<()> {
     io::stdin().read_to_string(&mut raw)?;
 
     let input: HookInput = raw.parse()?;
+    let hook_event_name = input.common.hook_event_name.clone();
+    let transcript_path = input.common.transcript_path.clone();
+    let raw_map = input.raw.clone();
     let event = Event::new(input, inv);
+    let session_id = event.session_id.clone();
     SessionLog::open(&event.session_id)?.append(event)?;
+
+    // Best-effort ~2 ms attention hint to nd7d.sock when running inside a block.
+    // Strictly time-bounded (50 ms) and errors are swallowed so hooks never block or fail.
+    mux::push_record_attention_hint(
+        &hook_event_name,
+        &raw_map,
+        transcript_path.as_deref(),
+        &session_id,
+    );
     Ok(())
 }
 

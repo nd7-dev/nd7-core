@@ -31,6 +31,17 @@ public final class PaneLayoutView: NSView {
     public var onToggleZoom: ((BlockID) -> Void)?
     public var onClose: ((BlockID) -> Void)?
     public var onResizeSplit: ((SplitID, Double) -> Void)?
+    public var onLayoutChanged: (() -> Void)?
+
+    /// Returns the frames and corner radii of all visible pane cards converted
+    /// into `targetView`'s coordinate space, used to punch translucent card
+    /// areas out of the window's back-layer tint so panes never double-blend.
+    func visibleCardRects(in targetView: NSView) -> [(rect: CGRect, cornerRadius: CGFloat)] {
+        cards.values.compactMap { card in
+            guard !card.isHidden, card.frame.width > 0, card.frame.height > 0 else { return nil }
+            return (convert(card.frame, to: targetView), PaneCardView.cornerRadius)
+        }
+    }
 
     private var layout: SplitNode?
     private var zoomedBlock: BlockID?
@@ -45,6 +56,14 @@ public final class PaneLayoutView: NSView {
     private var contentPadding: CGFloat = 8
     /// Live terminal background opacity (`0.0..=1.0`).
     private var backgroundOpacity: Double = 1.0
+    /// Live motion style applied to split/zoom layout transitions and focus borders.
+    public var animationStyle: AimAnimationStyle = .snappy {
+        didSet {
+            for card in cards.values {
+                card.setAnimationStyle(animationStyle)
+            }
+        }
+    }
 
     /// Applies the active theme, header visibility, internal terminal padding,
     /// and background opacity to all visible panes and split dividers.
@@ -83,6 +102,10 @@ public final class PaneLayoutView: NSView {
         isSandboxed: Bool,
         zoomedBlock: BlockID?
     ) {
+        let hadLayout = self.layout != nil
+        let previousVisible = Set(cards.compactMap { $0.value.isHidden ? nil : $0.key })
+        let previousZoom = self.zoomedBlock
+
         for (block, card) in cards where panes[block] == nil {
             card.detachTerminal()
             card.removeFromSuperview()
@@ -107,7 +130,12 @@ public final class PaneLayoutView: NSView {
                 addSubview(card)
             }
         }
-        layOutPanes()
+        let nextVisible = Set(Self.effectiveLayout(of: layout, zoomed: zoomedBlock).leaves)
+        let shouldAnimate = hadLayout
+            && window != nil
+            && animationStyle.isEnabled
+            && (previousVisible != nextVisible || previousZoom != zoomedBlock)
+        layOutPanes(animated: shouldAnimate)
         updateFocusAppearance()
     }
 
@@ -183,6 +211,7 @@ public final class PaneLayoutView: NSView {
     private func makeCard(for block: BlockID) -> PaneCardView {
         let card = PaneCardView()
         card.applyTheme(theme, backgroundOpacity: backgroundOpacity)
+        card.setAnimationStyle(animationStyle)
         card.setHeaderVisible(showHeaders)
         card.setContentPadding(contentPadding)
         card.header.onClick = { [weak self] in self?.focus(block) }
@@ -193,7 +222,7 @@ public final class PaneLayoutView: NSView {
         return card
     }
 
-    private func layOutPanes() {
+    private func layOutPanes(animated: Bool = false) {
         guard let layout else { return }
         let active = Self.effectiveLayout(of: layout, zoomed: zoomedBlock)
         // Each popped-up Liquid Glass pane sits over the translucent base
@@ -212,12 +241,44 @@ public final class PaneLayoutView: NSView {
             frames = Self.paneFrames(of: active, in: bounds, gap: 0)
         }
 
-        for (block, card) in cards {
-            if let frame = frames[block] {
-                card.isHidden = false
-                card.frame = frame
-            } else {
-                card.isHidden = true
+        if animated {
+            let duration = 0.16 * animationStyle.durationMultiplier
+            for (block, card) in cards {
+                if let frame = frames[block] {
+                    let wasHiddenOrZero = card.isHidden || card.frame.width < 1 || card.frame.height < 1
+                    card.isHidden = false
+                    if wasHiddenOrZero {
+                        card.frame = frame
+                        card.alphaValue = 0
+                    }
+                } else {
+                    card.isHidden = true
+                }
+            }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = duration
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                context.allowsImplicitAnimation = true
+                for (block, card) in cards {
+                    if let frame = frames[block] {
+                        card.animator().frame = frame
+                        card.animator().alphaValue = 1
+                    }
+                }
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    self?.onLayoutChanged?()
+                }
+            })
+        } else {
+            for (block, card) in cards {
+                if let frame = frames[block] {
+                    card.isHidden = false
+                    card.alphaValue = 1
+                    card.frame = frame
+                } else {
+                    card.isHidden = true
+                }
             }
         }
 
@@ -235,6 +296,7 @@ public final class PaneLayoutView: NSView {
                 addSubview(view)
             }
         }
+        onLayoutChanged?()
     }
 
     private func makeDividerView(for divider: SplitDivider) -> SplitDividerView {

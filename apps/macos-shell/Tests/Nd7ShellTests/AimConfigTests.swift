@@ -212,16 +212,28 @@ struct AimConfigTests {
         #expect(loaded.warnings.isEmpty)
         #expect(loaded.config == AimConfig())
         #expect(loaded.config.window.backgroundBlur)
+        #expect(loaded.config.window.blurRadius == 20)
+
+        // Ghostty-style numeric background_blur shorthand and explicit blur_radius both work.
+        let numericBlur = AimConfig.parse("[window]\nbackground_blur = 35\n")
+        #expect(numericBlur.warnings.isEmpty)
+        #expect(numericBlur.config.window.backgroundBlur)
+        #expect(numericBlur.config.window.blurRadius == 35)
+
+        let explicitBlur = AimConfig.parse("[window]\nblur_radius = 12\n")
+        #expect(explicitBlur.warnings.isEmpty)
+        #expect(explicitBlur.config.window.blurRadius == 12)
 
         // Boundary opacity values (0.0 and 1.0) are valid; out-of-range warns.
         let zero = AimConfig.parse("[window]\nopacity = 0.0\n")
         #expect(zero.warnings.isEmpty)
         #expect(zero.config.window.opacity == 0.0)
 
-        let invalid = AimConfig.parse("[window]\nopacity = 1.5\nbackground_blur = \"yes\"\n")
-        #expect(invalid.warnings.count == 2)
+        let invalid = AimConfig.parse("[window]\nopacity = 1.5\nbackground_blur = \"yes\"\nblur_radius = 200\n")
+        #expect(invalid.warnings.count == 3)
         #expect(invalid.config.window.opacity == 1.0)
         #expect(invalid.config.window.backgroundBlur)
+        #expect(invalid.config.window.blurRadius == 20)
     }
 
     @Test func watcherTriggersOnAtomicSaveAndRename() async throws {
@@ -332,6 +344,8 @@ struct AimConfigTests {
         settings.padding = 4
         settings.opacity = 0.80
         settings.backgroundBlur = true
+        settings.blurRadius = 24
+        settings.animationStyle = .subtle
         settings.cursorStyle = .underline
         settings.cursorBlink = true
         settings.copyOnSelect = true
@@ -361,6 +375,8 @@ struct AimConfigTests {
         #expect(reloaded.padding == 4)
         #expect(abs(reloaded.opacity - 0.80) < 0.001)
         #expect(reloaded.backgroundBlur)
+        #expect(reloaded.blurRadius == 24)
+        #expect(reloaded.animationStyle == .subtle)
         #expect(reloaded.cursorStyle == .underline)
         #expect(reloaded.cursorBlink)
         #expect(reloaded.copyOnSelect)

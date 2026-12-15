@@ -87,6 +87,76 @@ public final class SharedRenderContext: @unchecked Sendable {
     }
 }
 
+/// Converts macOS AppKit scroll wheel events (precise trackpad points or
+/// discrete mouse wheel notches) into whole terminal line steps without
+/// amplifying decaying momentum tail events into runaway scrolling.
+public struct ScrollAccumulator: Sendable {
+    private var remainder: Double = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        remainder = 0
+    }
+
+    /// Consumes one scroll event's vertical delta and returns the signed whole
+    /// line count to send to `nd7_surface_scroll` (positive = down/newer,
+    /// negative = up/scrollback).
+    public mutating func consume(
+        deltaY: Double,
+        hasPreciseDeltas: Bool,
+        cellHeightPoints: Double,
+        phase: NSEvent.Phase = [],
+        momentumPhase: NSEvent.Phase = []
+    ) -> Int32 {
+        if phase.contains(.began) || phase.contains(.mayBegin) || phase.contains(.cancelled) {
+            remainder = 0
+        }
+        guard deltaY.isFinite, deltaY != 0 else {
+            if phase.contains(.ended) || momentumPhase.contains(.ended) || momentumPhase.contains(.cancelled) {
+                remainder = 0
+            }
+            return 0
+        }
+
+        // Direction reversal clears stale remainder immediately so reversing
+        // scroll feels instant and never drags in the old direction.
+        if remainder != 0, (remainder > 0) != (deltaY > 0) {
+            remainder = 0
+        }
+
+        let scrolled: Int32
+        if hasPreciseDeltas {
+            let lineStep = max(12.0, cellHeightPoints.isFinite ? cellHeightPoints : 16.0)
+            remainder += deltaY
+            let whole = Int32((-remainder / lineStep).rounded(.towardZero))
+            if whole != 0 {
+                remainder += Double(whole) * lineStep
+            }
+            scrolled = whole
+        } else {
+            remainder += deltaY
+            let whole = Int32((-remainder).rounded(.towardZero))
+            if whole != 0 {
+                remainder += Double(whole)
+                scrolled = whole
+            } else if phase.isEmpty && momentumPhase.isEmpty {
+                // Single physical notched wheel click with fractional delta
+                // still moves one line in its direction.
+                remainder = 0
+                scrolled = deltaY > 0 ? -1 : 1
+            } else {
+                scrolled = 0
+            }
+        }
+
+        if momentumPhase.contains(.ended) || momentumPhase.contains(.cancelled) {
+            remainder = 0
+        }
+        return scrolled
+    }
+}
+
 /// A terminal drawn by `nd7-render` into a `CAMetalLayer`.
 ///
 /// The view owns the native surface and nothing else: output arrives through
@@ -168,6 +238,19 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     private var currentFontFamily: String?
     private let initialScrollbackBytes: UInt
 
+    /// Accumulates fractional trackpad pixel deltas across scroll events so
+    /// sub-pixel momentum tail ticks never turn into runaway line steps.
+    private var scrollAccumulator = ScrollAccumulator()
+
+    /// When `true` (used when backed by `nd7d`, which already owns the PTY and
+    /// answers VT queries on the server side), `write_pty` replies emitted
+    /// during `feed(_:)` are dropped so queries like `ESC [ 6 n` (CPR) are
+    /// never answered twice and leaked into the shell after a TUI exits.
+    public var suppressFeedAnswerback: Bool
+
+    /// `true` while `nd7_surface_feed` is executing synchronously on the main thread.
+    private var isFeedingOutput = false
+
     /// The text an input method is composing, empty when none is in flight.
     private var markedText = ""
 
@@ -195,6 +278,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         macosEditingShortcuts: Bool = true,
         backgroundOpacity: Double = 1.0,
         scrollbackBytes: UInt = 10 * 1024 * 1024,
+        suppressFeedAnswerback: Bool = false,
         sharedContext: SharedRenderContext? = nil,
         onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)?
     ) {
@@ -204,6 +288,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         self.macosEditingShortcuts = macosEditingShortcuts
         self.backgroundOpacity = Self.clampOpacity(backgroundOpacity)
         self.initialScrollbackBytes = scrollbackBytes
+        self.suppressFeedAnswerback = suppressFeedAnswerback
         super.init(frame: frameRect)
         self.fontSize = fontSize
         metalLayer.onPresented = onFrameOnScreen
@@ -291,6 +376,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                 MainActor.assumeIsolated {
                     let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
                         .takeUnretainedValue()
+                    if surface.suppressFeedAnswerback && surface.isFeedingOutput {
+                        return
+                    }
                     let data = Data(UnsafeBufferPointer(start: bytes, count: Int(length)))
                     surface.delegate?.surface(surface, didProduceInput: data)
                 }
@@ -395,6 +483,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         if onFramePresented != nil {
             lastFedChunk = vtBytes
         }
+        isFeedingOutput = true
+        defer { isFeedingOutput = false }
         vtBytes.withUnsafeBytes { raw in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             _ = nd7_surface_feed(surface, base, UInt(vtBytes.count))
@@ -651,14 +741,17 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func scrollWheel(with event: NSEvent) {
         guard let surface else { return }
-        // A trackpad reports pixels and a wheel reports lines, so the precise
-        // deltas are scaled down; either way a gesture small enough to round
-        // to nothing still moves one line, in its own direction.
-        let delta = event.hasPreciseScrollingDeltas
-            ? event.scrollingDeltaY / 10
-            : event.scrollingDeltaY
-        let lines = Int32((-delta).rounded(.towardZero))
-        let scrolled = lines != 0 ? lines : (delta > 0 ? -1 : (delta < 0 ? 1 : 0))
+        let scale = max(1.0, Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0))
+        let cellHeightPt = grid.cell_height_px > 0
+            ? Double(grid.cell_height_px) / scale
+            : max(12.0, Double(fontSize) * 1.25)
+        let scrolled = scrollAccumulator.consume(
+            deltaY: Double(event.scrollingDeltaY),
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+            cellHeightPoints: cellHeightPt,
+            phase: event.phase,
+            momentumPhase: event.momentumPhase
+        )
         guard scrolled != 0 else { return }
 
         let point = pixelPoint(of: event)
@@ -1086,6 +1179,7 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
     public var macosEditingShortcuts: Bool
     public var backgroundOpacity: Double
     public var scrollbackBytes: UInt
+    public var suppressFeedAnswerback: Bool
 
     public init(
         fontFamily: String? = nil,
@@ -1093,7 +1187,8 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
         optionAsAlt: Int32 = 2,
         macosEditingShortcuts: Bool = true,
         backgroundOpacity: Double = 1.0,
-        scrollbackBytes: UInt = 10 * 1024 * 1024
+        scrollbackBytes: UInt = 10 * 1024 * 1024,
+        suppressFeedAnswerback: Bool = false
     ) {
         self.fontFamily = fontFamily
         self.fontSize = fontSize
@@ -1101,6 +1196,7 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
         self.macosEditingShortcuts = macosEditingShortcuts
         self.backgroundOpacity = Nd7RenderSurface.clampOpacity(backgroundOpacity)
         self.scrollbackBytes = scrollbackBytes
+        self.suppressFeedAnswerback = suppressFeedAnswerback
     }
 
     /// The surface only draws, so neither the block nor its directory reaches
@@ -1114,6 +1210,7 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
             macosEditingShortcuts: macosEditingShortcuts,
             backgroundOpacity: backgroundOpacity,
             scrollbackBytes: scrollbackBytes,
+            suppressFeedAnswerback: suppressFeedAnswerback,
             sharedContext: sharedContext,
             onFrameOnScreen: nil
         )

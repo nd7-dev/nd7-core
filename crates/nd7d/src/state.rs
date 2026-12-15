@@ -14,15 +14,19 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use nd7_proto::{
     control::{ErrorCode, EventFrame, RpcError},
     id::{BlockId, SessionId, SplitId, WindowId, validate_label},
-    layout::{BlockView, FocusDirection, LayoutNode, SessionSummary, SessionView, WindowView},
+    layout::{
+        AgentAttentionState, BlockView, FocusDirection, LayoutNode, SessionSummary, SessionView,
+        WindowView,
+    },
     methods::{
         BlockCaptureParams, BlockCaptureResult, BlockCloseResult, BlockInputParams,
-        BlockInputResult, BlockRespawnParams, BlockSetLabelParams, Capability, GrantEntry,
-        GrantListParams, GrantListResult, GrantModifyParams, GrantRemoveResult, InputPart,
-        PrincipalInfo, SessionCloseWindowResult, SessionCreateParams, SessionCreateResult,
-        SessionListResult, SessionNewSplitParams, SessionNewSplitResult, SessionNewWindowParams,
-        SessionNewWindowResult, SessionResizePaneParams, SessionSetLabelParams,
-        SessionSwapBlocksParams, SessionZoomBlockParams,
+        BlockInputResult, BlockReportStatusParams, BlockRespawnParams, BlockSetLabelParams,
+        Capability, GrantEntry, GrantListParams, GrantListResult, GrantModifyParams,
+        GrantRemoveResult, InputPart, PrincipalInfo, SessionCloseWindowResult, SessionCreateParams,
+        SessionCreateResult, SessionListResult, SessionNewSplitParams, SessionNewSplitResult,
+        SessionNewWindowParams, SessionNewWindowResult, SessionResizePaneParams,
+        SessionSetLabelParams, SessionSwapBlocksParams, SessionZoomBlockParams,
+        WindowSetLabelParams,
     },
 };
 use rand_core::{OsRng, RngCore};
@@ -66,6 +70,11 @@ struct BlockEntry {
     /// 256-bit cryptographically random hex token; kept in memory only, never serialized.
     token: String,
     runtime: Arc<BlockRuntime>,
+    attention_state: AgentAttentionState,
+    agent_name: Option<String>,
+    agent_session_id: Option<String>,
+    state_change_seq: u64,
+    completion_seq: u64,
 }
 
 impl BlockEntry {
@@ -85,6 +94,11 @@ impl BlockEntry {
             rows,
             title: self.runtime.title(),
             creator: self.creator,
+            attention_state: self.attention_state,
+            agent_name: self.agent_name.clone(),
+            agent_session_id: self.agent_session_id.clone(),
+            state_change_seq: self.state_change_seq,
+            completion_seq: self.completion_seq,
         }
     }
 }
@@ -101,10 +115,12 @@ struct WindowEntry {
 impl WindowEntry {
     fn view(&self, index: usize) -> WindowView {
         let ordered_ids = tree::leaf_ids(&self.layout);
-        let blocks = ordered_ids
+        let blocks: Vec<BlockView> = ordered_ids
             .into_iter()
             .filter_map(|id| self.blocks.get(&id).map(BlockEntry::view))
             .collect();
+        let attention_state = AgentAttentionState::rollup(blocks.iter().map(|b| b.attention_state));
+        let completion_seq = blocks.iter().map(|b| b.completion_seq).max().unwrap_or(0);
         WindowView {
             id: self.id,
             label: self.label.clone(),
@@ -112,6 +128,8 @@ impl WindowEntry {
             layout: self.layout.clone(),
             focused_block: self.focused_block,
             zoomed_block: self.zoomed_block,
+            attention_state,
+            completion_seq,
             blocks,
         }
     }
@@ -127,29 +145,47 @@ struct SessionEntry {
 
 impl SessionEntry {
     fn view(&self) -> SessionView {
-        let windows = self
+        let windows: Vec<WindowView> = self
             .windows
             .iter()
             .enumerate()
             .map(|(i, w)| w.view(i))
             .collect();
+        let attention_state =
+            AgentAttentionState::rollup(windows.iter().map(|w| w.attention_state));
+        let completion_seq = windows.iter().map(|w| w.completion_seq).max().unwrap_or(0);
         SessionView {
             id: self.id,
             label: self.label.clone(),
             revision: self.revision,
             active_window: self.active_window,
+            attention_state,
+            completion_seq,
             windows,
         }
     }
 
     fn summary(&self) -> SessionSummary {
         let block_count = self.windows.iter().map(|w| w.blocks.len()).sum();
+        let attention_state = AgentAttentionState::rollup(
+            self.windows
+                .iter()
+                .flat_map(|w| w.blocks.values().map(|b| b.attention_state)),
+        );
+        let completion_seq = self
+            .windows
+            .iter()
+            .flat_map(|w| w.blocks.values().map(|b| b.completion_seq))
+            .max()
+            .unwrap_or(0);
         SessionSummary {
             id: self.id,
             label: self.label.clone(),
             revision: self.revision,
             window_count: self.windows.len(),
             block_count,
+            attention_state,
+            completion_seq,
         }
     }
 
@@ -502,6 +538,11 @@ impl ServerState {
             creator,
             token: token.clone(),
             runtime,
+            attention_state: AgentAttentionState::Unknown,
+            agent_name: None,
+            agent_session_id: None,
+            state_change_seq: 0,
+            completion_seq: 0,
         };
 
         let mut blocks = HashMap::new();
@@ -649,12 +690,90 @@ impl ServerState {
                         format!("session not found: {}", params.session),
                     )
                 })?;
-            let block_ids = inner.sessions[si].all_block_ids();
-            for bid in block_ids {
-                inner.require_capability(principal, bid, Capability::Lifecycle)?;
+            // Allow a block principal to rename its own session (even with siblings present).
+            // Renaming any other session still requires Owner or Lifecycle on all of its blocks.
+            let allowed = match principal {
+                Principal::Owner => true,
+                Principal::Block(caller) => {
+                    inner.sessions[si].contains_block(caller)
+                        || inner.sessions[si]
+                            .all_block_ids()
+                            .into_iter()
+                            .all(|bid| inner.has_capability(principal, bid, Capability::Lifecycle))
+                }
+            };
+            if !allowed {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "principal lacks permission to rename session {}",
+                        params.session
+                    ),
+                ));
             }
             let session = &mut inner.sessions[si];
             session.label = label;
+            session.revision += 1;
+            session.view()
+        };
+        self.emit_event(
+            "session.updated",
+            json!({ "session": view.id, "revision": view.revision }),
+        );
+        Ok(view)
+    }
+
+    pub fn window_set_label(
+        &self,
+        principal: Principal,
+        params: WindowSetLabelParams,
+    ) -> Result<SessionView, RpcError> {
+        let label = normalize_label(params.label)?;
+        let view = {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
+            let si = inner
+                .sessions
+                .iter()
+                .position(|s| s.id == params.session)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("session not found: {}", params.session),
+                    )
+                })?;
+            let wi = inner.sessions[si]
+                .windows
+                .iter()
+                .position(|w| w.id == params.window)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("window not found: {}", params.window),
+                    )
+                })?;
+            // Allow Owner, any block inside this window, or any caller holding Lifecycle
+            // on a block in this window.
+            let allowed = match principal {
+                Principal::Owner => true,
+                Principal::Block(caller) => {
+                    inner.sessions[si].windows[wi].blocks.contains_key(&caller)
+                        || inner.sessions[si].windows[wi]
+                            .blocks
+                            .keys()
+                            .any(|&bid| inner.has_capability(principal, bid, Capability::Lifecycle))
+                }
+            };
+            if !allowed {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "principal lacks permission to rename window {}",
+                        params.window
+                    ),
+                ));
+            }
+            let session = &mut inner.sessions[si];
+            session.windows[wi].label = label;
             session.revision += 1;
             session.view()
         };
@@ -755,6 +874,11 @@ impl ServerState {
                     creator,
                     token: token.clone(),
                     runtime,
+                    attention_state: AgentAttentionState::Unknown,
+                    agent_name: None,
+                    agent_session_id: None,
+                    state_change_seq: 0,
+                    completion_seq: 0,
                 },
             );
             session.windows.push(WindowEntry {
@@ -906,6 +1030,11 @@ impl ServerState {
                     creator,
                     token: token.clone(),
                     runtime,
+                    attention_state: AgentAttentionState::Unknown,
+                    agent_name: None,
+                    agent_session_id: None,
+                    state_change_seq: 0,
+                    completion_seq: 0,
                 },
             );
             window.zoomed_block = None;
@@ -1550,6 +1679,9 @@ impl ServerState {
                 .get_mut(&params.block)
                 .expect("block present");
             let old = std::mem::replace(&mut block.runtime, new_rt);
+            block.attention_state = AgentAttentionState::Unknown;
+            block.agent_name = None;
+            block.agent_session_id = None;
             let view = block.view();
             session.revision += 1;
             let sid = session.id;
@@ -1562,6 +1694,92 @@ impl ServerState {
         self.emit_event(
             "block.respawned",
             json!({ "session": session_id, "block": view.id, "revision": rev }),
+        );
+        Ok(view)
+    }
+
+    /// Updates a block's 5-state agent attention status.
+    ///
+    /// Security rule (F4): a `Principal::Block(caller)` may ONLY report status
+    /// for its own `caller` block (never sibling or child blocks). `Principal::Owner`
+    /// may report for any block.
+    pub fn block_report_status(
+        &self,
+        principal: Principal,
+        params: BlockReportStatusParams,
+    ) -> Result<BlockView, RpcError> {
+        match principal {
+            Principal::Owner => {}
+            Principal::Block(caller) if caller == params.block => {}
+            Principal::Block(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "block.report_status is only permitted for the caller's own block",
+                ));
+            }
+        }
+        let agent = normalize_label(params.agent)?;
+        let agent_session_id = normalize_label(params.agent_session_id)?;
+
+        let (session_id, window_id, view) = {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
+            let mut found = None;
+            'outer: for (si, s) in inner.sessions.iter().enumerate() {
+                for (wi, w) in s.windows.iter().enumerate() {
+                    if w.blocks.contains_key(&params.block) {
+                        found = Some((si, wi));
+                        break 'outer;
+                    }
+                }
+            }
+            let (si, wi) = found.ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("block not found: {}", params.block),
+                )
+            })?;
+            let session = &mut inner.sessions[si];
+            let window_id = session.windows[wi].id;
+            let block = session.windows[wi]
+                .blocks
+                .get_mut(&params.block)
+                .expect("block present");
+
+            let prev_state = block.attention_state;
+            block.attention_state = params.state;
+            if let Some(a) = agent {
+                block.agent_name = Some(a);
+            }
+            if let Some(asid) = agent_session_id {
+                block.agent_session_id = Some(asid);
+            }
+            if params.state != prev_state {
+                block.state_change_seq += 1;
+                if prev_state == AgentAttentionState::Working
+                    && matches!(
+                        params.state,
+                        AgentAttentionState::Done | AgentAttentionState::Idle
+                    )
+                {
+                    block.completion_seq += 1;
+                }
+                session.revision += 1;
+            }
+            let view = block.view();
+            (session.id, window_id, view)
+        };
+
+        self.emit_event(
+            "block.status_changed",
+            json!({
+                "session": session_id,
+                "window": window_id,
+                "block": view.id,
+                "state": view.attention_state,
+                "agent": view.agent_name,
+                "state_change_seq": view.state_change_seq,
+                "completion_seq": view.completion_seq,
+            }),
         );
         Ok(view)
     }

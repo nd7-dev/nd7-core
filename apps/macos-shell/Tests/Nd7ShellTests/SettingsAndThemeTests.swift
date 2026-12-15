@@ -21,12 +21,13 @@ struct SettingsAndThemeTests {
     }
 
     @Test func loadsAimBrandPresetsAndAll41BundledRexThemes() {
-        #expect(ThemeCatalog.all.count == 43)
+        #expect(ThemeCatalog.all.count == 44)
         #expect(ThemeCatalog.defaultTheme.id == "aim-dark")
         #expect(ThemeCatalog.defaultTheme.background == "#0D0E10")
         #expect(ThemeCatalog.defaultTheme.foreground == "#F2F2EE")
         #expect(ThemeCatalog.defaultTheme.cursor == "#24A148")
         #expect(ThemeCatalog.all.contains { $0.id == "aim-light" && $0.appearance == .light })
+        #expect(ThemeCatalog.all.contains { $0.id == "nightowl" && $0.background == "#011627" })
         #expect(ThemeCatalog.all.contains { $0.id == "ink-meridian" && $0.appearance == .dark })
         #expect(AimBrand.applicationIcon() != nil)
 

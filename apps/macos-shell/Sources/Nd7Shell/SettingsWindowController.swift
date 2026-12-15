@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 
+import Nd7CoreModel
 import Nd7TerminalSurface
 
 /// Sections shown in the ND7 Settings window sidebar.
@@ -321,6 +322,45 @@ private struct InterfaceSettingsPane: View {
                 subtitle: "Blur the desktop behind translucent terminal panes ([window] background_blur in config.toml).",
                 isOn: $settings.backgroundBlur
             )
+            Divider().opacity(0.25)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Blur radius")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Behind-window Gaussian blur strength ([window] blur_radius in config.toml; 20 matches Rex).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Slider(value: $settings.blurRadius, in: 0...100, step: 1)
+                    .frame(width: 120)
+                    .disabled(!settings.backgroundBlur)
+                Text("\(Int(settings.blurRadius))%")
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 42, alignment: .trailing)
+            }
+            .opacity(settings.backgroundBlur ? 1.0 : 0.5)
+        }
+
+        SettingsCard(title: "Motion & Animations") {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Animation style")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Smooth sidebar, overlay, selection, and pane transitions ([window] animation_style in config.toml).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("Animation style", selection: $settings.animationStyle) {
+                    Text("Snappy").tag(AimAnimationStyle.snappy)
+                    Text("Subtle").tag(AimAnimationStyle.subtle)
+                    Text("None").tag(AimAnimationStyle.none)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 195)
+            }
         }
     }
 }

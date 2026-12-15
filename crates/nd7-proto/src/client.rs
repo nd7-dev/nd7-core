@@ -101,6 +101,11 @@ impl ControlClient {
         self.stream.set_read_timeout(timeout)
     }
 
+    /// Sets an optional write timeout on the underlying socket.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_write_timeout(timeout)
+    }
+
     /// Sends a raw JSON-RPC request and waits for its matching response.
     pub fn call_raw(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {
         let id = self.next_id;

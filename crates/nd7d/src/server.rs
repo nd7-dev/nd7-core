@@ -4,7 +4,7 @@
 
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -20,14 +20,15 @@ use nd7_proto::{
     },
     id::{BlockId, SessionId},
     methods::{
-        BlockCaptureParams, BlockCloseParams, BlockInputParams, BlockRespawnParams,
-        BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability, DataAttachParams,
-        DataAttachResult, GrantListParams, GrantModifyParams, HelpAllResult, ServerStopResult,
-        ServerVersionResult, ServerWhoamiResult, SessionAttachParams, SessionAttachResult,
-        SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams, SessionDestroyResult,
-        SessionFocusBlockParams, SessionFocusDirectionParams, SessionNewSplitParams,
-        SessionNewWindowParams, SessionResizePaneParams, SessionSetLabelParams,
-        SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams, all_method_docs,
+        BlockCaptureParams, BlockCloseParams, BlockInputParams, BlockReportStatusParams,
+        BlockRespawnParams, BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability,
+        DataAttachParams, DataAttachResult, GrantListParams, GrantModifyParams, HelpAllResult,
+        ServerStopResult, ServerVersionResult, ServerWhoamiResult, SessionAttachParams,
+        SessionAttachResult, SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams,
+        SessionDestroyResult, SessionFocusBlockParams, SessionFocusDirectionParams,
+        SessionNewSplitParams, SessionNewWindowParams, SessionResizePaneParams,
+        SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams,
+        WindowSetLabelParams, all_method_docs,
     },
 };
 use serde::de::DeserializeOwned;
@@ -53,11 +54,50 @@ enum SocketKind {
     Block,
 }
 
-/// Bound listeners for `owner.sock` and `nd7d.sock`, cleaned up on drop.
+/// On-disk filesystem identity `(st_dev, st_ino)` recorded when binding a Unix
+/// socket so an exiting daemon never unlinks a replacement daemon's socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketFileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl SocketFileIdentity {
+    pub fn from_path(path: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
+/// Unlinks `path` only if it still exists with the exact `(st_dev, st_ino)` in
+/// `expected`. Returns `Ok(true)` if removed, `Ok(false)` if missing or replaced.
+pub fn unlink_if_matches(path: &Path, expected: SocketFileIdentity) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.dev() != expected.dev || meta.ino() != expected.ino {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Bound listeners for `owner.sock` and `nd7d.sock`, cleaned up on drop only
+/// when the on-disk `(dev, ino)` still matches the bound socket.
 pub struct SocketListeners {
     pub run_dir: PathBuf,
     pub owner_sock: PathBuf,
     pub block_sock: PathBuf,
+    owner_identity: SocketFileIdentity,
+    block_identity: SocketFileIdentity,
     owner_listener: UnixListener,
     block_listener: UnixListener,
 }
@@ -82,6 +122,7 @@ impl SocketListeners {
 
         let owner_listener = UnixListener::bind(&owner_sock)?;
         fs::set_permissions(&owner_sock, fs::Permissions::from_mode(0o600))?;
+        let owner_identity = SocketFileIdentity::from_path(&owner_sock)?;
 
         let block_listener = match UnixListener::bind(&block_sock) {
             Ok(l) => {
@@ -89,23 +130,26 @@ impl SocketListeners {
                 l
             }
             Err(e) => {
-                let _ = fs::remove_file(&owner_sock);
+                let _ = unlink_if_matches(&owner_sock, owner_identity);
                 return Err(e);
             }
         };
+        let block_identity = SocketFileIdentity::from_path(&block_sock)?;
 
         Ok(Self {
             run_dir: run_dir.to_path_buf(),
             owner_sock,
             block_sock,
+            owner_identity,
+            block_identity,
             owner_listener,
             block_listener,
         })
     }
 
     pub fn unlink_sockets(&self) {
-        let _ = fs::remove_file(&self.owner_sock);
-        let _ = fs::remove_file(&self.block_sock);
+        let _ = unlink_if_matches(&self.owner_sock, self.owner_identity);
+        let _ = unlink_if_matches(&self.block_sock, self.block_identity);
     }
 }
 
@@ -605,6 +649,9 @@ async fn dispatch_rpc(
         "session.set_label" => parse_params::<SessionSetLabelParams>(req.params)
             .and_then(|p| state.session_set_label(principal, p))
             .and_then(to_val),
+        "window.set_label" => parse_params::<WindowSetLabelParams>(req.params)
+            .and_then(|p| state.window_set_label(principal, p))
+            .and_then(to_val),
         "session.new_window" => parse_params::<SessionNewWindowParams>(req.params)
             .and_then(|p| state.session_new_window(principal, p))
             .and_then(to_val),
@@ -651,6 +698,9 @@ async fn dispatch_rpc(
             .and_then(to_val),
         "block.respawn" => parse_params::<BlockRespawnParams>(req.params)
             .and_then(|p| state.block_respawn(principal, p))
+            .and_then(to_val),
+        "block.report_status" => parse_params::<BlockReportStatusParams>(req.params)
+            .and_then(|p| state.block_report_status(principal, p))
             .and_then(to_val),
         "grant.add" => parse_params::<GrantModifyParams>(req.params)
             .and_then(|p| state.grant_add(principal, p))
@@ -824,4 +874,40 @@ async fn read_data_frame_async<R: AsyncReadExt + Unpin>(
         reader.read_exact(buf).await?;
     }
     Ok(Some(header[4]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlink_if_matches_removes_own_file_and_spares_replaced_inode() {
+        let dir = std::env::temp_dir().join(format!("nd7d-sock-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("owner.sock");
+        fs::write(&path, "old").unwrap();
+        let old_id = SocketFileIdentity::from_path(&path).unwrap();
+
+        // Replace via rename from a fresh file so the new path gets a distinct inode.
+        let replacement = dir.join("owner.sock.new");
+        fs::write(&replacement, "new").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let new_id = SocketFileIdentity::from_path(&path).unwrap();
+        assert_ne!(old_id, new_id);
+
+        // Old daemon shutdown must NOT unlink the replacement daemon's file.
+        assert!(!unlink_if_matches(&path, old_id).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+
+        // New daemon shutdown with matching identity DOES unlink it.
+        assert!(unlink_if_matches(&path, new_id).unwrap());
+        assert!(!path.exists());
+
+        // Second unlink is a clean no-op.
+        assert!(!unlink_if_matches(&path, new_id).unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
