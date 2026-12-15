@@ -108,9 +108,29 @@ impl BlockRuntime {
             .stdout(Stdio::from(stdout_fd))
             .stderr(Stdio::from(stderr_fd))
             .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env("TERM_PROGRAM", "Aim")
+            .env_remove("TERM_PROGRAM_VERSION")
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_WINDOW")
+            .env_remove("REX_SERVER")
             .env("ND7_BLOCK", spec.block_id.to_string())
             .env("ND7_SERVER", &spec.block_sock)
             .env("ND7_TOKEN", &spec.token);
+
+        // Strip non-interactive pager/editor overrides inherited when `Aim.app`
+        // or `nd7d` was launched from an agent/scripted shell so interactive
+        // commands like `git log` use the user's real pager (`delta` / `less`).
+        if std::env::var("PAGER").ok().as_deref() == Some("cat") {
+            cmd.env_remove("PAGER");
+        }
+        if std::env::var("GIT_PAGER").ok().as_deref() == Some("cat") {
+            cmd.env_remove("GIT_PAGER");
+        }
+        if std::env::var("GIT_EDITOR").ok().as_deref() == Some("false") {
+            cmd.env_remove("GIT_EDITOR");
+        }
 
         // Create a new session and acquire the slave PTY (fd 0) as the
         // controlling terminal in the child process before exec.
