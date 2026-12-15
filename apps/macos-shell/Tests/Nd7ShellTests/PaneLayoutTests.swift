@@ -98,4 +98,40 @@ struct PaneLayoutTests {
         #expect(PaneLayoutView.ratio(for: CGPoint(x: 200, y: 260), along: .vertical, in: rect) == 0.1)
         #expect(PaneLayoutView.ratio(for: CGPoint(x: 200, y: 40), along: .vertical, in: rect) == 0.9)
     }
+
+    @Test func computesDirectionalSplitEntranceOffsetsFromDeepestSeam() {
+        // Single-leaf window lifts gently upward (starts below final position).
+        let singleOffset = PaneLayoutView.splitEntranceOffset(for: left, in: .leaf(left))
+        #expect(singleOffset.dx == 0)
+        #expect(singleOffset.dy < 0)
+
+        // Horizontal split: right pane starts slightly left (toward the vertical seam).
+        let horiz = split(.horizontal)
+        #expect(PaneLayoutView.splitEntranceOffset(for: right, in: horiz).dx < 0)
+        #expect(PaneLayoutView.splitEntranceOffset(for: left, in: horiz).dx > 0)
+
+        // Vertical split (AppKit y grows upward): bottom pane (`second`) starts slightly up (dy > 0).
+        let vert = split(.vertical)
+        #expect(PaneLayoutView.splitEntranceOffset(for: right, in: vert).dy > 0)
+        #expect(PaneLayoutView.splitEntranceOffset(for: left, in: vert).dy < 0)
+
+        // Nested split resolves the deepest parent split axis.
+        let bottom = BlockID()
+        let nested = SplitNode.split(
+            id: SplitID(),
+            axis: .horizontal,
+            ratio: 0.5,
+            first: .leaf(left),
+            second: .split(
+                id: SplitID(),
+                axis: .vertical,
+                ratio: 0.5,
+                first: .leaf(right),
+                second: .leaf(bottom)
+            )
+        )
+        let nestedBottom = PaneLayoutView.splitEntranceOffset(for: bottom, in: nested)
+        #expect(nestedBottom.dx == 0)
+        #expect(nestedBottom.dy > 0)
+    }
 }

@@ -504,12 +504,25 @@ final class PaneCardView: NSView {
     private func layOutChildren() {
         contentContainer.frame = bounds
         surroundFillView.frame = bounds
-        layer?.shadowPath = CGPath(
+        let nextShadowPath = CGPath(
             roundedRect: bounds,
             cornerWidth: Self.cornerRadius,
             cornerHeight: Self.cornerRadius,
             transform: nil
         )
+        if NSAnimationContext.current.allowsImplicitAnimation,
+           NSAnimationContext.current.duration > 0,
+           let layer,
+           let oldShadowPath = layer.shadowPath
+        {
+            let anim = CABasicAnimation(keyPath: "shadowPath")
+            anim.fromValue = oldShadowPath
+            anim.toValue = nextShadowPath
+            anim.duration = NSAnimationContext.current.duration
+            anim.timingFunction = NSAnimationContext.current.timingFunction
+            layer.add(anim, forKey: "shadowPath")
+        }
+        layer?.shadowPath = nextShadowPath
 
         let headerHeight = headerVisible ? min(PaneHeaderView.height, bounds.height) : 0
         header.frame = NSRect(
@@ -541,6 +554,17 @@ final class PaneCardView: NSView {
             // only the header + padding ring at `backgroundOpacity` without
             // double-blending behind the premultiplied Metal layer.
             path.addRect(terminalFrame)
+        }
+        if NSAnimationContext.current.allowsImplicitAnimation,
+           NSAnimationContext.current.duration > 0,
+           let oldPath = surroundMask.path
+        {
+            let pathAnim = CABasicAnimation(keyPath: "path")
+            pathAnim.fromValue = oldPath
+            pathAnim.toValue = path
+            pathAnim.duration = NSAnimationContext.current.duration
+            pathAnim.timingFunction = NSAnimationContext.current.timingFunction
+            surroundMask.add(pathAnim, forKey: "path")
         }
         surroundMask.frame = bounds
         surroundMask.path = path

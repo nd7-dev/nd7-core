@@ -456,6 +456,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         updateRailVisibility(animated: true)
     }
 
+    /// Tracks the reason for the next window-stage transition (new window, new
+    /// session, or regular window switch) so `PaneLayoutView` picks the matching
+    /// choreography on the upcoming `layOut()` pass.
+    private var pendingPaneTransition: PaneTransitionHint = .automatic
+
     /// Opens a shell in a new window of the session the screen is already in (⌘T),
     /// inheriting the active pane's working directory.
     @objc public func newWindowAction(_ sender: Any?) {
@@ -468,7 +473,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             workingDirectory: currentWorkingDirectory(),
             program: .shell
         )
-        if let window { show(window) }
+        if let window {
+            pendingPaneTransition = .newWindow
+            show(window)
+        }
     }
 
     /// Opens a shell in a session of its own (⇧⌘N), inheriting the active
@@ -480,6 +488,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             program: .shell
         )
         if let window = backend.sessions.first(where: { $0.id == session })?.windows.first {
+            pendingPaneTransition = .newSession
             show(window.id)
         }
     }
@@ -1561,6 +1570,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             workingDirectory: currentWorkingDirectory(),
             program: .shell
         ) {
+            pendingPaneTransition = .newWindow
             show(id)
         }
     }
@@ -1585,6 +1595,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             workingDirectory: dir,
             program: .shell
         ) {
+            pendingPaneTransition = .newWindow
             show(id)
         }
     }
@@ -1614,6 +1625,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             workingDirectory: dir,
             program: .shell
         ) {
+            pendingPaneTransition = .newWindow
             show(id)
         }
     }
@@ -1801,6 +1813,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             shown.id = target.id
         }
         host.title = target.label
+        let transition = pendingPaneTransition
+        pendingPaneTransition = .automatic
         paneLayout.show(
             layout: target.layout,
             blocks: target.blocks,
@@ -1808,7 +1822,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 panes[block] = registry.pane(for: block)
             },
             isSandboxed: backend.isSandboxed,
-            zoomedBlock: target.zoomedBlock
+            zoomedBlock: target.zoomedBlock,
+            transition: transition
         )
         if switcherView == nil && quickActionsView == nil && railEditing.target == nil,
            let focused = target.focusedBlock
