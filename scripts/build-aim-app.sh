@@ -30,7 +30,7 @@ fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p nd7d --bin nd7d
-    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin nd7
+    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin nd7 --bin nd7-exec
     swift build -c release --package-path "$PKG_DIR"
 fi
 
@@ -40,11 +40,13 @@ RESOURCE_BUNDLE="$BIN_DIR/nd7-macos-shell_Nd7Shell.bundle"
 ICON_SRC="$ROOT_DIR/assets/brand/Aim.icns"
 ND7D_BIN="$ROOT_DIR/target/release/nd7d"
 ND7_BIN="$ROOT_DIR/target/release/nd7"
+ND7_EXEC_BIN="$ROOT_DIR/target/release/nd7-exec"
 
 test -x "$EXECUTABLE" || { echo "Missing executable at $EXECUTABLE" >&2; exit 1; }
 test -f "$ICON_SRC" || { echo "Missing icon at $ICON_SRC" >&2; exit 1; }
 test -x "$ND7D_BIN" || { echo "Missing nd7d binary at $ND7D_BIN" >&2; exit 1; }
 test -x "$ND7_BIN" || { echo "Missing nd7 binary at $ND7_BIN" >&2; exit 1; }
+test -x "$ND7_EXEC_BIN" || { echo "Missing nd7-exec binary at $ND7_EXEC_BIN" >&2; exit 1; }
 
 rm -rf "$OUT_APP"
 mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources"
@@ -52,7 +54,8 @@ mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources"
 cp "$EXECUTABLE" "$OUT_APP/Contents/MacOS/Aim"
 cp "$ND7D_BIN" "$OUT_APP/Contents/MacOS/nd7d"
 cp "$ND7_BIN" "$OUT_APP/Contents/MacOS/nd7"
-chmod +x "$OUT_APP/Contents/MacOS/Aim" "$OUT_APP/Contents/MacOS/nd7d" "$OUT_APP/Contents/MacOS/nd7"
+cp "$ND7_EXEC_BIN" "$OUT_APP/Contents/MacOS/nd7-exec"
+chmod +x "$OUT_APP/Contents/MacOS/Aim" "$OUT_APP/Contents/MacOS/nd7d" "$OUT_APP/Contents/MacOS/nd7" "$OUT_APP/Contents/MacOS/nd7-exec"
 cp "$ICON_SRC" "$OUT_APP/Contents/Resources/Aim.icns"
 
 if [[ -d "$RESOURCE_BUNDLE" ]]; then
@@ -95,4 +98,4 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --deep --sign - "$OUT_APP" >/dev/null
-echo "Built $OUT_APP (with bundled nd7d + nd7)"
+echo "Built $OUT_APP (with bundled nd7d + nd7 + nd7-exec)"
