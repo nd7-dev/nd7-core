@@ -152,6 +152,27 @@ impl JsonSchema for AgentAttentionState {
     }
 }
 
+/// Metadata about a single running process inside a block's PTY.
+///
+/// Matches Rex's `process_changed` security rule: never exposes arbitrary CLI
+/// arguments beyond `argv0` and interpreter `script` because flags/args can
+/// contain secrets or tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoked_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv0: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
 /// Read-only view of a single block (pane).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BlockView {
@@ -182,6 +203,10 @@ pub struct BlockView {
     pub state_change_seq: u64,
     #[serde(default)]
     pub completion_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_process: Option<ProcessInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_ancestors: Vec<ProcessInfo>,
 }
 
 /// Read-only view of a single window (tab) and its tiled split layout.

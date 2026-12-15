@@ -81,10 +81,15 @@ impl BlockEntry {
     fn view(&self) -> BlockView {
         let (cols, rows) = self.runtime.dims();
         let exit = self.runtime.exit_state();
+        let fg = self.runtime.foreground_snapshot();
         BlockView {
             id: self.id,
             label: self.label.clone(),
-            cwd: self.runtime.cwd.to_string_lossy().into_owned(),
+            cwd: fg
+                .foreground
+                .as_ref()
+                .and_then(|p| p.cwd.clone())
+                .unwrap_or_else(|| self.runtime.cwd.to_string_lossy().into_owned()),
             argv: self.runtime.argv.clone(),
             pid: Some(self.runtime.pid()),
             alive: !exit.exited,
@@ -99,6 +104,8 @@ impl BlockEntry {
             agent_session_id: self.agent_session_id.clone(),
             state_change_seq: self.state_change_seq,
             completion_seq: self.completion_seq,
+            foreground_process: fg.foreground,
+            process_ancestors: fg.ancestors,
         }
     }
 }
@@ -355,6 +362,42 @@ impl ServerState {
 
     pub fn current_seq(&self) -> u64 {
         self.next_seq.load(Ordering::Relaxed).saturating_sub(1)
+    }
+
+    /// Polls live foreground processes for all alive blocks and emits
+    /// `block.process_changed` only when a block's foreground process, cwd, or
+    /// ancestor chain changed.
+    pub fn poll_foreground_processes(&self) {
+        let live: Vec<(SessionId, WindowId, BlockId, Arc<BlockRuntime>)> = {
+            let inner = self.inner.lock().expect("state lock poisoned");
+            let mut out = Vec::new();
+            for s in &inner.sessions {
+                for w in &s.windows {
+                    for b in w.blocks.values() {
+                        if !b.runtime.exit_state().exited {
+                            out.push((s.id, w.id, b.id, Arc::clone(&b.runtime)));
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        for (session_id, window_id, block_id, runtime) in live {
+            if let Some(snap) = runtime.refresh_foreground() {
+                self.emit_event(
+                    "block.process_changed",
+                    json!({
+                        "session": session_id,
+                        "window": window_id,
+                        "block": block_id,
+                        "generation": snap.generation,
+                        "foreground": snap.foreground,
+                        "ancestors": snap.ancestors,
+                    }),
+                );
+            }
+        }
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<EventFrame> {

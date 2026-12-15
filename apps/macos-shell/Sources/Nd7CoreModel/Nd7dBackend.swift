@@ -156,9 +156,10 @@ public final class Nd7dBackend: Nd7Backend {
             let focus: Bool
             let no_sandbox: Bool
         }
+        let explicitLabel: String? = (label.isEmpty || label == "Shell") ? nil : label
         let params = Params(
             session: session.rawValue,
-            label: label.isEmpty ? nil : label,
+            label: explicitLabel,
             argv: defaultArgv(),
             cwd: workingDirectory.isEmpty ? nil : workingDirectory,
             focus: true,
@@ -169,8 +170,8 @@ public final class Nd7dBackend: Nd7Backend {
                 "session.new_window", params: params
             )
             let winID = WindowID(rawValue: res.windowId)
-            if !label.isEmpty {
-                windowLabels[winID] = label
+            if let explicitLabel {
+                windowLabels[winID] = explicitLabel
             }
             upsertSessionView(res.session)
             return winID
@@ -499,11 +500,32 @@ public final class Nd7dBackend: Nd7Backend {
 
     private func handleLiveOutput(_ data: Data, from block: BlockID) {
         emit(data, from: block)
+        guard let current = currentBlock(block) else { return }
+
+        // Semantic agent attention from `nd7d` owns status when present.
+        if current.attentionState != .unknown {
+            return
+        }
+        // An idle interactive shell prompt never shows a loading indicator.
+        if current.isAtShellPrompt {
+            idleTimers[block]?.cancel()
+            idleTimers.removeValue(forKey: block)
+            if case .busy = current.activity {
+                setActivity(.idle, for: block)
+            }
+            return
+        }
+
         let now = Date()
-        lastOutput[block] = now
         let isEcho = lastInput[block].map { now.timeIntervalSince($0) < Self.echoWindowSeconds } ?? false
         if !isEcho {
+            lastOutput[block] = now
             setActivity(.busy, for: block)
+            scheduleIdleCheck(for: block)
+        } else if case .busy = current.activity {
+            // Keep the idle check alive instead of letting echo output leave
+            // `.busy` stuck forever after the earlier timer wakes up early.
+            lastOutput[block] = now
             scheduleIdleCheck(for: block)
         }
     }
@@ -512,12 +534,22 @@ public final class Nd7dBackend: Nd7Backend {
         idleTimers[block]?.cancel()
         let quiet = Self.quietPeriodSeconds
         idleTimers[block] = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(quiet))
-            guard !Task.isCancelled, let self else { return }
-            if let last = self.lastOutput[block], Date().timeIntervalSince(last) >= quiet {
-                if case .busy = self.currentBlock(block)?.activity {
+            while !Task.isCancelled {
+                guard let self else { return }
+                let elapsed = self.lastOutput[block].map { Date().timeIntervalSince($0) } ?? quiet
+                let remaining = quiet - elapsed
+                if remaining > 0.01 {
+                    try? await Task.sleep(for: .seconds(remaining))
+                    continue
+                }
+                if let current = self.currentBlock(block),
+                   current.attentionState == .unknown,
+                   case .busy = current.activity
+                {
                     self.setActivity(.idle, for: block)
                 }
+                self.idleTimers.removeValue(forKey: block)
+                return
             }
         }
     }

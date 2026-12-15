@@ -1032,7 +1032,14 @@ impl FontEngine {
         constrain_icon: bool,
         atlas: &mut GlyphAtlas,
     ) -> CachedGlyph {
-        self.rasterize_glyph(font_idx, glyph_id, synthetic_bold, wide, constrain_icon, atlas)
+        self.rasterize_glyph(
+            font_idx,
+            glyph_id,
+            synthetic_bold,
+            wide,
+            constrain_icon,
+            atlas,
+        )
     }
 
     pub(crate) fn select_font_for_char(
@@ -1404,16 +1411,49 @@ pub(crate) fn is_nerd_font_codepoint(ch: char) -> bool {
         || cp == 0x2B58
 }
 
+/// Determine whether a grapheme cluster should prefer color emoji presentation
+/// per Unicode UTS #51 (matching Ghostty `vt-1.1.0`):
+/// - Explicit `VS15` (`U+FE0E`) forces monochrome text presentation.
+/// - Explicit `VS16` (`U+FE0F`), keycap (`U+20E3`), skin-tone modifiers
+///   (`U+1F3FB..=U+1F3FF`), and Regional Indicators (`U+1F1E6..=U+1F1FF`)
+///   request color emoji presentation.
+/// - Bare symbols in `U+2300..=U+23FF`, `U+2600..=U+27BF`, `U+2B00..=U+2BFF`,
+///   and `U+1F300..=U+1FAFF` prefer emoji only when their default Unicode
+///   `Emoji_Presentation` is wide (`codepoint_width == 2`), keeping text-default
+///   symbols (`✓`, `✗`, `★`, `♥`, `⚠`, `✂`, etc.) monochrome and foreground-tinted.
+/// - `ZWJ` (`U+200D`) triggers emoji only alongside an emoji/pictographic base
+///   (never on Arabic or Indic script joiners).
 pub(crate) fn is_likely_emoji(text: &str) -> bool {
-    if text.contains('\u{FE0F}') || text.contains('\u{200D}') {
-        return true;
+    let mut has_vs15 = false;
+    let mut has_vs16_or_mod = false;
+    let mut has_zwj = false;
+    let mut has_pictographic = false;
+    let mut has_default_emoji = false;
+
+    for ch in text.chars() {
+        let cp = ch as u32;
+        match cp {
+            0xFE0E => has_vs15 = true,
+            0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF => has_vs16_or_mod = true,
+            0x200D => has_zwj = true,
+            0x1F1E6..=0x1F1FF => {
+                has_pictographic = true;
+                has_default_emoji = true;
+            }
+            0x2300..=0x23FF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F300..=0x1FAFF => {
+                has_pictographic = true;
+                if nd7term::width::codepoint_width(cp) == 2 {
+                    has_default_emoji = true;
+                }
+            }
+            _ => {}
+        }
     }
-    text.chars().any(|c| {
-        let cp = c as u32;
-        (0x1F300..=0x1FAFF).contains(&cp)
-            || (0x2600..=0x27BF).contains(&cp)
-            || (0x1F1E6..=0x1F1FF).contains(&cp)
-    })
+
+    if has_vs15 {
+        return false;
+    }
+    has_vs16_or_mod || has_default_emoji || (has_zwj && has_pictographic)
 }
 
 /// Simple box/area downscaler for oversized monochrome icon alpha masks.
@@ -1615,6 +1655,9 @@ mod tests {
         };
         let native =
             engine.insert_mask_glyph(key_small, &small, 8, 8, 2, 10, false, true, &mut atlas);
-        assert_eq!((native.width, native.height, native.left, native.top), (8, 8, 2, 10));
+        assert_eq!(
+            (native.width, native.height, native.left, native.top),
+            (8, 8, 2, 10)
+        );
     }
 }

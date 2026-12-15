@@ -183,9 +183,14 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut proc_poll = tokio::time::interval(std::time::Duration::from_millis(400));
+    proc_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = proc_poll.tick() => {
+                state.poll_foreground_processes();
+            }
             res = listeners.owner_listener.accept() => {
                 match res {
                     Ok((stream, _)) => {

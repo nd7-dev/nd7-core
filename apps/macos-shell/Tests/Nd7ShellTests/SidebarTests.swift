@@ -28,4 +28,44 @@ struct SidebarTests {
     @Test func fillsAGapRatherThanCountingOn() {
         #expect(MainWindowController.nextSessionLabel(taken: ["Session 2"]) == "Session 1")
     }
+
+    @Test func classifiesForegroundProcessesAndPreservesAgentAcrossChildTools() {
+        // Idle zsh prompt uses directory name and sets isAtShellPrompt = true.
+        let zsh = BlockProcessInfo(pid: 100, name: "zsh", argv0: "-zsh", cwd: "/Users/me/code/nd7-core")
+        let idle = BlockProcessInfo.classify(foreground: zsh, homeDirectory: "/Users/me")
+        #expect(idle.kind == .shell)
+        #expect(idle.displayName == "nd7-core")
+        #expect(idle.isAtShellPrompt)
+
+        // Node running claude script is classified as Claude Code.
+        let claude = BlockProcessInfo(
+            pid: 200, name: "node", script: "/opt/homebrew/bin/claude", cwd: "/Users/me/code/nd7"
+        )
+        let c = BlockProcessInfo.classify(foreground: claude)
+        #expect(c.kind == .claude)
+        #expect(c.displayName == "Claude Code")
+        #expect(!c.isAtShellPrompt)
+
+        // Child git/zsh spawned by Antigravity keeps Antigravity badge via ancestors.
+        let childGit = BlockProcessInfo(pid: 301, name: "git", argv0: "git")
+        let agyParent = BlockProcessInfo(pid: 300, name: "agy", argv0: "agy")
+        let nested = BlockProcessInfo.classify(foreground: childGit, ancestors: [agyParent])
+        #expect(nested.kind == .antigravity)
+        #expect(nested.displayName == "Antigravity")
+        #expect(!nested.isAtShellPrompt)
+
+        // Standalone Neovim / Cargo / SSH / Docker.
+        #expect(BlockProcessInfo.classify(foreground: BlockProcessInfo(pid: 400, name: "nvim")).kind == .neovim)
+        #expect(BlockProcessInfo.classify(foreground: BlockProcessInfo(pid: 401, name: "cargo")).kind == .rust)
+        #expect(BlockProcessInfo.classify(foreground: BlockProcessInfo(pid: 402, name: "ssh")).kind == .ssh)
+        #expect(BlockProcessInfo.classify(foreground: BlockProcessInfo(pid: 403, name: "docker")).kind == .docker)
+    }
+
+    @Test func everyProgramKindHasValidNerdGlyphAndTint() {
+        for kind in ProgramKind.allCases {
+            let badge = sidebarBadge(for: kind)
+            #expect(!badge.nerdGlyph.isEmpty)
+            #expect(!badge.sfSymbol.isEmpty)
+        }
+    }
 }

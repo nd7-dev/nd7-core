@@ -1,10 +1,292 @@
-/// What a block is running. The sidebar picks its icon from this.
-public enum ProgramKind: String, Hashable, Sendable {
+import Foundation
+
+/// What a block is running. The sidebar and pane header pick their badge icon
+/// and color from this.
+public enum ProgramKind: String, CaseIterable, Hashable, Sendable {
     case shell
     case claude
     case codex
     case antigravity
     case gemini
+    case opencode
+    case neovim
+    case vim
+    case git
+    case ssh
+    case docker
+    case rust
+    case python
+    case node
+    case go
+    case monitor
+    case pager
+
+    /// Whether this program is a coding agent whose identity should stay pinned
+    /// on the window even while it runs child shell/build/git tool calls.
+    public var isAgent: Bool {
+        switch self {
+        case .claude, .codex, .antigravity, .gemini, .opencode:
+            true
+        default:
+            false
+        }
+    }
+}
+
+/// Server-reported 5-state agent attention rollup (`blocked > working > done > idle > unknown`).
+public enum AgentAttentionState: String, Codable, Hashable, Sendable {
+    case unknown
+    case idle
+    case working
+    case done
+    case blocked
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = AgentAttentionState(rawValue: raw) ?? .unknown
+    }
+
+    public var priority: Int {
+        switch self {
+        case .unknown: 0
+        case .idle: 1
+        case .done: 2
+        case .working: 3
+        case .blocked: 4
+        }
+    }
+
+    public static func rollup<S: Sequence>(_ states: S) -> AgentAttentionState
+    where S.Element == AgentAttentionState {
+        states.max(by: { $0.priority < $1.priority }) ?? .unknown
+    }
+}
+
+/// Live process metadata reported by `nd7d` (`block.process_changed` / `BlockView`).
+public struct BlockProcessInfo: Codable, Hashable, Sendable {
+    public let pid: UInt32
+    public let name: String
+    public let path: String?
+    public let invokedPath: String?
+    public let argv0: String?
+    public let script: String?
+    public let cwd: String?
+
+    enum CodingKeys: String, CodingKey {
+        case pid
+        case name
+        case path
+        case invokedPath = "invoked_path"
+        case argv0
+        case script
+        case cwd
+    }
+
+    public init(
+        pid: UInt32,
+        name: String,
+        path: String? = nil,
+        invokedPath: String? = nil,
+        argv0: String? = nil,
+        script: String? = nil,
+        cwd: String? = nil
+    ) {
+        self.pid = pid
+        self.name = name
+        self.path = path
+        self.invokedPath = invokedPath
+        self.argv0 = argv0
+        self.script = script
+        self.cwd = cwd
+    }
+
+    /// Classifies a block's live foreground process and ancestor chain into a
+    /// `(ProgramKind, displayName, isAtShellPrompt)` tuple, matching Rex:
+    ///
+    /// 1. Explicit `agentName` or any agent in `foreground` / `ancestors` wins
+    ///    so running child `zsh`/`git`/`cargo` tool calls never cause the row
+    ///    icon or label to flicker away from Claude / Antigravity / Codex.
+    /// 2. Otherwise classifies the foreground process (`script`, `invokedPath`,
+    ///    `argv0`, `name`, `path`).
+    /// 3. At an idle interactive shell prompt (`zsh`/`bash`/`fish`), sets
+    ///    `isAtShellPrompt = true` and labels the window with the current
+    ///    directory's folder name (or `~` at `$HOME`).
+    public static func classify(
+        foreground: BlockProcessInfo?,
+        ancestors: [BlockProcessInfo] = [],
+        agentName: String? = nil,
+        fallbackArgv: [String] = [],
+        cwd: String? = nil,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> (kind: ProgramKind, displayName: String, isAtShellPrompt: Bool) {
+        if let agentName, let agent = classifyAgentToken(agentName) {
+            return (agent.kind, agent.label, false)
+        }
+
+        // Check foreground first, then walk ancestors for an owning agent.
+        if let fg = foreground {
+            if let agent = classifyAgent(fg) {
+                return (agent.kind, agent.label, false)
+            }
+            for anc in ancestors {
+                if let agent = classifyAgent(anc) {
+                    return (agent.kind, agent.label, false)
+                }
+            }
+            return classifyForegroundNonAgent(fg, cwd: fg.cwd ?? cwd, homeDirectory: homeDirectory)
+        }
+
+        // Fallback when no live foreground info is present (e.g. local backend or tests).
+        let joined = fallbackArgv.joined(separator: " ").lowercased()
+        if let agent = classifyAgentToken(joined) {
+            return (agent.kind, agent.label, false)
+        }
+        return (.shell, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), false)
+    }
+
+    private static func candidateTokens(for info: BlockProcessInfo) -> [String] {
+        var tokens: [String] = []
+        if let script = info.script, !script.isEmpty {
+            tokens.append(URL(fileURLWithPath: script).lastPathComponent.lowercased())
+            tokens.append(script.lowercased())
+        }
+        if let invoked = info.invokedPath, !invoked.isEmpty {
+            tokens.append(URL(fileURLWithPath: invoked).lastPathComponent.lowercased())
+            tokens.append(invoked.lowercased())
+        }
+        if let argv0 = info.argv0, !argv0.isEmpty {
+            let trimmed = argv0.hasPrefix("-") ? String(argv0.dropFirst()) : argv0
+            tokens.append(URL(fileURLWithPath: trimmed).lastPathComponent.lowercased())
+        }
+        if !info.name.isEmpty {
+            tokens.append(info.name.lowercased())
+        }
+        if let path = info.path, !path.isEmpty {
+            tokens.append(path.lowercased())
+        }
+        return tokens
+    }
+
+    private static func classifyAgent(_ info: BlockProcessInfo) -> (kind: ProgramKind, label: String)? {
+        for token in candidateTokens(for: info) {
+            if let match = classifyAgentToken(token) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    private static func classifyAgentToken(_ raw: String) -> (kind: ProgramKind, label: String)? {
+        let lower = raw.lowercased()
+        if lower == "claude" || lower.contains("claude-code") || lower.contains("/claude") || lower.hasPrefix("claude") {
+            return (.claude, "Claude Code")
+        }
+        if lower == "agy" || lower.hasPrefix("agy-") || lower.contains("antigravity") || lower.contains("/agy") {
+            return (.antigravity, "Antigravity")
+        }
+        if lower == "codex" || lower.contains("/codex") || lower.hasPrefix("codex-") {
+            return (.codex, "Codex")
+        }
+        if lower == "gemini" || lower.contains("gemini-cli") || lower.contains("/gemini") {
+            return (.gemini, "Gemini")
+        }
+        if lower == "opencode" || lower.contains("/opencode") {
+            return (.opencode, "OpenCode")
+        }
+        return nil
+    }
+
+    private static func classifyForegroundNonAgent(
+        _ info: BlockProcessInfo,
+        cwd: String?,
+        homeDirectory: String
+    ) -> (kind: ProgramKind, displayName: String, isAtShellPrompt: Bool) {
+        let primaryName: String = {
+            if let script = info.script, !script.isEmpty {
+                let base = URL(fileURLWithPath: script).lastPathComponent
+                if !base.isEmpty { return base }
+            }
+            if let invoked = info.invokedPath, !invoked.isEmpty {
+                let base = URL(fileURLWithPath: invoked).lastPathComponent
+                if !base.isEmpty { return base }
+            }
+            if let argv0 = info.argv0, !argv0.isEmpty {
+                let stripped = argv0.hasPrefix("-") ? String(argv0.dropFirst()) : argv0
+                let base = URL(fileURLWithPath: stripped).lastPathComponent
+                if !base.isEmpty { return base }
+            }
+            return info.name
+        }()
+
+        let lower = primaryName.lowercased()
+        let execLower = info.name.lowercased()
+
+        if isShellName(lower) && isShellName(execLower) {
+            return (.shell, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), true)
+        }
+        if lower == "nvim" || lower == "neovim" || execLower == "nvim" {
+            return (.neovim, "Neovim", false)
+        }
+        if lower == "vim" || lower == "vi" || lower == "mvim" {
+            return (.vim, "Vim", false)
+        }
+        if lower == "lazygit" {
+            return (.git, "lazygit", false)
+        }
+        if lower == "git" || lower == "gh" || lower == "tig" || lower == "jj" {
+            return (.git, primaryName, false)
+        }
+        if lower == "ssh" || lower == "mosh" || lower == "mosh-client" || lower == "sftp" || lower == "scp" {
+            return (.ssh, "SSH", false)
+        }
+        if lower == "docker" || lower == "podman" || lower == "kubectl" || lower == "k9s" || lower == "colima" {
+            return (.docker, primaryName, false)
+        }
+        if lower == "cargo" || lower == "rustc" || lower == "rustup" || lower == "rust-analyzer" {
+            return (.rust, primaryName == "cargo" ? "Cargo" : primaryName, false)
+        }
+        if lower == "python" || lower == "python3" || lower.hasPrefix("python3.") || lower == "ipython" || lower == "pytest" || lower == "uv" {
+            return (.python, primaryName.hasPrefix("python") ? "Python" : primaryName, false)
+        }
+        if lower == "bun" || lower == "deno" || lower == "node" || lower == "nodejs" || lower == "npm" || lower == "pnpm" || lower == "yarn" || lower == "tsx" {
+            let label = lower == "node" || lower == "nodejs" ? "Node" : (lower == "bun" ? "Bun" : primaryName)
+            return (.node, label, false)
+        }
+        if lower == "go" || lower == "gofmt" || lower == "dlv" {
+            return (.go, "Go", false)
+        }
+        if lower == "btop" || lower == "htop" || lower == "top" || lower == "btm" || lower == "glances" {
+            return (.monitor, primaryName, false)
+        }
+        if lower == "less" || lower == "man" || lower == "more" || lower == "bat" {
+            return (.pager, primaryName, false)
+        }
+        if isShellName(execLower) {
+            return (.shell, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), true)
+        }
+        return (.shell, primaryName.isEmpty ? "Shell" : primaryName, false)
+    }
+
+    private static func isShellName(_ lower: String) -> Bool {
+        let stripped = lower.hasPrefix("-") ? String(lower.dropFirst()) : lower
+        return ["zsh", "bash", "fish", "sh", "dash", "nu", "tcsh", "csh", "ksh", "login"].contains(stripped)
+    }
+
+    private static func shellDirectoryLabel(cwd: String?, homeDirectory: String) -> String {
+        guard let cwd, !cwd.isEmpty else { return "Shell" }
+        let trimmedHome = homeDirectory.count > 1 && homeDirectory.hasSuffix("/")
+            ? String(homeDirectory.dropLast())
+            : homeDirectory
+        let trimmedCwd = cwd.count > 1 && cwd.hasSuffix("/")
+            ? String(cwd.dropLast())
+            : cwd
+        if trimmedCwd == trimmedHome {
+            return "~"
+        }
+        let name = URL(fileURLWithPath: trimmedCwd).lastPathComponent
+        return name.isEmpty ? "Shell" : name
+    }
 }
 
 /// Whether a block is working, waiting, or finished.
@@ -21,6 +303,10 @@ public struct Block: Identifiable, Hashable, Sendable {
     public var workingDirectory: String
     public var program: ProgramKind
     public var activity: ActivityState
+    public var attentionState: AgentAttentionState
+    public var foregroundName: String?
+    public var isAtShellPrompt: Bool
+    public var completionSeq: UInt64
     public var sandbox: SandboxState
 
     /// The block that spawned this one, when an agent did. F4 hangs the
@@ -33,6 +319,10 @@ public struct Block: Identifiable, Hashable, Sendable {
         workingDirectory: String,
         program: ProgramKind = .shell,
         activity: ActivityState = .idle,
+        attentionState: AgentAttentionState = .unknown,
+        foregroundName: String? = nil,
+        isAtShellPrompt: Bool = false,
+        completionSeq: UInt64 = 0,
         sandbox: SandboxState? = nil,
         creator: BlockID? = nil
     ) {
@@ -41,6 +331,10 @@ public struct Block: Identifiable, Hashable, Sendable {
         self.workingDirectory = workingDirectory
         self.program = program
         self.activity = activity
+        self.attentionState = attentionState
+        self.foregroundName = foregroundName
+        self.isAtShellPrompt = isAtShellPrompt
+        self.completionSeq = completionSeq
         self.sandbox = sandbox ?? SandboxState(sandboxed: false, projectRoot: workingDirectory)
         self.creator = creator
     }
