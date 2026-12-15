@@ -1,6 +1,6 @@
 [package]
 name = "nd7d"
-version = "0.1.0"
+version = "0.1.0-canary.1"
 edition = "2024"
 license = "MIT"
 description = "Persistent terminal multiplexer daemon with per-block Seatbelt sandboxing"

@@ -642,9 +642,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 .foregroundColor: NSColor.secondaryLabelColor,
             ]
         )
+        let shortVersion =
+            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            ?? "0.1.0-canary.1"
         var options: [NSApplication.AboutPanelOptionKey: Any] = [
             .applicationName: AimBrand.productName,
-            .applicationVersion: "0.1.0",
+            .applicationVersion: shortVersion,
             .credits: credits,
         ]
         if let icon = AimBrand.applicationIcon() {
