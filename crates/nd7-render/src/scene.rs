@@ -34,6 +34,36 @@ pub struct CursorCell {
     pub height_px: f32,
 }
 
+/// Resolve a cursor viewport position to `(row_idx, logical_head_col, is_wide)`.
+/// When the cursor sits on the trailing half (`SpacerTail`) of a wide character,
+/// snap to the wide head at `col - 1` (matching Ghostty's wide-cell cursor).
+#[inline]
+fn resolve_cursor_span(
+    rows: &[nd7term::render::RenderRow],
+    cv: RenderCursorViewport,
+    vp_cols: usize,
+) -> Option<(usize, u16, bool)> {
+    let row = usize::from(cv.y);
+    let col = usize::from(cv.x);
+    if row >= rows.len() || col >= vp_cols {
+        return None;
+    }
+    if cv.wide_tail
+        && col > 0
+        && rows[row]
+            .raws
+            .get(col - 1)
+            .is_some_and(|c| c.wide() == CellWide::Wide)
+    {
+        return Some((row, cv.x - 1, true));
+    }
+    let wide = rows[row]
+        .raws
+        .get(col)
+        .is_some_and(|c| c.wide() == CellWide::Wide);
+    Some((row, cv.x, wide))
+}
+
 /// Locate the cell the cursor is drawn in, or `None` when the cursor is outside the viewport.
 ///
 /// DECTCEM visibility is ignored: a hidden cursor still has a position. [`Scene::build`] uses
@@ -51,21 +81,13 @@ pub fn cursor_cell(
     let vp_rows = usize::from(state.rows());
     let rows = all_rows.get(overscan_above..(overscan_above + vp_rows).min(all_rows.len()))?;
 
-    let row = usize::from(cv.y);
-    let col = usize::from(cv.x);
-    if row >= rows.len() || col >= usize::from(state.cols()) {
-        return None;
-    }
-    let wide = rows[row]
-        .raws
-        .get(col)
-        .is_some_and(|c| c.wide() == CellWide::Wide);
+    let (row, head_col, wide) = resolve_cursor_span(rows, cv, usize::from(state.cols()))?;
     let bidi = row_bidi_map(rows, row, usize::from(state.cols()));
     let vis_col = if wide {
-        bidi.logical_to_visual(cv.x)
-            .min(bidi.logical_to_visual(cv.x.saturating_add(1)))
+        bidi.logical_to_visual(head_col)
+            .min(bidi.logical_to_visual(head_col.saturating_add(1)))
     } else {
-        bidi.logical_to_visual(cv.x)
+        bidi.logical_to_visual(head_col)
     };
     Some(CursorCell {
         col: vis_col,
@@ -136,6 +158,7 @@ pub struct Scene {
     cache_atlas_gen: (u64, u64),
     cache_default_bg: Rgb,
     cache_default_fg: Rgb,
+    cache_translucent: bool,
     cache_assembled: bool,
     cache_cursor: (Option<RenderCursorViewport>, RenderCursorStyle, Rgb),
 }
@@ -166,6 +189,7 @@ impl Scene {
             cache_atlas_gen: (0, 0),
             cache_default_bg: Rgb::new(0, 0, 0),
             cache_default_fg: Rgb::new(0, 0, 0),
+            cache_translucent: false,
             cache_assembled: false,
             cache_cursor: (None, RenderCursorStyle::Block, Rgb::new(0, 0, 0)),
         }
@@ -260,6 +284,7 @@ impl Scene {
             atlas.color_atlas().generation(),
         );
 
+        let translucent = self.background_opacity < 1.0;
         let invalidate_all = state.dirty() == RenderDirty::Full
             || self.cache_state_ptr != state_ptr
             || self.cache_cols != vp_cols
@@ -268,7 +293,8 @@ impl Scene {
             || self.cache_font_gen != font_gen
             || self.cache_atlas_gen != start_atlas_gen
             || self.cache_default_bg != default_bg
-            || self.cache_default_fg != default_fg;
+            || self.cache_default_fg != default_fg
+            || self.cache_translucent != translucent;
 
         if self.row_layouts.len() < rows.len() {
             self.row_layouts.resize_with(rows.len(), RowLayout::default);
@@ -287,9 +313,12 @@ impl Scene {
             self.cache_assembled = false;
         }
 
+        let resolved_cursor = cursor_vp.and_then(|cv| resolve_cursor_span(rows, cv, vp_cols));
         let wanted_block_col = |r: usize| -> Option<u16> {
             if effective_cursor_style == RenderCursorStyle::Block {
-                cursor_vp.filter(|cv| usize::from(cv.y) == r).map(|cv| cv.x)
+                resolved_cursor
+                    .filter(|&(row, _, _)| row == r)
+                    .map(|(_, head_col, _)| head_col)
             } else {
                 None
             }
@@ -410,6 +439,7 @@ impl Scene {
                             colors,
                             default_bg,
                             default_fg,
+                            translucent,
                             metrics,
                             padding,
                             block_col,
@@ -450,9 +480,11 @@ impl Scene {
                             colors,
                             default_bg,
                             default_fg,
+                            translucent,
                             metrics,
                             padding,
                             block_col,
+                            atlas,
                             mask_inv,
                             color_inv,
                             &mut self.rects,
@@ -490,44 +522,36 @@ impl Scene {
         // 4. Cursor geometry (drawn after cell backgrounds; block cursor sits behind glyphs
         // because rects render in Pass 1 and glyphs render in Pass 2). Uses the already-built
         // `row_layouts[row].bidi` so we do not re-run UAX #9 bidi for the cursor row.
-        if let Some(cv) = cursor_vp {
-            let row = usize::from(cv.y);
-            let col = usize::from(cv.x);
-            if row < rows.len() && col < vp_cols {
-                let wide = rows[row]
-                    .raws
-                    .get(col)
-                    .is_some_and(|c| c.wide() == CellWide::Wide);
-                let bidi = &self.row_layouts[row].bidi;
-                let vis_col = if wide {
-                    bidi.logical_to_visual(cv.x)
-                        .min(bidi.logical_to_visual(cv.x.saturating_add(1)))
-                } else {
-                    bidi.logical_to_visual(cv.x)
-                };
-                let x = padding.0 + f32::from(vis_col) * cw;
-                let y = padding.1 + (row as f32) * ch;
-                let w = cw * if wide { 2.0 } else { 1.0 };
-                let col_lin = rgb_to_linear(cursor_rgb, 1.0);
-                let stroke = metrics.scale_factor.max(1.0).round();
+        if let Some((row, head_col, wide)) = resolved_cursor {
+            let bidi = &self.row_layouts[row].bidi;
+            let vis_col = if wide {
+                bidi.logical_to_visual(head_col)
+                    .min(bidi.logical_to_visual(head_col.saturating_add(1)))
+            } else {
+                bidi.logical_to_visual(head_col)
+            };
+            let x = padding.0 + f32::from(vis_col) * cw;
+            let y = padding.1 + (row as f32) * ch;
+            let w = cw * if wide { 2.0 } else { 1.0 };
+            let col_lin = rgb_to_linear(cursor_rgb, 1.0);
+            let stroke = metrics.scale_factor.max(1.0).round();
 
-                match effective_cursor_style {
-                    RenderCursorStyle::Block => {
-                        push_rect(&mut self.rects, x, y, w, ch, col_lin);
-                    }
-                    RenderCursorStyle::Bar => {
-                        push_rect(&mut self.rects, x, y, (stroke * 2.0).min(cw), ch, col_lin);
-                    }
-                    RenderCursorStyle::Underline => {
-                        let h = (stroke * 2.0).min(ch);
-                        push_rect(&mut self.rects, x, y + ch - h, w, h, col_lin);
-                    }
-                    RenderCursorStyle::BlockHollow => {
-                        push_rect(&mut self.rects, x, y, w, stroke, col_lin);
-                        push_rect(&mut self.rects, x, y + ch - stroke, w, stroke, col_lin);
-                        push_rect(&mut self.rects, x, y, stroke, ch, col_lin);
-                        push_rect(&mut self.rects, x + w - stroke, y, stroke, ch, col_lin);
-                    }
+            match effective_cursor_style {
+                RenderCursorStyle::Block => {
+                    push_rect(&mut self.rects, x, y, w, ch, col_lin);
+                }
+                RenderCursorStyle::Bar => {
+                    push_rect(&mut self.rects, x, y, (stroke * 2.0).min(cw), ch, col_lin);
+                }
+                RenderCursorStyle::Underline => {
+                    let h = (stroke * 2.0).min(ch);
+                    push_rect(&mut self.rects, x, y + ch - h, w, h, col_lin);
+                }
+                RenderCursorStyle::BlockHollow => {
+                    push_rect(&mut self.rects, x, y, w, stroke, col_lin);
+                    push_rect(&mut self.rects, x, y + ch - stroke, w, stroke, col_lin);
+                    push_rect(&mut self.rects, x, y, stroke, ch, col_lin);
+                    push_rect(&mut self.rects, x + w - stroke, y, stroke, ch, col_lin);
                 }
             }
         }
@@ -540,6 +564,7 @@ impl Scene {
         self.cache_atlas_gen = start_atlas_gen;
         self.cache_default_bg = default_bg;
         self.cache_default_fg = default_fg;
+        self.cache_translucent = translucent;
         self.cache_assembled = true;
         self.cache_cursor = cur_key;
     }
@@ -553,6 +578,7 @@ fn build_fast_row(
     colors: &nd7term::render::RenderColors,
     default_bg: Rgb,
     default_fg: Rgb,
+    translucent: bool,
     metrics: CellMetrics,
     padding: (f32, f32),
     block_cursor_col: Option<u16>,
@@ -569,7 +595,7 @@ fn build_fast_row(
     let row_y = pad_y + (y as f32) * ch;
     let cols = vp_cols.min(row.raws.len());
 
-    // 1. Run-merged non-default cell backgrounds.
+    // 1. Run-merged non-default cell backgrounds (plus explicit backgrounds when translucent).
     let mut run_start: Option<usize> = None;
     let mut run_rgb = default_bg;
     for x in 0..cols {
@@ -580,12 +606,15 @@ fn build_fast_row(
             Default::default()
         };
         let inverse = (style.flags & style_flags::INVERSE) != 0;
-        let mut bg = row.cell_bg_rgb(x, &colors.palette).unwrap_or(default_bg);
-        if inverse {
-            bg = row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg);
-        }
+        let explicit_bg = row.cell_bg_rgb(x, &colors.palette);
+        let bg = if inverse {
+            row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg)
+        } else {
+            explicit_bg.unwrap_or(default_bg)
+        };
+        let emit_bg = bg != default_bg || (translucent && (inverse || explicit_bg.is_some()));
 
-        if bg != default_bg {
+        if emit_bg {
             match run_start {
                 Some(_) if run_rgb == bg => {}
                 Some(start) => {
@@ -671,9 +700,10 @@ fn build_fast_row(
         let fg_alpha = if faint { 0.55 } else { 1.0 };
         let fg_linear = rgb_to_linear(fg_rgb, fg_alpha);
 
-        if flags != 0 {
+        if !invisible && flags != 0 {
             push_cell_decorations(
-                out_rects, &style, colors, fg_rgb, fg_alpha, fg_linear, cell_x, row_y, cw, metrics,
+                out_rects, out_glyphs, &style, colors, fg_rgb, fg_alpha, fg_linear, cell_x, row_y,
+                1, metrics, atlas, mask_inv, color_inv,
             );
         }
 
@@ -722,9 +752,11 @@ fn build_shaped_row(
     colors: &nd7term::render::RenderColors,
     default_bg: Rgb,
     default_fg: Rgb,
+    translucent: bool,
     metrics: CellMetrics,
     padding: (f32, f32),
     block_cursor_col: Option<u16>,
+    atlas: &mut GlyphAtlas,
     mask_inv: f32,
     color_inv: f32,
     out_rects: &mut Vec<RectInstance>,
@@ -736,7 +768,7 @@ fn build_shaped_row(
     let row_y = pad_y + (y as f32) * ch;
     let cols = vp_cols.min(row.raws.len());
 
-    // 1. Run-merged non-default cell backgrounds in visual order.
+    // 1. Run-merged non-default cell backgrounds in visual order (plus explicit when translucent).
     let mut run_start: Option<usize> = None;
     let mut run_rgb = default_bg;
     for vis_x in 0..cols {
@@ -748,12 +780,15 @@ fn build_shaped_row(
             Default::default()
         };
         let inverse = (style.flags & style_flags::INVERSE) != 0;
-        let mut bg = row.cell_bg_rgb(x, &colors.palette).unwrap_or(default_bg);
-        if inverse {
-            bg = row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg);
-        }
+        let explicit_bg = row.cell_bg_rgb(x, &colors.palette);
+        let bg = if inverse {
+            row.cell_fg_rgb(x, &colors.palette).unwrap_or(default_fg)
+        } else {
+            explicit_bg.unwrap_or(default_bg)
+        };
+        let emit_bg = bg != default_bg || (translucent && (inverse || explicit_bg.is_some()));
 
-        if bg != default_bg {
+        if emit_bg {
             match run_start {
                 Some(_) if run_rgb == bg => {}
                 Some(start) => {
@@ -855,7 +890,7 @@ fn build_shaped_row(
         }
         let style = row.styles.get(x).copied().unwrap_or_default();
         let flags = style.flags;
-        if flags == 0 {
+        if flags == 0 || (flags & style_flags::INVISIBLE) != 0 {
             continue;
         }
         let inverse = (flags & style_flags::INVERSE) != 0;
@@ -871,7 +906,7 @@ fn build_shaped_row(
         let fg_alpha = if faint { 0.55 } else { 1.0 };
         let fg_linear = rgb_to_linear(fg_rgb, fg_alpha);
 
-        let cell_span = if wide == CellWide::Wide { 2.0 } else { 1.0 };
+        let cell_cols = if wide == CellWide::Wide { 2u32 } else { 1u32 };
         let vis_x = if wide == CellWide::Wide {
             row_layout
                 .bidi
@@ -882,6 +917,7 @@ fn build_shaped_row(
         };
         push_cell_decorations(
             out_rects,
+            out_glyphs,
             &style,
             colors,
             fg_rgb,
@@ -889,8 +925,11 @@ fn build_shaped_row(
             fg_linear,
             pad_x + f32::from(vis_x) * cw,
             row_y,
-            cw * cell_span,
+            cell_cols,
             metrics,
+            atlas,
+            mask_inv,
+            color_inv,
         );
     }
 
@@ -953,6 +992,7 @@ fn build_shaped_row(
 #[allow(clippy::too_many_arguments)]
 fn push_cell_decorations(
     out_rects: &mut Vec<RectInstance>,
+    out_glyphs: &mut Vec<GlyphInstance>,
     style: &nd7term::grid::Style,
     colors: &nd7term::render::RenderColors,
     fg_rgb: Rgb,
@@ -960,9 +1000,13 @@ fn push_cell_decorations(
     fg_linear: [f32; 4],
     cell_x: f32,
     row_y: f32,
-    width: f32,
+    cell_cols: u32,
     metrics: CellMetrics,
+    atlas: &mut GlyphAtlas,
+    mask_inv: f32,
+    color_inv: f32,
 ) {
+    let width = metrics.width_px * (cell_cols as f32);
     let flags = style.flags;
     let ul_kind = style.underline();
     if ul_kind != 0 {
@@ -972,7 +1016,10 @@ fn push_cell_decorations(
             StyleColor::Rgb(r, g, b) => Rgb::new(r, g, b),
         };
         let ul_color = rgb_to_linear(ul_rgb, fg_alpha);
-        push_underline(out_rects, ul_kind, cell_x, row_y, width, metrics, ul_color);
+        push_underline(
+            out_rects, out_glyphs, ul_kind, cell_x, row_y, cell_cols, metrics, ul_color, atlas,
+            mask_inv, color_inv,
+        );
     }
     if (flags & style_flags::STRIKETHROUGH) != 0 {
         push_rect(
@@ -1045,15 +1092,21 @@ fn push_cached_glyph(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_underline(
     out_rects: &mut Vec<RectInstance>,
+    out_glyphs: &mut Vec<GlyphInstance>,
     kind: u8,
     x: f32,
     row_y: f32,
-    w: f32,
+    cell_cols: u32,
     metrics: CellMetrics,
     color: [f32; 4],
+    atlas: &mut GlyphAtlas,
+    mask_inv: f32,
+    color_inv: f32,
 ) {
+    let w = metrics.width_px * (cell_cols as f32);
     let t = metrics.underline_thickness_px;
     let uy = row_y + metrics.underline_pos_px;
     match kind {
@@ -1070,14 +1123,22 @@ fn push_underline(
                 color,
             );
         }
-        // Curly underline (approximated with stepped wave segments)
+        // Smooth supersampled sinusoidal curly underline (cached once per cell geometry)
         3 => {
-            let segs = 4usize;
-            let seg_w = w / (segs as f32);
-            let amp = (t * 0.75).max(1.0);
-            for i in 0..segs {
-                let dy = if i % 2 == 0 { -amp } else { amp };
-                push_rect(out_rects, x + (i as f32) * seg_w, uy + dy, seg_w, t, color);
+            let cached = crate::builtin::curly_underline_glyph(metrics, atlas);
+            for i in 0..cell_cols {
+                push_cached_glyph(
+                    out_glyphs,
+                    cached,
+                    x + (i as f32) * metrics.width_px,
+                    row_y,
+                    metrics,
+                    color,
+                    0.0,
+                    0.0,
+                    mask_inv,
+                    color_inv,
+                );
             }
         }
         // Dotted underline

@@ -1070,14 +1070,8 @@ fn place_item_glyphs(
                 .partition_point(|c| c.byte_end <= abs_start)
                 .min(item_cells.len() - 1);
 
-            let cached = fonts.rasterize_shaped_glyph(
-                font_idx,
-                g.glyph_id,
-                synth_bold,
-                any_wide,
-                false,
-                atlas,
-            );
+            let cached = fonts
+                .rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, false, atlas);
             if cached.width > 0 && cached.height > 0 {
                 let (x_off_px, width_px) = if (x_scale - 1.0).abs() < 0.005 {
                     (pen_x + g.x_offset + cached.left as f32, cached.width as f32)
@@ -1381,15 +1375,7 @@ fn fast_script(ch: char) -> Script {
     }
 }
 
-#[inline]
-fn is_emoji_codepoint(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x200D | 0x2600..=0x27BF | 0xFE0F | 0x1F1E6..=0x1F1FF | 0x1F300..=0x1FAFF
-    )
-}
-
-/// Single-pass cell analysis returning `(strong_script, probe_char, is_likely_emoji)`.
+/// Single-pass cell analysis returning `(strong_script, probe_char, is_emoji_presentation)`.
 #[inline]
 fn analyze_cell(s: &str) -> (Option<Script>, char, bool) {
     let bytes = s.as_bytes();
@@ -1407,15 +1393,34 @@ fn analyze_cell(s: &str) -> (Option<Script>, char, bool) {
     let mut strong: Option<Script> = None;
     let mut probe: Option<char> = None;
     let mut first_char: Option<char> = None;
-    let mut emoji = false;
+    let mut has_vs15 = false;
+    let mut has_vs16_or_mod = false;
+    let mut has_zwj = false;
+    let mut has_pictographic = false;
+    let mut has_default_emoji = false;
 
     for ch in s.chars() {
         if first_char.is_none() {
             first_char = Some(ch);
         }
         let cp = ch as u32;
-        if cp >= 0x200D && is_emoji_codepoint(cp) {
-            emoji = true;
+        if cp >= 0x200D {
+            match cp {
+                0xFE0E => has_vs15 = true,
+                0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF => has_vs16_or_mod = true,
+                0x200D => has_zwj = true,
+                0x1F1E6..=0x1F1FF => {
+                    has_pictographic = true;
+                    has_default_emoji = true;
+                }
+                0x2300..=0x23FF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F300..=0x1FAFF => {
+                    has_pictographic = true;
+                    if nd7term::width::codepoint_width(cp) == 2 {
+                        has_default_emoji = true;
+                    }
+                }
+                _ => {}
+            }
         }
         if strong.is_none() || probe.is_none() {
             let sc = fast_script(ch);
@@ -1433,6 +1438,8 @@ fn analyze_cell(s: &str) -> (Option<Script>, char, bool) {
         }
     }
 
+    let emoji =
+        !has_vs15 && (has_vs16_or_mod || has_default_emoji || (has_zwj && has_pictographic));
     (strong, probe.or(first_char).unwrap_or(' '), emoji)
 }
 
@@ -1635,7 +1642,11 @@ mod tests {
             let glyphs = &out[0].glyphs;
             // In row 0: col 0='❯', col 1=NBSP, cols 2..5="why", col 5=' ', cols 6..9="why".
             // In row 1: col 0='⏻', cols 1..4="why", col 4=' ', cols 5..8="why".
-            let (first_start, second_start) = if row_idx == 0 { (2u16, 6u16) } else { (1u16, 5u16) };
+            let (first_start, second_start) = if row_idx == 0 {
+                (2u16, 6u16)
+            } else {
+                (1u16, 5u16)
+            };
             for offset in 0..3u16 {
                 let g1 = glyphs
                     .iter()
@@ -1682,7 +1693,11 @@ mod tests {
         // never trigger fallback font loading.
         assert_eq!(out[0].glyphs.len(), 3);
         assert_eq!(
-            out[0].glyphs.iter().map(|g| g.logical_col).collect::<Vec<_>>(),
+            out[0]
+                .glyphs
+                .iter()
+                .map(|g| g.logical_col)
+                .collect::<Vec<_>>(),
             vec![0, 2, 4]
         );
         assert_eq!(fonts.loaded_font_count(), loaded_before);
