@@ -3,8 +3,9 @@ import SwiftUI
 
 import Nd7CoreModel
 
-/// Compact `htop`-style system telemetry micro-bar footer rendered directly on
-/// the sidebar rail's translucent back layer above the `Aim` brand row.
+/// Compact classic `htop`-style system telemetry footer (`CPU [|||     13%]`)
+/// rendered directly on the sidebar rail's translucent back layer above the
+/// `Aim` brand row.
 ///
 /// Each metric (`CPU`, `RAM`, `TMP`, `DSK`) is controlled independently by
 /// `[stats]` in `~/.config/aim/config.toml` and `AppSettings`.
@@ -12,12 +13,6 @@ struct SystemStatsFooterView: View {
     let monitor: SystemStatsMonitor
     let settings: AppSettings
     let theme: AppTheme
-
-    private var barAnimation: Animation? {
-        let m = settings.animationStyle.durationMultiplier
-        guard m > 0 else { return nil }
-        return .easeOut(duration: 0.24 * m)
-    }
 
     var body: some View {
         if settings.hasAnySystemStatEnabled {
@@ -27,7 +22,7 @@ struct SystemStatsFooterView: View {
                     .frame(height: 0.5)
                     .padding(.horizontal, 10)
 
-                VStack(spacing: 3.5) {
+                VStack(spacing: 2.5) {
                     if settings.showCpuStat {
                         cpuRow
                     }
@@ -41,8 +36,8 @@ struct SystemStatsFooterView: View {
                         diskRow
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6.5)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
 
                 Rectangle()
                     .fill(theme.foregroundColor.opacity(theme.isDark ? 0.06 : 0.08))
@@ -58,15 +53,16 @@ struct SystemStatsFooterView: View {
         let sysFrac = reading?.systemFraction ?? 0
         let label = reading?.compactLabel ?? "—%"
         let tooltip = reading?.detailTooltip ?? "CPU: sampling…"
-        return StatMeterRow(
+        return HtopMeterRow(
+            icon: "cpu",
             title: "CPU",
             value: label,
             segments: [
                 StatBarSegment(fraction: userFrac, color: ansiColor(2, fallback: .green)),
                 StatBarSegment(fraction: sysFrac, color: ansiColor(1, fallback: .red)),
             ],
-            theme: theme,
-            animation: barAnimation
+            iconTint: nil,
+            theme: theme
         )
         .help(tooltip)
     }
@@ -83,17 +79,18 @@ struct SystemStatsFooterView: View {
         } else if totalFrac >= 0.80 {
             ansiColor(3, fallback: .yellow)
         } else {
-            ansiColor(6, fallback: .cyan)
+            ansiColor(2, fallback: .green)
         }
-        return StatMeterRow(
+        return HtopMeterRow(
+            icon: "memorychip",
             title: "RAM",
             value: label,
             segments: [
                 StatBarSegment(fraction: activeFrac, color: primaryColor),
-                StatBarSegment(fraction: compFrac, color: ansiColor(3, fallback: .yellow).opacity(0.85)),
+                StatBarSegment(fraction: compFrac, color: ansiColor(3, fallback: .yellow)),
             ],
-            theme: theme,
-            animation: barAnimation
+            iconTint: totalFrac >= 0.80 ? primaryColor : nil,
+            theme: theme
         )
         .help(tooltip)
     }
@@ -110,14 +107,20 @@ struct SystemStatsFooterView: View {
         case .serious: Color.orange
         case .critical: ansiColor(1, fallback: .red)
         }
-        return StatMeterRow(
+        let heatIcon: String = switch severity {
+        case .nominal: "thermometer.low"
+        case .fair: "thermometer.medium"
+        case .serious, .critical: "thermometer.high"
+        }
+        return HtopMeterRow(
+            icon: heatIcon,
             title: "TMP",
             value: label,
             segments: [
                 StatBarSegment(fraction: frac, color: barColor),
             ],
-            theme: theme,
-            animation: barAnimation
+            iconTint: severity == .nominal ? nil : barColor,
+            theme: theme
         )
         .help(tooltip)
     }
@@ -132,16 +135,17 @@ struct SystemStatsFooterView: View {
         } else if frac >= 0.85 {
             ansiColor(3, fallback: .yellow)
         } else {
-            ansiColor(4, fallback: .blue)
+            ansiColor(6, fallback: .cyan)
         }
-        return StatMeterRow(
+        return HtopMeterRow(
+            icon: "internaldrive",
             title: "DSK",
             value: label,
             segments: [
                 StatBarSegment(fraction: frac, color: barColor),
             ],
-            theme: theme,
-            animation: barAnimation
+            iconTint: frac >= 0.85 ? barColor : nil,
+            theme: theme
         )
         .help(tooltip)
     }
@@ -159,52 +163,151 @@ private struct StatBarSegment {
     let color: Color
 }
 
-private struct StatMeterRow: View {
+/// Pure character-cell allocator for classic `htop` bracketed meters
+/// (`[||||||      13%]`), keeping every row's `[` and `]` brackets aligned and
+/// preserving a 1-cell breathing gap before the right-aligned value text.
+struct HtopMeterLayout: Equatable, Sendable {
+    /// Number of `|` pipe characters to draw for each segment, in order.
+    let segmentPipes: [Int]
+    /// Number of empty space cells between the last `|` and `valueText`.
+    let paddingSpaces: Int
+    /// Right-aligned value text (truncated only if narrower than `innerCells`).
+    let valueText: String
+
+    static func compute(
+        innerCells: Int,
+        segmentFractions: [Double],
+        value: String
+    ) -> HtopMeterLayout {
+        let width = max(1, innerCells)
+        let displayValue: String
+        if value.count > width {
+            displayValue = String(value.suffix(width))
+        } else {
+            displayValue = value
+        }
+
+        // Leave 1 breathing space before the value text when room permits,
+        // matching real `htop`'s `" %s"` right-aligned meter text.
+        let gap = width > displayValue.count ? 1 : 0
+        let maxPipes = max(0, width - displayValue.count - gap)
+
+        var counts: [Int] = []
+        counts.reserveCapacity(segmentFractions.count)
+        var cumulativeFraction = 0.0
+        var usedPipes = 0
+
+        for rawFraction in segmentFractions {
+            let clamped = min(1.0, max(0.0, rawFraction))
+            cumulativeFraction = min(1.0, cumulativeFraction + clamped)
+            let targetCumulative = min(maxPipes, Int((cumulativeFraction * Double(width)).rounded()))
+            var count = max(0, targetCumulative - usedPipes)
+            // If a segment is genuinely non-zero (> 0.5%) and there is room,
+            // show at least 1 pipe so low activity (e.g. 2% CPU) is visible.
+            if count == 0 && clamped >= 0.005 && usedPipes < maxPipes {
+                count = 1
+            }
+            count = min(count, maxPipes - usedPipes)
+            counts.append(count)
+            usedPipes += count
+        }
+
+        let padding = max(0, width - usedPipes - displayValue.count)
+        return HtopMeterLayout(
+            segmentPipes: counts,
+            paddingSpaces: padding,
+            valueText: displayValue
+        )
+    }
+}
+
+private struct HtopMeterRow: View {
+    let icon: String
     let title: String
     let value: String
     let segments: [StatBarSegment]
+    let iconTint: Color?
     let theme: AppTheme
-    let animation: Animation?
+
+    private static let fontSize: CGFloat = 10.0
+    private static let cellWidth: CGFloat = {
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let width = ("M" as NSString).size(withAttributes: [.font: font]).width
+        return max(5.0, width)
+    }()
 
     var body: some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(theme.foregroundColor.opacity(0.50))
-                .frame(width: 24, alignment: .leading)
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 8.5, weight: .medium))
+                .foregroundStyle(iconTint?.opacity(0.85) ?? theme.foregroundColor.opacity(0.50))
+                .frame(width: 11, alignment: .center)
 
             GeometryReader { geo in
-                let totalWidth = max(0, geo.size.width)
-                ZStack(alignment: .leading) {
-                    Capsule(style: .continuous)
-                        .fill(theme.foregroundColor.opacity(theme.isDark ? 0.10 : 0.11))
-
-                    HStack(spacing: 0) {
-                        ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
-                            let clamped = min(1.0, max(0.0, seg.fraction))
-                            let segWidth = totalWidth * clamped
-                            if segWidth > 0.25 {
-                                Rectangle()
-                                    .fill(seg.color.opacity(theme.isDark ? 0.88 : 0.85))
-                                    .frame(width: segWidth)
-                            }
-                        }
-                    }
-                    .clipShape(Capsule(style: .continuous))
-                    .animation(animation, value: segments.map(\.fraction))
-                }
+                let innerCells = computeInnerCells(availableWidth: geo.size.width)
+                Text(buildAttributedLine(innerCells: innerCells))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: 3.5)
-
-            Text(value)
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(theme.foregroundColor.opacity(0.76))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .frame(width: 52, alignment: .trailing)
+            .frame(height: 13)
         }
         .frame(height: 13)
         .contentShape(Rectangle())
+    }
+
+    private func computeInnerCells(availableWidth: CGFloat) -> Int {
+        // Reserve 3 chars for title ("CPU"), 1 space, and 2 chars for "[" and "]".
+        let totalCells = Int(floor(max(0, availableWidth) / Self.cellWidth))
+        return max(6, totalCells - 6)
+    }
+
+    private func buildAttributedLine(innerCells: Int) -> AttributedString {
+        let layout = HtopMeterLayout.compute(
+            innerCells: innerCells,
+            segmentFractions: segments.map(\.fraction),
+            value: value
+        )
+
+        let regularFont = Font.system(size: Self.fontSize, weight: .regular, design: .monospaced)
+        let mediumFont = Font.system(size: Self.fontSize, weight: .medium, design: .monospaced)
+        let pipeFont = Font.system(size: Self.fontSize, weight: .semibold, design: .monospaced)
+
+        var line = AttributedString()
+
+        var titlePart = AttributedString(title + " ")
+        titlePart.font = mediumFont
+        titlePart.foregroundColor = theme.foregroundColor.opacity(0.56)
+        line.append(titlePart)
+
+        var openBracket = AttributedString("[")
+        openBracket.font = regularFont
+        openBracket.foregroundColor = theme.foregroundColor.opacity(0.32)
+        line.append(openBracket)
+
+        for (idx, count) in layout.segmentPipes.enumerated() where count > 0 {
+            var pipes = AttributedString(String(repeating: "|", count: count))
+            pipes.font = pipeFont
+            pipes.foregroundColor = segments[idx].color.opacity(theme.isDark ? 0.92 : 0.88)
+            line.append(pipes)
+        }
+
+        if layout.paddingSpaces > 0 {
+            var spaces = AttributedString(String(repeating: " ", count: layout.paddingSpaces))
+            spaces.font = regularFont
+            line.append(spaces)
+        }
+
+        var valuePart = AttributedString(layout.valueText)
+        valuePart.font = mediumFont
+        valuePart.foregroundColor = theme.foregroundColor.opacity(0.84)
+        line.append(valuePart)
+
+        var closeBracket = AttributedString("]")
+        closeBracket.font = regularFont
+        closeBracket.foregroundColor = theme.foregroundColor.opacity(0.32)
+        line.append(closeBracket)
+
+        return line
     }
 }

@@ -130,4 +130,36 @@ struct SystemStatsTests {
         #expect(monitor.snapshot.ram == nil)
         #expect(monitor.snapshot.disk == nil)
     }
+
+    @Test("HtopMeterLayout maintains exact inner cell width, multi-segment pipes, and breathing gap")
+    func htopMeterLayoutKeepsExactCellWidthAndBreathingGap() {
+        let cpu = HtopMeterLayout.compute(
+            innerCells: 24,
+            segmentFractions: [0.10, 0.03],
+            value: "13%"
+        )
+        #expect(cpu.segmentPipes == [2, 1])
+        #expect(cpu.segmentPipes.reduce(0, +) + cpu.paddingSpaces + cpu.valueText.count == 24)
+        #expect(cpu.valueText == "13%")
+
+        // Saturated bar (96% disk) leaves a 1-cell breathing space before valueText.
+        let disk = HtopMeterLayout.compute(
+            innerCells: 24,
+            segmentFractions: [0.96],
+            value: "474/494G"
+        )
+        #expect(disk.segmentPipes == [15])
+        #expect(disk.paddingSpaces == 1)
+        #expect(disk.segmentPipes.reduce(0, +) + disk.paddingSpaces + disk.valueText.count == 24)
+
+        // Very narrow rail never underflows or exceeds innerCells.
+        let narrow = HtopMeterLayout.compute(
+            innerCells: 6,
+            segmentFractions: [0.5],
+            value: "474/494G"
+        )
+        #expect(narrow.segmentPipes == [0])
+        #expect(narrow.paddingSpaces == 0)
+        #expect(narrow.valueText.count == 6)
+    }
 }
