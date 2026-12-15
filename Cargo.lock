@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "nd7-core"
-version = "0.1.0-canary.3"
+version = "0.1.0-canary.4"
 dependencies = [
  "base64",
  "blake3",
@@ -1136,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "nd7-proto"
-version = "0.1.0-canary.3"
+version = "0.1.0-canary.4"
 dependencies = [
  "schemars",
  "serde",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "nd7-render"
-version = "0.1.0-canary.3"
+version = "0.1.0-canary.4"
 dependencies = [
  "bytemuck",
  "cbindgen",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "nd7d"
-version = "0.1.0-canary.3"
+version = "0.1.0-canary.4"
 dependencies = [
  "base64",
  "bytes",

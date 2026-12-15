@@ -31,10 +31,12 @@
   "session.list": "1e4bf30e6fb4cefe20ced0fa3cde820129f3c4e84eb7e43773e7aedd47cb57c0",
   "session.new_split": "2a6a15ec44616c0589447cd3978df64e4290c0f1ef8d115416f08b3685b86b19",
   "session.new_window": "2014ca17b5d29999a8a466cc8d0f3f9ff4d359bec97d60da1b8ef80b88c69ef8",
+  "session.reorder": "b09810561fafcf22bdd35d85b4cc030f16596d5708c8a197a12f19b8014d41f4",
   "session.resize_pane": "90b0e65f33b212fad891f0f78e09b29728679e76c7f7cabe6e22fc39a7e5373d",
   "session.set_label": "f4bcab294a9f440e8f9f07246717dd0fca8ef82b260a4d05dfcaed0d831f43c4",
   "session.swap_blocks": "60a72b47dd41425eba1a204c6b68a3d25f86ab1b5150c0fd3c7ba1c7d13bb428",
   "session.view": "9b9b2fd6a95a2dd9abd7e38835ecc46ef52d12d793e25364360e6a7b1c5e1e33",
   "session.zoom_block": "bbb8479320f841746246d9f3858dfbabbf74652a7f0c224d34859938452f379a",
+  "window.move": "a8a7ca4e912bdfc5a6b879f14feadc1850d57343181917b6f566392a489a2756",
   "window.set_label": "71582a0daed41dbb2ad8d31933fca5c7f86bc82df468a710586e5f949bed9c40"
 }

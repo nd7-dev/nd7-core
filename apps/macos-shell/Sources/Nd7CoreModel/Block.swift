@@ -4,6 +4,9 @@ import Foundation
 /// and color from this.
 public enum ProgramKind: String, CaseIterable, Hashable, Sendable {
     case shell
+    case bash
+    case zsh
+    case fish
     case claude
     case codex
     case antigravity
@@ -20,6 +23,16 @@ public enum ProgramKind: String, CaseIterable, Hashable, Sendable {
     case go
     case monitor
     case pager
+
+    /// Whether this program is an interactive shell.
+    public var isShell: Bool {
+        switch self {
+        case .shell, .bash, .zsh, .fish:
+            true
+        default:
+            false
+        }
+    }
 
     /// Whether this program is a coding agent whose identity should stay pinned
     /// on the window even while it runs child shell/build/git tool calls.
@@ -146,6 +159,12 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         if let agent = classifyAgentToken(joined) {
             return (agent.kind, agent.label, false)
         }
+        if let firstArg = fallbackArgv.first, !firstArg.isEmpty {
+            let base = URL(fileURLWithPath: firstArg).lastPathComponent.lowercased()
+            if let shellKind = classifyShellKind(base) {
+                return (shellKind, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), false)
+            }
+        }
         return (.shell, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), false)
     }
 
@@ -226,8 +245,8 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         let lower = primaryName.lowercased()
         let execLower = info.name.lowercased()
 
-        if isShellName(lower) && isShellName(execLower) {
-            return (.shell, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), true)
+        if let shellKind = classifyShellKind(lower), isShellName(execLower) {
+            return (shellKind, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), true)
         }
         if lower == "nvim" || lower == "neovim" || execLower == "nvim" {
             return (.neovim, "Neovim", false)
@@ -266,15 +285,30 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         if lower == "less" || lower == "man" || lower == "more" || lower == "bat" {
             return (.pager, primaryName, false)
         }
-        if isShellName(execLower) {
-            return (.shell, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), true)
+        if let shellKind = classifyShellKind(execLower) {
+            return (shellKind, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), true)
         }
         return (.shell, primaryName.isEmpty ? "Shell" : primaryName, false)
     }
 
-    private static func isShellName(_ lower: String) -> Bool {
+    private static func classifyShellKind(_ lower: String) -> ProgramKind? {
         let stripped = lower.hasPrefix("-") ? String(lower.dropFirst()) : lower
-        return ["zsh", "bash", "fish", "sh", "dash", "nu", "tcsh", "csh", "ksh", "login"].contains(stripped)
+        switch stripped {
+        case "bash":
+            return .bash
+        case "zsh":
+            return .zsh
+        case "fish":
+            return .fish
+        case "sh", "dash", "nu", "tcsh", "csh", "ksh", "login":
+            return .shell
+        default:
+            return nil
+        }
+    }
+
+    private static func isShellName(_ lower: String) -> Bool {
+        classifyShellKind(lower) != nil
     }
 
     private static func shellDirectoryLabel(cwd: String?, homeDirectory: String) -> String {

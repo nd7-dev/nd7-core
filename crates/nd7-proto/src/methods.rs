@@ -231,6 +231,33 @@ pub struct SessionSwapBlocksParams {
     pub b: BlockId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionReorderParams {
+    pub session: SessionId,
+    /// 0-based destination index in the session list (clamped to valid bounds).
+    pub index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WindowMoveParams {
+    pub window: WindowId,
+    pub target_session: SessionId,
+    /// 0-based destination index inside `target_session.windows`.
+    /// When omitted, appends to the end of `target_session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WindowMoveResult {
+    pub target_session: SessionView,
+    /// Updated source session when moving across sessions; `None` for same-session
+    /// reorder or when the source session was destroyed because its last window moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session: Option<SessionView>,
+    pub source_session_destroyed: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionAttachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -543,6 +570,14 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
             "session.swap_blocks",
             "Swap two blocks' positions in the same window's split tree.",
         ),
+        doc::<SessionReorderParams, SessionListResult>(
+            "session.reorder",
+            "Move a session to a 0-based index in the session list (owner only).",
+        ),
+        doc::<WindowMoveParams, WindowMoveResult>(
+            "window.move",
+            "Reorder a window within its session or move it to another session at a 0-based index (owner only).",
+        ),
         doc::<SessionAttachParams, SessionAttachResult>(
             "session.attach",
             "Subscribe this control connection to monotonic server event frames.",
@@ -647,6 +682,8 @@ mod tests {
         assert!(docs.iter().any(|m| m.name == "grant.remove"));
         assert!(docs.iter().any(|m| m.name == "grant.list"));
         assert!(docs.iter().any(|m| m.name == "window.set_label"));
+        assert!(docs.iter().any(|m| m.name == "session.reorder"));
+        assert!(docs.iter().any(|m| m.name == "window.move"));
         assert!(docs.iter().any(|m| m.name == "block.report_status"));
         assert!(docs.iter().any(|m| m.name == "permission.request"));
         assert!(docs.iter().any(|m| m.name == "permission.wait"));

@@ -26,9 +26,10 @@ use nd7_proto::{
         ServerStopResult, ServerVersionResult, ServerWhoamiResult, SessionAttachParams,
         SessionAttachResult, SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams,
         SessionDestroyResult, SessionFocusBlockParams, SessionFocusDirectionParams,
-        SessionNewSplitParams, SessionNewWindowParams, SessionResizePaneParams,
-        SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams,
-        WindowSetLabelParams, all_method_docs,
+        SessionNewSplitParams, SessionNewWindowParams, SessionReorderParams,
+        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams,
+        SessionViewParams, SessionZoomBlockParams, WindowMoveParams, WindowSetLabelParams,
+        all_method_docs,
     },
     permissions::{
         PermissionCancelParams, PermissionIssueDelegateTokenParams, PermissionListParams,
@@ -566,10 +567,11 @@ async fn handle_data_plane(
         .audit
         .record_api_call(Some(principal), "data.attach", &audit_params, "ok");
 
-    // Subscribe BEFORE snapshotting so we don't drop output emitted during handshake.
+    // Subscribe BEFORE snapshotting so we never miss output emitted during
+    // handshake; `last_seq` deduplicates any chunks already captured in `snapshot`.
     let mut output_rx = rt.subscribe_output();
     let (cols, rows) = rt.dims();
-    let snapshot = rt.snapshot_vt();
+    let (snapshot, mut last_seq) = rt.snapshot_vt_with_seq();
 
     let ack = Response::ok(
         req.id,
@@ -585,29 +587,69 @@ async fn handle_data_plane(
 
     let (mut reader, mut writer) = stream.into_split();
     let rt_in = Arc::clone(&rt);
+    let rt_out = Arc::clone(&rt);
     let block_id = params.block;
 
-    // Server -> client: batched 0x01 PTY output frames.
+    // Server -> client: batched 0x01 PTY output frames with automatic 0x04
+    // resync snapshots on broadcast lag (never silently dropping VT bytes).
     let out_task = tokio::spawn(async move {
         let mut batch: Vec<Bytes> = Vec::with_capacity(16);
         loop {
             let first = match output_rx.recv().await {
-                Ok(chunk) => chunk,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Ok((seq, chunk)) => {
+                    if seq <= last_seq {
+                        continue;
+                    }
+                    last_seq = seq;
+                    chunk
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (resync_payload, snap_seq) = rt_out.snapshot_resync_vt_with_seq();
+                    last_seq = snap_seq;
+                    if write_data_frame_async(&mut writer, FRAME_VT_SNAPSHOT, &resync_payload)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             };
             batch.clear();
             let mut total_len = first.len();
             batch.push(first);
+            let mut lagged_in_batch = false;
 
             while total_len < DATA_BATCH_MAX_BYTES {
                 match output_rx.try_recv() {
-                    Ok(chunk) => {
+                    Ok((seq, chunk)) => {
+                        if seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = seq;
                         total_len += chunk.len();
                         batch.push(chunk);
                     }
-                    Err(_) => break,
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                        lagged_in_batch = true;
+                        break;
+                    }
+                    Err(broadcast::error::TryRecvError::Empty)
+                    | Err(broadcast::error::TryRecvError::Closed) => break,
                 }
+            }
+
+            if lagged_in_batch {
+                let (resync_payload, snap_seq) = rt_out.snapshot_resync_vt_with_seq();
+                last_seq = snap_seq;
+                if write_data_frame_async(&mut writer, FRAME_VT_SNAPSHOT, &resync_payload)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
             }
 
             let Ok(header) = encode_data_header(FRAME_PTY_OUTPUT, total_len) else {
@@ -754,6 +796,12 @@ async fn dispatch_rpc(
             .and_then(to_val),
         "session.swap_blocks" => parse_params::<SessionSwapBlocksParams>(req.params)
             .and_then(|p| state.session_swap_blocks(principal, p))
+            .and_then(to_val),
+        "session.reorder" => parse_params::<SessionReorderParams>(req.params)
+            .and_then(|p| state.session_reorder(principal, p))
+            .and_then(to_val),
+        "window.move" => parse_params::<WindowMoveParams>(req.params)
+            .and_then(|p| state.window_move(principal, p))
             .and_then(to_val),
         "block.close" => parse_params::<BlockCloseParams>(req.params)
             .and_then(|p| state.block_close(principal, p.block))

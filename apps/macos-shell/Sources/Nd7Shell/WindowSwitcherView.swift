@@ -233,7 +233,11 @@ struct WindowSwitcherOverlay: View {
                     ScrollView {
                         LazyVStack(spacing: 2) {
                             ForEach(Array(filtered.enumerated()), id: \.element.id) { index, item in
-                                SwitcherRow(item: item, selected: index == selectedIndex)
+                                SwitcherRow(
+                                    item: item,
+                                    selected: index == selectedIndex,
+                                    darkMode: settings.theme.isDark
+                                )
                                     .id(item.id)
                                     .contentShape(Rectangle())
                                     .onTapGesture {
@@ -268,15 +272,11 @@ struct WindowSwitcherOverlay: View {
 private struct SwitcherRow: View {
     let item: SwitcherItem
     let selected: Bool
+    let darkMode: Bool
 
     var body: some View {
-        let icon = sidebarIcon(for: item.program)
         HStack(spacing: 10) {
-            Image(systemName: icon.symbol)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 20, height: 20)
-                .background(icon.tint.gradient, in: .rect(cornerRadius: 5, style: .continuous))
+            ProgramIconView(program: item.program, size: 20, darkMode: darkMode)
 
             Text(item.windowLabel)
                 .font(.system(size: 13, weight: selected ? .semibold : .regular))

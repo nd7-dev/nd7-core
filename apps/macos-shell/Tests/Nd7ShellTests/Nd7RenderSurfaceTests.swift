@@ -330,4 +330,100 @@ struct Nd7RenderSurfaceTests {
         surface.insertText("hello", replacementRange: NSRange(location: NSNotFound, length: 0))
         #expect(recorder.input == Data("hello".utf8))
     }
+
+    @Test func pastesFinderFilesEscapedAndMaterializesClipboardImagesToPNG() throws {
+        // 1. Path escaping leaves clean paths untouched and escapes spaces/metacharacters.
+        #expect(
+            TerminalPasteResolver.shellEscapePath("/tmp/aim-paste/shot.png")
+                == "/tmp/aim-paste/shot.png"
+        )
+        #expect(
+            TerminalPasteResolver.shellEscapePath("/Users/me/Desktop/Screenshot 2026 (1).png")
+                == "/Users/me/Desktop/Screenshot\\ 2026\\ \\(1\\).png"
+        )
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        let tempImgDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-paste-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempImgDir) }
+
+        // 2. Finder copy puts both file URL(s) and bare filename in `.string`;
+        //    file URLs MUST win and emit shell-escaped full paths.
+        let fileA = URL(fileURLWithPath: "/Users/me/Desktop/My Photo.png")
+        let fileB = URL(fileURLWithPath: "/Users/me/notes/plan.md")
+        pb.clearContents()
+        pb.writeObjects([fileA as NSURL, fileB as NSURL])
+        pb.setString("My Photo.png\nplan.md", forType: .string)
+
+        let (surface, recorder) = surfaceAndRecorder()
+        surface.pasteboard = pb
+        surface.pastedImageDirectory = tempImgDir
+        surface.paste(nil)
+
+        let pastedFiles = String(decoding: recorder.input, as: UTF8.self)
+        #expect(pastedFiles == "/Users/me/Desktop/My\\ Photo.png /Users/me/notes/plan.md")
+
+        // 3. Raw clipboard image (e.g. macOS screenshot) saves PNG and pastes its path.
+        let rep = try #require(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: 4,
+                pixelsHigh: 4,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )
+        )
+        let tiffData = try #require(rep.tiffRepresentation)
+        pb.clearContents()
+        pb.setData(tiffData, forType: .tiff)
+
+        recorder.input.removeAll()
+        surface.paste(nil)
+
+        let pastedImagePath = String(decoding: recorder.input, as: UTF8.self)
+        #expect(pastedImagePath.hasPrefix(tempImgDir.path + "/paste-"))
+        #expect(pastedImagePath.hasSuffix(".png"))
+        let savedBytes = try Data(contentsOf: URL(fileURLWithPath: pastedImagePath))
+        // PNG magic header: 89 50 4E 47
+        #expect(Array(savedBytes.prefix(4)) == [0x89, 0x50, 0x4E, 0x47])
+
+        // 4. Plain text without file URLs passes through verbatim.
+        pb.clearContents()
+        pb.setString("echo 'hello world'", forType: .string)
+        recorder.input.removeAll()
+        surface.paste(nil)
+        #expect(String(decoding: recorder.input, as: UTF8.self) == "echo 'hello world'")
+
+        // 5. Internal sidebar drag payload (`.data` only) is never accepted as a terminal drop.
+        pb.clearContents()
+        pb.setData(Data("session:abc".utf8), forType: .init("public.data"))
+        #expect(!TerminalPasteResolver.canAcceptDrop(from: pb))
+    }
+
+    @Test func midSessionResyncResetClearsStaleScreenAndAppliesCleanSnapshot() {
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        let (surface, _) = surfaceAndRecorder()
+        surface.pasteboard = pb
+
+        // Simulate corrupted stale trailing text on screen.
+        surface.feed(Data("STALE_CORRUPTED_LINE_TAIL_1234567890\r\nSECOND_STALE_LINE".utf8))
+        // Simulate mid-session `0x04` VT resync snapshot prefixed with RIS + CSI 3 J.
+        surface.feed(Data("\u{1B}c\u{1B}[3JCLEAN_RESYNC_LINE".utf8))
+
+        surface.selectAll(nil)
+        surface.copy(nil)
+        let copied = pb.string(forType: .string) ?? ""
+        #expect(copied.contains("CLEAN_RESYNC_LINE"))
+        #expect(!copied.contains("STALE_CORRUPTED_LINE_TAIL"))
+        #expect(!copied.contains("SECOND_STALE_LINE"))
+    }
 }

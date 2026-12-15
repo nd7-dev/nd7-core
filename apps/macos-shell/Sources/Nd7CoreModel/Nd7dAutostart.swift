@@ -1,9 +1,11 @@
+import CryptoKit
 import Darwin
 import Foundation
 
 /// Resolves `nd7d`'s runtime socket directory, locates the `nd7d` executable,
-/// and autostarts `nd7d` detached (in its own session via `POSIX_SPAWN_SETSID`)
-/// so the daemon outlives `Aim.app` when the user quits Aim.
+/// and autostarts `nd7d` as an independent macOS `launchd` LaunchAgent
+/// (`PPID = 1`) so quitting, crashing, or upgrading `Aim.app` never kills
+/// running shells or coding agents.
 public enum Nd7dLocator {
     /// Resolves the socket run directory containing `owner.sock` and `nd7d.sock`.
     ///
@@ -28,7 +30,12 @@ public enum Nd7dLocator {
         if let envDir = environment["ND7_RUN_DIR"], !envDir.isEmpty {
             return URL(fileURLWithPath: envDir, isDirectory: true)
         }
-        return URL(fileURLWithPath: passwdHomeDirectory(), isDirectory: true)
+        return defaultRunDir()
+    }
+
+    /// Default run directory `<passwd-home>/.nd7/run`.
+    public static func defaultRunDir() -> URL {
+        URL(fileURLWithPath: passwdHomeDirectory(), isDirectory: true)
             .appendingPathComponent(".nd7/run", isDirectory: true)
     }
 
@@ -37,11 +44,72 @@ public enum Nd7dLocator {
         runDir.appendingPathComponent("owner.sock", isDirectory: false)
     }
 
+    /// Deterministic `launchd` job label for a given `runDir`:
+    /// `dev.nd7.nd7d.<16-hex-sha256>`.
+    public static func launchdLabel(for runDir: URL) -> String {
+        "dev.nd7.nd7d.\(runDirHash(runDir))"
+    }
+
+    /// Short 16-hex SHA-256 fingerprint of a canonicalized `runDir` path.
+    public static func runDirHash(_ runDir: URL) -> String {
+        let normalized = normalizedPath(runDir)
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Directory holding Aim's managed `launchd` plist files:
+    /// `~/Library/Application Support/dev.nd7.aim/launchd`.
+    public static func launchdPlistDirectory() -> URL {
+        URL(fileURLWithPath: passwdHomeDirectory(), isDirectory: true)
+            .appendingPathComponent("Library/Application Support/dev.nd7.aim/launchd", isDirectory: true)
+    }
+
+    /// Builds the `launchd` LaunchAgent plist dictionary for `nd7d`.
+    public static func makeDaemonLaunchdPlist(
+        daemonURL: URL,
+        runDir: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: Any] {
+        let label = launchdLabel(for: runDir)
+        let daemonDir = daemonURL.deletingLastPathComponent().path
+        let existingPath = environment["PATH"]
+            ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        let fullPath: String
+        if existingPath.split(separator: ":").contains(Substring(daemonDir)) {
+            fullPath = existingPath
+        } else {
+            fullPath = "\(daemonDir):\(existingPath)"
+        }
+
+        var envVars: [String: String] = [
+            "PATH": fullPath,
+            "ND7_RUN_DIR": runDir.path,
+            "HOME": passwdHomeDirectory(),
+        ]
+        if let user = environment["USER"], !user.isEmpty {
+            envVars["USER"] = user
+        }
+        let logPath = runDir.appendingPathComponent("nd7d.log").path
+
+        return [
+            "Label": label,
+            "ProgramArguments": [daemonURL.path, "--run-dir", runDir.path],
+            "ProcessType": "Interactive",
+            "AbandonProcessGroup": true,
+            "RunAtLoad": true,
+            "KeepAlive": false,
+            "EnvironmentVariables": envVars,
+            "StandardOutPath": logPath,
+            "StandardErrorPath": logPath,
+        ]
+    }
+
     /// Locates the `nd7d` binary in priority order:
     /// 1. `ND7D_BIN` environment override
     /// 2. Bundled beside the current executable (`Aim.app/Contents/MacOS/nd7d`)
-    /// 3. Repo `target/release/nd7d` or `target/debug/nd7d` walking upward from cwd/executable
-    /// 4. `PATH` lookup
+    /// 3. Bundled in the enclosing `Aim.app/Contents/MacOS/nd7d` (when called from Helpers)
+    /// 4. Repo `target/release/nd7d` or `target/debug/nd7d` walking upward from cwd/executable
+    /// 5. `PATH` lookup
     public static func findDaemonBinary(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         executableURL: URL? = Bundle.main.executableURL,
@@ -60,10 +128,17 @@ public enum Nd7dLocator {
         }
 
         if let exe = executableURL {
-            let sibling = exe.resolvingSymlinksInPath()
+            let resolved = exe.resolvingSymlinksInPath()
+            let sibling = resolved
                 .deletingLastPathComponent()
                 .appendingPathComponent("nd7d")
             if isExecutableFile(sibling) { return sibling }
+
+            // Check enclosing Aim.app/Contents/MacOS/nd7d (e.g. from Helpers/Aim Menu Bar.app).
+            if let appBundle = enclosingAimAppBundle(from: resolved) {
+                let bundled = appBundle.appendingPathComponent("Contents/MacOS/nd7d")
+                if isExecutableFile(bundled) { return bundled }
+            }
         }
 
         // Walk up from cwd and executable directory to find `target/{release,debug}/nd7d`.
@@ -99,7 +174,8 @@ public enum Nd7dLocator {
     }
 
     /// Ensures `nd7d` is listening on `<runDir>/owner.sock`, autostarting it
-    /// detached if not already running.
+    /// via `launchctl bootstrap gui/<uid>` (falling back to `posix_spawn` when
+    /// `ND7_NO_LAUNCHD=1`, inside test runners, or if `launchctl` fails).
     @discardableResult
     public static func ensureDaemonRunning(
         runDir: URL,
@@ -121,7 +197,23 @@ public enum Nd7dLocator {
             )
         }
 
-        try spawnDetached(daemonURL: daemonURL, runDir: runDir, environment: environment)
+        try? FileManager.default.createDirectory(
+            at: runDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        var startedViaLaunchd = false
+        if shouldUseLaunchd(environment: environment, executableURL: executableURL) {
+            startedViaLaunchd = bootstrapDaemonViaLaunchd(
+                daemonURL: daemonURL,
+                runDir: runDir,
+                environment: environment
+            )
+        }
+        if !startedViaLaunchd {
+            try spawnDetached(daemonURL: daemonURL, runDir: runDir, environment: environment)
+        }
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
@@ -135,11 +227,115 @@ public enum Nd7dLocator {
         )
     }
 
+    /// Best-effort cleanup of the `nd7d` launchd service entry after stopping `nd7d`.
+    public static func bootoutDaemonJob(runDir: URL) {
+        let label = launchdLabel(for: runDir)
+        let domainTarget = "gui/\(getuid())/\(label)"
+        _ = runLaunchctl(["bootout", domainTarget])
+    }
+
     /// Probes `server.version` on `socketPath`; returns `nil` if unreachable.
     public static func probeVersion(socketPath: String) -> Nd7dServerVersionResult? {
         guard let client = try? Nd7dControlClient(socketPath: socketPath) else { return nil }
         defer { client.close() }
         return try? client.call("server.version", params: Nd7dEmptyParams())
+    }
+
+    /// Resolves the enclosing `Aim.app` bundle URL from either `Aim.app` itself
+    /// or its nested helper `Aim.app/Contents/Helpers/Aim Menu Bar.app`.
+    public static func enclosingAimAppBundle(from url: URL) -> URL? {
+        var cursor = url.standardizedFileURL
+        for _ in 0..<8 {
+            if cursor.lastPathComponent == "Aim.app" {
+                return cursor
+            }
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path { break }
+            cursor = parent
+        }
+        return nil
+    }
+
+    // MARK: - Private helpers
+
+    static func shouldUseLaunchd(
+        environment: [String: String],
+        executableURL: URL?
+    ) -> Bool {
+        if environment["ND7_NO_LAUNCHD"] == "1" {
+            return false
+        }
+        if environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+        {
+            return false
+        }
+        if let exeName = executableURL?.lastPathComponent.lowercased(),
+           exeName.contains("xctest") || exeName.contains("testing-helper")
+        {
+            return false
+        }
+        return true
+    }
+
+    private static func bootstrapDaemonViaLaunchd(
+        daemonURL: URL,
+        runDir: URL,
+        environment: [String: String]
+    ) -> Bool {
+        let label = launchdLabel(for: runDir)
+        let plistDict = makeDaemonLaunchdPlist(
+            daemonURL: daemonURL,
+            runDir: runDir,
+            environment: environment
+        )
+        guard let plistURL = writeLaunchdPlist(plistDict, label: label) else {
+            return false
+        }
+
+        let uid = getuid()
+        // Best-effort unload of any stale service entry for this runDir.
+        _ = runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
+        let status = runLaunchctl(["bootstrap", "gui/\(uid)", plistURL.path])
+        return status == 0
+    }
+
+    @discardableResult
+    static func writeLaunchdPlist(_ dict: [String: Any], label: String) -> URL? {
+        let dir = launchdPlistDirectory()
+        do {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let data = try PropertyListSerialization.data(
+                fromPropertyList: dict,
+                format: .xml,
+                options: 0
+            )
+            let url = dir.appendingPathComponent("\(label).plist")
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    @discardableResult
+    static func runLaunchctl(_ arguments: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        } catch {
+            return -1
+        }
     }
 
     private static func spawnDetached(
@@ -157,13 +353,10 @@ public enum Nd7dLocator {
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
-        // Put nd7d in its own session (`setsid`) so quitting Aim.app never kills it.
         posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID))
 
         var env = environment
         env["ND7_RUN_DIR"] = runDir.path
-        // Make sure bundled `nd7` / `nd7d` directory is on PATH so shells inside
-        // Aim.app can immediately invoke `nd7 ls`, `nd7 grant`, etc.
         let daemonDir = daemonURL.deletingLastPathComponent().path
         let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         if !existingPath.split(separator: ":").contains(Substring(daemonDir)) {
@@ -187,11 +380,148 @@ public enum Nd7dLocator {
         }
     }
 
-    private static func passwdHomeDirectory() -> String {
+    public static func normalizedPath(_ url: URL) -> String {
+        let p = url.standardizedFileURL.path
+        if p.count > 1 && p.hasSuffix("/") {
+            return String(p.dropLast())
+        }
+        return p
+    }
+
+    static func passwdHomeDirectory() -> String {
         if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
             let path = String(cString: dir)
             if !path.isEmpty { return path }
         }
         return NSHomeDirectory()
+    }
+}
+
+/// Manages the lifecycle of Aim's lightweight `LSUIElement` menu bar companion
+/// (`Aim Menu Bar.app`) as an independent `launchd` LaunchAgent.
+public enum AimMenuBarLauncher {
+    /// Deterministic `launchd` label for the menu bar companion. Uses the clean
+    /// `dev.nd7.aim.menubar` label for the default run directory, and a hashed
+    /// suffix for isolated test `ND7_RUN_DIR` instances so dev builds never
+    /// collide with the user's primary menu bar companion.
+    public static func launchdLabel(for runDir: URL) -> String {
+        if Nd7dLocator.normalizedPath(runDir) == Nd7dLocator.normalizedPath(Nd7dLocator.defaultRunDir()) {
+            return "dev.nd7.aim.menubar"
+        }
+        return "dev.nd7.aim.menubar.\(Nd7dLocator.runDirHash(runDir))"
+    }
+
+    /// Locates the `AimMenuBar` helper executable bundled inside `Aim.app`
+    /// (`Aim.app/Contents/Helpers/Aim Menu Bar.app/Contents/MacOS/AimMenuBar`)
+    /// or adjacent to the running SwiftPM binary during development.
+    public static func findHelperBinary(
+        executableURL: URL? = Bundle.main.executableURL
+    ) -> URL? {
+        let fm = FileManager.default
+        guard let exe = executableURL?.resolvingSymlinksInPath() else { return nil }
+
+        if let appBundle = Nd7dLocator.enclosingAimAppBundle(from: exe) {
+            let bundled = appBundle.appendingPathComponent(
+                "Contents/Helpers/Aim Menu Bar.app/Contents/MacOS/AimMenuBar"
+            )
+            if fm.isExecutableFile(atPath: bundled.path) {
+                return bundled
+            }
+        }
+
+        let sibling = exe.deletingLastPathComponent().appendingPathComponent("AimMenuBar")
+        if fm.isExecutableFile(atPath: sibling.path) {
+            return sibling
+        }
+        return nil
+    }
+
+    /// Builds the `launchd` LaunchAgent plist dictionary for `AimMenuBar`.
+    public static func makeLaunchdPlist(
+        helperURL: URL,
+        runDir: URL,
+        appBundleURL: URL?,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: Any] {
+        let label = launchdLabel(for: runDir)
+        var envVars: [String: String] = [
+            "ND7_RUN_DIR": runDir.path,
+            "HOME": Nd7dLocator.passwdHomeDirectory(),
+        ]
+        if let appBundleURL {
+            envVars["AIM_APP_BUNDLE_PATH"] = appBundleURL.path
+        }
+        if let path = environment["PATH"], !path.isEmpty {
+            envVars["PATH"] = path
+        }
+        let logPath = runDir.appendingPathComponent("aim-menubar.log").path
+
+        return [
+            "Label": label,
+            "ProgramArguments": [helperURL.path],
+            "ProcessType": "Interactive",
+            "RunAtLoad": true,
+            "KeepAlive": false,
+            "EnvironmentVariables": envVars,
+            "StandardOutPath": logPath,
+            "StandardErrorPath": logPath,
+        ]
+    }
+
+    /// Reconciles the menu bar companion with `enabled`.
+    /// No-op inside unit test processes or when `ND7_NO_LAUNCHD=1`.
+    public static func reconcile(
+        enabled: Bool,
+        runDir: URL,
+        executableURL: URL? = Bundle.main.executableURL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        guard Nd7dLocator.shouldUseLaunchd(environment: environment, executableURL: executableURL) else {
+            return
+        }
+        if enabled {
+            startIfNeeded(runDir: runDir, executableURL: executableURL, environment: environment)
+        } else {
+            stop(runDir: runDir)
+        }
+    }
+
+    /// Bootstraps `AimMenuBar` via `launchctl` if not already loaded.
+    public static func startIfNeeded(
+        runDir: URL,
+        executableURL: URL? = Bundle.main.executableURL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        guard let helperURL = findHelperBinary(executableURL: executableURL) else { return }
+        let label = launchdLabel(for: runDir)
+        let uid = getuid()
+
+        // If already running under launchd, avoid disturbing it.
+        if Nd7dLocator.runLaunchctl(["print", "gui/\(uid)/\(label)"]) == 0 {
+            return
+        }
+
+        try? FileManager.default.createDirectory(
+            at: runDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        let appBundle = executableURL.flatMap { Nd7dLocator.enclosingAimAppBundle(from: $0.resolvingSymlinksInPath()) }
+        let plist = makeLaunchdPlist(
+            helperURL: helperURL,
+            runDir: runDir,
+            appBundleURL: appBundle,
+            environment: environment
+        )
+        guard let plistURL = Nd7dLocator.writeLaunchdPlist(plist, label: label) else { return }
+        _ = Nd7dLocator.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
+        _ = Nd7dLocator.runLaunchctl(["bootstrap", "gui/\(uid)", plistURL.path])
+    }
+
+    /// Unloads and terminates the menu bar companion via `launchctl bootout`.
+    public static func stop(runDir: URL) {
+        let label = launchdLabel(for: runDir)
+        _ = Nd7dLocator.runLaunchctl(["bootout", "gui/\(getuid())/\(label)"])
     }
 }

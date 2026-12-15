@@ -24,9 +24,9 @@ use nd7_proto::{
         Capability, GrantEntry, GrantListParams, GrantListResult, GrantModifyParams,
         GrantRemoveResult, InputPart, PrincipalInfo, SessionCloseWindowResult, SessionCreateParams,
         SessionCreateResult, SessionListResult, SessionNewSplitParams, SessionNewSplitResult,
-        SessionNewWindowParams, SessionNewWindowResult, SessionResizePaneParams,
-        SessionSetLabelParams, SessionSwapBlocksParams, SessionZoomBlockParams,
-        WindowSetLabelParams,
+        SessionNewWindowParams, SessionNewWindowResult, SessionReorderParams,
+        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams,
+        SessionZoomBlockParams, WindowMoveParams, WindowMoveResult, WindowSetLabelParams,
     },
 };
 use rand_core::{OsRng, RngCore};
@@ -1565,6 +1565,177 @@ impl ServerState {
             json!({ "session": view.id, "revision": view.revision }),
         );
         Ok(view)
+    }
+
+    pub fn session_reorder(
+        &self,
+        principal: Principal,
+        params: SessionReorderParams,
+    ) -> Result<SessionListResult, RpcError> {
+        if principal != Principal::Owner {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                "session.reorder is only permitted on owner.sock",
+            ));
+        }
+        let (result, order, changed) = {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
+            let src_idx = inner
+                .sessions
+                .iter()
+                .position(|s| s.id == params.session)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("session not found: {}", params.session),
+                    )
+                })?;
+            let max_idx = inner.sessions.len().saturating_sub(1);
+            let dst_idx = params.index.min(max_idx);
+            let changed = src_idx != dst_idx;
+            if changed {
+                let entry = inner.sessions.remove(src_idx);
+                inner.sessions.insert(dst_idx, entry);
+            }
+            let order: Vec<SessionId> = inner.sessions.iter().map(|s| s.id).collect();
+            let sessions = inner.sessions.iter().map(SessionEntry::summary).collect();
+            (SessionListResult { sessions }, order, changed)
+        };
+        if changed {
+            self.emit_event("sessions.reordered", json!({ "order": order }));
+        }
+        Ok(result)
+    }
+
+    pub fn window_move(
+        &self,
+        principal: Principal,
+        params: WindowMoveParams,
+    ) -> Result<WindowMoveResult, RpcError> {
+        if principal != Principal::Owner {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                "window.move is only permitted on owner.sock",
+            ));
+        }
+
+        let (result, src_session_id, changed) = {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
+            let mut src_loc = None;
+            'outer: for (si, s) in inner.sessions.iter().enumerate() {
+                for (wi, w) in s.windows.iter().enumerate() {
+                    if w.id == params.window {
+                        src_loc = Some((si, wi));
+                        break 'outer;
+                    }
+                }
+            }
+            let (src_si, src_wi) = src_loc.ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("window not found: {}", params.window),
+                )
+            })?;
+            let dst_si = inner
+                .sessions
+                .iter()
+                .position(|s| s.id == params.target_session)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("target session not found: {}", params.target_session),
+                    )
+                })?;
+
+            let src_sid = inner.sessions[src_si].id;
+
+            if src_si == dst_si {
+                let session = &mut inner.sessions[src_si];
+                let max_idx = session.windows.len().saturating_sub(1);
+                let dst_wi = params.index.unwrap_or(max_idx).min(max_idx);
+                let changed = src_wi != dst_wi;
+                if changed {
+                    let entry = session.windows.remove(src_wi);
+                    session.windows.insert(dst_wi, entry);
+                    session.revision += 1;
+                }
+                let target_view = session.view();
+                (
+                    WindowMoveResult {
+                        target_session: target_view,
+                        source_session: None,
+                        source_session_destroyed: false,
+                    },
+                    src_sid,
+                    changed,
+                )
+            } else {
+                if inner.sessions[dst_si].windows.len() >= MAX_WINDOWS_PER_SESSION {
+                    return Err(RpcError::new(
+                        ErrorCode::LimitExceeded,
+                        format!("target session reached window limit ({MAX_WINDOWS_PER_SESSION})"),
+                    ));
+                }
+                let target_sid = inner.sessions[dst_si].id;
+                let window_entry = inner.sessions[src_si].windows.remove(src_wi);
+                let moved_blocks: Vec<BlockId> = window_entry.blocks.keys().copied().collect();
+                inner
+                    .permissions
+                    .rebind_blocks_session(&moved_blocks, target_sid);
+
+                let dst_len = inner.sessions[dst_si].windows.len();
+                let dst_wi = params.index.unwrap_or(dst_len).min(dst_len);
+                inner.sessions[dst_si].windows.insert(dst_wi, window_entry);
+                inner.sessions[dst_si].revision += 1;
+                let target_view = inner.sessions[dst_si].view();
+
+                let (source_view, source_destroyed) = if inner.sessions[src_si].windows.is_empty() {
+                    inner.sessions.remove(src_si);
+                    (None, true)
+                } else {
+                    let src_session = &mut inner.sessions[src_si];
+                    if src_session.active_window == params.window {
+                        let fallback = src_wi.min(src_session.windows.len() - 1);
+                        src_session.active_window = src_session.windows[fallback].id;
+                    }
+                    src_session.revision += 1;
+                    (Some(src_session.view()), false)
+                };
+
+                (
+                    WindowMoveResult {
+                        target_session: target_view,
+                        source_session: source_view,
+                        source_session_destroyed: source_destroyed,
+                    },
+                    src_sid,
+                    true,
+                )
+            }
+        };
+
+        if changed {
+            self.emit_event(
+                "session.updated",
+                json!({
+                    "session": result.target_session.id,
+                    "revision": result.target_session.revision,
+                }),
+            );
+            if result.source_session_destroyed {
+                self.emit_event("session.destroyed", json!({ "session": src_session_id }));
+            } else if let Some(ref src_view) = result.source_session {
+                self.emit_event(
+                    "session.updated",
+                    json!({
+                        "session": src_view.id,
+                        "revision": src_view.revision,
+                    }),
+                );
+            }
+        }
+
+        Ok(result)
     }
 
     pub fn block_close(

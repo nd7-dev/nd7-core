@@ -712,6 +712,18 @@ public struct Nd7dSessionCloseWindowResult: Decodable, Equatable, Sendable {
     }
 }
 
+public struct Nd7dWindowMoveResult: Decodable, Equatable, Sendable {
+    public let targetSession: Nd7dSessionView
+    public let sourceSession: Nd7dSessionView?
+    public let sourceSessionDestroyed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case targetSession = "target_session"
+        case sourceSession = "source_session"
+        case sourceSessionDestroyed = "source_session_destroyed"
+    }
+}
+
 public struct Nd7dSessionDestroyResult: Decodable, Equatable, Sendable {
     public let destroyed: Bool
 }

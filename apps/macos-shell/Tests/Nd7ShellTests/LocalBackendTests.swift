@@ -187,4 +187,37 @@ struct LocalBackendTests {
 
         #expect(!backend.isSandboxed)
     }
+
+    @Test func reordersSessionsMovesWindowsAcrossSessionsAndSwapsPanes() throws {
+        let backend = makeBackend()
+        let s1 = backend.createSession(label: "One", workingDirectory: "/tmp", program: .shell)
+        let s2 = backend.createSession(label: "Two", workingDirectory: "/tmp", program: .shell)
+        let s3 = backend.createSession(label: "Three", workingDirectory: "/tmp", program: .shell)
+
+        backend.moveSession(s3, toIndex: 0)
+        #expect(backend.sessions.map(\.id) == [s3, s1, s2])
+
+        let w1 = try #require(backend.sessions[1].windows.first?.id)
+        let w2 = try #require(backend.newWindow(in: s1, label: "Second", workingDirectory: "/tmp", program: .shell))
+        backend.moveWindow(w2, toSession: s1, atIndex: 0)
+        #expect(backend.sessions[1].windows.map(\.id) == [w2, w1])
+
+        // Move w2 into s2 at index 0.
+        let s2Orig = try #require(backend.sessions[2].windows.first?.id)
+        backend.moveWindow(w2, toSession: s2, atIndex: 0)
+        #expect(backend.sessions[2].windows.map(\.id) == [w2, s2Orig])
+        #expect(backend.sessions[1].windows.map(\.id) == [w1])
+
+        // Move last window out of s1 into s3 -> s1 is removed cleanly.
+        backend.moveWindow(w1, toSession: s3, atIndex: nil)
+        #expect(backend.sessions.map(\.id) == [s3, s2])
+        #expect(backend.sessions[0].windows.map(\.id).last == w1)
+
+        // Swap two split blocks in w1.
+        let firstBlock = try #require(backend.sessions[0].windows.last?.layout.leaves.first)
+        let secondBlock = try #require(backend.splitBlock(firstBlock, axis: .horizontal))
+        #expect(backend.sessions[0].windows.last?.layout.leaves == [firstBlock, secondBlock])
+        backend.swapBlocks(firstBlock, secondBlock, in: w1)
+        #expect(backend.sessions[0].windows.last?.layout.leaves == [secondBlock, firstBlock])
+    }
 }

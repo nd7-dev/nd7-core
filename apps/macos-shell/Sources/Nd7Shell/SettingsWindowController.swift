@@ -301,6 +301,12 @@ private struct InterfaceSettingsPane: View {
                 isOn: $settings.showBusyIndicators
             )
             Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Show Aim menu bar icon",
+                subtitle: "Keep a lightweight menu bar companion showing live nd7d sessions even when Aim is quit ([menu_bar] enabled in config.toml).",
+                isOn: $settings.showMenuBarIcon
+            )
+            Divider().opacity(0.25)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Terminal padding")

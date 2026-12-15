@@ -1,5 +1,4 @@
 import AppKit
-import CoreText
 import SwiftUI
 
 import Nd7CoreModel
@@ -70,7 +69,22 @@ public func sidebarBadge(for program: ProgramKind) -> ProgramBadgeStyle {
     case .shell:
         ProgramBadgeStyle(
             nerdGlyph: "\u{F489}", sfSymbol: "terminal.fill",
-            tint: Color(red: 0.42, green: 0.46, blue: 0.53)
+            tint: Color(nsColor: ProgramIconRenderer.tileTint(for: .shell))
+        )
+    case .bash:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{E795}", sfSymbol: "applescript.fill",
+            tint: Color(nsColor: ProgramIconRenderer.tileTint(for: .bash))
+        )
+    case .zsh:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F489}", sfSymbol: "chevron.right.2",
+            tint: Color(nsColor: ProgramIconRenderer.tileTint(for: .zsh))
+        )
+    case .fish:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F489}", sfSymbol: "fish.fill",
+            tint: Color(nsColor: ProgramIconRenderer.tileTint(for: .fish))
         )
     case .claude:
         ProgramBadgeStyle(
@@ -161,64 +175,6 @@ public func sidebarIcon(for program: ProgramKind) -> (symbol: String, tint: Colo
     return (badge.sfSymbol, badge.tint)
 }
 
-/// Resolves an installed Nerd Font once per process so sidebar badges render
-/// crisp Nerd Font glyphs when available and seamlessly fall back to SF Symbols
-/// on machines without a Nerd Font installed.
-@MainActor
-private enum NerdFontBadgeResolver {
-    private static var cachedFontName: String??
-
-    static func fontName(preferredFamily: String, supporting glyph: String) -> String? {
-        if let preferred = resolveFont(named: preferredFamily), supports(glyph, in: preferred) {
-            return preferred.fontName
-        }
-        if cachedFontName == nil {
-            cachedFontName = discoverInstalledNerdFont()
-        }
-        if let name = cachedFontName ?? nil, let font = NSFont(name: name, size: 11),
-           supports(glyph, in: font)
-        {
-            return name
-        }
-        return nil
-    }
-
-    private static func resolveFont(named family: String) -> NSFont? {
-        guard !family.isEmpty, family != "SF Mono" else { return nil }
-        return NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: 11)
-            ?? NSFont(name: family, size: 11)
-    }
-
-    private static func discoverInstalledNerdFont() -> String? {
-        let preferred = [
-            "JetBrainsMono Nerd Font Mono",
-            "JetBrainsMono Nerd Font",
-            "Hack Nerd Font Mono",
-            "FiraCode Nerd Font Mono",
-            "MesloLGS NF",
-            "CaskaydiaCove Nerd Font Mono",
-        ]
-        for family in preferred {
-            if let font = resolveFont(named: family) {
-                return font.fontName
-            }
-        }
-        for family in NSFontManager.shared.availableFontFamilies where family.localizedCaseInsensitiveContains("nerd") {
-            if let font = resolveFont(named: family) {
-                return font.fontName
-            }
-        }
-        return nil
-    }
-
-    private static func supports(_ glyph: String, in font: NSFont) -> Bool {
-        var chars = Array(glyph.utf16)
-        guard !chars.isEmpty else { return false }
-        var glyphs = [CGGlyph](repeating: 0, count: chars.count)
-        return CTFontGetGlyphsForCharacters(font as CTFont, &chars, &glyphs, chars.count)
-    }
-}
-
 /// Session and window info living directly on the window's translucent back
 /// layer (no separate sidebar container or floating sidebar chrome), matching
 /// Rex's two-layer layout with folding sessions, inline rename, and full CRUD.
@@ -236,6 +192,8 @@ struct SidebarView: View {
     let newSession: () -> Void
     let renameSession: (SessionID, String) -> Void
     let renameWindow: (WindowID, String) -> Void
+    let moveSession: (SessionID, Int) -> Void
+    let moveWindow: (WindowID, SessionID, Int?) -> Void
     let splitWindow: (WindowID, SplitAxis) -> Void
     let duplicateWindow: (SessionID, Nd7CoreModel.Window) -> Void
     let closeWindow: (WindowID, SessionID) -> Void
@@ -244,6 +202,7 @@ struct SidebarView: View {
     let openSettings: () -> Void
 
     @Namespace private var selectionNamespace
+    @State private var dragController = SidebarLiveDragController()
 
     private var motionMultiplier: Double {
         settings.animationStyle.durationMultiplier
@@ -256,7 +215,7 @@ struct SidebarView: View {
 
     private var listAnimation: Animation? {
         guard motionMultiplier > 0 else { return nil }
-        return .spring(response: 0.24 * motionMultiplier, dampingFraction: 0.86)
+        return .spring(response: 0.25 * motionMultiplier, dampingFraction: 0.84)
     }
 
     private var foldAnimation: Animation? {
@@ -278,14 +237,20 @@ struct SidebarView: View {
     private struct StructureEntry: Equatable {
         let sessionID: SessionID
         let folded: Bool
+        let collapsedForDrag: Bool
         let windowIDs: [WindowID]
     }
 
+    private var displayedSessions: [Session] {
+        dragController.draftSessions ?? backend.sessions
+    }
+
     private var structureKey: [StructureEntry] {
-        backend.sessions.map { session in
+        displayedSessions.map { session in
             StructureEntry(
                 sessionID: session.id,
                 folded: settings.isSessionFolded(session.id),
+                collapsedForDrag: dragController.draggedSessionID == session.id,
                 windowIDs: session.windows.map(\.id)
             )
         }
@@ -330,68 +295,130 @@ struct SidebarView: View {
             .padding(.top, 1)
             .padding(.bottom, 6)
 
-            // Session list directly on the back layer (transparent canvas).
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "laptopcomputer")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(theme.foregroundColor.opacity(0.55))
-                            .frame(width: 18, height: 18)
-                        Text("This Mac")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(theme.foregroundColor.opacity(0.86))
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+            // Session list directly on the back layer (transparent canvas),
+            // wrapped in a named coordinate space for 120 fps Liquid Glass
+            // direct-manipulation drag-and-drop with live spring reflow.
+            let flatRows = dragController.buildFlatRows(
+                from: displayedSessions,
+                isSessionFolded: { settings.isSessionFolded($0) }
+            )
+            ZStack(alignment: .topLeading) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "laptopcomputer")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(theme.foregroundColor.opacity(0.55))
+                                .frame(width: 18, height: 18)
+                            Text("This Mac")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(theme.foregroundColor.opacity(0.86))
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
 
-                    ForEach(backend.sessions) { session in
-                        let folded = settings.isSessionFolded(session.id)
-                        let sessionPendingCount = backend.pendingPermissions.filter {
-                            $0.sessionID == session.id
-                        }.count
-                        SessionHeaderRow(
-                            session: session,
-                            folded: folded,
-                            pendingPermissionCount: sessionPendingCount,
-                            showBusy: settings.showBusyIndicators,
-                            animationStyle: settings.animationStyle,
-                            theme: theme,
-                            editing: editing,
-                            onToggleFold: {
-                                if let foldAnimation {
-                                    withAnimation(foldAnimation) {
-                                        settings.toggleSessionFolded(session.id)
-                                    }
-                                } else {
-                                    settings.toggleSessionFolded(session.id)
-                                }
-                            },
-                            onNewWindow: {
-                                if let foldAnimation {
-                                    withAnimation(foldAnimation) {
-                                        settings.setSessionFolded(session.id, folded: false)
-                                    }
-                                } else {
-                                    settings.setSessionFolded(session.id, folded: false)
-                                }
-                                newWindowInSession(session.id)
-                            },
-                            onCommitRename: { newLabel in
-                                renameSession(session.id, newLabel)
-                            },
-                            onFinishEditing: onFinishEditing,
-                            onDestroy: { destroySession(session) }
-                        )
-                        .transition(rowTransition)
+                        ForEach(flatRows) { row in
+                            switch row {
+                            case let .sessionHeader(session):
+                                let folded = settings.isSessionFolded(session.id)
+                                let sessionPendingCount = backend.pendingPermissions.filter {
+                                    $0.sessionID == session.id
+                                }.count
+                                let isDragged = dragController.activeItem == .session(session.id)
+                                let isFoldedDropTarget = dragController.hoveredFoldedSession == session.id
+                                let isEmptiedDraft = dragController.isDragging && session.windows.isEmpty
 
-                        if !folded {
-                            ForEach(session.windows) { window in
+                                SessionHeaderRow(
+                                    session: session,
+                                    folded: folded,
+                                    pendingPermissionCount: sessionPendingCount,
+                                    showBusy: settings.showBusyIndicators,
+                                    animationStyle: settings.animationStyle,
+                                    theme: theme,
+                                    isDropHighlighted: isFoldedDropTarget,
+                                    editing: editing,
+                                    onToggleFold: {
+                                        if let foldAnimation {
+                                            withAnimation(foldAnimation) {
+                                                settings.toggleSessionFolded(session.id)
+                                            }
+                                        } else {
+                                            settings.toggleSessionFolded(session.id)
+                                        }
+                                    },
+                                    onNewWindow: {
+                                        if let foldAnimation {
+                                            withAnimation(foldAnimation) {
+                                                settings.setSessionFolded(session.id, folded: false)
+                                            }
+                                        } else {
+                                            settings.setSessionFolded(session.id, folded: false)
+                                        }
+                                        newWindowInSession(session.id)
+                                    },
+                                    onCommitRename: { newLabel in
+                                        renameSession(session.id, newLabel)
+                                    },
+                                    onFinishEditing: onFinishEditing,
+                                    onDestroy: { destroySession(session) }
+                                )
+                                .opacity(isDragged ? 0.001 : (isEmptiedDraft ? 0.42 : 1.0))
+                                .overlay {
+                                    if isDragged {
+                                        SidebarLandingSlot(
+                                            height: 22,
+                                            cornerRadius: 6,
+                                            theme: theme
+                                        )
+                                        .padding(.top, 5)
+                                    }
+                                }
+                                .onGeometryChange(for: CGRect.self) { proxy in
+                                    proxy.frame(in: .named("sidebarList"))
+                                } action: { frame in
+                                    dragController.updateRowFrame(row.id, frame: frame)
+                                }
+                                .simultaneousGesture(
+                                    DragGesture(minimumDistance: 6, coordinateSpace: .named("sidebarList"))
+                                        .onChanged { value in
+                                            guard editing.target == nil else { return }
+                                            dragController.beginOrUpdateDrag(
+                                                payload: .session(session.id),
+                                                value: value,
+                                                sessions: backend.sessions,
+                                                shownWindowID: shown.id,
+                                                isSessionFolded: { settings.isSessionFolded($0) },
+                                                unfoldSession: { sid in
+                                                    withAnimation(foldAnimation) {
+                                                        settings.setSessionFolded(sid, folded: false)
+                                                    }
+                                                },
+                                                animation: listAnimation
+                                            )
+                                        }
+                                        .onEnded { _ in
+                                            guard dragController.activeItem == .session(session.id) else { return }
+                                            dragController.endDrag(
+                                                isSessionFolded: { settings.isSessionFolded($0) },
+                                                unfoldSession: { sid in
+                                                    settings.setSessionFolded(sid, folded: false)
+                                                },
+                                                commitSessionMove: moveSession,
+                                                commitWindowMove: moveWindow,
+                                                animation: listAnimation
+                                            )
+                                        }
+                                )
+                                .transition(rowTransition)
+
+                            case let .window(sessionID, window):
                                 let selected = window.id == shown.id
                                 let windowPendingCount = backend.pendingPermissions.filter {
                                     window.blocks[$0.blockID] != nil
                                 }.count
+                                let isDragged = dragController.activeItem == .window(window.id)
+
                                 WindowRow(
                                     window: window,
                                     pendingPermissionCount: windowPendingCount,
@@ -399,7 +426,7 @@ struct SidebarView: View {
                                     animationStyle: settings.animationStyle,
                                     preferredFontFamily: settings.fontFamily,
                                     theme: theme,
-                                    selected: selected,
+                                    selected: selected && !isDragged,
                                     selectionNamespace: selectionNamespace,
                                     editing: editing,
                                     onSelect: { select(window.id) },
@@ -407,7 +434,53 @@ struct SidebarView: View {
                                         renameWindow(window.id, newLabel)
                                     },
                                     onFinishEditing: onFinishEditing,
-                                    onClose: { closeWindow(window.id, session.id) }
+                                    onClose: { closeWindow(window.id, sessionID) }
+                                )
+                                .opacity(isDragged ? 0.001 : 1.0)
+                                .overlay {
+                                    if isDragged {
+                                        SidebarLandingSlot(
+                                            height: 30,
+                                            cornerRadius: 8,
+                                            theme: theme
+                                        )
+                                    }
+                                }
+                                .onGeometryChange(for: CGRect.self) { proxy in
+                                    proxy.frame(in: .named("sidebarList"))
+                                } action: { frame in
+                                    dragController.updateRowFrame(row.id, frame: frame)
+                                }
+                                .simultaneousGesture(
+                                    DragGesture(minimumDistance: 6, coordinateSpace: .named("sidebarList"))
+                                        .onChanged { value in
+                                            guard editing.target == nil else { return }
+                                            dragController.beginOrUpdateDrag(
+                                                payload: .window(window.id),
+                                                value: value,
+                                                sessions: backend.sessions,
+                                                shownWindowID: shown.id,
+                                                isSessionFolded: { settings.isSessionFolded($0) },
+                                                unfoldSession: { sid in
+                                                    withAnimation(foldAnimation) {
+                                                        settings.setSessionFolded(sid, folded: false)
+                                                    }
+                                                },
+                                                animation: listAnimation
+                                            )
+                                        }
+                                        .onEnded { _ in
+                                            guard dragController.activeItem == .window(window.id) else { return }
+                                            dragController.endDrag(
+                                                isSessionFolded: { settings.isSessionFolded($0) },
+                                                unfoldSession: { sid in
+                                                    settings.setSessionFolded(sid, folded: false)
+                                                },
+                                                commitSessionMove: moveSession,
+                                                commitWindowMove: moveWindow,
+                                                animation: listAnimation
+                                            )
+                                        }
                                 )
                                 .transition(rowTransition)
                                 .contextMenu {
@@ -422,21 +495,40 @@ struct SidebarView: View {
                                         splitWindow(window.id, .vertical)
                                     }
                                     Button("Duplicate Window") {
-                                        duplicateWindow(session.id, window)
+                                        duplicateWindow(sessionID, window)
                                     }
                                     Divider()
                                     Button("Close Window", role: .destructive) {
-                                        closeWindow(window.id, session.id)
+                                        closeWindow(window.id, sessionID)
                                     }
                                 }
                             }
                         }
                     }
+                    .animation(listAnimation, value: structureKey)
+                    .animation(selectionAnimation, value: shown.id)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 8)
                 }
-                .animation(listAnimation, value: structureKey)
-                .animation(selectionAnimation, value: shown.id)
-                .padding(.horizontal, 6)
-                .padding(.bottom, 8)
+
+                if let preview = dragController.liftedPreview {
+                    LiftedSidebarCard(
+                        model: preview,
+                        isSettling: dragController.isSettling,
+                        theme: theme
+                    )
+                    .position(
+                        x: dragController.liftedCenterX,
+                        y: dragController.liftedCenterY
+                    )
+                    .zIndex(1000)
+                }
+            }
+            .coordinateSpace(name: "sidebarList")
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                dragController.containerHeight = height
             }
 
             SystemStatsFooterView(
@@ -473,6 +565,7 @@ private struct SessionHeaderRow: View {
     let showBusy: Bool
     let animationStyle: AimAnimationStyle
     let theme: AppTheme
+    let isDropHighlighted: Bool
     @Bindable var editing: RailEditingState
     let onToggleFold: () -> Void
     let onNewWindow: () -> Void
@@ -621,6 +714,17 @@ private struct SessionHeaderRow: View {
         .padding(.horizontal, 8)
         .padding(.top, 8)
         .padding(.bottom, 2)
+        .background {
+            if isDropHighlighted {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(theme.focusRingSwiftUIColor.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(theme.focusRingSwiftUIColor.opacity(0.75), lineWidth: 1.2)
+                    )
+                    .padding(.top, 5)
+            }
+        }
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .onTapGesture(count: 2) {
@@ -717,7 +821,7 @@ private struct WindowRow: View {
     var body: some View {
         let showCloseButton = hovered && !isEditing
         HStack(spacing: 8) {
-            ProgramIcon(program: program, preferredFontFamily: preferredFontFamily)
+            ProgramIconView(program: program, size: 18, darkMode: theme.isDark)
             if isEditing {
                 FocusableTextField(
                     text: $editing.draft,
@@ -874,30 +978,5 @@ private struct WindowRow: View {
     private var program: ProgramKind {
         let block = window.focusedBlock ?? window.layout.leaves.first
         return block.flatMap { window.blocks[$0] }?.program ?? .shell
-    }
-}
-
-private struct ProgramIcon: View {
-    let program: ProgramKind
-    let preferredFontFamily: String
-
-    var body: some View {
-        let badge = sidebarBadge(for: program)
-        Group {
-            if let nerdFont = NerdFontBadgeResolver.fontName(
-                preferredFamily: preferredFontFamily,
-                supporting: badge.nerdGlyph
-            ) {
-                Text(badge.nerdGlyph)
-                    .font(.custom(nerdFont, size: 11))
-                    .foregroundStyle(.white)
-            } else {
-                Image(systemName: badge.sfSymbol)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-        }
-        .frame(width: 18, height: 18)
-        .background(badge.tint.gradient, in: .rect(cornerRadius: 5, style: .continuous))
     }
 }

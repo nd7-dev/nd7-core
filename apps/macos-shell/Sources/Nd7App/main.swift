@@ -46,6 +46,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.settings = settings
         NSApp.mainMenu = buildMainMenu(keybindings: settings.keybindings)
 
+        let runDir = Nd7dLocator.resolveRunDir(arguments: arguments)
+        let forceLocal = arguments.contains("--local") || arguments.contains("--seed-demo")
+        if !forceLocal {
+            AimMenuBarLauncher.reconcile(enabled: settings.showMenuBarIcon, runDir: runDir)
+            settings.onMenuBarChanged = { enabled in
+                AimMenuBarLauncher.reconcile(enabled: enabled, runDir: runDir)
+            }
+        }
+
         let backend = makeBackend(settings: settings)
         let initialWindowID = resolveInitialWindow(in: backend)
 

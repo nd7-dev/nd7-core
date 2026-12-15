@@ -11,6 +11,7 @@ public final class Nd7dControlClient: @unchecked Sendable {
 
     private let lock = NSLock()
     private var fd: Int32
+    private var closed = false
     private var nextID: UInt64 = 1
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -25,38 +26,88 @@ public final class Nd7dControlClient: @unchecked Sendable {
     }
 
     /// Sends one JSON-RPC request and decodes its typed result.
+    ///
+    /// Automatically recovers once from a stale/broken Unix socket (`eof`,
+    /// `EPIPE`, `ECONNRESET`, `ENOTCONN`, `EBADF`) by reconnecting transparently.
     public func call<Params: Encodable, Result: Decodable>(
         _ method: String,
         params: Params
     ) throws -> Result {
         try lock.withLock {
-            guard fd >= 0 else { throw Nd7dWireError.eof }
-            let reqID = nextID
-            nextID += 1
-            let request = Nd7dRpcRequest(id: reqID, method: method, params: params)
-            let payload = try encoder.encode(request)
-            try Nd7dWire.writeControlFrame(fd: fd, payload: payload)
-
-            let responseBytes = try Nd7dWire.readControlFrame(fd: fd)
-            let response = try decoder.decode(Nd7dRpcResponse<Result>.self, from: responseBytes)
-            if let err = response.error {
-                throw Nd7dWireError.rpcError(code: err.code, message: err.message)
+            guard !closed else { throw Nd7dWireError.eof }
+            if fd < 0 {
+                try reconnectLocked()
             }
-            guard let result = response.result else {
-                throw Nd7dWireError.invalidData("missing result for \(method)")
+            do {
+                return try sendAndReceiveLocked(method, params: params)
+            } catch where Self.isReconnectableTransportError(error) {
+                dropSocketLocked()
+                guard !closed else { throw error }
+                try reconnectLocked()
+                return try sendAndReceiveLocked(method, params: params)
             }
-            return result
         }
     }
 
     /// Closes the underlying socket without affecting `nd7d` or any session.
     public func close() {
         lock.withLock {
-            guard fd >= 0 else { return }
-            let handle = fd
-            fd = -1
-            Darwin.shutdown(handle, SHUT_RDWR)
-            Darwin.close(handle)
+            closed = true
+            dropSocketLocked()
+        }
+    }
+
+    /// Simulates an unexpected transport drop (closing the underlying fd without
+    /// permanently marking the client closed) for unit tests.
+    func dropConnectionForTesting() {
+        lock.withLock {
+            dropSocketLocked()
+        }
+    }
+
+    private func sendAndReceiveLocked<Params: Encodable, Result: Decodable>(
+        _ method: String,
+        params: Params
+    ) throws -> Result {
+        let reqID = nextID
+        nextID += 1
+        let request = Nd7dRpcRequest(id: reqID, method: method, params: params)
+        let payload = try encoder.encode(request)
+        try Nd7dWire.writeControlFrame(fd: fd, payload: payload)
+
+        let responseBytes = try Nd7dWire.readControlFrame(fd: fd)
+        let response = try decoder.decode(Nd7dRpcResponse<Result>.self, from: responseBytes)
+        if let err = response.error {
+            throw Nd7dWireError.rpcError(code: err.code, message: err.message)
+        }
+        guard let result = response.result else {
+            throw Nd7dWireError.invalidData("missing result for \(method)")
+        }
+        return result
+    }
+
+    private func reconnectLocked() throws {
+        dropSocketLocked()
+        fd = try Nd7dWire.connectUnixSocket(path: socketPath)
+    }
+
+    private func dropSocketLocked() {
+        guard fd >= 0 else { return }
+        let handle = fd
+        fd = -1
+        Darwin.shutdown(handle, SHUT_RDWR)
+        Darwin.close(handle)
+    }
+
+    private static func isReconnectableTransportError(_ error: Error) -> Bool {
+        guard let wireError = error as? Nd7dWireError else { return false }
+        switch wireError {
+        case .eof:
+            return true
+        case let .ioError(code, _):
+            return code == EPIPE || code == ECONNRESET || code == ENOTCONN || code == EBADF
+        default:
+            return false
         }
     }
 }

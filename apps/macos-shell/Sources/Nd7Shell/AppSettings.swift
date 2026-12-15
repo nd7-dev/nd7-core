@@ -33,6 +33,7 @@ public final class AppSettings {
         static let showHeatStat = "aim.settings.stats.heat"
         static let showDiskStat = "aim.settings.stats.disk"
         static let statsIntervalSeconds = "aim.settings.stats.intervalSeconds"
+        static let showMenuBarIcon = "aim.settings.menuBar.enabled"
         static let foldedSessionIDs = "aim.settings.foldedSessionIDs"
     }
 
@@ -198,6 +199,18 @@ public final class AppSettings {
             if !isApplyingConfig { syncAndScheduleConfigSave() }
         }
     }
+    public var showMenuBarIcon: Bool {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(showMenuBarIcon, forKey: Keys.showMenuBarIcon)
+                syncAndScheduleConfigSave()
+            }
+            if oldValue != showMenuBarIcon {
+                onMenuBarChanged?(showMenuBarIcon)
+            }
+        }
+    }
+    @ObservationIgnored public var onMenuBarChanged: ((Bool) -> Void)?
     public var keybindings: AimConfig.Keybindings
 
     public var cursorStyle: TerminalCursorStyle {
@@ -384,6 +397,12 @@ public final class AppSettings {
         self.notificationsOnDone = loaded.config.notifications.onDone
         self.notificationsOnOsc = loaded.config.notifications.onOsc
         self.notificationsWhenFocused = loaded.config.notifications.whenFocused
+        if loaded.fileExisted {
+            self.showMenuBarIcon = loaded.config.menuBar.enabled
+        } else {
+            self.showMenuBarIcon = defaults.object(forKey: Keys.showMenuBarIcon) as? Bool
+                ?? loaded.config.menuBar.enabled
+        }
         self.keybindings = loaded.config.keybindings
 
         self.showBusyIndicators = defaults.object(forKey: Keys.showBusyIndicators) as? Bool ?? true
@@ -501,6 +520,7 @@ public final class AppSettings {
             notificationsOnDone = result.config.notifications.onDone
             notificationsOnOsc = result.config.notifications.onOsc
             notificationsWhenFocused = result.config.notifications.whenFocused
+            showMenuBarIcon = result.config.menuBar.enabled
             keybindings = result.config.keybindings
             isApplyingConfig = false
         }
@@ -557,6 +577,7 @@ public final class AppSettings {
         config.notifications.onDone = notificationsOnDone
         config.notifications.onOsc = notificationsOnOsc
         config.notifications.whenFocused = notificationsWhenFocused
+        config.menuBar.enabled = showMenuBarIcon
     }
 
     private func syncAndScheduleConfigSave() {
@@ -658,6 +679,7 @@ public final class AppSettings {
         notificationsOnDone = true
         notificationsOnOsc = true
         notificationsWhenFocused = false
+        showMenuBarIcon = true
         showBusyIndicators = true
         showCpuStat = true
         showRamStat = true

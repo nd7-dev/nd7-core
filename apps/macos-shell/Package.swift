@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v26)],
     products: [
         .executable(name: "Nd7App", targets: ["Nd7App"]),
+        .executable(name: "AimMenuBar", targets: ["AimMenuBar"]),
     ],
     targets: [
         // Built by scripts/build-macos-xcframework.sh, outside the package.
@@ -34,6 +35,13 @@ let package = Package(
         .executableTarget(
             name: "Nd7App",
             dependencies: ["Nd7Shell", "Nd7TerminalSurface", "Nd7CoreModel"]
+        ),
+        .executableTarget(
+            name: "AimMenuBar",
+            dependencies: ["Nd7CoreModel"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+            ]
         ),
         .testTarget(
             name: "Nd7ShellTests",

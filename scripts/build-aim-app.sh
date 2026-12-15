@@ -28,14 +28,20 @@ if [[ ! -d "$ROOT_DIR/build/Nd7Render.xcframework" ]]; then
     exit 1
 fi
 
+SWIFT_BUILD_FLAGS=()
+if [[ -n "${ND7_SESSION:-}${ND7_BLOCK:-}${ND7_SOCKET:-}" ]]; then
+    SWIFT_BUILD_FLAGS+=(--disable-sandbox)
+fi
+
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p nd7d --bin nd7d
     cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin nd7 --bin nd7-exec
-    swift build -c release --package-path "$PKG_DIR"
+    swift build "${SWIFT_BUILD_FLAGS[@]}" -c release --package-path "$PKG_DIR"
 fi
 
-BIN_DIR="$(swift build -c release --package-path "$PKG_DIR" --show-bin-path)"
+BIN_DIR="$(swift build "${SWIFT_BUILD_FLAGS[@]}" -c release --package-path "$PKG_DIR" --show-bin-path)"
 EXECUTABLE="$BIN_DIR/Nd7App"
+MENUBAR_EXECUTABLE="$BIN_DIR/AimMenuBar"
 RESOURCE_BUNDLE="$BIN_DIR/nd7-macos-shell_Nd7Shell.bundle"
 ICON_SRC="$ROOT_DIR/assets/brand/Aim.icns"
 ND7D_BIN="$ROOT_DIR/target/release/nd7d"
@@ -43,6 +49,7 @@ ND7_BIN="$ROOT_DIR/target/release/nd7"
 ND7_EXEC_BIN="$ROOT_DIR/target/release/nd7-exec"
 
 test -x "$EXECUTABLE" || { echo "Missing executable at $EXECUTABLE" >&2; exit 1; }
+test -x "$MENUBAR_EXECUTABLE" || { echo "Missing menu bar executable at $MENUBAR_EXECUTABLE" >&2; exit 1; }
 test -f "$ICON_SRC" || { echo "Missing icon at $ICON_SRC" >&2; exit 1; }
 test -x "$ND7D_BIN" || { echo "Missing nd7d binary at $ND7D_BIN" >&2; exit 1; }
 test -x "$ND7_BIN" || { echo "Missing nd7 binary at $ND7_BIN" >&2; exit 1; }
@@ -50,6 +57,8 @@ test -x "$ND7_EXEC_BIN" || { echo "Missing nd7-exec binary at $ND7_EXEC_BIN" >&2
 
 rm -rf "$OUT_APP"
 mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources"
+MENUBAR_APP="$OUT_APP/Contents/Helpers/Aim Menu Bar.app"
+mkdir -p "$MENUBAR_APP/Contents/MacOS" "$MENUBAR_APP/Contents/Resources"
 
 cp "$EXECUTABLE" "$OUT_APP/Contents/MacOS/Aim"
 cp "$ND7D_BIN" "$OUT_APP/Contents/MacOS/nd7d"
@@ -57,6 +66,45 @@ cp "$ND7_BIN" "$OUT_APP/Contents/MacOS/nd7"
 cp "$ND7_EXEC_BIN" "$OUT_APP/Contents/MacOS/nd7-exec"
 chmod +x "$OUT_APP/Contents/MacOS/Aim" "$OUT_APP/Contents/MacOS/nd7d" "$OUT_APP/Contents/MacOS/nd7" "$OUT_APP/Contents/MacOS/nd7-exec"
 cp "$ICON_SRC" "$OUT_APP/Contents/Resources/Aim.icns"
+
+cp "$MENUBAR_EXECUTABLE" "$MENUBAR_APP/Contents/MacOS/AimMenuBar"
+chmod +x "$MENUBAR_APP/Contents/MacOS/AimMenuBar"
+cp "$ICON_SRC" "$MENUBAR_APP/Contents/Resources/Aim.icns"
+
+cat > "$MENUBAR_APP/Contents/Info.plist" <<'MENUBAR_PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Aim Menu Bar</string>
+    <key>CFBundleExecutable</key>
+    <string>AimMenuBar</string>
+    <key>CFBundleIconFile</key>
+    <string>Aim</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.nd7.aim.menubar</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Aim Menu Bar</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0-canary.4</string>
+    <key>CFBundleVersion</key>
+    <string>4</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>26.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+MENUBAR_PLIST
 
 if [[ -d "$RESOURCE_BUNDLE" ]]; then
     cp -R "$RESOURCE_BUNDLE" "$OUT_APP/Contents/Resources/"
@@ -84,9 +132,9 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0-canary.3</string>
+    <string>0.1.0-canary.4</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>
@@ -98,4 +146,4 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --deep --sign - "$OUT_APP" >/dev/null
-echo "Built $OUT_APP (with bundled nd7d + nd7 + nd7-exec)"
+echo "Built $OUT_APP (with bundled nd7d + nd7 + nd7-exec + Aim Menu Bar.app)"

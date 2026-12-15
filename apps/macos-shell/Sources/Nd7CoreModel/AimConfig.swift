@@ -240,12 +240,21 @@ public struct AimConfig: Equatable, Sendable {
         }
     }
 
+    public struct MenuBar: Equatable, Sendable {
+        public var enabled: Bool
+
+        public init(enabled: Bool = true) {
+            self.enabled = enabled
+        }
+    }
+
     public var font: Font
     public var colors: Colors
     public var window: Window
     public var terminal: Terminal
     public var stats: Stats
     public var notifications: Notifications
+    public var menuBar: MenuBar
     public var keybindings: Keybindings
 
     public init(
@@ -255,6 +264,7 @@ public struct AimConfig: Equatable, Sendable {
         terminal: Terminal = Terminal(),
         stats: Stats = Stats(),
         notifications: Notifications = Notifications(),
+        menuBar: MenuBar = MenuBar(),
         keybindings: Keybindings = Keybindings()
     ) {
         self.font = font
@@ -263,6 +273,7 @@ public struct AimConfig: Equatable, Sendable {
         self.terminal = terminal
         self.stats = stats
         self.notifications = notifications
+        self.menuBar = menuBar
         self.keybindings = keybindings
     }
 }
@@ -386,7 +397,7 @@ extension AimConfig {
         var config = AimConfig()
         var warnings: [String] = []
         let knownSections: Set<String> = [
-            "font", "colors", "window", "terminal", "stats", "notifications", "keybindings",
+            "font", "colors", "window", "terminal", "stats", "notifications", "menu_bar", "keybindings",
         ]
 
         for (key, value) in document.sorted(by: { $0.key < $1.key }) {
@@ -411,6 +422,8 @@ extension AimConfig {
                 applyStats(table, to: &config.stats, warnings: &warnings)
             case "notifications":
                 applyNotifications(table, to: &config.notifications, warnings: &warnings)
+            case "menu_bar":
+                applyMenuBar(table, to: &config.menuBar, warnings: &warnings)
             case "keybindings":
                 applyKeybindings(table, to: &config.keybindings, warnings: &warnings)
             default:
@@ -484,6 +497,7 @@ extension AimConfig {
                 "when_focused",
                 config.notifications.whenFocused ? "true" : "false"
             ),
+            ("menu_bar", "enabled", config.menuBar.enabled ? "true" : "false"),
         ]
 
         var bySection: [String: [(key: String, value: String)]] = [:]
@@ -732,6 +746,10 @@ extension AimConfig {
     on_done = true
     on_osc = true
     when_focused = false
+
+    [menu_bar]
+    # Lightweight persistent macOS menu bar icon showing live nd7d sessions even when Aim is quit:
+    enabled = true
 
     [keybindings]
     # Optional shortcut overrides (e.g. "cmd+t", "cmd+shift+d", "ctrl+cmd+s"):
@@ -1028,6 +1046,25 @@ extension AimConfig {
             case "when_focused": notifications.whenFocused = b
             default:
                 warnings.append("aim config: unknown key 'notifications.\(key)' ignored")
+            }
+        }
+    }
+
+    private static func applyMenuBar(
+        _ table: [String: TomlValue],
+        to menuBar: inout MenuBar,
+        warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            switch key {
+            case "enabled":
+                if let b = value.boolValue {
+                    menuBar.enabled = b
+                } else {
+                    warnings.append("aim config: menu_bar.enabled must be a boolean")
+                }
+            default:
+                warnings.append("aim config: unknown key 'menu_bar.\(key)' ignored")
             }
         }
     }

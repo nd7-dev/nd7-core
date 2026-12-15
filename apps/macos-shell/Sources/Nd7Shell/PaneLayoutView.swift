@@ -41,6 +41,7 @@ public final class PaneLayoutView: NSView {
     public var onToggleZoom: ((BlockID) -> Void)?
     public var onClose: ((BlockID) -> Void)?
     public var onResizeSplit: ((SplitID, Double) -> Void)?
+    public var onSwapBlocks: ((BlockID, BlockID) -> Void)?
     public var onResolvePermission: ((RequestID, Bool, PermissionScope?) -> Void)?
     public var onLayoutChanged: (() -> Void)?
 
@@ -63,6 +64,10 @@ public final class PaneLayoutView: NSView {
     private var cards: [BlockID: PaneCardView] = [:]
     private var departingCards: [BlockID: PaneCardView] = [:]
     private var dividerViews: [SplitID: SplitDividerView] = [:]
+    private var draggingBlock: BlockID?
+    private var hoveredSwapTarget: BlockID?
+    private var swapOverlayView: PaneSwapTargetOverlayView?
+    private var dragGhostPill: PaneDragGhostView?
 
     /// Internal breathing room inside each pane around the terminal canvas.
     private var contentPadding: CGFloat = 8
@@ -117,13 +122,14 @@ public final class PaneLayoutView: NSView {
         pendingPermissionsByBlock: [BlockID: [PermissionRequest]] = [:]
     ) {
         let hadLayout = self.layout != nil
+        let layoutChanged = self.layout != layout
         let previousVisible = Set(cards.compactMap { $0.value.isHidden ? nil : $0.key })
         let previousZoom = self.zoomedBlock
         let nextVisible = Set(Self.effectiveLayout(of: layout, zoomed: zoomedBlock).leaves)
         let shouldAnimate = hadLayout
             && window?.isVisible == true
             && animationStyle.isEnabled
-            && (previousVisible != nextVisible || previousZoom != zoomedBlock)
+            && (previousVisible != nextVisible || previousZoom != zoomedBlock || layoutChanged)
 
         // Cancel any in-flight departing animations cleanly before re-attaching
         // incoming panes so rapid switching (A -> B -> A) never double-attaches
@@ -266,6 +272,21 @@ public final class PaneLayoutView: NSView {
         return min(0.9, max(0.1, Double(raw)))
     }
 
+    /// Returns the sibling block whose frame contains `point` when dragging
+    /// `source`, or `nil` if `point` is over `source` itself or outside all panes.
+    public static func swapTargetBlock(
+        at point: CGPoint,
+        dragging source: BlockID,
+        frames: [BlockID: CGRect]
+    ) -> BlockID? {
+        for (blockID, frame) in frames where blockID != source {
+            if frame.contains(point) {
+                return blockID
+            }
+        }
+        return nil
+    }
+
     /// Gives one pane the focus and takes it from the rest.
     public func focus(_ block: BlockID) {
         focusedBlock = block
@@ -293,6 +314,10 @@ public final class PaneLayoutView: NSView {
         card.header.onSplit = { [weak self] axis in self?.onSplit?(block, axis) }
         card.header.onToggleZoom = { [weak self] in self?.onToggleZoom?(block) }
         card.header.onClose = { [weak self] in self?.onClose?(block) }
+        card.header.onDragBegin = { [weak self] in self?.beginPaneDrag(block) }
+        card.header.onDragMove = { [weak self] pt in self?.updatePaneDrag(block, pointInWindow: pt) }
+        card.header.onDragEnd = { [weak self] pt in self?.finishPaneDrag(block, pointInWindow: pt) }
+        card.header.onDragCancel = { [weak self] in self?.cancelPaneDrag() }
         card.approvalBanner.onResolve = { [weak self] reqID, approved, scope in
             self?.onResolvePermission?(reqID, approved, scope)
         }
@@ -412,6 +437,14 @@ public final class PaneLayoutView: NSView {
                     card.isHidden = true
                 }
             }
+        }
+
+        let canSwapPanes = active.leaves.count > 1
+        for card in cards.values {
+            card.header.isDraggable = canSwapPanes
+        }
+        if !canSwapPanes {
+            cancelPaneDrag()
         }
 
         let dividers = Self.dividers(of: active, in: bounds, thickness: Self.dividerHitThickness)
@@ -624,6 +657,253 @@ public final class PaneLayoutView: NSView {
             )
         }
     }
+
+    // MARK: - Split Pane Header Drag-to-Swap
+
+    private func beginPaneDrag(_ block: BlockID) {
+        cancelPaneDrag()
+        guard let sourceCard = cards[block], !sourceCard.isHidden else { return }
+        draggingBlock = block
+        hoveredSwapTarget = nil
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            sourceCard.animator().alphaValue = 0.52
+        }
+
+        let overlay = PaneSwapTargetOverlayView()
+        overlay.applyTheme(theme)
+        overlay.alphaValue = 0
+        overlay.isHidden = true
+        addSubview(overlay)
+        swapOverlayView = overlay
+
+        let ghost = PaneDragGhostView(
+            title: sourceCard.header.currentTitle.isEmpty ? "Pane" : sourceCard.header.currentTitle,
+            program: sourceCard.header.programKind,
+            theme: theme
+        )
+        ghost.alphaValue = 0
+        addSubview(ghost)
+        dragGhostPill = ghost
+
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.14
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            ghost.animator().alphaValue = 1
+        }
+    }
+
+    private func updatePaneDrag(_ block: BlockID, pointInWindow: NSPoint) {
+        guard draggingBlock == block else { return }
+        let localPoint = convert(pointInWindow, from: nil)
+
+        if let ghost = dragGhostPill {
+            let size = ghost.frame.size
+            ghost.frame.origin = NSPoint(
+                x: localPoint.x - size.width / 2,
+                y: localPoint.y + 12
+            )
+        }
+
+        let visibleFrames: [BlockID: CGRect] = cards.reduce(into: [:]) { acc, pair in
+            if !pair.value.isHidden {
+                acc[pair.key] = pair.value.frame
+            }
+        }
+        let target = Self.swapTargetBlock(at: localPoint, dragging: block, frames: visibleFrames)
+        let targetChanged = hoveredSwapTarget != target
+        hoveredSwapTarget = target
+
+        guard let overlay = swapOverlayView else { return }
+        if let target, let targetFrame = visibleFrames[target] {
+            let wasHidden = overlay.isHidden
+            overlay.isHidden = false
+            if wasHidden {
+                overlay.frame = targetFrame
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.14
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    overlay.animator().alphaValue = 1
+                }
+            } else if targetChanged {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.18
+                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    overlay.animator().frame = targetFrame
+                    overlay.animator().alphaValue = 1
+                }
+            } else {
+                overlay.frame = targetFrame
+            }
+        } else if !overlay.isHidden && targetChanged {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.12
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                overlay.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    if self?.hoveredSwapTarget == nil {
+                        self?.swapOverlayView?.isHidden = true
+                    }
+                }
+            })
+        }
+    }
+
+    private func finishPaneDrag(_ block: BlockID, pointInWindow: NSPoint) {
+        guard draggingBlock == block else {
+            cancelPaneDrag()
+            return
+        }
+        let localPoint = convert(pointInWindow, from: nil)
+        let visibleFrames: [BlockID: CGRect] = cards.reduce(into: [:]) { acc, pair in
+            if !pair.value.isHidden {
+                acc[pair.key] = pair.value.frame
+            }
+        }
+        let target = Self.swapTargetBlock(at: localPoint, dragging: block, frames: visibleFrames)
+        cancelPaneDrag()
+        if let target, target != block {
+            onSwapBlocks?(block, target)
+        }
+    }
+
+    private func cancelPaneDrag() {
+        if let block = draggingBlock, let card = cards[block] {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                card.animator().alphaValue = 1.0
+            }
+        }
+        draggingBlock = nil
+        hoveredSwapTarget = nil
+        swapOverlayView?.removeFromSuperview()
+        swapOverlayView = nil
+        dragGhostPill?.removeFromSuperview()
+        dragGhostPill = nil
+    }
+}
+
+/// Liquid Glass highlight overlay drawn over a candidate target split pane
+/// during pane-header drag-to-swap.
+@MainActor
+private final class PaneSwapTargetOverlayView: NSView {
+    private let badgeGlass = NSGlassEffectView()
+    private let swapIcon = NSImageView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = PaneCardView.cornerRadius
+        layer?.borderWidth = 2.0
+
+        swapIcon.image = NSImage(
+            systemSymbolName: "arrow.left.arrow.right",
+            accessibilityDescription: "Swap Pane"
+        )?.withSymbolConfiguration(.init(pointSize: 15, weight: .semibold))
+        swapIcon.imageScaling = .scaleProportionallyDown
+
+        let badgeContent = NSView()
+        badgeContent.addSubview(swapIcon)
+        badgeGlass.cornerRadius = 20
+        badgeGlass.contentView = badgeContent
+        badgeGlass.wantsLayer = true
+        badgeGlass.layer?.shadowColor = NSColor.black.cgColor
+        badgeGlass.layer?.shadowOpacity = 0.25
+        badgeGlass.layer?.shadowRadius = 12
+        badgeGlass.layer?.shadowOffset = CGSize(width: 0, height: -4)
+        addSubview(badgeGlass)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("PaneSwapTargetOverlayView is created in code")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func applyTheme(_ theme: AppTheme) {
+        let accent = theme.focusRingColor
+        layer?.backgroundColor = accent.withAlphaComponent(theme.isDark ? 0.12 : 0.08).cgColor
+        layer?.borderColor = accent.withAlphaComponent(0.85).cgColor
+        badgeGlass.tintColor = accent.withAlphaComponent(theme.isDark ? 0.20 : 0.14)
+        swapIcon.contentTintColor = accent
+    }
+
+    override func layout() {
+        super.layout()
+        let badgeSize: CGFloat = 40
+        badgeGlass.frame = NSRect(
+            x: (bounds.width - badgeSize) / 2,
+            y: (bounds.height - badgeSize) / 2,
+            width: badgeSize,
+            height: badgeSize
+        )
+        let iconSize: CGFloat = 18
+        swapIcon.frame = NSRect(
+            x: (badgeSize - iconSize) / 2,
+            y: (badgeSize - iconSize) / 2,
+            width: iconSize,
+            height: iconSize
+        )
+    }
+}
+
+/// Floating Liquid Glass pill following the cursor while dragging a split pane header.
+@MainActor
+private final class PaneDragGhostView: NSView {
+    private let glass = NSGlassEffectView()
+
+    init(title: String, program: ProgramKind, theme: AppTheme) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = theme.isDark ? 0.42 : 0.20
+        layer?.shadowRadius = 16
+        layer?.shadowOffset = CGSize(width: 0, height: -6)
+
+        let icon = NSImageView(
+            image: ProgramIconRenderer.image(for: program, size: 16, darkMode: theme.isDark)
+        )
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 12, weight: .semibold)
+        label.textColor = theme.foregroundNSColor
+        label.lineBreakMode = .byTruncatingTail
+        label.sizeToFit()
+
+        let clampedLabelWidth = min(180, max(40, label.frame.width))
+        let width = 11 + 16 + 7 + clampedLabelWidth + 11
+        let height: CGFloat = 30
+        frame = NSRect(x: 0, y: 0, width: width, height: height)
+
+        let content = NSView(frame: bounds)
+        icon.frame = NSRect(x: 11, y: (height - 16) / 2, width: 16, height: 16)
+        label.frame = NSRect(
+            x: 34,
+            y: (height - label.frame.height) / 2,
+            width: clampedLabelWidth,
+            height: label.frame.height
+        )
+        content.addSubview(icon)
+        content.addSubview(label)
+
+        glass.frame = bounds
+        glass.cornerRadius = 9
+        glass.tintColor = theme.backgroundNSColor.withAlphaComponent(theme.isDark ? 0.35 : 0.25)
+        glass.contentView = content
+        addSubview(glass)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("PaneDragGhostView is created in code")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// Transparent draggable handle placed in the gap between popped-up Liquid

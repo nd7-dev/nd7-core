@@ -13,7 +13,7 @@ use std::{
 
 use nd7_proto::{
     client::{ClientError, ControlClient, DataClient},
-    data::{FRAME_PTY_OUTPUT, ResizePayload},
+    data::{FRAME_PTY_OUTPUT, FRAME_VT_SNAPSHOT, ResizePayload},
     layout::{FocusDirection, LayoutNode, SessionView, SplitSide},
     methods::{
         BlockCaptureParams, BlockCaptureResult, BlockCloseParams, BlockCloseResult,
@@ -21,8 +21,9 @@ use nd7_proto::{
         EmptyParams, HelpAllResult, InputPart, PrincipalInfo, ServerStopResult,
         ServerVersionResult, ServerWhoamiResult, SessionAttachParams, SessionAttachResult,
         SessionCreateParams, SessionCreateResult, SessionListResult, SessionNewSplitParams,
-        SessionNewSplitResult, SessionResizePaneParams, SessionSwapBlocksParams, SessionViewParams,
-        SessionZoomBlockParams,
+        SessionNewSplitResult, SessionNewWindowParams, SessionNewWindowResult,
+        SessionReorderParams, SessionResizePaneParams, SessionSwapBlocksParams, SessionViewParams,
+        SessionZoomBlockParams, WindowMoveParams, WindowMoveResult,
     },
 };
 
@@ -527,5 +528,248 @@ test -n "$ND7_TOKEN" && echo "ENV_TOKEN=set" || echo "ENV_TOKEN=unset"
     let _ = fs::remove_file(&outside_probe);
     drop(owner);
     drop(bad_client);
+    daemon.stop_via_rpc();
+}
+
+#[test]
+fn session_reorder_and_window_move_persist_and_emit_events() {
+    let daemon = DaemonGuard::start("arrange");
+    let mut owner = ControlClient::connect(&daemon.owner_sock(), None).unwrap();
+
+    let s1: SessionCreateResult = owner
+        .call(
+            "session.create",
+            &SessionCreateParams {
+                label: Some("One".to_owned()),
+                argv: Some(vec!["/bin/sh".to_owned()]),
+                cwd: Some("/private/tmp".to_owned()),
+                cols: Some(80),
+                rows: Some(24),
+                no_sandbox: true,
+            },
+        )
+        .unwrap();
+    let s2: SessionCreateResult = owner
+        .call(
+            "session.create",
+            &SessionCreateParams {
+                label: Some("Two".to_owned()),
+                argv: Some(vec!["/bin/sh".to_owned()]),
+                cwd: Some("/private/tmp".to_owned()),
+                cols: Some(80),
+                rows: Some(24),
+                no_sandbox: true,
+            },
+        )
+        .unwrap();
+    let s3: SessionCreateResult = owner
+        .call(
+            "session.create",
+            &SessionCreateParams {
+                label: Some("Three".to_owned()),
+                argv: Some(vec!["/bin/sh".to_owned()]),
+                cwd: Some("/private/tmp".to_owned()),
+                cols: Some(80),
+                rows: Some(24),
+                no_sandbox: true,
+            },
+        )
+        .unwrap();
+
+    // Reorder session Three to index 0 -> [Three, One, Two].
+    let reordered: SessionListResult = owner
+        .call(
+            "session.reorder",
+            &SessionReorderParams {
+                session: s3.session.id,
+                index: 0,
+            },
+        )
+        .unwrap();
+    let order: Vec<_> = reordered.sessions.iter().map(|s| s.id).collect();
+    assert_eq!(order, vec![s3.session.id, s1.session.id, s2.session.id]);
+
+    // Add a second window to s1, then reorder windows within s1.
+    let s1_w2: SessionNewWindowResult = owner
+        .call(
+            "session.new_window",
+            &SessionNewWindowParams {
+                session: s1.session.id,
+                label: Some("Second".to_owned()),
+                argv: Some(vec!["/bin/sh".to_owned()]),
+                cwd: Some("/private/tmp".to_owned()),
+                cols: Some(80),
+                rows: Some(24),
+                focus: false,
+                no_sandbox: true,
+            },
+        )
+        .unwrap();
+    let same_session_move: WindowMoveResult = owner
+        .call(
+            "window.move",
+            &WindowMoveParams {
+                window: s1_w2.window_id,
+                target_session: s1.session.id,
+                index: Some(0),
+            },
+        )
+        .unwrap();
+    assert!(!same_session_move.source_session_destroyed);
+    assert!(same_session_move.source_session.is_none());
+    let s1_win_ids: Vec<_> = same_session_move
+        .target_session
+        .windows
+        .iter()
+        .map(|w| w.id)
+        .collect();
+    assert_eq!(s1_win_ids, vec![s1_w2.window_id, s1.window_id]);
+
+    // Cross-session move: move s1_w2 from s1 into s2 at index 0.
+    let cross_move: WindowMoveResult = owner
+        .call(
+            "window.move",
+            &WindowMoveParams {
+                window: s1_w2.window_id,
+                target_session: s2.session.id,
+                index: Some(0),
+            },
+        )
+        .unwrap();
+    assert!(!cross_move.source_session_destroyed);
+    let s2_win_ids: Vec<_> = cross_move
+        .target_session
+        .windows
+        .iter()
+        .map(|w| w.id)
+        .collect();
+    assert_eq!(s2_win_ids, vec![s1_w2.window_id, s2.window_id]);
+    let src_after = cross_move.source_session.expect("source session kept");
+    assert_eq!(src_after.windows.len(), 1);
+    assert_eq!(src_after.windows[0].id, s1.window_id);
+
+    // Move the sole remaining window out of s1 into s3 -> s1 is destroyed cleanly.
+    let last_move: WindowMoveResult = owner
+        .call(
+            "window.move",
+            &WindowMoveParams {
+                window: s1.window_id,
+                target_session: s3.session.id,
+                index: None,
+            },
+        )
+        .unwrap();
+    assert!(last_move.source_session_destroyed);
+    assert!(last_move.source_session.is_none());
+    let s3_win_ids: Vec<_> = last_move
+        .target_session
+        .windows
+        .iter()
+        .map(|w| w.id)
+        .collect();
+    assert_eq!(s3_win_ids, vec![s3.window_id, s1.window_id]);
+
+    let final_list: SessionListResult = owner.call("session.list", &EmptyParams {}).unwrap();
+    let final_order: Vec<_> = final_list.sessions.iter().map(|s| s.id).collect();
+    assert_eq!(final_order, vec![s3.session.id, s2.session.id]);
+
+    drop(owner);
+    daemon.stop_via_rpc();
+}
+
+#[test]
+fn data_stream_deduplicates_attach_and_converges_under_fast_tui_redraws() {
+    let daemon = DaemonGuard::start("vt-resync");
+    let mut owner = ControlClient::connect(&daemon.owner_sock(), None).unwrap();
+
+    // Emit rapid TUI-style redraws (overwriting long lines with short lines + CSI K)
+    // so attach-time overlap or broadcast pressure would visibly corrupt screen state.
+    let script = r#"
+i=0
+while [ $i -lt 120 ]; do
+  printf '\033[1;1HFrame %03d: LONG_TRAILING_TAIL_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\033[K\r\n' "$i"
+  printf '\033[2;1HShort %03d\033[K\r\n' "$i"
+  i=$((i + 1))
+done
+printf '\033[1;1HFINAL_CLEAN_LINE_1\033[K\r\n\033[2;1HFINAL_CLEAN_LINE_2\033[K\r\n'
+"#;
+    let created: SessionCreateResult = owner
+        .call(
+            "session.create",
+            &SessionCreateParams {
+                label: Some("tui-burst".to_owned()),
+                argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()]),
+                cwd: Some("/private/tmp".to_owned()),
+                cols: Some(80),
+                rows: Some(12),
+                no_sandbox: true,
+            },
+        )
+        .unwrap();
+
+    // Attach immediately mid-burst and replay all 0x04 snapshots + 0x01 output into
+    // a client-side `nd7term::Terminal`.
+    let (mut data, initial_snapshot) =
+        DataClient::attach(&daemon.owner_sock(), created.block_id, None).unwrap();
+    let mut client_term = nd7term::Terminal::new(nd7term::Config::new(80, 12));
+    client_term.feed(&initial_snapshot);
+
+    let mut rx_buf = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if client_term
+            .format_text(true, false)
+            .contains("FINAL_CLEAN_LINE_2")
+        {
+            break;
+        }
+        match data.read_frame(&mut rx_buf) {
+            Ok(ftype) if ftype == FRAME_PTY_OUTPUT || ftype == FRAME_VT_SNAPSHOT => {
+                client_term.feed(&rx_buf);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    let wait: BlockWaitResult = owner
+        .call(
+            "block.wait",
+            &BlockWaitParams {
+                block: created.block_id,
+                timeout_ms: Some(5_000),
+            },
+        )
+        .unwrap();
+    assert!(wait.exited);
+
+    let server_cap: BlockCaptureResult = owner
+        .call(
+            "block.capture",
+            &BlockCaptureParams {
+                block: created.block_id,
+                format: CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            },
+        )
+        .unwrap();
+
+    let client_text = client_term.format_text(true, false);
+    assert!(
+        client_text.contains("FINAL_CLEAN_LINE_1") && client_text.contains("FINAL_CLEAN_LINE_2"),
+        "missing final lines in client_text:\n{client_text}"
+    );
+    assert!(
+        !client_text.contains("LONG_TRAILING_TAIL"),
+        "stale trailing TUI bytes leaked into client_text:\n{client_text}"
+    );
+    assert_eq!(
+        client_text, server_cap.content,
+        "client terminal diverged from authoritative nd7d terminal"
+    );
+
+    drop(data);
+    drop(owner);
     daemon.stop_via_rpc();
 }

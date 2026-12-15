@@ -117,6 +117,16 @@ public protocol Nd7Backend: AnyObject {
     /// Moves one divider.
     func setRatio(_ ratio: Double, ofSplit split: SplitID, in window: WindowID)
 
+    /// Reorders `session` to 0-based `index` in `sessions`.
+    func moveSession(_ session: SessionID, toIndex index: Int)
+
+    /// Moves `window` to `targetSession` at 0-based `index` (or appends when `nil`).
+    /// Supports both same-session reordering and cross-session moves.
+    func moveWindow(_ window: WindowID, toSession targetSession: SessionID, atIndex index: Int?)
+
+    /// Swaps two blocks' positions inside `window`'s split tree.
+    func swapBlocks(_ a: BlockID, _ b: BlockID, in window: WindowID)
+
     /// Sends what the user typed or pasted to a block's process.
     func sendInput(_ data: Data, to block: BlockID)
 
@@ -140,4 +150,10 @@ public extension Nd7Backend {
         channel: PermissionResolutionChannel,
         note: String?
     ) {}
+
+    func moveSession(_ session: SessionID, toIndex index: Int) {}
+
+    func moveWindow(_ window: WindowID, toSession targetSession: SessionID, atIndex index: Int?) {}
+
+    func swapBlocks(_ a: BlockID, _ b: BlockID, in window: WindowID) {}
 }

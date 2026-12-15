@@ -270,6 +270,13 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// pasteboard of its own so it leaves the user's clipboard alone.
     var pasteboard: NSPasteboard = .general
 
+    /// Directory where raw clipboard/dragged images are materialized as PNGs.
+    var pastedImageDirectory: URL = TerminalPasteResolver.defaultImageDirectory
+
+    /// Translucent highlight border shown while dragging files/images from
+    /// Finder or external apps over this terminal surface.
+    private let dropHighlightLayer = CALayer()
+
     public init(
         frame frameRect: NSRect,
         fontFamily: String? = nil,
@@ -294,6 +301,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         metalLayer.onPresented = onFrameOnScreen
         wantsLayer = true
         layerContentsRedrawPolicy = .duringViewResize
+        configureDropHighlight()
+        registerForDraggedTypes(TerminalPasteResolver.draggedTypes)
         createSurface()
     }
 
@@ -851,13 +860,75 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         pasteboard.setString(text, forType: .string)
     }
 
-    /// Sends the clipboard's text to the terminal, bracketed when the program
-    /// running in it asked for that.
+    /// Sends the clipboard's content to the terminal, bracketed when the
+    /// program running in it asked for that. Supports Finder file copies
+    /// (shell-escaped paths), plain text, and raw clipboard images (saved to
+    /// `/tmp/aim-paste/` as PNGs so sandboxed agents can read them).
     @objc public func paste(_ sender: Any?) {
-        guard let surface, let text = pasteboard.string(forType: .string) else { return }
+        guard let text = TerminalPasteResolver.resolvePasteText(
+            from: pasteboard,
+            imageDirectory: pastedImageDirectory
+        ) else { return }
+        pasteResolvedText(text)
+    }
+
+    private func pasteResolvedText(_ text: String) {
+        guard let surface, !text.isEmpty else { return }
         Array(text.utf8).withUnsafeBufferPointer { buffer in
             _ = nd7_surface_paste(surface, buffer.baseAddress, UInt(buffer.count))
         }
+    }
+
+    // MARK: - Drag and drop (Finder files, images, text)
+
+    private func configureDropHighlight() {
+        dropHighlightLayer.cornerRadius = 8
+        dropHighlightLayer.borderWidth = 2
+        dropHighlightLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+        dropHighlightLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
+        dropHighlightLayer.isHidden = true
+        dropHighlightLayer.zPosition = 100
+        metalLayer.addSublayer(dropHighlightLayer)
+    }
+
+    private func setDropHighlighted(_ highlighted: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dropHighlightLayer.frame = bounds.insetBy(dx: 2, dy: 2)
+        dropHighlightLayer.isHidden = !highlighted
+        CATransaction.commit()
+    }
+
+    public override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard TerminalPasteResolver.canAcceptDrop(from: sender.draggingPasteboard) else {
+            return []
+        }
+        setDropHighlighted(true)
+        return .copy
+    }
+
+    public override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        TerminalPasteResolver.canAcceptDrop(from: sender.draggingPasteboard) ? .copy : []
+    }
+
+    public override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        setDropHighlighted(false)
+    }
+
+    public override func draggingEnded(_ sender: any NSDraggingInfo) {
+        setDropHighlighted(false)
+    }
+
+    public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        setDropHighlighted(false)
+        guard let text = TerminalPasteResolver.resolvePasteText(
+            from: sender.draggingPasteboard,
+            imageDirectory: pastedImageDirectory,
+            preferImageOverText: true
+        ) else { return false }
+        delegate?.surfaceDidReceiveClick(self)
+        pasteResolvedText(text)
+        return true
     }
 
     public override func selectAll(_ sender: Any?) {
@@ -870,6 +941,12 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        if !dropHighlightLayer.isHidden {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dropHighlightLayer.frame = bounds.insetBy(dx: 2, dy: 2)
+            CATransaction.commit()
+        }
         resizeToBounds()
     }
 

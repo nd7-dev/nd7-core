@@ -269,6 +269,66 @@ public final class LocalNd7Backend: Nd7Backend {
         update(at: place) { $0.layout = $0.layout.settingRatio(split, ratio) }
     }
 
+    public func moveSession(_ session: SessionID, toIndex index: Int) {
+        guard let srcIdx = sessions.firstIndex(where: { $0.id == session }) else { return }
+        let maxIdx = max(0, sessions.count - 1)
+        let dstIdx = min(max(0, index), maxIdx)
+        guard srcIdx != dstIdx else { return }
+        let entry = sessions.remove(at: srcIdx)
+        sessions.insert(entry, at: dstIdx)
+        record(.apiCall, [
+            "method": "session.reorder", "session": session.rawValue, "index": String(dstIdx),
+        ])
+    }
+
+    public func moveWindow(
+        _ window: WindowID, toSession targetSession: SessionID, atIndex index: Int?
+    ) {
+        guard let place = place(ofWindow: window),
+              let dstSessionIdx = sessions.firstIndex(where: { $0.id == targetSession })
+        else { return }
+
+        if place.session == dstSessionIdx {
+            let maxIdx = max(0, sessions[dstSessionIdx].windows.count - 1)
+            let dstIdx = min(max(0, index ?? maxIdx), maxIdx)
+            guard place.window != dstIdx else { return }
+            let moved = sessions[dstSessionIdx].windows.remove(at: place.window)
+            sessions[dstSessionIdx].windows.insert(moved, at: dstIdx)
+            record(.apiCall, [
+                "method": "window.move",
+                "window": window.rawValue,
+                "target_session": targetSession.rawValue,
+                "index": String(dstIdx),
+            ])
+        } else {
+            let moved = sessions[place.session].windows.remove(at: place.window)
+            let dstLen = sessions[dstSessionIdx].windows.count
+            let dstIdx = min(max(0, index ?? dstLen), dstLen)
+            sessions[dstSessionIdx].windows.insert(moved, at: dstIdx)
+            if sessions[place.session].windows.isEmpty {
+                sessions.remove(at: place.session)
+            }
+            record(.apiCall, [
+                "method": "window.move",
+                "window": window.rawValue,
+                "target_session": targetSession.rawValue,
+                "index": String(dstIdx),
+            ])
+        }
+    }
+
+    public func swapBlocks(_ a: BlockID, _ b: BlockID, in window: WindowID) {
+        guard a != b,
+              let place = place(ofWindow: window),
+              sessions[place.session].windows[place.window].blocks[a] != nil,
+              sessions[place.session].windows[place.window].blocks[b] != nil
+        else { return }
+        update(at: place) { $0.layout = $0.layout.swapping(a, b) }
+        record(.apiCall, [
+            "method": "session.swap_blocks", "a": a.rawValue, "b": b.rawValue,
+        ])
+    }
+
     // MARK: - Data plane
 
     /// The size each block's terminal last reported, as its pseudo-terminal

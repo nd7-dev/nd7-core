@@ -41,6 +41,11 @@ public final class Nd7dBackend: Nd7Backend {
     @ObservationIgnored private var lastInput: [BlockID: Date] = [:]
     @ObservationIgnored private var lastOutput: [BlockID: Date] = [:]
     @ObservationIgnored private var idleTimers: [BlockID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var eventReconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var eventReconnectAttempt = 0
+    @ObservationIgnored private var dataReconnectTasks: [BlockID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var dataReconnectAttempts: [BlockID: Int] = [:]
+    @ObservationIgnored private var everAttachedBlocks: Set<BlockID> = []
     @ObservationIgnored private let refreshQueue = DispatchQueue(
         label: "dev.nd7.control.refresh", qos: .userInitiated
     )
@@ -48,6 +53,8 @@ public final class Nd7dBackend: Nd7Backend {
 
     private static let echoWindowSeconds: TimeInterval = 0.25
     private static let quietPeriodSeconds: TimeInterval = 1.5
+    private static let reconnectBackoffSeconds: [Double] = [0.25, 0.5, 1.0, 2.0, 5.0]
+    private static let resyncResetPrefix = Data("\u{1B}c\u{1B}[3J".utf8)
 
     private struct Listener {
         let id: Int
@@ -90,6 +97,13 @@ public final class Nd7dBackend: Nd7Backend {
                         self?.handleEvent(event)
                     }
                 }
+            },
+            onDisconnect: { [weak self] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleEventStreamDisconnect()
+                    }
+                }
             }
         )
 
@@ -102,6 +116,14 @@ public final class Nd7dBackend: Nd7Backend {
     public func disconnect() {
         guard !disconnected else { return }
         disconnected = true
+        eventReconnectTask?.cancel()
+        eventReconnectTask = nil
+        for task in dataReconnectTasks.values {
+            task.cancel()
+        }
+        dataReconnectTasks.removeAll()
+        dataReconnectAttempts.removeAll()
+        everAttachedBlocks.removeAll()
         for timer in idleTimers.values {
             timer.cancel()
         }
@@ -463,6 +485,116 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
+    public func moveSession(_ session: SessionID, toIndex index: Int) {
+        guard let srcIdx = sessions.firstIndex(where: { $0.id == session }) else { return }
+        let maxIdx = max(0, sessions.count - 1)
+        let dstIdx = min(max(0, index), maxIdx)
+        guard srcIdx != dstIdx else { return }
+
+        // Optimistic main-actor update for immediate drag-and-drop response.
+        let moved = sessions.remove(at: srcIdx)
+        sessions.insert(moved, at: dstIdx)
+
+        struct Params: Encodable {
+            let session: String
+            let index: Int
+        }
+        do {
+            let res: Nd7dSessionListResult = try controlClient.call(
+                "session.reorder",
+                params: Params(session: session.rawValue, index: dstIdx)
+            )
+            applySessionOrder(res.sessions.map { SessionID(rawValue: $0.id) })
+        } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
+            // Older nd7d without `session.reorder`: keep the local optimistic order.
+        } catch {
+            fputs("aim: session.reorder failed: \(error.localizedDescription)\n", stderr)
+            refreshAllSessionsAsync()
+        }
+    }
+
+    public func moveWindow(
+        _ window: WindowID, toSession targetSession: SessionID, atIndex index: Int?
+    ) {
+        guard let srcPlace = place(ofWindow: window),
+              let dstSessionIdx = sessions.firstIndex(where: { $0.id == targetSession })
+        else { return }
+        let srcSessionID = sessions[srcPlace.session].id
+
+        let resolvedIndex: Int
+        if srcPlace.session == dstSessionIdx {
+            let maxIdx = max(0, sessions[dstSessionIdx].windows.count - 1)
+            resolvedIndex = min(max(0, index ?? maxIdx), maxIdx)
+            guard srcPlace.window != resolvedIndex else { return }
+            let moved = sessions[dstSessionIdx].windows.remove(at: srcPlace.window)
+            sessions[dstSessionIdx].windows.insert(moved, at: resolvedIndex)
+        } else {
+            let moved = sessions[srcPlace.session].windows.remove(at: srcPlace.window)
+            let dstLen = sessions[dstSessionIdx].windows.count
+            resolvedIndex = min(max(0, index ?? dstLen), dstLen)
+            sessions[dstSessionIdx].windows.insert(moved, at: resolvedIndex)
+            if sessions[srcPlace.session].windows.isEmpty {
+                sessions.remove(at: srcPlace.session)
+            }
+        }
+
+        struct Params: Encodable {
+            let window: String
+            let target_session: String
+            let index: Int?
+        }
+        do {
+            let res: Nd7dWindowMoveResult = try controlClient.call(
+                "window.move",
+                params: Params(
+                    window: window.rawValue,
+                    target_session: targetSession.rawValue,
+                    index: resolvedIndex
+                )
+            )
+            // Apply target session FIRST so moved blocks remain live across
+            // sessions before updating/removing the source session.
+            upsertSessionView(res.targetSession)
+            if res.sourceSessionDestroyed {
+                sessions.removeAll { $0.id == srcSessionID }
+            } else if let srcView = res.sourceSession {
+                upsertSessionView(srcView)
+            }
+        } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
+            // Older nd7d without `window.move`: keep the local optimistic arrangement.
+        } catch {
+            fputs("aim: window.move failed: \(error.localizedDescription)\n", stderr)
+            refreshAllSessionsAsync()
+        }
+    }
+
+    public func swapBlocks(_ a: BlockID, _ b: BlockID, in window: WindowID) {
+        guard a != b,
+              let place = place(ofWindow: window),
+              sessions[place.session].windows[place.window].blocks[a] != nil,
+              sessions[place.session].windows[place.window].blocks[b] != nil
+        else { return }
+
+        // Optimistic swap so split panes animate immediately.
+        sessions[place.session].windows[place.window].layout =
+            sessions[place.session].windows[place.window].layout.swapping(a, b)
+
+        struct Params: Encodable {
+            let a: String
+            let b: String
+        }
+        do {
+            let view: Nd7dSessionView = try controlClient.call(
+                "session.swap_blocks",
+                params: Params(a: a.rawValue, b: b.rawValue)
+            )
+            upsertSessionView(view)
+        } catch {
+            fputs("aim: session.swap_blocks failed: \(error.localizedDescription)\n", stderr)
+            refreshSessionAsync(sessions[place.session].id)
+        }
+    }
+
     // MARK: - Binary data plane (`data.attach`, 0x01..0x04)
 
     public func sendInput(_ data: Data, to block: BlockID) {
@@ -494,6 +626,8 @@ public final class Nd7dBackend: Nd7Backend {
 
     private func ensureDataStream(for block: BlockID) {
         guard !disconnected, dataStreams[block] == nil else { return }
+        dataReconnectTasks.removeValue(forKey: block)?.cancel()
+        let isReattach = everAttachedBlocks.contains(block)
         do {
             let stream = try Nd7dDataStream(
                 socketPath: socketPath,
@@ -501,7 +635,14 @@ public final class Nd7dBackend: Nd7Backend {
                 onSnapshot: { [weak self] data in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            self?.emit(data, from: block)
+                            guard let self else { return }
+                            if isReattach, !data.starts(with: Data("\u{1B}c".utf8)) {
+                                var resetSnapshot = Self.resyncResetPrefix
+                                resetSnapshot.append(data)
+                                self.emit(resetSnapshot, from: block)
+                            } else {
+                                self.emit(data, from: block)
+                            }
                         }
                     }
                 },
@@ -515,21 +656,123 @@ public final class Nd7dBackend: Nd7Backend {
                 onClose: { [weak self] in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            self?.dataStreams[block] = nil
+                            self?.handleDataStreamClose(for: block)
                         }
                     }
                 }
             )
             dataStreams[block] = stream
+            dataReconnectAttempts.removeValue(forKey: block)
+            everAttachedBlocks.insert(block)
             if let grid = grids[block] {
                 stream.sendResize(columns: grid.columns, rows: grid.rows)
             }
         } catch {
             fputs("aim: data.attach(\(block.rawValue)) failed: \(error.localizedDescription)\n", stderr)
+            scheduleDataStreamReconnect(for: block)
+        }
+    }
+
+    private func handleDataStreamClose(for block: BlockID) {
+        dataStreams[block] = nil
+        guard !disconnected else { return }
+        guard listeners.contains(where: { $0.block == block }),
+              place(ofBlock: block) != nil
+        else { return }
+        scheduleDataStreamReconnect(for: block)
+    }
+
+    private func scheduleDataStreamReconnect(for block: BlockID) {
+        guard !disconnected,
+              dataReconnectTasks[block] == nil,
+              listeners.contains(where: { $0.block == block }),
+              place(ofBlock: block) != nil
+        else { return }
+
+        let attempt = dataReconnectAttempts[block] ?? 0
+        let delay = Self.reconnectBackoffSeconds[min(attempt, Self.reconnectBackoffSeconds.count - 1)]
+        dataReconnectAttempts[block] = attempt + 1
+
+        dataReconnectTasks[block] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, !self.disconnected else { return }
+            self.dataReconnectTasks.removeValue(forKey: block)
+            guard self.listeners.contains(where: { $0.block == block }),
+                  self.place(ofBlock: block) != nil
+            else { return }
+            self.ensureDataStream(for: block)
+        }
+    }
+
+    private func handleEventStreamDisconnect() {
+        guard !disconnected else { return }
+        eventStream = nil
+        scheduleEventStreamReconnect()
+    }
+
+    private func scheduleEventStreamReconnect() {
+        guard !disconnected, eventReconnectTask == nil else { return }
+        let attempt = eventReconnectAttempt
+        let delay = Self.reconnectBackoffSeconds[min(attempt, Self.reconnectBackoffSeconds.count - 1)]
+        eventReconnectAttempt = attempt + 1
+
+        let path = socketPath
+        eventReconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, !self.disconnected else { return }
+            self.eventReconnectTask = nil
+
+            let queue = self.refreshQueue
+            queue.async { [weak self] in
+                do {
+                    let stream = try Nd7dEventStream(
+                        socketPath: path,
+                        onEvent: { [weak self] event in
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    self?.handleEvent(event)
+                                }
+                            }
+                        },
+                        onDisconnect: { [weak self] in
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    self?.handleEventStreamDisconnect()
+                                }
+                            }
+                        }
+                    )
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else {
+                                stream.stop()
+                                return
+                            }
+                            if self.disconnected {
+                                stream.stop()
+                                return
+                            }
+                            self.eventStream = stream
+                            self.eventReconnectAttempt = 0
+                            self.refreshAllSessionsAsync()
+                            self.refreshPendingPermissionsAsync()
+                        }
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.scheduleEventStreamReconnect()
+                        }
+                    }
+                }
+            }
         }
     }
 
     private func closeDataStream(for block: BlockID) {
+        dataReconnectTasks.removeValue(forKey: block)?.cancel()
+        dataReconnectAttempts.removeValue(forKey: block)
+        everAttachedBlocks.remove(block)
         dataStreams.removeValue(forKey: block)?.close()
         idleTimers.removeValue(forKey: block)?.cancel()
         lastInput.removeValue(forKey: block)
@@ -607,14 +850,24 @@ public final class Nd7dBackend: Nd7Backend {
         case "session.destroyed":
             if let rawSession = event.payload.session {
                 let sid = SessionID(rawValue: rawSession)
+                let otherLiveBlocks = Set(
+                    sessions
+                        .filter { $0.id != sid }
+                        .flatMap(\.windows)
+                        .flatMap(\.layout.leaves)
+                )
                 if let existing = sessions.first(where: { $0.id == sid }) {
-                    for bid in existing.windows.flatMap(\.layout.leaves) {
+                    for bid in existing.windows.flatMap(\.layout.leaves)
+                    where !otherLiveBlocks.contains(bid) {
                         closeDataStream(for: bid)
                     }
                 }
                 sessions.removeAll { $0.id == sid }
                 pendingPermissions.removeAll { $0.sessionID == sid }
             }
+
+        case "sessions.reordered":
+            refreshAllSessionsAsync()
 
         case "block.exited":
             guard let rawBlock = event.payload.block else { return }
@@ -735,6 +988,23 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
+    private func applySessionOrder(_ orderedIDs: [SessionID]) {
+        guard !orderedIDs.isEmpty else { return }
+        var byID: [SessionID: Session] = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+        var reordered: [Session] = []
+        reordered.reserveCapacity(sessions.count)
+        for sid in orderedIDs {
+            if let session = byID.removeValue(forKey: sid) {
+                reordered.append(session)
+            }
+        }
+        // Preserve any sessions not yet in the list in their relative order.
+        for session in sessions where byID[session.id] != nil {
+            reordered.append(session)
+        }
+        sessions = reordered
+    }
+
     private func upsertSessionView(_ view: Nd7dSessionView) {
         let sid = SessionID(rawValue: view.id)
         if let idx = sessions.firstIndex(where: { $0.id == sid }) {
@@ -742,12 +1012,14 @@ public final class Nd7dBackend: Nd7Backend {
                 view.toSession(existing: sessions[idx], fallbackIndex: idx + 1),
                 from: view
             )
-            let liveBlocks = Set(mapped.windows.flatMap(\.layout.leaves))
-            let removed = Set(sessions[idx].windows.flatMap(\.layout.leaves)).subtracting(liveBlocks)
-            for bid in removed {
+            let previousBlocks = Set(sessions[idx].windows.flatMap(\.layout.leaves))
+            sessions[idx] = mapped
+            // Only close data streams for blocks that do not exist in ANY live
+            // session (a window moved across sessions keeps its blocks live).
+            let allLiveBlocks = Set(sessions.flatMap(\.windows).flatMap(\.layout.leaves))
+            for bid in previousBlocks.subtracting(allLiveBlocks) {
                 closeDataStream(for: bid)
             }
-            sessions[idx] = mapped
         } else {
             let mapped = applyWindowLabelOverrides(
                 view.toSession(existing: nil, fallbackIndex: sessions.count + 1),

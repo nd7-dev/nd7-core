@@ -65,6 +65,17 @@ public final class PaneHeaderView: NSView {
     public var onSplit: ((SplitAxis) -> Void)?
     public var onToggleZoom: (() -> Void)?
     public var onClose: (() -> Void)?
+    public var onDragBegin: (() -> Void)?
+    public var onDragMove: ((NSPoint) -> Void)?
+    public var onDragEnd: ((NSPoint) -> Void)?
+    public var onDragCancel: (() -> Void)?
+
+    /// Enabled by `PaneLayoutView` when the window contains multiple visible
+    /// split panes so dragging a pane header swaps it with a sibling pane.
+    public var isDraggable: Bool = false
+
+    public var currentTitle: String { titleField.stringValue }
+    public var programKind: ProgramKind { currentProgram }
 
     private let iconView = NSImageView()
     private let titleField = NSTextField(labelWithString: "")
@@ -98,8 +109,12 @@ public final class PaneHeaderView: NSView {
     private var leftPaddingConstraint: NSLayoutConstraint?
     private var rightPaddingConstraint: NSLayoutConstraint?
     private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
+    private var currentProgram: ProgramKind = .shell
     private var emphasized = true
     private var showFocusBar = false
+    private var dragOriginInWindow: NSPoint?
+    private var isDraggingPane = false
+    private static let dragActivationDistance: CGFloat = 6
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -116,11 +131,8 @@ public final class PaneHeaderView: NSView {
 
     /// Updates the header from the block model and window state.
     public func configure(block: Block, isSandboxed: Bool, isZoomed: Bool) {
-        let icon = sidebarIcon(for: block.program)
-        iconView.image = NSImage(
-            systemSymbolName: icon.symbol,
-            accessibilityDescription: block.program.rawValue
-        )?.withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+        currentProgram = block.program
+        updateProgramIcon()
 
         titleField.stringValue = block.label
         directoryField.stringValue = abbreviateHomePath(block.workingDirectory)
@@ -158,8 +170,53 @@ public final class PaneHeaderView: NSView {
     public override func mouseDown(with event: NSEvent) {
         onClick?()
         if event.clickCount == 2 {
+            dragOriginInWindow = nil
+            isDraggingPane = false
             window?.performZoom(nil)
+            return
         }
+        if isDraggable {
+            dragOriginInWindow = event.locationInWindow
+            isDraggingPane = false
+        }
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        guard isDraggable, let origin = dragOriginInWindow else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let loc = event.locationInWindow
+        if !isDraggingPane {
+            let dist = hypot(loc.x - origin.x, loc.y - origin.y)
+            guard dist >= Self.dragActivationDistance else { return }
+            isDraggingPane = true
+            NSCursor.closedHand.push()
+            onDragBegin?()
+        }
+        onDragMove?(loc)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        if isDraggingPane {
+            NSCursor.pop()
+            isDraggingPane = false
+            dragOriginInWindow = nil
+            onDragEnd?(event.locationInWindow)
+            return
+        }
+        dragOriginInWindow = nil
+        super.mouseUp(with: event)
+    }
+
+    public func cancelActiveDragIfNeeded() {
+        guard isDraggingPane || dragOriginInWindow != nil else { return }
+        if isDraggingPane {
+            NSCursor.pop()
+            isDraggingPane = false
+            onDragCancel?()
+        }
+        dragOriginInWindow = nil
     }
 
     func setEmphasized(_ emphasized: Bool, showFocusBar: Bool = false) {
@@ -179,14 +236,24 @@ public final class PaneHeaderView: NSView {
         layer?.backgroundColor = theme.headerTintColor.cgColor
         hairline.layer?.backgroundColor = theme.headerDividerColor.cgColor
         focusBar.layer?.backgroundColor = theme.focusRingColor.cgColor
+        updateProgramIcon()
         updateForegroundColors()
+    }
+
+    private func updateProgramIcon() {
+        iconView.image = ProgramIconRenderer.image(
+            for: currentProgram,
+            size: 16,
+            darkMode: activeTheme.isDark
+        )
+        iconView.contentTintColor = nil
     }
 
     private func updateForegroundColors() {
         let fg = activeTheme.foregroundNSColor
         titleField.textColor = fg.withAlphaComponent(emphasized ? 0.88 : 0.48)
         directoryField.textColor = fg.withAlphaComponent(emphasized ? 0.48 : 0.30)
-        iconView.contentTintColor = fg.withAlphaComponent(emphasized ? 0.62 : 0.36)
+        iconView.alphaValue = emphasized ? 1.0 : 0.55
         let controlTint = fg.withAlphaComponent(0.46)
         splitRightButton.contentTintColor = controlTint
         splitDownButton.contentTintColor = controlTint
@@ -196,9 +263,13 @@ public final class PaneHeaderView: NSView {
     }
 
     private func setUpViews() {
-        iconView.contentTintColor = .secondaryLabelColor
+        iconView.imageScaling = .scaleProportionallyDown
         iconView.setContentHuggingPriority(.required, for: .horizontal)
         iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 16),
+            iconView.heightAnchor.constraint(equalToConstant: 16),
+        ])
 
         titleField.font = .systemFont(ofSize: 12, weight: .medium)
         titleField.textColor = .labelColor

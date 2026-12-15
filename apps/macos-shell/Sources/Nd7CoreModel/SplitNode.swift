@@ -88,4 +88,24 @@ extension SplitNode {
             )
         }
     }
+
+    /// Swaps two blocks' leaf positions in the split tree, preserving axes and
+    /// split ratios. Returns the tree unchanged when `a == b` or neither leaf is present.
+    public func swapping(_ a: BlockID, _ b: BlockID) -> SplitNode {
+        guard a != b else { return self }
+        switch self {
+        case let .leaf(blockID):
+            if blockID == a { return .leaf(b) }
+            if blockID == b { return .leaf(a) }
+            return self
+        case let .split(id, axis, ratio, first, second):
+            return .split(
+                id: id,
+                axis: axis,
+                ratio: ratio,
+                first: first.swapping(a, b),
+                second: second.swapping(a, b)
+            )
+        }
+    }
 }

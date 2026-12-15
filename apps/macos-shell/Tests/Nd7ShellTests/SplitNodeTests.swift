@@ -105,6 +105,25 @@ struct SplitNodeTests {
         #expect(tree.settingRatio(SplitID(), 0.8) == tree)
     }
 
+    @Test func swappingLeavesPreservesStructureAndRatios() {
+        let swapped = tree.swapping(a, c)
+        #expect(swapped.leaves == [c, b, a])
+        guard case let .split(outerID, .horizontal, outerRatio, .leaf(firstLeaf), second) = swapped,
+              case let .split(innerID, .vertical, innerRatio, .leaf(midLeaf), .leaf(lastLeaf)) = second
+        else {
+            Issue.record("expected preserved split hierarchy")
+            return
+        }
+        #expect(outerID == outer)
+        #expect(innerID == inner)
+        #expect(outerRatio == 0.5)
+        #expect(innerRatio == 0.5)
+        #expect(firstLeaf == c)
+        #expect(midLeaf == b)
+        #expect(lastLeaf == a)
+        #expect(tree.swapping(a, a) == tree)
+    }
+
     private func ratio(of node: SplitNode) -> Double? {
         guard case let .split(_, _, ratio, _, _) = node else { return nil }
         return ratio

@@ -41,7 +41,16 @@ pub const DEFAULT_ROWS: u16 = 24;
 /// PTY read buffer size tuned for batched streaming with minimal syscalls.
 const PTY_READ_BUF_BYTES: usize = 64 * 1024;
 /// Broadcast channel capacity (number of batched chunks per attached subscriber).
-const OUTPUT_CHANNEL_CAP: usize = 256;
+const OUTPUT_CHANNEL_CAP: usize = 2048;
+
+/// Prefix prepended to mid-session resync `0x04` VT snapshots (`RIS` + `CSI 3 J`)
+/// so attached clients reset modes/screen/cursor and clear scrollback before replaying.
+pub const VT_RESYNC_RESET_PREFIX: &[u8] = b"\x1bc\x1b[3J";
+
+struct TerminalState {
+    terminal: Terminal,
+    output_seq: u64,
+}
 
 /// Live exit state published to `block.wait` waiters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,10 +86,10 @@ pub struct BlockRuntime {
     master_fd: RawFd,
     pid: u32,
     process_id: ProcessIdentity,
-    terminal: Arc<Mutex<Terminal>>,
+    terminal: Arc<Mutex<TerminalState>>,
     title: Arc<Mutex<Option<String>>>,
     foreground: Mutex<ForegroundSnapshot>,
-    output_tx: broadcast::Sender<Bytes>,
+    output_tx: broadcast::Sender<(u64, Bytes)>,
     exit_rx: watch::Receiver<ExitState>,
     /// Resolved argv actually launched (for `BlockView`).
     pub argv: Vec<String>,
@@ -169,10 +178,13 @@ impl BlockRuntime {
 
         let mut term = Terminal::new(TermConfig::new(cols, rows));
         term.set_scrollback_max_lines(Some(DEFAULT_SCROLLBACK_LINES));
-        let terminal = Arc::new(Mutex::new(term));
+        let terminal = Arc::new(Mutex::new(TerminalState {
+            terminal: term,
+            output_seq: 0,
+        }));
         let title = Arc::new(Mutex::new(None));
 
-        let (output_tx, _) = broadcast::channel::<Bytes>(OUTPUT_CHANNEL_CAP);
+        let (output_tx, _) = broadcast::channel::<(u64, Bytes)>(OUTPUT_CHANNEL_CAP);
         let (exit_tx, exit_rx) = watch::channel(ExitState {
             exited: false,
             exit_code: None,
@@ -266,7 +278,7 @@ impl BlockRuntime {
         self.exit_rx.clone()
     }
 
-    pub fn subscribe_output(&self) -> broadcast::Receiver<Bytes> {
+    pub fn subscribe_output(&self) -> broadcast::Receiver<(u64, Bytes)> {
         self.output_tx.subscribe()
     }
 
@@ -305,8 +317,8 @@ impl BlockRuntime {
     }
 
     pub fn dims(&self) -> (u16, u16) {
-        let term = self.terminal.lock().expect("terminal lock poisoned");
-        (term.cols(), term.rows())
+        let state = self.terminal.lock().expect("terminal lock poisoned");
+        (state.terminal.cols(), state.terminal.rows())
     }
 
     /// Writes raw bytes directly to the master PTY.
@@ -321,14 +333,14 @@ impl BlockRuntime {
 
     /// Encodes a paste payload honoring the terminal's bracketed-paste mode.
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
-        let term = self.terminal.lock().expect("terminal lock poisoned");
-        term.encode_paste(text.as_bytes())
+        let state = self.terminal.lock().expect("terminal lock poisoned");
+        state.terminal.encode_paste(text.as_bytes())
     }
 
     /// Encodes a named key honoring the terminal's live keyboard modes.
     pub fn encode_key(&self, key_name: &str) -> Result<Vec<u8>, String> {
-        let term = self.terminal.lock().expect("terminal lock poisoned");
-        crate::keys::encode_key_name(&term, key_name)
+        let state = self.terminal.lock().expect("terminal lock poisoned");
+        crate::keys::encode_key_name(&state.terminal, key_name)
     }
 
     /// Resizes both the kernel PTY (`TIOCSWINSZ`) and `nd7term::Terminal`.
@@ -354,14 +366,15 @@ impl BlockRuntime {
         if rc == -1 {
             return Err(io::Error::last_os_error());
         }
-        let mut term = self.terminal.lock().expect("terminal lock poisoned");
-        let _ = term.resize(cols, rows, cell_px);
+        let mut state = self.terminal.lock().expect("terminal lock poisoned");
+        let _ = state.terminal.resize(cols, rows, cell_px);
         Ok(())
     }
 
     /// Captures scrollback + active screen in `text`, `vt`, or `unwrapped` format.
     pub fn capture(&self, format: CaptureFormat, trim: bool, unwrap: bool) -> (String, u16, u16) {
-        let term = self.terminal.lock().expect("terminal lock poisoned");
+        let state = self.terminal.lock().expect("terminal lock poisoned");
+        let term = &state.terminal;
         let cols = term.cols();
         let rows = term.rows();
         let content = match format {
@@ -375,7 +388,7 @@ impl BlockRuntime {
                     extras: extras::DEFAULT,
                     ..FormatterOptions::default()
                 };
-                let bytes = format_terminal(&term, &opts);
+                let bytes = format_terminal(term, &opts);
                 String::from_utf8(bytes)
                     .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into())
             }
@@ -383,10 +396,26 @@ impl BlockRuntime {
         (content, cols, rows)
     }
 
+    /// Generates a full `0x04` VT replay snapshot for newly attached clients
+    /// together with the monotonic `output_seq` watermark it covers.
+    pub fn snapshot_vt_with_seq(&self) -> (Vec<u8>, u64) {
+        let state = self.terminal.lock().expect("terminal lock poisoned");
+        (state.terminal.snapshot_vt(), state.output_seq)
+    }
+
+    /// Generates a mid-session resync `0x04` VT snapshot prefixed with full
+    /// terminal reset (`ESC c` + `CSI 3 J`) and its matching `output_seq`.
+    pub fn snapshot_resync_vt_with_seq(&self) -> (Vec<u8>, u64) {
+        let (snap, seq) = self.snapshot_vt_with_seq();
+        let mut payload = Vec::with_capacity(VT_RESYNC_RESET_PREFIX.len() + snap.len());
+        payload.extend_from_slice(VT_RESYNC_RESET_PREFIX);
+        payload.extend_from_slice(&snap);
+        (payload, seq)
+    }
+
     /// Generates a full `0x04` VT replay snapshot for newly attached clients.
     pub fn snapshot_vt(&self) -> Vec<u8> {
-        let term = self.terminal.lock().expect("terminal lock poisoned");
-        term.snapshot_vt()
+        self.snapshot_vt_with_seq().0
     }
 
     /// Terminates the block's process group cleanly (`SIGTERM`, then `SIGKILL` if needed).
@@ -448,17 +477,56 @@ fn pty_reader_loop(
     reply_fd: OwnedFd,
     notify_r: OwnedFd,
     exit_code_slot: Arc<AtomicI32>,
-    terminal: Arc<Mutex<Terminal>>,
+    terminal: Arc<Mutex<TerminalState>>,
     title: Arc<Mutex<Option<String>>>,
-    output_tx: broadcast::Sender<Bytes>,
+    output_tx: broadcast::Sender<(u64, Bytes)>,
     exit_tx: watch::Sender<ExitState>,
     on_exit: OnExitCallback,
 ) {
     let mut buf = vec![0u8; PTY_READ_BUF_BYTES];
+    let mut coalesced = Vec::with_capacity(PTY_READ_BUF_BYTES);
     let mut child_exited = false;
     let mut signaled = false;
     let mut on_exit = Some(on_exit);
     let mut reply_file = File::from(reply_fd);
+
+    let flush_coalesced = |coalesced: &mut Vec<u8>, reply_file: &mut File| {
+        if coalesced.is_empty() {
+            return;
+        }
+        let chunk = Bytes::copy_from_slice(coalesced);
+        coalesced.clear();
+        let mut pty_replies = Vec::new();
+        {
+            let mut state = terminal.lock().expect("terminal lock poisoned");
+            let mut collector = daemon_event_collector(
+                state.terminal.cols(),
+                state.terminal.rows(),
+            );
+            state.terminal.feed_with_effects(&chunk, &mut collector);
+            for ev in collector.take_events() {
+                match ev {
+                    TermEvent::TitleChanged(new_title) => {
+                        if let Ok(mut t) = title.lock() {
+                            *t = Some(new_title);
+                        }
+                    }
+                    TermEvent::WritePty(bytes) => {
+                        pty_replies.extend_from_slice(&bytes);
+                    }
+                    _ => {}
+                }
+            }
+            state.output_seq = state.output_seq.wrapping_add(1);
+            let seq = state.output_seq;
+            // Send while holding the state lock so `output_seq` and the
+            // broadcast channel stay strictly ordered relative to snapshots.
+            let _ = output_tx.send((seq, chunk));
+        }
+        if !pty_replies.is_empty() {
+            let _ = write_all_nonblocking(reply_file, &pty_replies);
+        }
+    };
 
     loop {
         let mut fds = [
@@ -498,36 +566,18 @@ fn pty_reader_loop(
 
         let mut eof = false;
         if (fds[0].revents & libc::POLLIN) != 0 {
-            // Drain all immediately ready bytes in a tight loop to coalesce bursts.
+            // Drain all immediately ready bytes in a tight loop and coalesce
+            // consecutive small reads (up to PTY_READ_BUF_BYTES) into a single
+            // broadcast slot to prevent channel lag under fast TUI redraws.
             loop {
                 let n = unsafe {
                     libc::read(master_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
                 };
                 if n > 0 {
-                    let chunk = Bytes::copy_from_slice(&buf[..n as usize]);
-                    let mut pty_replies = Vec::new();
-                    {
-                        let mut term = terminal.lock().expect("terminal lock poisoned");
-                        let mut collector = daemon_event_collector(term.cols(), term.rows());
-                        term.feed_with_effects(&chunk, &mut collector);
-                        for ev in collector.take_events() {
-                            match ev {
-                                TermEvent::TitleChanged(new_title) => {
-                                    if let Ok(mut t) = title.lock() {
-                                        *t = Some(new_title);
-                                    }
-                                }
-                                TermEvent::WritePty(bytes) => {
-                                    pty_replies.extend_from_slice(&bytes);
-                                }
-                                _ => {}
-                            }
-                        }
+                    coalesced.extend_from_slice(&buf[..n as usize]);
+                    if coalesced.len() >= PTY_READ_BUF_BYTES {
+                        flush_coalesced(&mut coalesced, &mut reply_file);
                     }
-                    if !pty_replies.is_empty() {
-                        let _ = write_all_nonblocking(&mut reply_file, &pty_replies);
-                    }
-                    let _ = output_tx.send(chunk);
                 } else if n == 0 {
                     eof = true;
                     break;
@@ -544,6 +594,7 @@ fn pty_reader_loop(
                     break;
                 }
             }
+            flush_coalesced(&mut coalesced, &mut reply_file);
         } else if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
             eof = true;
         }
@@ -815,5 +866,39 @@ mod tests {
         let s = String::from_utf8_lossy(&replied);
         assert!(s.contains("\x1b[1;1R"), "expected DSR CPR reply, got {s:?}");
         assert!(s.contains("\x1b[?") && s.ends_with('c'), "expected DA1 reply, got {s:?}");
+    }
+
+    #[test]
+    fn resync_snapshot_prefix_converges_corrupted_client_terminal() {
+        let mut server = Terminal::new(TermConfig::new(80, 10));
+        let mut client = Terminal::new(TermConfig::new(80, 10));
+
+        // Initial long lines written to both server and client.
+        let frame1 = b"\x1b[1;1H\x1b[KLong stale previous status line with lots of trailing text 1234567890\r\n\x1b[KSecond stale line abcdefghijklmnopqrstuvwxyz";
+        server.feed(frame1);
+        client.feed(frame1);
+
+        // Server receives clean TUI redraw (CSI K clearing tails + cursor home),
+        // while client simulates dropped chunks leaving stale tails and stair-step.
+        let frame2 = b"\x1b[1;1HShort clean status\x1b[K\r\nDone\x1b[K";
+        server.feed(frame2);
+        client.feed(b"\x1b[1;1HShort clean status\nDone");
+
+        assert_ne!(
+            client.format_text(true, false),
+            server.format_text(true, false),
+            "client should be visibly corrupted before resync"
+        );
+
+        // Mid-session resync: RIS + CSI 3 J + authoritative snapshot_vt().
+        let mut resync = Vec::from(VT_RESYNC_RESET_PREFIX);
+        resync.extend_from_slice(&server.snapshot_vt());
+        client.feed(&resync);
+
+        assert_eq!(
+            client.format_text(true, false),
+            server.format_text(true, false),
+            "resync snapshot must converge client terminal identically to server"
+        );
     }
 }

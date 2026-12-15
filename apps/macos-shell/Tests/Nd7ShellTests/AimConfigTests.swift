@@ -439,4 +439,35 @@ struct AimConfigTests {
         #expect(invalid.config.stats.cpu)
         #expect(invalid.config.stats.intervalSeconds == AimConfig.Stats.defaultIntervalSeconds)
     }
+
+    @Test func parsesAndRoundTripsMenuBarSection() {
+        #expect(AimConfig().menuBar.enabled)
+
+        let disabled = AimConfig.parse(
+            """
+            [menu_bar]
+            enabled = false
+            """
+        )
+        #expect(disabled.succeeded)
+        #expect(disabled.warnings.isEmpty)
+        #expect(!disabled.config.menuBar.enabled)
+
+        let updated = AimConfig.updatingTOML(AimConfig.defaultTemplate, with: disabled.config)
+        let reparsed = AimConfig.parse(updated)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(!reparsed.config.menuBar.enabled)
+
+        let bad = AimConfig.parse(
+            """
+            [menu_bar]
+            enabled = "yes"
+            extra = true
+            """
+        )
+        #expect(bad.succeeded)
+        #expect(bad.warnings.count == 2)
+        #expect(bad.config.menuBar.enabled)
+    }
 }

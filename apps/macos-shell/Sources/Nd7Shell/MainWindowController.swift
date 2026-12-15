@@ -313,6 +313,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 renameWindow: { [weak self] windowID, label in
                     self?.backend.setLabel(label, forWindow: windowID)
                 },
+                moveSession: { [weak self] sessionID, index in
+                    self?.backend.moveSession(sessionID, toIndex: index)
+                },
+                moveWindow: { [weak self] windowID, targetSessionID, index in
+                    self?.backend.moveWindow(windowID, toSession: targetSessionID, atIndex: index)
+                },
                 splitWindow: { [weak self] windowID, axis in
                     self?.splitWindow(windowID, axis: axis)
                 },
@@ -369,6 +375,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         paneLayout.onResizeSplit = { [weak self] split, ratio in
             guard let self else { return }
             self.backend.setRatio(ratio, ofSplit: split, in: self.shown.id)
+        }
+        paneLayout.onSwapBlocks = { [weak self] a, b in
+            guard let self else { return }
+            self.backend.swapBlocks(a, b, in: self.shown.id)
         }
         paneLayout.onResolvePermission = { [weak self] requestID, approved, scope in
             self?.backend.resolvePermission(
@@ -692,7 +702,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         )
         let shortVersion =
             Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "0.1.0-canary.3"
+            ?? "0.1.0-canary.4"
         var options: [NSApplication.AboutPanelOptionKey: Any] = [
             .applicationName: AimBrand.productName,
             .applicationVersion: shortVersion,

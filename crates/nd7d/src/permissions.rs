@@ -221,6 +221,33 @@ impl PermissionStore {
             .unwrap_or_default()
     }
 
+    pub(crate) fn rebind_blocks_session(&mut self, block_ids: &[BlockId], new_session: SessionId) {
+        if block_ids.is_empty() {
+            return;
+        }
+        let ids: BTreeSet<BlockId> = block_ids.iter().copied().collect();
+        for rec in self.requests.values_mut() {
+            if ids.contains(&rec.view.block_id) {
+                rec.view.session_id = new_session;
+            }
+        }
+        for grant in self.pending_once_write_grants.values_mut() {
+            if ids.contains(&grant.block_id) {
+                grant.session_id = new_session;
+            }
+        }
+        for grant in self.timed_block_grants.values_mut() {
+            if ids.contains(&grant.grantee_block) {
+                grant.session_id = new_session;
+            }
+        }
+        for grant in &mut self.once_block_grants {
+            if ids.contains(&grant.grantee_block) {
+                grant.session_id = new_session;
+            }
+        }
+    }
+
     pub(crate) fn prune_resolved_history(&mut self) {
         let resolved_count = self
             .requests

@@ -132,6 +132,166 @@ fn find_nd7d_binary() -> Result<PathBuf, String> {
     Err("could not locate `nd7d` binary next to `nd7` or on PATH".to_owned())
 }
 
+#[cfg(target_os = "macos")]
+fn nd7d_launchd_label(run_dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let raw = run_dir.to_string_lossy();
+    let normalized = if raw.len() > 1 {
+        raw.trim_end_matches('/')
+    } else {
+        raw.as_ref()
+    };
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("dev.nd7.nd7d.{hex}")
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(target_os = "macos")]
+fn try_start_daemon_via_launchd(nd7d: &Path, run_dir: &Path) -> bool {
+    if std::env::var("ND7_NO_LAUNCHD").as_deref() == Ok("1") {
+        return false;
+    }
+    // Only use launchd for non-temp user run dirs (e.g. ~/.nd7/run) unless explicitly requested;
+    // temp test sockets under /tmp or /private/tmp keep fast setsid isolation.
+    let run_str = run_dir.to_string_lossy();
+    if run_str.starts_with("/tmp/")
+        || run_str.starts_with("/private/tmp/")
+        || run_str.starts_with("/var/folders/")
+    {
+        return false;
+    }
+    let Ok(home) = session::home() else {
+        return false;
+    };
+    let plist_dir = home.join("Library/Application Support/dev.nd7.aim/launchd");
+    if std::fs::create_dir_all(&plist_dir).is_err() {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(run_dir);
+
+    let label = nd7d_launchd_label(run_dir);
+    let plist_path = plist_dir.join(format!("{label}.plist"));
+    let daemon_dir = nd7d
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let existing_path = std::env::var("PATH").unwrap_or_else(|_| {
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into()
+    });
+    let full_path =
+        if !daemon_dir.is_empty() && !existing_path.split(':').any(|part| part == daemon_dir) {
+            format!("{daemon_dir}:{existing_path}")
+        } else {
+            existing_path
+        };
+    let log_path = run_dir.join("nd7d.log");
+    let user_entry = std::env::var("USER")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .map(|u| {
+            format!(
+                "        <key>USER</key>\n        <string>{}</string>\n",
+                xml_escape(&u)
+            )
+        })
+        .unwrap_or_default();
+
+    let plist_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{nd7d}</string>
+        <string>--run-dir</string>
+        <string>{run_dir}</string>
+    </array>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>{path}</string>
+        <key>ND7_RUN_DIR</key>
+        <string>{run_dir}</string>
+        <key>HOME</key>
+        <string>{home}</string>
+{user_entry}    </dict>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = xml_escape(&label),
+        nd7d = xml_escape(&nd7d.to_string_lossy()),
+        run_dir = xml_escape(&run_dir.to_string_lossy()),
+        path = xml_escape(&full_path),
+        home = xml_escape(&home.to_string_lossy()),
+        user_entry = user_entry,
+        log = xml_escape(&log_path.to_string_lossy()),
+    );
+
+    if std::fs::write(&plist_path, plist_xml).is_err() {
+        return false;
+    }
+
+    let uid = unsafe { libc::geteuid() };
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("gui/{uid}/{label}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    Command::new("/bin/launchctl")
+        .args([
+            "bootstrap",
+            &format!("gui/{uid}"),
+            &plist_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+fn bootout_daemon_launchd_job(run_dir: &Path) {
+    let label = nd7d_launchd_label(run_dir);
+    let uid = unsafe { libc::geteuid() };
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("gui/{uid}/{label}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn start_daemon_background() -> Result<ServerVersionResult, String> {
     let run_dir = session::run_dir().map_err(|e| format!("resolve run dir: {e}"))?;
     let owner_sock = run_dir.join("owner.sock");
@@ -143,24 +303,36 @@ fn start_daemon_background() -> Result<ServerVersionResult, String> {
     }
 
     let nd7d = find_nd7d_binary()?;
-    let mut cmd = Command::new(&nd7d);
-    cmd.args(["--run-dir", &run_dir.to_string_lossy()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
+    let mut launched_child: Option<std::process::Child> = None;
+
+    #[cfg(target_os = "macos")]
+    let via_launchd = try_start_daemon_via_launchd(&nd7d, &run_dir);
+    #[cfg(not(target_os = "macos"))]
+    let via_launchd = false;
+
+    if !via_launchd {
+        let mut cmd = Command::new(&nd7d);
+        cmd.args(["--run-dir", &run_dir.to_string_lossy()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        launched_child = Some(
+            cmd.spawn()
+                .map_err(|e| format!("spawn {}: {e}", nd7d.display()))?,
+        );
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", nd7d.display()))?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(child) = launched_child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
             return Err(format!("nd7d exited immediately with status {status}"));
         }
         if let Ok(mut client) = ControlClient::connect(&owner_sock, None)
@@ -2656,6 +2828,8 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
                     // Wait briefly for the daemon to unlink both sockets cleanly.
                     if let Ok(run_dir) = session::run_dir() {
                         wait_for_sockets_removed(&run_dir);
+                        #[cfg(target_os = "macos")]
+                        bootout_daemon_launchd_job(&run_dir);
                     }
                     if json_mode {
                         print_json(&res)

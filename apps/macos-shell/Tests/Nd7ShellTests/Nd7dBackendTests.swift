@@ -160,6 +160,106 @@ struct Nd7dWireTests {
         )
         #expect(fromRunEnv.path == "/tmp/from-run")
     }
+
+    @Test func buildsLaunchdPlistsWithInteractiveAndAbandonProcessGroup() throws {
+        let runDir = URL(fileURLWithPath: "/tmp/aim-test-run", isDirectory: true)
+        let daemonURL = URL(fileURLWithPath: "/Applications/Aim.app/Contents/MacOS/nd7d")
+        let label = Nd7dLocator.launchdLabel(for: runDir)
+        #expect(label.hasPrefix("dev.nd7.nd7d."))
+        #expect(label.count == "dev.nd7.nd7d.".count + 16)
+        // Trailing slash normalization yields the exact same deterministic label.
+        #expect(label == Nd7dLocator.launchdLabel(for: URL(fileURLWithPath: "/tmp/aim-test-run/")))
+
+        let plist = Nd7dLocator.makeDaemonLaunchdPlist(
+            daemonURL: daemonURL,
+            runDir: runDir,
+            environment: ["PATH": "/usr/bin:/bin", "USER": "ahmed"]
+        )
+        #expect(plist["Label"] as? String == label)
+        #expect(plist["ProcessType"] as? String == "Interactive")
+        #expect(plist["AbandonProcessGroup"] as? Bool == true)
+        #expect(plist["RunAtLoad"] as? Bool == true)
+        #expect(plist["KeepAlive"] as? Bool == false)
+        let args = try #require(plist["ProgramArguments"] as? [String])
+        #expect(args == [daemonURL.path, "--run-dir", runDir.path])
+        let env = try #require(plist["EnvironmentVariables"] as? [String: String])
+        #expect(env["ND7_RUN_DIR"] == runDir.path)
+        #expect(env["PATH"]?.hasPrefix("/Applications/Aim.app/Contents/MacOS:") == true)
+
+        // Menu bar label is clean for default runDir and hashed for isolated test runDirs.
+        #expect(AimMenuBarLauncher.launchdLabel(for: Nd7dLocator.defaultRunDir()) == "dev.nd7.aim.menubar")
+        #expect(AimMenuBarLauncher.launchdLabel(for: runDir).hasPrefix("dev.nd7.aim.menubar."))
+
+        let helperURL = URL(fileURLWithPath: "/Applications/Aim.app/Contents/Helpers/Aim Menu Bar.app/Contents/MacOS/AimMenuBar")
+        let appBundle = URL(fileURLWithPath: "/Applications/Aim.app")
+        let mbPlist = AimMenuBarLauncher.makeLaunchdPlist(
+            helperURL: helperURL,
+            runDir: runDir,
+            appBundleURL: appBundle
+        )
+        #expect(mbPlist["ProcessType"] as? String == "Interactive")
+        #expect(mbPlist["KeepAlive"] as? Bool == false)
+        let mbEnv = try #require(mbPlist["EnvironmentVariables"] as? [String: String])
+        #expect(mbEnv["AIM_APP_BUNDLE_PATH"] == appBundle.path)
+        #expect(mbEnv["ND7_RUN_DIR"] == runDir.path)
+    }
+
+    @Test func controlClientTransparentlyReconnectsAfterSocketDrop() throws {
+        // Spin up a minimal local Unix domain socket server that closes the
+        // first client connection immediately (simulating a dropped socket) and
+        // serves a valid JSON-RPC response on the reconnected second connection.
+        let sockPath = "/tmp/nd7-reconn-\(String(UUID().uuidString.prefix(8)).lowercased()).sock"
+        unlink(sockPath)
+        defer { unlink(sockPath) }
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { Darwin.close(listenFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+        }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(listenFD, 4) == 0)
+
+        let serverThread = Thread {
+            // Connection 1: accept and immediately drop to trigger reconnect.
+            let c1 = Darwin.accept(listenFD, nil, nil)
+            if c1 >= 0 {
+                Darwin.close(c1)
+            }
+            // Connection 2: read request frame and reply with server.version.
+            let c2 = Darwin.accept(listenFD, nil, nil)
+            if c2 >= 0 {
+                defer { Darwin.close(c2) }
+                if let _ = try? Nd7dWire.readControlFrame(fd: c2) {
+                    let reply = #"{"id":2,"result":{"version":"0.1.0-canary.4","protocol_version":1,"pid":4242}}"#
+                    try? Nd7dWire.writeControlFrame(fd: c2, payload: Data(reply.utf8))
+                }
+            }
+        }
+        serverThread.start()
+
+        let client = try Nd7dControlClient(socketPath: sockPath)
+        defer { client.close() }
+        // Wait briefly so the server closes connection 1 cleanly before our call.
+        Thread.sleep(forTimeInterval: 0.03)
+
+        let version: Nd7dServerVersionResult = try client.call(
+            "server.version", params: Nd7dEmptyParams()
+        )
+        #expect(version.version == "0.1.0-canary.4")
+        #expect(version.pid == 4242)
+    }
 }
 
 @MainActor
@@ -271,6 +371,33 @@ struct Nd7dIntegrationTests {
             backend2.sessions.first?.windows.first?.layout.leaves.count == 2
         }
         #expect(backend2.sessions.first?.windows.first?.layout.leaves.count == 2)
+
+        // 4. Drag-and-drop RPC persistence: swap split blocks, reorder sessions,
+        //    and move a live window across sessions without interrupting output.
+        let leavesBeforeSwap = try #require(backend2.sessions.first?.windows.first?.layout.leaves)
+        #expect(leavesBeforeSwap.count == 2)
+        let win1ID = try #require(backend2.sessions.first?.windows.first?.id)
+        backend2.swapBlocks(leavesBeforeSwap[0], leavesBeforeSwap[1], in: win1ID)
+        #expect(backend2.sessions[0].windows[0].layout.leaves == [leavesBeforeSwap[1], leavesBeforeSwap[0]])
+
+        let session2ID = backend2.createSession(label: "Second-Session", workingDirectory: "/tmp", program: .shell)
+        #expect(backend2.sessions.map(\.id) == [sessionID, session2ID])
+
+        backend2.moveSession(session2ID, toIndex: 0)
+        #expect(backend2.sessions.map(\.id) == [session2ID, sessionID])
+
+        // Move win1 (which has an active data stream `sub2`) into session2;
+        // sessionID had only win1 so it is destroyed cleanly while sub2 stays alive!
+        backend2.moveWindow(win1ID, toSession: session2ID, atIndex: 0)
+        #expect(backend2.sessions.map(\.id) == [session2ID])
+        #expect(backend2.sessions[0].windows.first?.id == win1ID)
+
+        // Verify live PTY output still streams through `sub2` after the cross-session move.
+        backend2.sendInput(Data("echo STILL_ALIVE_AFTER_MOVE\n".utf8), to: reattachedBlock)
+        try await waitUntil(timeoutSeconds: 5.0) {
+            replayed.contains("STILL_ALIVE_AFTER_MOVE")
+        }
+        #expect(replayed.contains("STILL_ALIVE_AFTER_MOVE"))
     }
 
     private func waitUntil(

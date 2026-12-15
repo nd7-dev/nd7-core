@@ -134,4 +134,15 @@ struct PaneLayoutTests {
         #expect(nestedBottom.dx == 0)
         #expect(nestedBottom.dy > 0)
     }
+
+    @Test func hitTestsSiblingSwapTargetExcludingSourcePane() {
+        let frames = PaneLayoutView.paneFrames(of: split(.horizontal), in: bounds, gap: 0)
+
+        // Hovering over the dragged pane itself returns nil.
+        #expect(PaneLayoutView.swapTargetBlock(at: CGPoint(x: 50, y: 100), dragging: left, frames: frames) == nil)
+        // Hovering over the sibling pane returns that sibling's BlockID.
+        #expect(PaneLayoutView.swapTargetBlock(at: CGPoint(x: 250, y: 100), dragging: left, frames: frames) == right)
+        // Hovering outside all panes returns nil.
+        #expect(PaneLayoutView.swapTargetBlock(at: CGPoint(x: 500, y: 100), dragging: left, frames: frames) == nil)
+    }
 }
