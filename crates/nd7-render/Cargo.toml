@@ -1,6 +1,6 @@
 [package]
 name = "nd7-render"
-version = "0.1.0-canary.1"
+version = "0.1.0-canary.2"
 edition = "2024"
 license = "MIT"
 description = "GPU terminal renderer, font stack, and C ABI over libnd7term for nd7 clients"
