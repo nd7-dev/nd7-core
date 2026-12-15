@@ -123,6 +123,107 @@ impl AuditLog {
             },
         );
     }
+
+    /// Records a newly queued F6 interactive permission request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_permission_request(
+        &self,
+        request_id: &str,
+        block: BlockId,
+        session: SessionId,
+        kind: &str,
+        canonical_target: &str,
+        requested_scope: &str,
+        reason: &str,
+    ) {
+        self.append(
+            Kind::PermissionRequest,
+            ServerBody::PermissionRequest {
+                request_id: request_id.to_owned(),
+                block: block.to_string(),
+                session: session.to_string(),
+                kind: kind.to_owned(),
+                canonical_target: canonical_target.to_owned(),
+                requested_scope: requested_scope.to_owned(),
+                reason: reason.to_owned(),
+            },
+        );
+    }
+
+    /// Records a terminal F6 permission decision (`approved`, `denied`,
+    /// `cancelled`, or `timeout`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_permission_decision(
+        &self,
+        request_id: &str,
+        block: BlockId,
+        decision: &str,
+        granted_scope: Option<&str>,
+        grant_id: Option<&str>,
+        channel: Option<&str>,
+        approver: Option<&str>,
+        note: Option<&str>,
+    ) {
+        self.append(
+            Kind::PermissionDecision,
+            ServerBody::PermissionDecision {
+                request_id: request_id.to_owned(),
+                block: block.to_string(),
+                decision: decision.to_owned(),
+                granted_scope: granted_scope.map(str::to_owned),
+                grant_id: grant_id.map(str::to_owned),
+                channel: channel.map(str::to_owned),
+                approver: approver.map(str::to_owned),
+                note: note.map(str::to_owned),
+            },
+        );
+    }
+
+    /// Records atomic consumption of a `once`-scoped permission grant.
+    pub fn record_permission_consumed(
+        &self,
+        request_id: &str,
+        grant_id: &str,
+        block: BlockId,
+        kind: &str,
+        canonical_target: &str,
+        command_argv: Option<Vec<String>>,
+    ) {
+        self.append(
+            Kind::PermissionConsumed,
+            ServerBody::PermissionConsumed {
+                request_id: request_id.to_owned(),
+                grant_id: grant_id.to_owned(),
+                block: block.to_string(),
+                kind: kind.to_owned(),
+                canonical_target: canonical_target.to_owned(),
+                command_argv,
+            },
+        );
+    }
+
+    /// Records a Seatbelt filesystem policy update, revocation, or expiry.
+    pub fn record_policy_change(
+        &self,
+        verb: &str,
+        block: BlockId,
+        canonical_target: &str,
+        scope: &str,
+        grant_id: Option<&str>,
+        policy_hash: &str,
+    ) {
+        self.append(
+            Kind::PolicyChange,
+            ServerBody::PolicyChange {
+                verb: verb.to_owned(),
+                block: block.to_string(),
+                canonical_target: canonical_target.to_owned(),
+                scope: scope.to_owned(),
+                grant_id: grant_id.map(str::to_owned),
+                policy_hash: policy_hash.to_owned(),
+            },
+        );
+    }
 }
 
 fn principal_json(principal: Option<Principal>) -> Value {

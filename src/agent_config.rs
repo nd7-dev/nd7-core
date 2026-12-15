@@ -170,6 +170,29 @@ pub fn install_claude(settings: &Path, nd7: &Path) -> io::Result<Changed> {
         changed = true;
     }
 
+    // Register `nd7 mcp` idempotently under `mcpServers.nd7`.
+    let mcp_servers = match root
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()))
+    {
+        Value::Object(servers) => servers,
+        other => {
+            return Err(io::Error::other(format!(
+                "mcpServers is not an object: {other}"
+            )));
+        }
+    };
+    if !mcp_servers.contains_key("nd7") {
+        mcp_servers.insert(
+            "nd7".to_owned(),
+            json!({
+                "command": record,
+                "args": ["mcp"],
+            }),
+        );
+        changed = true;
+    }
+
     if !changed {
         return Ok(Changed::AlreadyInstalled);
     }
@@ -253,6 +276,17 @@ pub fn install_codex(config: &Path, nd7: &Path) -> io::Result<Changed> {
         ));
     }
 
+    // Register `nd7 mcp` idempotently under `[mcp_servers.nd7]`.
+    if !codex_has_mcp_server(&text) {
+        let nd7_bin = toml_string(&nd7.to_string());
+        add.push_str(&format!(
+            "\n# nd7: interactive permission request MCP server. Installed by `nd7 init`.\n\
+             [mcp_servers.nd7]\n\
+             command = {nd7_bin}\n\
+             args = [\"mcp\"]\n"
+        ));
+    }
+
     // A table header must start a line, whatever the file ended with.
     let pad = if text.is_empty() || text.ends_with('\n') {
         ""
@@ -314,6 +348,14 @@ fn codex_trust_entries(config: &Path, ours: &str, text: &str) -> String {
         ));
     }
     add
+}
+
+/// Whether `config` already defines an `[mcp_servers.nd7]` table.
+fn codex_has_mcp_server(text: &str) -> bool {
+    text.lines().any(|line| {
+        let t = line.trim();
+        t == "[mcp_servers.nd7]" || t.starts_with("[mcp_servers.\"nd7\"]")
+    })
 }
 
 /// Whether `config` already runs *this* nd7 as its `PreToolUse` hook. As for
@@ -850,6 +892,8 @@ mod tests {
             hooks["PreToolUse"][1]["hooks"][0]["command"],
             format!("{ND7} hook-prefix")
         );
+        assert_eq!(root["mcpServers"]["nd7"]["command"], ND7);
+        assert_eq!(root["mcpServers"]["nd7"]["args"], json!(["mcp"]));
 
         assert!(claude_has_hook(&settings, Path::new(ND7)));
         assert!(!claude_has_hook(&settings, Path::new("/opt/nd7")));
@@ -918,6 +962,8 @@ mod tests {
         assert!(first.contains(&format!("command = \"{ND7} hook-prefix\"")));
         assert!(first.contains("[[hooks.SessionEnd.hooks]]"));
         assert!(first.contains("timeout = 3"));
+        assert!(first.contains("[mcp_servers.nd7]"));
+        assert!(first.contains(&format!("command = \"{ND7}\"\nargs = [\"mcp\"]")));
 
         assert_eq!(
             install_codex(&config, Path::new(ND7)).unwrap(),

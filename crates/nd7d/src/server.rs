@@ -30,6 +30,11 @@ use nd7_proto::{
         SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams,
         WindowSetLabelParams, all_method_docs,
     },
+    permissions::{
+        PermissionCancelParams, PermissionIssueDelegateTokenParams, PermissionListParams,
+        PermissionMarkConsumedParams, PermissionMyPermissionsParams, PermissionRequestParams,
+        PermissionRequestView, PermissionResolveParams, PermissionWaitParams,
+    },
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -186,6 +191,17 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
     let mut proc_poll = tokio::time::interval(std::time::Duration::from_millis(400));
     proc_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Background F6 expiry task: times out pending requests past deadline,
+    // revokes expired TTL grants, and unlinks expired unused `once` grants.
+    let expiry_state = Arc::clone(&state);
+    let expiry_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tick.tick().await;
+            expiry_state.sweep_permission_expirations();
+        }
+    });
+
     loop {
         tokio::select! {
             _ = proc_poll.tick() => {
@@ -227,6 +243,7 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
         }
     }
 
+    expiry_task.abort();
     state.shutdown_all_blocks();
     listeners.unlink_sockets();
     Ok(())
@@ -303,15 +320,83 @@ async fn handle_connection(
 
         if req.method == "session.attach" {
             let audit_params = req.params.clone();
-            match parse_params::<SessionAttachParams>(req.params) {
-                Ok(params) => {
-                    if let Some(sid) = params.session
-                        && !state.can_read_session(req_principal, sid)
-                    {
-                        let err = RpcError::new(
-                            ErrorCode::PermissionDenied,
-                            format!("principal lacks `read` access to session {sid}"),
-                        );
+            if matches!(req_principal, Principal::ApproveDelegate(_)) {
+                let err = RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "approve delegate token is not permitted to call `session.attach`",
+                );
+                state.audit.record_api_call(
+                    Some(req_principal),
+                    "session.attach",
+                    &audit_params,
+                    err.code.as_str(),
+                );
+                let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
+            } else {
+                match parse_params::<SessionAttachParams>(req.params) {
+                    Ok(params) => {
+                        if let Some(sid) = params.session
+                            && !state.can_read_session(req_principal, sid)
+                        {
+                            let err = RpcError::new(
+                                ErrorCode::PermissionDenied,
+                                format!("principal lacks `read` access to session {sid}"),
+                            );
+                            state.audit.record_api_call(
+                                Some(req_principal),
+                                "session.attach",
+                                &audit_params,
+                                err.code.as_str(),
+                            );
+                            let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
+                        } else {
+                            if let Some(handle) = event_task.take() {
+                                handle.abort();
+                            }
+                            let mut rx = state.subscribe_events();
+                            let current_seq = state.current_seq();
+                            state.audit.record_api_call(
+                                Some(req_principal),
+                                "session.attach",
+                                &audit_params,
+                                "ok",
+                            );
+                            let resp = Response::ok(
+                                req.id,
+                                serde_json::to_value(SessionAttachResult {
+                                    subscribed: true,
+                                    current_seq,
+                                })
+                                .expect("serializes"),
+                            );
+                            if send_json(&out_tx, &resp).await.is_err() {
+                                break;
+                            }
+                            let ev_tx = out_tx.clone();
+                            let filter_session = if params.all { None } else { params.session };
+                            let ev_state = Arc::clone(&state);
+                            event_task = Some(tokio::spawn(async move {
+                                loop {
+                                    match rx.recv().await {
+                                        Ok(ev) => {
+                                            if matches_event_access(
+                                                &ev,
+                                                filter_session,
+                                                req_principal,
+                                                &ev_state,
+                                            ) && send_json(&ev_tx, &ev).await.is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                        Err(broadcast::error::RecvError::Closed) => break,
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                    Err(err) => {
                         state.audit.record_api_call(
                             Some(req_principal),
                             "session.attach",
@@ -319,61 +404,7 @@ async fn handle_connection(
                             err.code.as_str(),
                         );
                         let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
-                    } else {
-                        if let Some(handle) = event_task.take() {
-                            handle.abort();
-                        }
-                        let mut rx = state.subscribe_events();
-                        let current_seq = state.current_seq();
-                        state.audit.record_api_call(
-                            Some(req_principal),
-                            "session.attach",
-                            &audit_params,
-                            "ok",
-                        );
-                        let resp = Response::ok(
-                            req.id,
-                            serde_json::to_value(SessionAttachResult {
-                                subscribed: true,
-                                current_seq,
-                            })
-                            .expect("serializes"),
-                        );
-                        if send_json(&out_tx, &resp).await.is_err() {
-                            break;
-                        }
-                        let ev_tx = out_tx.clone();
-                        let filter_session = if params.all { None } else { params.session };
-                        let ev_state = Arc::clone(&state);
-                        event_task = Some(tokio::spawn(async move {
-                            loop {
-                                match rx.recv().await {
-                                    Ok(ev) => {
-                                        if matches_event_access(
-                                            &ev,
-                                            filter_session,
-                                            req_principal,
-                                            &ev_state,
-                                        ) && send_json(&ev_tx, &ev).await.is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                    Err(broadcast::error::RecvError::Closed) => break,
-                                }
-                            }
-                        }));
                     }
-                }
-                Err(err) => {
-                    state.audit.record_api_call(
-                        Some(req_principal),
-                        "session.attach",
-                        &audit_params,
-                        err.code.as_str(),
-                    );
-                    let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
                 }
             }
         } else {
@@ -428,6 +459,20 @@ fn matches_event_access(
     if principal == Principal::Owner {
         return true;
     }
+    if matches!(principal, Principal::ApproveDelegate(_)) {
+        return false;
+    }
+    if ev.event.starts_with("permission.") {
+        return match principal {
+            Principal::Block(caller) => ev
+                .payload
+                .get("block")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<BlockId>().ok())
+                .is_some_and(|bid| bid == caller),
+            _ => false,
+        };
+    }
     // Block principals only see events for sessions they have structural read on.
     match ev
         .payload
@@ -455,6 +500,9 @@ fn authenticate(
                     "missing ND7_TOKEN on nd7d.sock",
                 ));
             };
+            if let Some(delegate_id) = state.lookup_delegate_token(tok) {
+                return Ok(Principal::ApproveDelegate(delegate_id));
+            }
             let Some((block_id, proc_id)) = state.lookup_token(tok) else {
                 return Err(RpcError::new(
                     ErrorCode::PermissionDenied,
@@ -617,6 +665,30 @@ async fn dispatch_rpc(
     state: &Arc<ServerState>,
 ) -> Response {
     let id = req.id;
+
+    // Strict allowlist for scoped approve-only delegate tokens (F6).
+    if matches!(principal, Principal::ApproveDelegate(_))
+        && !matches!(
+            req.method.as_str(),
+            "server.version"
+                | "server.whoami"
+                | "help.all"
+                | "permission.list"
+                | "permission.resolve"
+        )
+    {
+        return Response::err(
+            id,
+            RpcError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "approve delegate token is not permitted to call `{}`",
+                    req.method
+                ),
+            ),
+        );
+    }
+
     let res: Result<Value, RpcError> = match req.method.as_str() {
         "server.version" => to_val(ServerVersionResult {
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -716,6 +788,46 @@ async fn dispatch_rpc(
         "grant.list" => parse_params::<GrantListParams>(req.params)
             .and_then(|p| state.grant_list(principal, p))
             .and_then(to_val),
+        "permission.request" => match parse_params::<PermissionRequestParams>(req.params) {
+            Ok(p) => match state.permission_request(principal, p) {
+                Ok((view, Some(rx), wait_ms)) => {
+                    to_val(wait_for_permission_view(view, rx, wait_ms).await)
+                }
+                Ok((view, None, _)) => to_val(view),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        "permission.wait" => match parse_params::<PermissionWaitParams>(req.params) {
+            Ok(p) => match state.permission_wait(principal, p) {
+                Ok((view, Some(rx), wait_ms)) => {
+                    to_val(wait_for_permission_view(view, rx, wait_ms).await)
+                }
+                Ok((view, None, _)) => to_val(view),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        "permission.cancel" => parse_params::<PermissionCancelParams>(req.params)
+            .and_then(|p| state.permission_cancel(principal, p))
+            .and_then(to_val),
+        "permission.list" => parse_params::<PermissionListParams>(req.params)
+            .and_then(|p| state.permission_list(principal, p))
+            .and_then(to_val),
+        "permission.resolve" => parse_params::<PermissionResolveParams>(req.params)
+            .and_then(|p| state.permission_resolve(principal, p))
+            .and_then(to_val),
+        "permission.mark_consumed" => parse_params::<PermissionMarkConsumedParams>(req.params)
+            .and_then(|p| state.permission_mark_consumed(principal, p))
+            .and_then(to_val),
+        "permission.my_permissions" => parse_params::<PermissionMyPermissionsParams>(req.params)
+            .and_then(|p| state.permission_my_permissions(principal, p))
+            .and_then(to_val),
+        "permission.issue_delegate_token" => {
+            parse_params::<PermissionIssueDelegateTokenParams>(req.params)
+                .and_then(|p| state.permission_issue_delegate_token(principal, p))
+                .and_then(to_val)
+        }
         other => Err(RpcError::new(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),
@@ -725,6 +837,38 @@ async fn dispatch_rpc(
     match res {
         Ok(val) => Response::ok(id, val),
         Err(err) => Response::err(id, err),
+    }
+}
+
+async fn wait_for_permission_view(
+    initial: PermissionRequestView,
+    mut rx: tokio::sync::watch::Receiver<PermissionRequestView>,
+    wait_ms: u64,
+) -> PermissionRequestView {
+    if initial.status.is_terminal() {
+        return initial;
+    }
+    {
+        let cur = rx.borrow().clone();
+        if cur.status.is_terminal() {
+            return cur;
+        }
+    }
+    let rx_fallback = rx.clone();
+    let wait_fut = async move {
+        loop {
+            if rx.changed().await.is_err() {
+                return rx.borrow().clone();
+            }
+            let cur = rx.borrow().clone();
+            if cur.status.is_terminal() {
+                return cur;
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_millis(wait_ms.max(1)), wait_fut).await {
+        Ok(view) => view,
+        Err(_) => rx_fallback.borrow().clone(),
     }
 }
 

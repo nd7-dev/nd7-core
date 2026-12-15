@@ -93,6 +93,13 @@ fn main() -> ExitCode {
         .or_else(|| agent_config::resolve("nd7"))
         .unwrap_or_else(|| PathBuf::from("nd7"));
 
+    let nd7_exec_bin = env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| p.with_file_name("nd7-exec"))
+        .filter(|p| p.is_file())
+        .or_else(|| agent_config::resolve("nd7-exec"));
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -115,9 +122,12 @@ fn main() -> ExitCode {
 
         let state = ServerState::new(
             home,
+            listeners.run_dir.clone(),
+            state_dir,
             listeners.owner_sock.clone(),
             listeners.block_sock.clone(),
             nd7_bin,
+            nd7_exec_bin,
             audit,
         );
 
