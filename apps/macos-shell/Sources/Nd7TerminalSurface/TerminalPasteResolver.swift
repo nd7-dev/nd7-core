@@ -58,14 +58,29 @@ public enum TerminalPasteResolver {
     }
 
     /// Formats one or more local file URLs into a space-separated string of
-    /// shell-escaped POSIX paths.
+    /// shell-escaped POSIX paths with a trailing space so consecutive drops or
+    /// follow-up typing never glue onto the end of a path.
     public nonisolated static func formatFilePaths(_ urls: [URL]) -> String? {
         let localPaths = urls
             .filter(\.isFileURL)
             .map(\.path)
             .filter { !$0.isEmpty }
         guard !localPaths.isEmpty else { return nil }
-        return localPaths.map(shellEscapePath).joined(separator: " ")
+        return localPaths.map(shellEscapePath).joined(separator: " ") + " "
+    }
+
+    /// Returns `true` when `url` points into a macOS ephemeral/sandbox-staged
+    /// temporary directory (such as `NSIRD_screencaptureui_*` floating
+    /// screenshot thumbnails, Mail/Preview/QuickLook temp drops under
+    /// `/var/folders/.../T/TemporaryItems/`) that child processes inside `nd7d`
+    /// cannot open directly.
+    public nonisolated static func isEphemeralStagingFile(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let path = url.standardizedFileURL.path
+        return path.contains("/TemporaryItems/")
+            || path.contains("/NSIRD_")
+            || path.hasPrefix("/var/folders/")
+            || path.hasPrefix("/private/var/folders/")
     }
 
     /// Returns `true` when `pasteboard` carries any content supported for
@@ -102,11 +117,22 @@ public enum TerminalPasteResolver {
         preferImageOverText: Bool = false
     ) -> String? {
         // 1. Finder file URLs ALWAYS win over `.string` (Finder sets `.string`
-        //    to just the bare filename without its directory path).
-        if let fileURLs = readFileURLs(from: pasteboard),
-           let formatted = formatFilePaths(fileURLs)
-        {
-            return formatted
+        //    to just the bare filename without its directory path). Ephemeral
+        //    macOS drop-staging files (e.g. `NSIRD_screencaptureui_*` floating
+        //    screenshot thumbnails) are materialized into `imageDirectory` while
+        //    Aim holds the drop read grant so sandboxed agents can open them.
+        if let fileURLs = readFileURLs(from: pasteboard) {
+            let materialized = fileURLs.map { url -> URL in
+                if isEphemeralStagingFile(url),
+                   let copied = copyEphemeralFile(url, into: imageDirectory)
+                {
+                    return copied
+                }
+                return url
+            }
+            if let formatted = formatFilePaths(materialized) {
+                return formatted
+            }
         }
 
         // 2. If requested (or when no plain text string is present), materialize
@@ -114,17 +140,17 @@ public enum TerminalPasteResolver {
         if preferImageOverText,
            let savedURL = saveImageIfPresent(from: pasteboard, into: imageDirectory)
         {
-            return shellEscapePath(savedURL.path)
+            return shellEscapePath(savedURL.path) + " "
         }
 
-        // 3. Plain text paste (normal text, code, URLs).
+        // 3. Plain text paste (normal text, code, URLs — no trailing space).
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
             return text
         }
 
         // 4. Raw image clipboard fallback (e.g. ⌃⌘⇧4 screenshot, Preview Copy, Chrome Copy Image).
         if let savedURL = saveImageIfPresent(from: pasteboard, into: imageDirectory) {
-            return shellEscapePath(savedURL.path)
+            return shellEscapePath(savedURL.path) + " "
         }
 
         // 5. Non-file URL fallback.
@@ -176,6 +202,50 @@ public enum TerminalPasteResolver {
             return rep.representation(using: .png, properties: [:])
         }
         return nil
+    }
+
+    private static func copyEphemeralFile(_ sourceURL: URL, into directory: URL) -> URL? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), !isDir.boolValue else {
+            return nil
+        }
+        do {
+            try fm.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            pruneExpiredImages(in: directory, maxAge: 24 * 60 * 60)
+
+            let ext = sourceURL.pathExtension
+            let rawStem = sourceURL.deletingPathExtension().lastPathComponent
+            let cleanStem = rawStem
+                .map { ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") ? $0 : "-" }
+                .reduce(into: "") { acc, ch in
+                    if !(ch == "-" && acc.last == "-") { acc.append(ch) }
+                }
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-."))
+            let stem = cleanStem.isEmpty ? "file" : String(cleanStem.prefix(48))
+            let suffix = String(UUID().uuidString.prefix(6)).lowercased()
+            let filename = ext.isEmpty
+                ? "paste-\(stem)-\(suffix)"
+                : "paste-\(stem)-\(suffix).\(ext)"
+            let destURL = directory.appendingPathComponent(filename)
+
+            // Copy raw bytes into a fresh file (without inheriting macOS
+            // screencaptureui/sandbox ACLs or quarantine xattrs).
+            let data = try Data(contentsOf: sourceURL, options: .mappedIfSafe)
+            try data.write(to: destURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destURL.path)
+            return destURL
+        } catch {
+            fputs(
+                "aim: failed to copy ephemeral drop \(sourceURL.lastPathComponent): \(error.localizedDescription)\n",
+                stderr
+            )
+            return nil
+        }
     }
 
     private static func saveImageIfPresent(

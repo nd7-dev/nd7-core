@@ -363,9 +363,34 @@ struct Nd7RenderSurfaceTests {
         surface.paste(nil)
 
         let pastedFiles = String(decoding: recorder.input, as: UTF8.self)
-        #expect(pastedFiles == "/Users/me/Desktop/My\\ Photo.png /Users/me/notes/plan.md")
+        #expect(pastedFiles == "/Users/me/Desktop/My\\ Photo.png /Users/me/notes/plan.md ")
 
-        // 3. Raw clipboard image (e.g. macOS screenshot) saves PNG and pastes its path.
+        // 2b. Ephemeral macOS screenshot thumbnail path (`/var/folders/.../TemporaryItems/NSIRD_screencaptureui_*`)
+        //     is copied into `tempImgDir` so sandboxed agents can read it without EPERM, with a trailing space.
+        let fakeScreenCapDir = URL(fileURLWithPath: "/private/var/folders", isDirectory: true)
+        #expect(TerminalPasteResolver.isEphemeralStagingFile(
+            fakeScreenCapDir.appendingPathComponent("vc/abc/T/TemporaryItems/NSIRD_screencaptureui_123/Shot.png")
+        ))
+        let ephemeralDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TemporaryItems/NSIRD_screencaptureui_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: ephemeralDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: ephemeralDir) }
+        let ephemeralShot = ephemeralDir.appendingPathComponent("Screenshot 2026-12-15 at 06.25.43.png")
+        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        try fakePNG.write(to: ephemeralShot)
+
+        pb.clearContents()
+        pb.writeObjects([ephemeralShot as NSURL])
+        recorder.input.removeAll()
+        surface.paste(nil)
+
+        let pastedEphemeral = String(decoding: recorder.input, as: UTF8.self)
+        #expect(pastedEphemeral.hasPrefix(tempImgDir.path + "/paste-Screenshot-2026-12-15"))
+        #expect(pastedEphemeral.hasSuffix(".png "))
+        let copiedPath = String(pastedEphemeral.dropLast())
+        #expect(try Data(contentsOf: URL(fileURLWithPath: copiedPath)) == fakePNG)
+
+        // 3. Raw clipboard image (e.g. macOS screenshot) saves PNG and pastes its path with trailing space.
         let rep = try #require(
             NSBitmapImageRep(
                 bitmapDataPlanes: nil,
@@ -389,8 +414,8 @@ struct Nd7RenderSurfaceTests {
 
         let pastedImagePath = String(decoding: recorder.input, as: UTF8.self)
         #expect(pastedImagePath.hasPrefix(tempImgDir.path + "/paste-"))
-        #expect(pastedImagePath.hasSuffix(".png"))
-        let savedBytes = try Data(contentsOf: URL(fileURLWithPath: pastedImagePath))
+        #expect(pastedImagePath.hasSuffix(".png "))
+        let savedBytes = try Data(contentsOf: URL(fileURLWithPath: String(pastedImagePath.dropLast())))
         // PNG magic header: 89 50 4E 47
         #expect(Array(savedBytes.prefix(4)) == [0x89, 0x50, 0x4E, 0x47])
 
