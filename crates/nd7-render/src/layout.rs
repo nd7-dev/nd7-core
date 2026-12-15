@@ -85,8 +85,21 @@ fn is_rtl_or_bidi_ctrl(ch: char) -> bool {
 
 use crate::atlas::{CachedGlyph, GlyphAtlas};
 use crate::builtin;
-use crate::font::{CellMetrics, FontEngine, FontStyle};
+use crate::font::{CellMetrics, FontEngine, FontStyle, is_nerd_font_codepoint};
 use crate::shaper::{Direction, ShapedGlyph};
+
+/// Invisible Unicode space codepoints (ASCII space, NBSP `U+00A0`,
+/// fixed-width spaces `U+2000..=U+200A`, narrow NBSP `U+202F`, medium
+/// mathematical space `U+205F`, and ideographic space `U+3000`). Treated as
+/// blank cells (matching Ghostty and Kitty) so they never trigger unnecessary
+/// fallback font lookups or break shaping runs.
+#[inline]
+pub(crate) const fn is_blank_space(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0020 | 0x00A0 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+    )
+}
 
 /// Maximum cached shaped runs before the cache is cleared.
 const MAX_CACHED_RUNS: usize = 4096;
@@ -516,7 +529,7 @@ impl LayoutEngine {
                 let kind = if wide == CellWide::SpacerHead || tag >= 2 || cp == 0 {
                     self.para_text.push(' ');
                     CellKind::Empty
-                } else if tag == 0 && cp == b' ' as u32 {
+                } else if tag == 0 && is_blank_space(cp) {
                     self.para_text.push(' ');
                     CellKind::Space
                 } else if tag == 0 && builtin::is_builtin(cp) {
@@ -653,14 +666,20 @@ impl LayoutEngine {
                         continue;
                     };
                     let face_is_emoji = fonts.face_is_color_emoji(font_idx);
+                    let is_primary_font = fonts.primary_font_idx(style) == Some(font_idx);
 
                     let start = idx;
                     idx += 1;
                     // Color emoji clusters shape individually (each is 1 wide cell
                     // under Mode 2027); non-emoji text extends across contiguous cells
-                    // sharing style, script, and font coverage. For Arabic RTL runs,
-                    // keep interior single spaces between words of the same style inside
-                    // one phrase so word spacing matches HarfBuzz shaping.
+                    // sharing style, script, and font selection. When shaping in a
+                    // fallback font (e.g. Apple Symbols after U+00A0 or a symbol
+                    // missing from the primary font), re-check `select_font_for_char`
+                    // so subsequent ASCII/primary-font characters switch right back
+                    // to the primary monospace face instead of staying stuck in the
+                    // fallback face. For Arabic RTL runs, keep interior single spaces
+                    // between words of the same style inside one phrase so word
+                    // spacing matches HarfBuzz shaping.
                     if !emoji && !face_is_emoji {
                         let keep_spaces =
                             rtl && script == Script::Arabic && fonts.face_has_glyph(font_idx, ' ');
@@ -675,7 +694,11 @@ impl LayoutEngine {
                                         && after.style == style
                                         && after_info.script == script
                                         && !after_info.emoji
-                                        && fonts.face_has_glyph(font_idx, after_info.probe)
+                                        && fonts.select_font_for_char(
+                                            after_info.probe,
+                                            style,
+                                            false,
+                                        ) == Some((font_idx, synth_bold))
                                 });
                                 if follows {
                                     idx += 1;
@@ -688,8 +711,16 @@ impl LayoutEngine {
                                 || next.style != style
                                 || next_info.script != script
                                 || next_info.emoji
-                                || !fonts.face_has_glyph(font_idx, next_info.probe)
                             {
+                                break;
+                            }
+                            let same_font = if is_primary_font {
+                                fonts.face_has_glyph(font_idx, next_info.probe)
+                            } else {
+                                fonts.select_font_for_char(next_info.probe, style, false)
+                                    == Some((font_idx, synth_bold))
+                            };
+                            if !same_font {
                                 break;
                             }
                             idx += 1;
@@ -1039,8 +1070,14 @@ fn place_item_glyphs(
                 .partition_point(|c| c.byte_end <= abs_start)
                 .min(item_cells.len() - 1);
 
-            let cached =
-                fonts.rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, atlas);
+            let cached = fonts.rasterize_shaped_glyph(
+                font_idx,
+                g.glyph_id,
+                synth_bold,
+                any_wide,
+                false,
+                atlas,
+            );
             if cached.width > 0 && cached.height > 0 {
                 let (x_off_px, width_px) = if (x_scale - 1.0).abs() < 0.005 {
                     (pen_x + g.x_offset + cached.left as f32, cached.width as f32)
@@ -1110,6 +1147,11 @@ fn place_item_glyphs(
         }
 
         let rel_left = f32::from(vis_min.saturating_sub(item_vis_min)) * cw;
+        let cluster_text = &item_text[cluster_start..cluster_end.min(item_text.len())];
+        let constrain_icon = cluster_text
+            .chars()
+            .next()
+            .is_some_and(|ch| is_nerd_font_codepoint(ch) && !builtin::is_builtin(ch as u32));
 
         let mut pen_x = 0.0f32;
         for g in cluster_glyphs {
@@ -1117,8 +1159,14 @@ fn place_item_glyphs(
                 pen_x += g.x_advance;
                 continue;
             }
-            let cached =
-                fonts.rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, atlas);
+            let cached = fonts.rasterize_shaped_glyph(
+                font_idx,
+                g.glyph_id,
+                synth_bold,
+                any_wide,
+                constrain_icon,
+                atlas,
+            );
             if cached.width > 0 && cached.height > 0 {
                 out_glyphs.push(CachedPlacedGlyph {
                     cached,
@@ -1554,5 +1602,89 @@ mod tests {
                 ch as u32
             );
         }
+    }
+
+    #[test]
+    fn ascii_after_fallback_symbol_or_nbsp_stays_in_primary_font() {
+        use nd7term::grid::{Config, Terminal};
+        use nd7term::render::RenderState;
+
+        let mut term = Terminal::new(Config::new(40, 4));
+        // Reproduces Claude Code's prompt: U+276F + U+00A0 (NBSP) + "why why".
+        // Also tests a fallback symbol directly followed by ASCII ("⏻why why").
+        term.feed(b"\xE2\x9D\xAF\xC2\xA0why why\r\n\xE2\x8F\xBBwhy why");
+
+        let mut rs = RenderState::new();
+        rs.update(&mut term);
+
+        let mut fonts = FontEngine::new(20.0, 2.0, Some("JetBrainsMono Nerd Font Mono"));
+        let mut atlas = GlyphAtlas::new();
+        let mut layout = LayoutEngine::new();
+        let rows = rs.row_data();
+
+        for row_idx in 0..2 {
+            let mut out = vec![RowLayout::default()];
+            layout.layout_paragraph(
+                rows,
+                row_idx..row_idx + 1,
+                40,
+                &mut fonts,
+                &mut atlas,
+                &mut out,
+            );
+            let glyphs = &out[0].glyphs;
+            // In row 0: col 0='❯', col 1=NBSP, cols 2..5="why", col 5=' ', cols 6..9="why".
+            // In row 1: col 0='⏻', cols 1..4="why", col 4=' ', cols 5..8="why".
+            let (first_start, second_start) = if row_idx == 0 { (2u16, 6u16) } else { (1u16, 5u16) };
+            for offset in 0..3u16 {
+                let g1 = glyphs
+                    .iter()
+                    .find(|g| g.logical_col == first_start + offset)
+                    .expect("first word glyph");
+                let g2 = glyphs
+                    .iter()
+                    .find(|g| g.logical_col == second_start + offset)
+                    .expect("second word glyph");
+                assert_eq!(
+                    g1.cached, g2.cached,
+                    "row {row_idx} char {offset} after fallback symbol must use the exact same primary font glyph as the second word"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blank_unicode_spaces_emit_no_glyphs_and_skip_fallback() {
+        use nd7term::grid::{Config, Terminal};
+        use nd7term::render::RenderState;
+
+        assert!(is_blank_space(0x0020));
+        assert!(is_blank_space(0x00A0));
+        assert!(is_blank_space(0x2003));
+        assert!(is_blank_space(0x3000));
+        assert!(!is_blank_space('A' as u32));
+
+        let mut term = Terminal::new(Config::new(20, 2));
+        // NBSP (U+00A0) and em-space (U+2003) between ASCII words.
+        term.feed("a\u{00A0}b\u{2003}c".as_bytes());
+
+        let mut rs = RenderState::new();
+        rs.update(&mut term);
+
+        let mut fonts = FontEngine::new(14.0, 2.0, None);
+        let loaded_before = fonts.loaded_font_count();
+        let mut atlas = GlyphAtlas::new();
+        let mut layout = LayoutEngine::new();
+        let mut out = vec![RowLayout::default()];
+        layout.layout_paragraph(rs.row_data(), 0..1, 20, &mut fonts, &mut atlas, &mut out);
+
+        // Only 'a', 'b', 'c' emit glyphs; blank Unicode spaces emit nothing and
+        // never trigger fallback font loading.
+        assert_eq!(out[0].glyphs.len(), 3);
+        assert_eq!(
+            out[0].glyphs.iter().map(|g| g.logical_col).collect::<Vec<_>>(),
+            vec![0, 2, 4]
+        );
+        assert_eq!(fonts.loaded_font_count(), loaded_before);
     }
 }

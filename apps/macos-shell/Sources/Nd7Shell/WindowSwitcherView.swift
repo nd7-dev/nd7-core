@@ -132,12 +132,13 @@ public func switcherItems(
 struct WindowSwitcherOverlay: View {
     let backend: any Nd7Backend
     let shown: ShownWindow
+    let settings: AppSettings
     let onSelect: (WindowID) -> Void
     let onDismiss: () -> Void
 
     @State private var query = ""
     @State private var selectedIndex = 0
-    @FocusState private var searchFocused: Bool
+    @State private var focusToken = 0
 
     private var filtered: [SwitcherItem] {
         filterSwitcherItems(
@@ -157,7 +158,7 @@ struct WindowSwitcherOverlay: View {
                 .padding(.horizontal, 24)
         }
         .onAppear {
-            searchFocused = true
+            focusToken += 1
         }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
@@ -186,11 +187,28 @@ struct WindowSwitcherOverlay: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.secondary)
-                TextField("Switch window or session…", text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 15))
-                    .focused($searchFocused)
-                    .onSubmit { commitSelection() }
+                FocusableTextField(
+                    text: $query,
+                    placeholder: "Switch window or session…",
+                    font: .systemFont(ofSize: 15),
+                    textColor: settings.theme.foregroundNSColor,
+                    focusToken: focusToken,
+                    selectAllOnFocus: false,
+                    interceptArrows: true,
+                    onMoveUp: {
+                        selectedIndex = moveSwitcherSelection(
+                            selectedIndex, delta: -1, count: filtered.count
+                        )
+                    },
+                    onMoveDown: {
+                        selectedIndex = moveSwitcherSelection(
+                            selectedIndex, delta: 1, count: filtered.count
+                        )
+                    },
+                    onSubmit: { commitSelection() },
+                    onEscape: { onDismiss() }
+                )
+                .frame(height: 22)
                 Text("esc")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)

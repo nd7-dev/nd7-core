@@ -176,7 +176,8 @@ struct QuickActionsOverlay: View {
     @State private var renameDraft = ""
     @State private var selectedIndex = 0
     @State private var themeBeforePreview: String?
-    @FocusState private var fieldFocused: Bool
+    @State private var focusToken = 0
+    @State private var selectAllOnFocus = false
 
     private var theme: AppTheme { settings.theme }
 
@@ -224,7 +225,7 @@ struct QuickActionsOverlay: View {
                 .padding(.horizontal, 24)
         }
         .onAppear {
-            fieldFocused = true
+            requestInputFocus(selectAll: false)
         }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
@@ -325,27 +326,24 @@ struct QuickActionsOverlay: View {
                     .foregroundStyle(theme.cursorColor)
             }
 
-            if isRenameMode {
-                TextField(
-                    mode == .renameSession ? "Session name…" : "Window name…",
-                    text: $renameDraft
-                )
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 15))
-                    .focused($fieldFocused)
-                    .onSubmit { commitCurrent() }
-            } else {
-                TextField(
-                    mode == .themePicker
-                        ? "Filter \(ThemeCatalog.all.count) themes (arrows preview live)…"
-                        : "Quick Actions — type a command, setting, or theme…",
-                    text: $query
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 14.5))
-                .focused($fieldFocused)
-                .onSubmit { commitCurrent() }
-            }
+            FocusableTextField(
+                text: isRenameMode ? $renameDraft : $query,
+                placeholder: headerPlaceholder,
+                font: .systemFont(ofSize: isRenameMode ? 15 : 14.5),
+                textColor: theme.foregroundNSColor,
+                focusToken: focusToken,
+                selectAllOnFocus: selectAllOnFocus,
+                interceptArrows: !isRenameMode,
+                onMoveUp: {
+                    selectedIndex = moveSwitcherSelection(selectedIndex, delta: -1, count: activeCount)
+                },
+                onMoveDown: {
+                    selectedIndex = moveSwitcherSelection(selectedIndex, delta: 1, count: activeCount)
+                },
+                onSubmit: { commitCurrent() },
+                onEscape: { handleEscape() }
+            )
+            .frame(height: 22)
 
             if !isRenameMode {
                 Text("\(activeCount)")
@@ -482,7 +480,7 @@ struct QuickActionsOverlay: View {
             case .commands:
                 hintPair("↑↓", "Navigate")
                 hintPair("↩", "Run")
-                hintPair("⌃⇧P", "Toggle")
+                hintPair("⇧⌘P", "Toggle")
             case .themePicker:
                 hintPair("↑↓", "Live Preview")
                 hintPair("↩", "Apply Theme")
@@ -559,17 +557,17 @@ struct QuickActionsOverlay: View {
             } else {
                 selectedIndex = 0
             }
-            fieldFocused = true
+            requestInputFocus(selectAll: false)
 
         case "windows.rename":
             renameDraft = currentWindowTitle
             mode = .renameWindow
-            fieldFocused = true
+            requestInputFocus(selectAll: true)
 
         case "windows.rename_session":
             renameDraft = currentSessionTitle
             mode = .renameSession
-            fieldFocused = true
+            requestInputFocus(selectAll: true)
 
         default:
             onRun(item.id)
@@ -590,7 +588,25 @@ struct QuickActionsOverlay: View {
         mode = .commands
         query = ""
         selectedIndex = 0
-        fieldFocused = true
+        requestInputFocus(selectAll: false)
+    }
+
+    private var headerPlaceholder: String {
+        switch mode {
+        case .commands:
+            "Quick Actions — type a command, setting, or theme…"
+        case .themePicker:
+            "Filter \(ThemeCatalog.all.count) themes (arrows preview live)…"
+        case .renameWindow:
+            "Window name…"
+        case .renameSession:
+            "Session name…"
+        }
+    }
+
+    private func requestInputFocus(selectAll: Bool) {
+        selectAllOnFocus = selectAll
+        focusToken += 1
     }
 
     private func handleEscape() {

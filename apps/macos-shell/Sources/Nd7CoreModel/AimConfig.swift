@@ -627,7 +627,7 @@ extension AimConfig {
     # zoom_pane = "cmd+shift+return"
     # toggle_sidebar = "ctrl+cmd+s"
     # switcher = "cmd+k"
-    # quick_actions = "ctrl+shift+p"
+    # quick_actions = "cmd+shift+p"
     # font_increase = "cmd++"
     # font_decrease = "cmd+-"
     # font_reset = "cmd+0"

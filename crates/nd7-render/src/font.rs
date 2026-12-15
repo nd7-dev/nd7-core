@@ -893,7 +893,7 @@ impl FontEngine {
             self.ascii_cache[style.index()][slot] = Some(empty);
             return empty;
         }
-        let cached = self.rasterize_glyph(font_idx, gid, synth_bold, false, atlas);
+        let cached = self.rasterize_glyph(font_idx, gid, synth_bold, false, false, atlas);
         self.ascii_cache[style.index()][slot] = Some(cached);
         cached
     }
@@ -938,6 +938,8 @@ impl FontEngine {
             };
 
         let is_color_emoji = self.fonts[usize::from(font_idx)].is_color_emoji;
+        let constrain_icon =
+            is_nerd_font_codepoint(first_char) && !crate::builtin::is_builtin(first_char as u32);
         let mut shaped = std::mem::take(&mut self.scratch_shaped);
         self.shape_run_into(font_idx, text, None, Direction::Ltr, &mut shaped);
 
@@ -952,6 +954,7 @@ impl FontEngine {
                 g.glyph_id,
                 synth_bold && !is_color_emoji,
                 wide,
+                constrain_icon,
                 atlas,
             );
             out.push(PositionedGlyph {
@@ -1015,15 +1018,21 @@ impl FontEngine {
             .is_some_and(|f| f.is_color_emoji)
     }
 
+    #[inline]
+    pub(crate) fn primary_font_idx(&self, style: FontStyle) -> Option<u16> {
+        self.primary[style.index()].0
+    }
+
     pub(crate) fn rasterize_shaped_glyph(
         &mut self,
         font_idx: u16,
         glyph_id: u16,
         synthetic_bold: bool,
         wide: bool,
+        constrain_icon: bool,
         atlas: &mut GlyphAtlas,
     ) -> CachedGlyph {
-        self.rasterize_glyph(font_idx, glyph_id, synthetic_bold, wide, atlas)
+        self.rasterize_glyph(font_idx, glyph_id, synthetic_bold, wide, constrain_icon, atlas)
     }
 
     pub(crate) fn select_font_for_char(
@@ -1172,6 +1181,7 @@ impl FontEngine {
         glyph_id: u16,
         synthetic_bold: bool,
         wide: bool,
+        constrain_icon: bool,
         atlas: &mut GlyphAtlas,
     ) -> CachedGlyph {
         let size_q = self.size_q();
@@ -1231,16 +1241,16 @@ impl FontEngine {
         }
 
         match image.content {
-            Content::Mask => atlas.insert(
+            Content::Mask => self.insert_mask_glyph(
                 key,
-                GlyphBitmap {
-                    kind: AtlasKind::Mask,
-                    left: image.placement.left,
-                    top: image.placement.top,
-                    width: w,
-                    height: h,
-                    pixels: &image.data,
-                },
+                &image.data,
+                w,
+                h,
+                image.placement.left,
+                image.placement.top,
+                wide,
+                constrain_icon,
+                atlas,
             ),
             Content::Color => {
                 // Clamp oversized bitmap strikes (e.g. Apple Color Emoji sbix) to fit cell bounds.
@@ -1293,19 +1303,77 @@ impl FontEngine {
                         ((u16::from(rgb[0]) + u16::from(rgb[1]) + u16::from(rgb[2])) / 3) as u8;
                     mask.push(avg);
                 }
-                atlas.insert(
+                self.insert_mask_glyph(
                     key,
-                    GlyphBitmap {
-                        kind: AtlasKind::Mask,
-                        left: image.placement.left,
-                        top: image.placement.top,
-                        width: w,
-                        height: h,
-                        pixels: &mask,
-                    },
+                    &mask,
+                    w,
+                    h,
+                    image.placement.left,
+                    image.placement.top,
+                    wide,
+                    constrain_icon,
+                    atlas,
                 )
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_mask_glyph(
+        &self,
+        key: GlyphKey,
+        pixels: &[u8],
+        w: u32,
+        h: u32,
+        left: i32,
+        top: i32,
+        wide: bool,
+        constrain_icon: bool,
+        atlas: &mut GlyphAtlas,
+    ) -> CachedGlyph {
+        if constrain_icon {
+            // Ghostty-style cell-box constraint for oversized monochrome Nerd
+            // Font / PUA icons: preserve native hinted pixels when the icon
+            // already fits, and uniformly scale + center icons that overflow
+            // the primary font's cell box.
+            let cell_w = self.metrics.width_px * if wide { 2.0 } else { 1.0 };
+            let max_w = (self.metrics.width_px * if wide { 2.0 } else { 1.25 })
+                .round()
+                .max(8.0) as u32;
+            let max_h = self.metrics.height_px.round().max(8.0) as u32;
+            if w > max_w || h > max_h {
+                let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+                let nw = ((w as f32) * scale).round().max(1.0) as u32;
+                let nh = ((h as f32) * scale).round().max(1.0) as u32;
+                let resized = downscale_mask(pixels, w, h, nw, nh);
+                let centered_top = (self.metrics.baseline_px
+                    - (self.metrics.height_px - nh as f32) * 0.5)
+                    .round() as i32;
+                let centered_left = ((cell_w - nw as f32) * 0.5).round() as i32;
+                return atlas.insert(
+                    key,
+                    GlyphBitmap {
+                        kind: AtlasKind::Mask,
+                        left: centered_left,
+                        top: centered_top,
+                        width: nw,
+                        height: nh,
+                        pixels: &resized,
+                    },
+                );
+            }
+        }
+        atlas.insert(
+            key,
+            GlyphBitmap {
+                kind: AtlasKind::Mask,
+                left,
+                top,
+                width: w,
+                height: h,
+                pixels,
+            },
+        )
     }
 }
 
@@ -1346,6 +1414,29 @@ pub(crate) fn is_likely_emoji(text: &str) -> bool {
             || (0x2600..=0x27BF).contains(&cp)
             || (0x1F1E6..=0x1F1FF).contains(&cp)
     })
+}
+
+/// Simple box/area downscaler for oversized monochrome icon alpha masks.
+fn downscale_mask(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dw * dh) as usize];
+    for dy in 0..dh {
+        let sy0 = (dy * sh) / dh;
+        let sy1 = (((dy + 1) * sh) / dh).max(sy0 + 1).min(sh);
+        for dx in 0..dw {
+            let sx0 = (dx * sw) / dw;
+            let sx1 = (((dx + 1) * sw) / dw).max(sx0 + 1).min(sw);
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    sum += u32::from(src[(sy * sw + sx) as usize]);
+                    count += 1;
+                }
+            }
+            dst[(dy * dw + dx) as usize] = (sum / count.max(1)) as u8;
+        }
+    }
+    dst
 }
 
 /// Simple box/bilinear RGBA downscaler for oversized bitmap emoji strikes.
@@ -1487,5 +1578,43 @@ mod tests {
             !lazy.fonts.iter().any(|f| f.is_color_emoji),
             "Arabic lookup must not eagerly load Apple Color Emoji"
         );
+    }
+
+    #[test]
+    fn constrains_oversized_monochrome_nerd_font_icons_to_cell_box() {
+        let engine = FontEngine::new(14.0, 2.0, None);
+        let mut atlas = GlyphAtlas::new();
+        let m = engine.metrics();
+        let max_w = (m.width_px * 1.25).round().max(8.0) as u32;
+        let max_h = m.height_px.round().max(8.0) as u32;
+
+        // Oversized 80x80 monochrome icon must be uniformly scaled to fit within
+        // `max_w x max_h` when `constrain_icon` is true.
+        let big = vec![255u8; 80 * 80];
+        let key_icon = GlyphKey {
+            engine_id: 99,
+            font_idx: 0,
+            glyph_id: 1,
+            size_q: 112,
+            synthetic_bold: false,
+        };
+        let constrained =
+            engine.insert_mask_glyph(key_icon, &big, 80, 80, 0, 70, false, true, &mut atlas);
+        assert!(constrained.width <= max_w && constrained.width > 0);
+        assert!(constrained.height <= max_h && constrained.height > 0);
+        assert_eq!(constrained.kind, AtlasKind::Mask);
+
+        // Normal-sized icon that already fits stays at its exact native dimensions.
+        let small = vec![200u8; 8 * 8];
+        let key_small = GlyphKey {
+            engine_id: 99,
+            font_idx: 0,
+            glyph_id: 2,
+            size_q: 112,
+            synthetic_bold: false,
+        };
+        let native =
+            engine.insert_mask_glyph(key_small, &small, 8, 8, 2, 10, false, true, &mut atlas);
+        assert_eq!((native.width, native.height, native.left, native.top), (8, 8, 2, 10));
     }
 }
