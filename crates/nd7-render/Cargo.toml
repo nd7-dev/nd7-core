@@ -43,3 +43,8 @@ cbindgen = "0.28"
 [[test]]
 name = "golden"
 harness = false
+
+# Custom harness: exhaustive Ghostty rendering parity suite (Tiers 1-3, non-Arabic).
+[[test]]
+name = "ghostty_parity"
+harness = false

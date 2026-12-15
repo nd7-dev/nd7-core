@@ -18,9 +18,11 @@
 use crate::atlas::{AtlasKind, CachedGlyph, GlyphAtlas, GlyphBitmap, GlyphKey};
 use crate::font::CellMetrics;
 
-/// `GlyphKey::font_idx` reserved for this module. `FontEngine` numbers its
-/// faces up from zero, so nothing else can claim the slot.
+/// `GlyphKey::font_idx` values reserved for this module. `FontEngine` numbers
+/// its faces up from zero, so nothing else can claim the top slots.
 const BUILTIN_FONT_IDX: u16 = u16::MAX;
+const BUILTIN_SMP_FONT_IDX: u16 = u16::MAX - 1;
+const BUILTIN_DECOR_FONT_IDX: u16 = u16::MAX - 2;
 
 /// Samples per pixel axis for shapes with no exact area formula: curves,
 /// diagonals and the Powerline triangles.
@@ -41,19 +43,30 @@ const D: u8 = 3;
 /// Whether `cp` is drawn by this module instead of taken from a font.
 #[inline]
 pub(crate) const fn is_builtin(cp: u32) -> bool {
-    matches!(cp, 0x2500..=0x259F | 0xE0B0..=0xE0B7)
+    matches!(
+        cp,
+        0x2500..=0x259F | 0x2800..=0x28FF | 0xE0B0..=0xE0BF | 0x1FB00..=0x1FB3B
+    )
 }
 
 pub fn builtin_glyph(cp: u32, metrics: CellMetrics, atlas: &mut GlyphAtlas) -> Option<CachedGlyph> {
     if !is_builtin(cp) {
         return None;
     }
+    if cp == 0x2800 {
+        return Some(CachedGlyph::empty());
+    }
     let cw = metrics.width_px.round().clamp(1.0, 255.0) as u16;
     let ch = metrics.height_px.round().clamp(1.0, 255.0) as u16;
+    let (font_idx, glyph_id) = if cp >= 0x10000 {
+        (BUILTIN_SMP_FONT_IDX, (cp - 0x10000) as u16)
+    } else {
+        (BUILTIN_FONT_IDX, cp as u16)
+    };
     let key = GlyphKey {
         engine_id: (cw << 8) | ch,
-        font_idx: BUILTIN_FONT_IDX,
-        glyph_id: cp as u16,
+        font_idx,
+        glyph_id,
         size_q: (metrics.font_size_px * 4.0).round().clamp(16.0, 65000.0) as u16,
         synthetic_bold: false,
     };
@@ -75,6 +88,55 @@ pub fn builtin_glyph(cp: u32, metrics: CellMetrics, atlas: &mut GlyphAtlas) -> O
             pixels: &canvas.alpha,
         },
     ))
+}
+
+/// Draw and cache a seamless 1-cell-wide supersampled sinusoidal curly underline
+/// mask (SGR `4:3`). Adjacent cells connect continuously with constant stroke
+/// thickness and zero per-frame heap allocation once cached.
+pub fn curly_underline_glyph(metrics: CellMetrics, atlas: &mut GlyphAtlas) -> CachedGlyph {
+    let cw = metrics.width_px.round().clamp(1.0, 255.0) as u16;
+    let ch = metrics.height_px.round().clamp(1.0, 255.0) as u16;
+    let key = GlyphKey {
+        engine_id: (cw << 8) | ch,
+        font_idx: BUILTIN_DECOR_FONT_IDX,
+        glyph_id: 1,
+        size_q: (metrics.font_size_px * 4.0).round().clamp(16.0, 65000.0) as u16,
+        synthetic_bold: false,
+    };
+    if let Some(cached) = atlas.get(&key) {
+        return cached;
+    }
+
+    let mut canvas = Canvas::new(metrics);
+    canvas.curly_underline(metrics);
+    // Crop vertically to the inked band so the wave uses minimal atlas space.
+    let mut y_min = canvas.h;
+    let mut y_max = 0u32;
+    for y in 0..canvas.h {
+        let row_start = (y * canvas.w) as usize;
+        if canvas.alpha[row_start..row_start + canvas.w as usize]
+            .iter()
+            .any(|&a| a != 0)
+        {
+            y_min = y_min.min(y);
+            y_max = y_max.max(y + 1);
+        }
+    }
+    if y_min >= y_max {
+        return CachedGlyph::empty();
+    }
+    let slice = &canvas.alpha[(y_min * canvas.w) as usize..(y_max * canvas.w) as usize];
+    atlas.insert(
+        key,
+        GlyphBitmap {
+            kind: AtlasKind::Mask,
+            left: 0,
+            top: metrics.baseline_px.round() as i32 - y_min as i32,
+            width: canvas.w,
+            height: y_max - y_min,
+            pixels: slice,
+        },
+    )
 }
 
 /// One cell's worth of 8-bit coverage, plus the stroke widths every shape in it
@@ -116,7 +178,9 @@ impl Canvas {
             0x256D..=0x2570 => self.arc(cp),
             0x2571..=0x2573 => self.diagonal(cp),
             0x2580..=0x259F => self.block(cp),
-            0xE0B0..=0xE0B7 => self.powerline(cp),
+            0x2800..=0x28FF => self.braille(cp),
+            0xE0B0..=0xE0BF => self.powerline(cp),
+            0x1FB00..=0x1FB3B => self.sextant(cp),
             _ => self.arms(ARMS[(cp - 0x2500) as usize]),
         }
     }
@@ -409,10 +473,98 @@ impl Canvas {
         }
     }
 
-    // --- Powerline ----------------------------------------------------------
+    // --- Braille Patterns (U+2800..=U+28FF) ---------------------------------
 
-    /// The separator triangles, chevrons and half circles of U+E0B0..=U+E0B7,
-    /// each filling the cell edge to edge so a run of them leaves no seam.
+    /// Exact 2x4 Braille dot grid centered symmetrically in the cell.
+    /// Bit mapping per Unicode: left column rows 0..3 = bits 0,1,2,6;
+    /// right column rows 0..3 = bits 3,4,5,7.
+    fn braille(&mut self, cp: u32) {
+        let bits = (cp - 0x2800) as u8;
+        if bits == 0 {
+            return;
+        }
+        let (w, h) = (self.fw, self.fh);
+        let col_x = [w * 0.25, w * 0.75];
+        let row_y = [h * 0.125, h * 0.375, h * 0.625, h * 0.875];
+        let radius = (w * 0.165).min(h * 0.085).max(0.85);
+        let r2 = radius * radius;
+        const DOT_MAP: [(u8, usize, usize); 8] = [
+            (0, 0, 0),
+            (1, 0, 1),
+            (2, 0, 2),
+            (6, 0, 3),
+            (3, 1, 0),
+            (4, 1, 1),
+            (5, 1, 2),
+            (7, 1, 3),
+        ];
+        self.shape(|x, y| {
+            for &(bit, c, r) in &DOT_MAP {
+                if (bits & (1u8 << bit)) != 0 {
+                    let dx = x - col_x[c];
+                    let dy = y - row_y[r];
+                    if dx * dx + dy * dy <= r2 {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+    }
+
+    // --- Legacy Computing Sextants (U+1FB00..=U+1FB3B) ----------------------
+
+    /// Pixel-snapped 2x3 cell mosaic covering all 60 non-block sextant patterns.
+    fn sextant(&mut self, cp: u32) {
+        let idx = cp - 0x1FB00;
+        // Skip masks 0 (space), 21 (left half), 42 (right half), 63 (full block).
+        let mask = if idx < 20 {
+            idx + 1
+        } else if idx < 40 {
+            idx + 2
+        } else {
+            idx + 3
+        };
+        let (w, h) = (self.fw, self.fh);
+        let xs = [0.0, (w * 0.5).round(), w];
+        let ys = [0.0, (h / 3.0).round(), (h * 2.0 / 3.0).round(), h];
+        for row in 0..3usize {
+            for col in 0..2usize {
+                let bit = row * 2 + col;
+                if (mask & (1 << bit)) != 0 {
+                    self.rect(xs[col], ys[row], xs[col + 1], ys[row + 1]);
+                }
+            }
+        }
+    }
+
+    // --- Smooth curly underline (SGR 4:3) -----------------------------------
+
+    /// Seamless 1-cell sinusoidal wave with slope-compensated constant thickness.
+    fn curly_underline(&mut self, metrics: CellMetrics) {
+        let (w, h) = (self.fw, self.fh);
+        let t = metrics.underline_thickness_px.max(1.0);
+        let half_t = (t * 0.55).max(0.65);
+        let avail_below = (h - metrics.baseline_px).max(t * 2.0);
+        let amp = (t * 0.85).clamp(1.25, (avail_below * 0.34).max(1.25));
+        let cy = metrics
+            .underline_pos_px
+            .clamp(metrics.baseline_px + amp + half_t * 0.5, h - amp - half_t)
+            .clamp(amp + half_t, (h - amp - half_t).max(amp + half_t));
+        let k = std::f32::consts::TAU / w;
+        self.shape(|x, y| {
+            let phase = k * x;
+            let curve_y = cy + amp * phase.sin();
+            let slope = amp * k * phase.cos();
+            let perp = (y - curve_y).abs() / (1.0 + slope * slope).sqrt();
+            perp <= half_t
+        });
+    }
+
+    // --- Powerline & Powerline Extra (U+E0B0..=U+E0BF) ----------------------
+
+    /// The separator triangles, chevrons, half circles, and corner diagonals of
+    /// `U+E0B0..=U+E0BF`, each filling the cell edge to edge so runs leave no seam.
     fn powerline(&mut self, cp: u32) {
         let (w, h) = (self.fw, self.fh);
         let cy = h * 0.5;
@@ -433,9 +585,16 @@ impl Canvas {
             0xE0B5 => {
                 self.shape(|x, y| outer(x, y, w, cy) <= 1.0 && outer(x, y, ix, iy) > 1.0);
             }
-            _ => {
+            0xE0B7 => {
                 self.shape(|x, y| outer(w - x, y, w, cy) <= 1.0 && outer(w - x, y, ix, iy) > 1.0);
             }
+            // Powerline Extra corner triangles & diagonal hairlines:
+            0xE0B8 => self.shape(|x, y| y * w >= x * h),
+            0xE0BA => self.shape(|x, y| y * w >= (w - x) * h),
+            0xE0BC => self.shape(|x, y| (h - y) * w >= x * h),
+            0xE0BE => self.shape(|x, y| (h - y) * w >= (w - x) * h),
+            0xE0B9 | 0xE0BF => self.shape(|x, y| seg_dist(x, y, 0.0, 0.0, w, h) <= half),
+            _ => self.shape(|x, y| seg_dist(x, y, w, 0.0, 0.0, h) <= half),
         }
     }
 }
@@ -555,7 +714,48 @@ mod tests {
         assert!(builtin_glyph(0x25A0, metrics(), &mut atlas).is_none());
         assert!(builtin_glyph(0xE0AF, metrics(), &mut atlas).is_none());
         assert!(builtin_glyph(0x2500, metrics(), &mut atlas).is_some());
-        assert!(builtin_glyph(0xE0B7, metrics(), &mut atlas).is_some());
+        assert!(builtin_glyph(0x28FF, metrics(), &mut atlas).is_some());
+        assert!(builtin_glyph(0xE0BF, metrics(), &mut atlas).is_some());
+        assert!(builtin_glyph(0x1FB00, metrics(), &mut atlas).is_some());
+        assert!(builtin_glyph(0x1FB3B, metrics(), &mut atlas).is_some());
+        assert!(builtin_glyph(0x1FB3C, metrics(), &mut atlas).is_none());
+    }
+
+    #[test]
+    fn sextant_complements_tile_into_full_block() {
+        for i in 0..30u32 {
+            let a = draw(0x1FB00 + i);
+            let b = draw(0x1FB00 + (59 - i));
+            for (x, y) in a.alpha.iter().zip(&b.alpha) {
+                assert_eq!(
+                    u32::from(*x) + u32::from(*y),
+                    255,
+                    "sextants U+{:04X} and U+{:04X} overlap or leave a gap",
+                    0x1FB00 + i,
+                    0x1FB00 + (59 - i)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn braille_dots_are_horizontally_symmetric_and_curly_is_cached() {
+        let tl = draw(0x2801);
+        let tr = draw(0x2808);
+        for y in 0..tl.h {
+            for x in 0..tl.w {
+                assert_eq!(
+                    tl.alpha[(y * tl.w + x) as usize],
+                    tr.alpha[(y * tr.w + (tl.w - 1 - x)) as usize]
+                );
+            }
+        }
+        let mut atlas = GlyphAtlas::new();
+        let c1 = curly_underline_glyph(metrics(), &mut atlas);
+        let c2 = curly_underline_glyph(metrics(), &mut atlas);
+        assert_eq!(c1, c2);
+        assert!(c1.width > 0 && c1.height > 0);
+        assert_eq!(atlas.len(), 1);
     }
 
     #[test]
