@@ -230,6 +230,7 @@ fn record(inv: Invocation) -> Result<()> {
     let input: HookInput = raw.parse()?;
     let hook_event_name = input.common.hook_event_name.clone();
     let transcript_path = input.common.transcript_path.clone();
+    let hook_cwd = input.common.cwd.clone();
     let raw_map = input.raw.clone();
     let event = Event::new(input, inv);
     let session_id = event.session_id.clone();
@@ -241,6 +242,7 @@ fn record(inv: Invocation) -> Result<()> {
         &hook_event_name,
         &raw_map,
         transcript_path.as_deref(),
+        (!hook_cwd.is_empty()).then_some(hook_cwd.as_str()),
         &session_id,
     );
     Ok(())

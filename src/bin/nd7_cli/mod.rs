@@ -2714,6 +2714,27 @@ fn wait_for_sockets_removed(run_dir: &Path) {
     }
 }
 
+/// Extracts the tool name from either snake_case (`tool_name`) or Antigravity
+/// camelCase (`toolCall.name`) hook payloads.
+fn hook_tool_name(raw: &serde_json::Map<String, Value>) -> Option<&str> {
+    raw.get("tool_name").and_then(Value::as_str).or_else(|| {
+        raw.get("toolCall")
+            .and_then(Value::as_object)
+            .and_then(|tc| tc.get("name"))
+            .and_then(Value::as_str)
+    })
+}
+
+/// Interactive user-prompt tools that block the agent loop waiting on a human
+/// response (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code,
+/// `question` in OpenCode, etc.).
+fn is_user_input_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "ask_question" | "askuserquestion" | "question" | "request_user_input" | "elicitation"
+    )
+}
+
 /// Maps a Claude Code / Codex / Antigravity / OpenCode / Gemini CLI hook event
 /// to an [`AgentAttentionState`] hint.
 pub fn attention_hint_for_hook(
@@ -2722,8 +2743,20 @@ pub fn attention_hint_for_hook(
 ) -> Option<AgentAttentionState> {
     match hook_event_name {
         "SessionStart" | "SessionEnd" => Some(AgentAttentionState::Idle),
-        "UserPromptSubmit" | "PreToolUse" | "PreInvocation" | "BeforeAgent" | "BeforeTool" => {
-            Some(AgentAttentionState::Working)
+        "UserPromptSubmit" | "PreInvocation" | "BeforeAgent" => Some(AgentAttentionState::Working),
+        "PreToolUse" | "BeforeTool" => {
+            if hook_tool_name(raw).is_some_and(is_user_input_tool) {
+                Some(AgentAttentionState::Blocked)
+            } else {
+                Some(AgentAttentionState::Working)
+            }
+        }
+        "PostToolUse" | "PostToolUseFailure" | "AfterTool" => {
+            if hook_tool_name(raw).is_some_and(is_user_input_tool) {
+                Some(AgentAttentionState::Working)
+            } else {
+                None
+            }
         }
         "PermissionRequest" => Some(AgentAttentionState::Blocked),
         "Notification" => {
@@ -2797,61 +2830,162 @@ fn infer_agent_name_for_hook(
 }
 
 /// Best-effort, strictly time-bounded (50 ms) attention hint pushed from `nd7 record`
-/// to `nd7d.sock` when both `ND7_BLOCK` and `ND7_TOKEN` are present in the environment.
+/// to `nd7d.sock` (when `ND7_BLOCK` + `ND7_TOKEN` are set) or, for unsandboxed
+/// shared-daemon hooks (like Antigravity's Language Server spawned outside Aim),
+/// matched by `agent_session_id` / `cwd` over `owner.sock`.
 /// Swallows all errors so `nd7 record` never slows down or fails if `nd7d` is unreachable.
 pub fn push_record_attention_hint(
     hook_event_name: &str,
     raw: &serde_json::Map<String, Value>,
     transcript_path: Option<&str>,
+    hook_cwd: Option<&str>,
     agent_session_id: &str,
 ) {
     let Some(state) = attention_hint_for_hook(hook_event_name, raw) else {
         return;
     };
-    let Ok(block_str) = env::var("ND7_BLOCK") else {
-        return;
+
+    let inferred_agent = infer_agent_name_for_hook(hook_event_name, raw, transcript_path);
+    let report_agent = if matches!(
+        hook_event_name,
+        "SessionStart" | "UserPromptSubmit" | "PreInvocation" | "BeforeAgent"
+    ) {
+        inferred_agent.clone()
+    } else {
+        None
     };
-    let Ok(block) = block_str.parse::<BlockId>() else {
-        return;
-    };
-    let Ok(token) = env::var("ND7_TOKEN") else {
-        return;
-    };
-    if token.is_empty() {
-        return;
+
+    // Fast path: hook runs inside an Aim/nd7d block with its own block token.
+    if let (Ok(block_str), Ok(token)) = (env::var("ND7_BLOCK"), env::var("ND7_TOKEN"))
+        && !token.is_empty()
+        && let Ok(block) = block_str.parse::<BlockId>()
+    {
+        let sock = match env::var_os("ND7_SERVER") {
+            Some(p) if !p.is_empty() => PathBuf::from(p),
+            _ => match session::run_dir() {
+                Ok(dir) => dir.join("nd7d.sock"),
+                Err(_) => return,
+            },
+        };
+        if let Ok(mut client) = ControlClient::connect(&sock, Some(token)) {
+            let timeout = Some(Duration::from_millis(50));
+            let _ = client.set_read_timeout(timeout);
+            let _ = client.set_write_timeout(timeout);
+
+            let params = BlockReportStatusParams {
+                block,
+                state,
+                agent: report_agent.clone(),
+                agent_session_id: (!agent_session_id.is_empty())
+                    .then(|| agent_session_id.to_owned()),
+            };
+            if client
+                .call::<_, nd7_proto::layout::BlockView>("block.report_status", &params)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 
-    let sock = match env::var_os("ND7_SERVER") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => match session::run_dir() {
-            Ok(dir) => dir.join("nd7d.sock"),
-            Err(_) => return,
-        },
+    // Fallback for unsandboxed shared-daemon hooks (e.g., Antigravity's LS
+    // started outside Aim while an `agy` TUI client is attached inside an Aim
+    // pane): match a live block by `agent_session_id` or (`agent` + `cwd`) via
+    // `owner.sock` (which Seatbelt denies to sandboxed blocks).
+    let Some(hook_cwd) = hook_cwd.filter(|c| !c.is_empty()) else {
+        return;
     };
-
-    let Ok(mut client) = ControlClient::connect(&sock, Some(token)) else {
+    let Ok(dir) = session::run_dir() else {
+        return;
+    };
+    let owner_sock = dir.join("owner.sock");
+    let Ok(mut client) = ControlClient::connect(&owner_sock, None) else {
         return;
     };
     let timeout = Some(Duration::from_millis(50));
     let _ = client.set_read_timeout(timeout);
     let _ = client.set_write_timeout(timeout);
 
-    let agent = if matches!(
-        hook_event_name,
-        "SessionStart" | "UserPromptSubmit" | "PreInvocation" | "BeforeAgent"
-    ) {
-        infer_agent_name_for_hook(hook_event_name, raw, transcript_path)
-    } else {
-        None
+    let Ok(list) = client.call::<_, SessionListResult>("session.list", &json!({})) else {
+        return;
     };
+    let mut matched_by_cwd: Vec<BlockId> = Vec::new();
+    let mut matched_by_session: Option<BlockId> = None;
 
-    let params = BlockReportStatusParams {
-        block,
-        state,
-        agent,
-        agent_session_id: (!agent_session_id.is_empty()).then(|| agent_session_id.to_owned()),
-    };
-    let _ = client.call::<_, nd7_proto::layout::BlockView>("block.report_status", &params);
+    for summary in list.sessions {
+        let Ok(view) = client.call::<_, nd7_proto::layout::SessionView>(
+            "session.view",
+            &json!({ "session": summary.id }),
+        ) else {
+            continue;
+        };
+        for win in view.windows {
+            for blk in win.blocks {
+                if !blk.alive {
+                    continue;
+                }
+                if !agent_session_id.is_empty()
+                    && blk.agent_session_id.as_deref() == Some(agent_session_id)
+                {
+                    matched_by_session = Some(blk.id);
+                    break;
+                }
+                let blk_cwd = blk
+                    .foreground_process
+                    .as_ref()
+                    .and_then(|p| p.cwd.as_deref())
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or(blk.cwd.as_str());
+                if blk_cwd != hook_cwd {
+                    continue;
+                }
+                let agent_matches = match inferred_agent.as_deref() {
+                    Some("antigravity") => {
+                        blk.agent_name.as_deref() == Some("antigravity")
+                            || blk
+                                .foreground_process
+                                .as_ref()
+                                .is_some_and(|p| p.name == "agy")
+                            || blk.process_ancestors.iter().any(|p| p.name == "agy")
+                    }
+                    Some(want) => {
+                        blk.agent_name.as_deref() == Some(want)
+                            || blk
+                                .foreground_process
+                                .as_ref()
+                                .is_some_and(|p| p.name.eq_ignore_ascii_case(want))
+                    }
+                    None => false,
+                };
+                if agent_matches {
+                    matched_by_cwd.push(blk.id);
+                }
+            }
+            if matched_by_session.is_some() {
+                break;
+            }
+        }
+        if matched_by_session.is_some() {
+            break;
+        }
+    }
+
+    let target_block = matched_by_session.or_else(|| {
+        if matched_by_cwd.len() == 1 {
+            Some(matched_by_cwd[0])
+        } else {
+            None
+        }
+    });
+    if let Some(block) = target_block {
+        let params = BlockReportStatusParams {
+            block,
+            state,
+            agent: report_agent,
+            agent_session_id: (!agent_session_id.is_empty()).then(|| agent_session_id.to_owned()),
+        };
+        let _ = client.call::<_, nd7_proto::layout::BlockView>("block.report_status", &params);
+    }
 }
 
 // --- F6 interactive permission approvals CLI ---
@@ -3326,5 +3460,39 @@ mod tests {
         assert_eq!(attention_hint_for_hook("Notification", &idle_notice), None);
 
         assert_eq!(attention_hint_for_hook("PostToolUse", &empty), None);
+
+        // Interactive user-prompt tools transition to Blocked on PreToolUse and
+        // back to Working once answered on PostToolUse.
+        let mut agy_ask = serde_json::Map::new();
+        agy_ask.insert(
+            "toolCall".into(),
+            json!({ "id": "call_1", "name": "ask_question", "args": {} }),
+        );
+        assert_eq!(
+            attention_hint_for_hook("PreToolUse", &agy_ask),
+            Some(AgentAttentionState::Blocked)
+        );
+        assert_eq!(
+            attention_hint_for_hook("PostToolUse", &agy_ask),
+            Some(AgentAttentionState::Working)
+        );
+
+        let mut claude_ask = serde_json::Map::new();
+        claude_ask.insert("tool_name".into(), json!("AskUserQuestion"));
+        assert_eq!(
+            attention_hint_for_hook("PreToolUse", &claude_ask),
+            Some(AgentAttentionState::Blocked)
+        );
+        assert_eq!(
+            attention_hint_for_hook("PostToolUse", &claude_ask),
+            Some(AgentAttentionState::Working)
+        );
+
+        let mut opencode_ask = serde_json::Map::new();
+        opencode_ask.insert("tool_name".into(), json!("question"));
+        assert_eq!(
+            attention_hint_for_hook("PreToolUse", &opencode_ask),
+            Some(AgentAttentionState::Blocked)
+        );
     }
 }
