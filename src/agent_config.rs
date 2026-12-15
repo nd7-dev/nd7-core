@@ -33,24 +33,88 @@ use sha2::{Digest, Sha256};
 pub enum Agent {
     Claude,
     Codex,
+    Antigravity,
+    OpenCode,
+    Gemini,
 }
 
 impl Agent {
-    /// The program's name, which is also the name of its configuration
-    /// directory under `~` and the name the alias binds.
+    /// Every agent `nd7 init` knows how to configure, in stable display order.
+    pub const ALL: [Agent; 5] = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Antigravity,
+        Agent::OpenCode,
+        Agent::Gemini,
+    ];
+
+    /// The program's name, which is also the name the shell alias binds.
     pub fn name(self) -> &'static str {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Antigravity => "agy",
+            Agent::OpenCode => "opencode",
+            Agent::Gemini => "gemini",
         }
     }
 
-    /// The configuration file nd7 writes its hooks into, under `root`: a home
-    /// directory, or a project directory.
+    /// The global hook configuration file nd7 writes into under `root`
+    /// (typically `$HOME`).
     pub fn config_path(self, root: &Path) -> PathBuf {
+        self.config_path_for(root, false)
+    }
+
+    /// The hook configuration file under `root` for either global (`project == false`)
+    /// or project-local (`project == true`) installation.
+    pub fn config_path_for(self, root: &Path, project: bool) -> PathBuf {
+        match (self, project) {
+            (Agent::Claude, _) => root.join(".claude/settings.json"),
+            (Agent::Codex, _) => root.join(".codex/config.toml"),
+            (Agent::Antigravity, false) => root.join(".gemini/config/hooks.json"),
+            (Agent::Antigravity, true) => root.join(".agents/hooks.json"),
+            (Agent::OpenCode, false) => root.join(".config/opencode/plugins/nd7.js"),
+            (Agent::OpenCode, true) => root.join(".opencode/plugins/nd7.js"),
+            (Agent::Gemini, _) => root.join(".gemini/settings.json"),
+        }
+    }
+
+    /// Separate MCP configuration file for agents whose MCP config lives
+    /// outside their hook file (`agy` and `opencode`).
+    pub fn mcp_config_path_for(self, root: &Path, project: bool) -> Option<PathBuf> {
+        match (self, project) {
+            (Agent::Antigravity, false) => Some(root.join(".gemini/config/mcp_config.json")),
+            (Agent::Antigravity, true) => None,
+            (Agent::OpenCode, false) => {
+                let dir = root.join(".config/opencode");
+                let jsonc = dir.join("opencode.jsonc");
+                if jsonc.is_file() {
+                    Some(jsonc)
+                } else {
+                    Some(dir.join("opencode.json"))
+                }
+            }
+            (Agent::OpenCode, true) => {
+                let jsonc = root.join("opencode.jsonc");
+                if jsonc.is_file() {
+                    Some(jsonc)
+                } else {
+                    Some(root.join("opencode.json"))
+                }
+            }
+            (Agent::Claude | Agent::Codex | Agent::Gemini, _) => None,
+        }
+    }
+
+    /// Directory (or file) whose existence indicates this agent has been
+    /// configured on this machine for auto-detection in `nd7 init`.
+    pub fn detect_path(self, home: &Path) -> PathBuf {
         match self {
-            Agent::Claude => root.join(".claude/settings.json"),
-            Agent::Codex => root.join(".codex/config.toml"),
+            Agent::Claude => home.join(".claude"),
+            Agent::Codex => home.join(".codex"),
+            Agent::Antigravity => home.join(".gemini/config"),
+            Agent::OpenCode => home.join(".config/opencode"),
+            Agent::Gemini => home.join(".gemini/settings.json"),
         }
     }
 }
@@ -68,14 +132,16 @@ pub enum Changed {
     AlreadyInstalled,
 }
 
-/// The events nd7 records: exactly the set the README registers. Every other
-/// documented event can be added by hand and is recorded as `kind: hook`.
-const RECORD_EVENTS: [&str; 7] = [
+/// The events nd7 records for Claude Code, including permission/notification
+/// events so Aim reflects `.blocked` state and surfaces native notifications.
+const RECORD_EVENTS: [&str; 9] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
+    "PermissionRequest",
+    "Notification",
     "Stop",
     "SessionEnd",
 ];
@@ -590,6 +656,834 @@ fn codex_hook_tables(text: &str) -> Vec<CodexHook> {
     tables
 }
 
+/// Installs nd7's Antigravity (`agy`) lifecycle hooks (`hooks.json`) and
+/// optional global MCP server entry (`mcp_config.json`), preserving existing
+/// hooks and servers idempotently.
+pub fn install_antigravity(
+    hooks_path: &Path,
+    mcp_path: Option<&Path>,
+    nd7: &Path,
+) -> io::Result<Changed> {
+    let mut root = match read_json(hooks_path)? {
+        Value::Object(map) => map,
+        other => {
+            return Err(io::Error::other(format!(
+                "{}: expected a JSON object, got {other}",
+                hooks_path.display()
+            )));
+        }
+    };
+
+    let record_cmd = format!("{} record", nd7.display());
+    let prefix_cmd = prefix_hook_command(nd7);
+    let desired_entry = json!({
+        "enabled": true,
+        "SessionStart": [
+            { "type": "command", "command": record_cmd, "timeout": RECORD_TIMEOUT }
+        ],
+        "PreInvocation": [
+            { "type": "command", "command": record_cmd, "timeout": RECORD_TIMEOUT }
+        ],
+        "PreToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    { "type": "command", "command": record_cmd, "timeout": RECORD_TIMEOUT }
+                ]
+            },
+            {
+                "matcher": "run_command",
+                "hooks": [
+                    { "type": "command", "command": prefix_cmd, "timeout": CODEX_PREFIX_TIMEOUT }
+                ]
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    { "type": "command", "command": record_cmd, "timeout": RECORD_TIMEOUT }
+                ]
+            }
+        ],
+        "Stop": [
+            { "type": "command", "command": record_cmd, "timeout": RECORD_TIMEOUT }
+        ]
+    });
+
+    let mut changed = false;
+    if root.get("nd7") != Some(&desired_entry) {
+        root.insert("nd7".to_owned(), desired_entry);
+        crate::session::write_atomic(
+            hooks_path,
+            format!("{}\n", serde_json::to_string_pretty(&root)?).as_bytes(),
+            0o666,
+        )?;
+        changed = true;
+    }
+
+    if let Some(mcp_path) = mcp_path
+        && install_mcp_servers_json(mcp_path, nd7)? == Changed::Installed
+    {
+        changed = true;
+    }
+
+    Ok(if changed {
+        Changed::Installed
+    } else {
+        Changed::AlreadyInstalled
+    })
+}
+
+/// Whether an Antigravity `hooks.json` already routes `run_command` through
+/// *this* `nd7 hook-prefix`.
+pub fn antigravity_has_hook(hooks_path: &Path, nd7: &Path) -> bool {
+    let want = prefix_hook_command(nd7);
+    let Ok(Value::Object(root)) = read_json(hooks_path) else {
+        return false;
+    };
+    root.values().any(|spec| {
+        spec.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+            && spec
+                .get("PreToolUse")
+                .and_then(Value::as_array)
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .flat_map(hooks_of)
+                        .any(|hook| command_of(hook) == Some(&*want))
+                })
+    })
+}
+
+/// Installs nd7's OpenCode plugin (`plugins/nd7.js`) and registers `nd7 mcp`
+/// in `opencode.json` or `opencode.jsonc` (preserving comments in `.jsonc`).
+pub fn install_opencode(plugin_path: &Path, config_path: &Path, nd7: &Path) -> io::Result<Changed> {
+    let mut changed = false;
+    let desired_plugin = render_opencode_plugin(nd7);
+    let existing_plugin = read_or_empty(plugin_path)?;
+    if existing_plugin != desired_plugin {
+        crate::session::write_atomic(plugin_path, desired_plugin.as_bytes(), 0o644)?;
+        changed = true;
+    }
+
+    if install_opencode_mcp(config_path, nd7)? == Changed::Installed {
+        changed = true;
+    }
+
+    Ok(if changed {
+        Changed::Installed
+    } else {
+        Changed::AlreadyInstalled
+    })
+}
+
+/// Whether OpenCode's `plugins/nd7.js` already references *this* `nd7` binary.
+pub fn opencode_has_hook(plugin_path: &Path, nd7: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(plugin_path) else {
+        return false;
+    };
+    let needle = serde_json::to_string(&nd7.display().to_string()).unwrap_or_default();
+    !needle.is_empty() && text.contains(&needle) && text.contains("hook-prefix")
+}
+
+/// Renders the zero-dependency OpenCode ESM plugin that routes `bash` commands
+/// through `nd7 hook-prefix` inside nd7 sessions and reports lifecycle events
+/// (`PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`)
+/// to `nd7 record`.
+pub fn render_opencode_plugin(nd7: &Path) -> String {
+    let nd7_json =
+        serde_json::to_string(&nd7.display().to_string()).expect("path string serialises to JSON");
+    format!(
+        r#"// Installed by `nd7 init opencode`. Safe to regenerate with `nd7 init opencode`.
+import {{ spawn, spawnSync }} from "node:child_process";
+
+const ND7_BIN = {nd7_json};
+
+function recordEvent(payload) {{
+  try {{
+    const child = spawn(ND7_BIN, ["record"], {{
+      stdio: ["pipe", "ignore", "ignore"],
+    }});
+    child.on("error", () => {{}});
+    child.stdin?.end(JSON.stringify(payload));
+    child.unref();
+  }} catch {{
+    // Never block OpenCode if nd7 is unavailable.
+  }}
+}}
+
+export default async function nd7Plugin({{ directory }}) {{
+  const cwd = directory || process.cwd();
+  return {{
+    "tool.execute.before": async (input, output) => {{
+      const sessionId = input?.sessionID || process.env.ND7_SESSION || "opencode";
+      const toolName = input?.tool || "unknown";
+      const args = output?.args && typeof output.args === "object" ? output.args : {{}};
+
+      recordEvent({{
+        session_id: sessionId,
+        cwd,
+        agent_type: "opencode",
+        hook_event_name: "PreToolUse",
+        tool_name: toolName,
+        tool_input: args,
+        tool_use_id: input?.callID || "",
+      }});
+
+      if (
+        process.env.ND7_SESSION &&
+        (toolName === "bash" || toolName === "Bash" || toolName === "shell") &&
+        typeof args.command === "string"
+      ) {{
+        const res = spawnSync(ND7_BIN, ["hook-prefix"], {{
+          input: JSON.stringify({{
+            hook_event_name: "PreToolUse",
+            tool_name: "Bash",
+            tool_input: {{ command: args.command }},
+          }}),
+          encoding: "utf8",
+          timeout: 5000,
+        }});
+        if (res.status === 0 && res.stdout && res.stdout.trim()) {{
+          try {{
+            const reply = JSON.parse(res.stdout);
+            const updated = reply?.hookSpecificOutput?.updatedInput?.command;
+            if (typeof updated === "string" && updated.length > 0) {{
+              output.args.command = updated;
+            }}
+          }} catch {{
+            // Fail open on parse error.
+          }}
+        }}
+      }}
+    }},
+    "tool.execute.after": async (input, output) => {{
+      recordEvent({{
+        session_id: input?.sessionID || process.env.ND7_SESSION || "opencode",
+        cwd,
+        agent_type: "opencode",
+        hook_event_name: "PostToolUse",
+        tool_name: input?.tool || "unknown",
+        tool_input: {{}},
+        tool_use_id: input?.callID || "",
+        tool_response: {{ title: output?.title || "" }},
+      }});
+    }},
+    "permission.ask": async (input) => {{
+      recordEvent({{
+        session_id: input?.sessionID || process.env.ND7_SESSION || "opencode",
+        cwd,
+        agent_type: "opencode",
+        hook_event_name: "PermissionRequest",
+        permission: input?.type || input?.title || "permission",
+      }});
+    }},
+    event: async ({{ event }}) => {{
+      if (!event || typeof event.type !== "string") return;
+      const props = event.properties || {{}};
+      const sessionId =
+        props.sessionID ||
+        props.info?.id ||
+        event.sessionID ||
+        process.env.ND7_SESSION ||
+        "opencode";
+      if (event.type === "session.created") {{
+        recordEvent({{
+          session_id: sessionId,
+          cwd,
+          agent_type: "opencode",
+          hook_event_name: "SessionStart",
+          source: "startup",
+        }});
+      }} else if (event.type === "session.idle") {{
+        recordEvent({{
+          session_id: sessionId,
+          cwd,
+          agent_type: "opencode",
+          hook_event_name: "Stop",
+          stop_hook_active: false,
+        }});
+      }} else if (event.type === "permission.asked") {{
+        recordEvent({{
+          session_id: sessionId,
+          cwd,
+          agent_type: "opencode",
+          hook_event_name: "PermissionRequest",
+        }});
+      }} else if (event.type === "session.status") {{
+        const status = props.status?.type || props.status;
+        if (status === "busy" || status === "working" || status === "running") {{
+          recordEvent({{
+            session_id: sessionId,
+            cwd,
+            agent_type: "opencode",
+            hook_event_name: "UserPromptSubmit",
+            prompt: "",
+          }});
+        }}
+      }}
+    }},
+  }};
+}}
+"#
+    )
+}
+
+/// Installs nd7's Gemini CLI lifecycle hooks (`BeforeTool`/`AfterTool`/etc.)
+/// and `mcpServers.nd7` into `~/.gemini/settings.json` (or `.gemini/settings.json`).
+pub fn install_gemini(settings: &Path, nd7: &Path) -> io::Result<Changed> {
+    let mut root = match read_json(settings)? {
+        Value::Object(map) => map,
+        other => {
+            return Err(io::Error::other(format!(
+                "{}: expected a JSON object, got {other}",
+                settings.display()
+            )));
+        }
+    };
+    let hooks = match root
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()))
+    {
+        Value::Object(hooks) => hooks,
+        other => return Err(io::Error::other(format!("hooks is not an object: {other}"))),
+    };
+
+    let mut changed = false;
+    let nd7_str = nd7.display().to_string();
+    let record_cmd = format!("{nd7_str} record");
+    let prefix_cmd = prefix_hook_command(nd7);
+
+    let gemini_record_events: [(&str, Option<&str>); 7] = [
+        ("SessionStart", None),
+        ("BeforeAgent", None),
+        ("BeforeTool", Some("*")),
+        ("AfterTool", Some("*")),
+        ("AfterAgent", None),
+        ("Notification", None),
+        ("SessionEnd", None),
+    ];
+
+    for (event, matcher) in gemini_record_events {
+        let entries = entries_of(hooks, event)?;
+        if entries.iter().any(has_command_record_hook) {
+            continue;
+        }
+        let mut entry = Map::new();
+        if let Some(m) = matcher {
+            entry.insert("matcher".to_owned(), Value::String(m.to_owned()));
+        }
+        entry.insert(
+            "hooks".to_owned(),
+            json!([
+                { "name": "nd7-record", "type": "command", "command": record_cmd }
+            ]),
+        );
+        entries.push(Value::Object(entry));
+        changed = true;
+    }
+
+    let before_tool = entries_of(hooks, "BeforeTool")?;
+    if !before_tool.iter().any(has_prefix_hook) {
+        before_tool.push(json!({
+            "matcher": "run_shell_command",
+            "hooks": [
+                { "name": "nd7-hook-prefix", "type": "command", "command": prefix_cmd }
+            ]
+        }));
+        changed = true;
+    }
+
+    let mcp_servers = match root
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()))
+    {
+        Value::Object(servers) => servers,
+        other => {
+            return Err(io::Error::other(format!(
+                "mcpServers is not an object: {other}"
+            )));
+        }
+    };
+    if !mcp_servers.contains_key("nd7") {
+        mcp_servers.insert(
+            "nd7".to_owned(),
+            json!({
+                "command": nd7_str,
+                "args": ["mcp"],
+            }),
+        );
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(Changed::AlreadyInstalled);
+    }
+    crate::session::write_atomic(
+        settings,
+        format!("{}\n", serde_json::to_string_pretty(&root)?).as_bytes(),
+        0o666,
+    )?;
+    Ok(Changed::Installed)
+}
+
+/// Whether a Gemini CLI `settings.json` already routes `run_shell_command`
+/// through *this* `nd7 hook-prefix`.
+pub fn gemini_has_hook(settings: &Path, nd7: &Path) -> bool {
+    let want = prefix_hook_command(nd7);
+    let Ok(Value::Object(root)) = read_json(settings) else {
+        return false;
+    };
+    root.get("hooks")
+        .and_then(|hooks| hooks.get("BeforeTool"))
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .flat_map(hooks_of)
+                .any(|hook| command_of(hook) == Some(&*want))
+        })
+}
+
+fn install_mcp_servers_json(path: &Path, nd7: &Path) -> io::Result<Changed> {
+    let mut root = match read_json(path)? {
+        Value::Object(map) => map,
+        other => {
+            return Err(io::Error::other(format!(
+                "{}: expected a JSON object, got {other}",
+                path.display()
+            )));
+        }
+    };
+    let servers = match root
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()))
+    {
+        Value::Object(servers) => servers,
+        other => {
+            return Err(io::Error::other(format!(
+                "mcpServers is not an object: {other}"
+            )));
+        }
+    };
+    if servers.contains_key("nd7") {
+        return Ok(Changed::AlreadyInstalled);
+    }
+    servers.insert(
+        "nd7".to_owned(),
+        json!({
+            "command": nd7.display().to_string(),
+            "args": ["mcp"],
+        }),
+    );
+    crate::session::write_atomic(
+        path,
+        format!("{}\n", serde_json::to_string_pretty(&root)?).as_bytes(),
+        0o666,
+    )?;
+    Ok(Changed::Installed)
+}
+
+fn install_opencode_mcp(path: &Path, nd7: &Path) -> io::Result<Changed> {
+    let raw = read_or_empty(path)?;
+    let nd7_str = nd7.display().to_string();
+    let mcp_entry = json!({
+        "type": "local",
+        "command": [nd7_str, "mcp"],
+        "enabled": true,
+    });
+
+    if raw.trim().is_empty() {
+        let root = json!({
+            "mcp": {
+                "nd7": mcp_entry,
+            }
+        });
+        crate::session::write_atomic(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&root)?).as_bytes(),
+            0o666,
+        )?;
+        return Ok(Changed::Installed);
+    }
+
+    let stripped = strip_jsonc(&raw);
+    let parsed: Value = serde_json::from_str(&stripped)
+        .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
+    let Some(root_obj) = parsed.as_object() else {
+        return Err(io::Error::other(format!(
+            "{}: expected a JSON object",
+            path.display()
+        )));
+    };
+    if root_obj
+        .get("mcp")
+        .and_then(Value::as_object)
+        .is_some_and(|mcp| mcp.contains_key("nd7"))
+    {
+        return Ok(Changed::AlreadyInstalled);
+    }
+
+    // Plain JSON without comments: update cleanly via serde_json.
+    if serde_json::from_str::<Value>(&raw).is_ok() {
+        let mut map = root_obj.clone();
+        let mcp = match map
+            .entry("mcp")
+            .or_insert_with(|| Value::Object(Map::new()))
+        {
+            Value::Object(m) => m,
+            other => {
+                return Err(io::Error::other(format!(
+                    "{}: mcp is not an object: {other}",
+                    path.display()
+                )));
+            }
+        };
+        mcp.insert("nd7".to_owned(), mcp_entry);
+        crate::session::write_atomic(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&map)?).as_bytes(),
+            0o666,
+        )?;
+        return Ok(Changed::Installed);
+    }
+
+    // Commented JSONC: insert surgically while preserving every user comment.
+    let updated = insert_opencode_mcp_jsonc(&raw, &nd7_str, root_obj.contains_key("mcp"))
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "{}: could not locate insertion point for mcp.nd7",
+                path.display()
+            ))
+        })?;
+    // Sanity-check that the modified JSONC still parses cleanly.
+    let _: Value = serde_json::from_str(&strip_jsonc(&updated)).map_err(|e| {
+        io::Error::other(format!(
+            "{}: JSONC update failed validation: {e}",
+            path.display()
+        ))
+    })?;
+    crate::session::write_atomic(path, updated.as_bytes(), 0o666)?;
+    Ok(Changed::Installed)
+}
+
+/// Strips `//` line comments, `/* ... */` block comments, and trailing commas
+/// outside JSON string literals so JSONC configs parse with `serde_json`.
+fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            no_comments.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            no_comments.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push(b'\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        no_comments.push(b);
+        i += 1;
+    }
+
+    // Strip trailing commas before `}` or `]` outside strings.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_string = false;
+    escaped = false;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && matches!(no_comments[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(b);
+        j += 1;
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn insert_opencode_mcp_jsonc(raw: &str, nd7_str: &str, has_mcp_key: bool) -> Option<String> {
+    let nd7_json = serde_json::to_string(nd7_str).ok()?;
+    let target_close = if has_mcp_key {
+        find_object_close_for_key(raw, "mcp")?
+    } else {
+        find_root_object_close(raw)?
+    };
+    let (prefix, suffix) = raw.split_at(target_close);
+    let needs_comma = last_code_byte(prefix).is_some_and(|b| b != b'{' && b != b',');
+
+    // Insert comma immediately after the last non-comment/non-whitespace token
+    // so it doesn't land inside a trailing `//` comment line.
+    let prefix_with_comma = if needs_comma {
+        let insert_at = last_code_byte_index(prefix)? + 1;
+        format!("{},{}", &prefix[..insert_at], &prefix[insert_at..])
+    } else {
+        prefix.to_owned()
+    };
+
+    let nl = if prefix_with_comma.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let snippet = if has_mcp_key {
+        format!(
+            "{nl}    // nd7: interactive permission request MCP server. Installed by `nd7 init`.\n\
+             \x20   \"nd7\": {{\n\
+             \x20     \"type\": \"local\",\n\
+             \x20     \"command\": [{nd7_json}, \"mcp\"],\n\
+             \x20     \"enabled\": true\n\
+             \x20   }}\n  "
+        )
+    } else {
+        format!(
+            "{nl}\n  // nd7: interactive permission request MCP server. Installed by `nd7 init`.\n\
+             \x20 \"mcp\": {{\n\
+             \x20   \"nd7\": {{\n\
+             \x20     \"type\": \"local\",\n\
+             \x20     \"command\": [{nd7_json}, \"mcp\"],\n\
+             \x20     \"enabled\": true\n\
+             \x20   }}\n\
+             \x20 }}\n"
+        )
+    };
+    Some(format!("{prefix_with_comma}{snippet}{suffix}"))
+}
+
+fn find_root_object_close(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut close = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(i);
+            }
+        }
+        i += 1;
+    }
+    close
+}
+
+fn find_object_close_for_key(raw: &str, key: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let needle = format!("\"{key}\"");
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if depth == 1 && raw[i..].starts_with(&needle) {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'{' {
+                    let sub_close = find_root_object_close(&raw[j..])?;
+                    return Some(j + sub_close);
+                }
+            }
+        }
+        if b == b'"' {
+            in_string = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn last_code_byte_index(prefix: &str) -> Option<usize> {
+    let bytes = prefix.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut last = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            last = Some(i);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            last = Some(i);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            last = Some(i);
+        }
+        i += 1;
+    }
+    last
+}
+
+fn last_code_byte(prefix: &str) -> Option<u8> {
+    last_code_byte_index(prefix).map(|idx| prefix.as_bytes()[idx])
+}
+
 /// Writes `~/.nd7/aliases.sh`, one `alias <agent>='nd7 run <agent>'` per
 /// agent, and returns those lines. The alias names `nd7` rather than a path,
 /// so reinstalling nd7 keeps it working, and it does not recurse: `nd7 run`
@@ -660,17 +1554,24 @@ pub fn agent_of(program: &str) -> Option<Agent> {
     match name.file_name()?.to_str()? {
         "claude" => Some(Agent::Claude),
         "codex" => Some(Agent::Codex),
+        "agy" | "antigravity" => Some(Agent::Antigravity),
+        "opencode" => Some(Agent::OpenCode),
+        "gemini" => Some(Agent::Gemini),
         _ => None,
     }
 }
 
 /// Whether this agent's own configuration already runs this nd7 as its
-/// `PreToolUse` hook, in which case the flags leave the hook out.
+/// `PreToolUse` / `BeforeTool` hook, in which case per-invocation flags leave
+/// the hook out.
 pub fn installed(agent: Agent, home: &Path, nd7: &Path) -> bool {
     let config = agent.config_path(home);
     match agent {
         Agent::Claude => claude_has_hook(&config, nd7),
         Agent::Codex => codex_has_hook(&config, nd7),
+        Agent::Antigravity => antigravity_has_hook(&config, nd7),
+        Agent::OpenCode => opencode_has_hook(&config, nd7),
+        Agent::Gemini => gemini_has_hook(&config, nd7),
     }
 }
 
@@ -746,6 +1647,7 @@ pub fn apply_agent_args(agent: Agent, home: &Path, nd7: &Path, args: &[String]) 
             out.extend_from_slice(rest);
             out
         }
+        Agent::Antigravity | Agent::OpenCode | Agent::Gemini => args.to_vec(),
     }
 }
 
@@ -826,6 +1728,13 @@ fn has_record_hook(entry: &Value) -> bool {
         command_of(hook).is_some_and(|command| command.ends_with("nd7"))
             && hook.get("args").and_then(Value::as_array) == Some(&vec![json!("record")])
     })
+}
+
+/// Same as [`has_record_hook`] for agents (Gemini CLI, Antigravity) whose hook
+/// command is one shell string (`"<nd7> record"`).
+fn has_command_record_hook(entry: &Value) -> bool {
+    hooks_of(entry)
+        .any(|hook| command_of(hook).is_some_and(|command| command.ends_with(RECORD_TAIL)))
 }
 
 fn has_prefix_hook(entry: &Value) -> bool {
@@ -1191,5 +2100,143 @@ mod tests {
         assert_eq!(toml_string(r"back\slash"), r#""back\\slash""#);
         assert_eq!(toml_string("one\ntwo\ttab"), r#""one\ntwo\ttab""#);
         assert_eq!(toml_string("\u{1}"), r#""\u0001""#);
+    }
+
+    #[test]
+    fn antigravity_install_writes_hooks_and_mcp_idempotently() {
+        let dir = scratch("agy-install");
+        let hooks = dir.join(".gemini/config/hooks.json");
+        let mcp = dir.join(".gemini/config/mcp_config.json");
+        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        // Existing unrelated hook + empty 0-byte mcp_config.json (matching real ~/.gemini/config/).
+        fs::write(&hooks, r#"{ "existing": { "Stop": [] } }"#).unwrap();
+        fs::write(&mcp, "").unwrap();
+
+        assert_eq!(
+            install_antigravity(&hooks, Some(&mcp), Path::new(ND7)).unwrap(),
+            Changed::Installed
+        );
+        let first_hooks = fs::read_to_string(&hooks).unwrap();
+        let first_mcp = fs::read_to_string(&mcp).unwrap();
+
+        assert_eq!(
+            install_antigravity(&hooks, Some(&mcp), Path::new(ND7)).unwrap(),
+            Changed::AlreadyInstalled
+        );
+        assert_eq!(fs::read_to_string(&hooks).unwrap(), first_hooks);
+        assert_eq!(fs::read_to_string(&mcp).unwrap(), first_mcp);
+
+        let parsed_hooks: Value = serde_json::from_str(&first_hooks).unwrap();
+        assert!(parsed_hooks.get("existing").is_some());
+        assert_eq!(parsed_hooks["nd7"]["enabled"], true);
+        assert_eq!(
+            parsed_hooks["nd7"]["PreToolUse"][1]["matcher"],
+            "run_command"
+        );
+        assert_eq!(
+            parsed_hooks["nd7"]["PreToolUse"][1]["hooks"][0]["command"],
+            format!("{ND7} hook-prefix")
+        );
+        assert!(antigravity_has_hook(&hooks, Path::new(ND7)));
+        assert!(!antigravity_has_hook(&hooks, Path::new("/other/nd7")));
+
+        let parsed_mcp: Value = serde_json::from_str(&first_mcp).unwrap();
+        assert_eq!(parsed_mcp["mcpServers"]["nd7"]["command"], ND7);
+        assert_eq!(parsed_mcp["mcpServers"]["nd7"]["args"], json!(["mcp"]));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn opencode_install_writes_plugin_and_preserves_jsonc_comments() {
+        let dir = scratch("opencode-jsonc");
+        let plugin = dir.join(".config/opencode/plugins/nd7.js");
+        let jsonc = dir.join(".config/opencode/opencode.jsonc");
+        fs::create_dir_all(jsonc.parent().unwrap()).unwrap();
+        fs::write(
+            &jsonc,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  // User comment that must be preserved verbatim.
+  "model": "google-ai-plan/gemini-4-neon",
+  "agents": {
+    "build": { "mode": "primary" }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            install_opencode(&plugin, &jsonc, Path::new(ND7)).unwrap(),
+            Changed::Installed
+        );
+        let updated = fs::read_to_string(&jsonc).unwrap();
+        assert!(updated.contains("// User comment that must be preserved verbatim."));
+        let parsed: Value = serde_json::from_str(&strip_jsonc(&updated)).unwrap();
+        assert_eq!(parsed["mcp"]["nd7"]["type"], "local");
+        assert_eq!(parsed["mcp"]["nd7"]["command"], json!([ND7, "mcp"]));
+        assert_eq!(parsed["mcp"]["nd7"]["enabled"], true);
+        assert!(opencode_has_hook(&plugin, Path::new(ND7)));
+
+        // Re-running is a complete no-op.
+        assert_eq!(
+            install_opencode(&plugin, &jsonc, Path::new(ND7)).unwrap(),
+            Changed::AlreadyInstalled
+        );
+        assert_eq!(fs::read_to_string(&jsonc).unwrap(), updated);
+
+        // Also test inserting into an existing `"mcp"` object inside a `.jsonc`.
+        let jsonc2 = dir.join("existing-mcp.jsonc");
+        fs::write(
+            &jsonc2,
+            r#"{
+  // Keep me!
+  "mcp": {
+    "other": { "type": "local", "command": ["foo"] }
+  }
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            install_opencode(&plugin, &jsonc2, Path::new(ND7)).unwrap(),
+            Changed::Installed
+        );
+        let updated2 = fs::read_to_string(&jsonc2).unwrap();
+        assert!(updated2.contains("// Keep me!"));
+        let parsed2: Value = serde_json::from_str(&strip_jsonc(&updated2)).unwrap();
+        assert_eq!(parsed2["mcp"]["other"]["command"], json!(["foo"]));
+        assert_eq!(parsed2["mcp"]["nd7"]["command"], json!([ND7, "mcp"]));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gemini_install_is_idempotent_and_preserves_existing_settings() {
+        let dir = scratch("gemini-install");
+        let settings = dir.join(".gemini/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, r#"{ "ui": { "theme": "Dracula" } }"#).unwrap();
+
+        assert_eq!(
+            install_gemini(&settings, Path::new(ND7)).unwrap(),
+            Changed::Installed
+        );
+        let first = fs::read_to_string(&settings).unwrap();
+        assert_eq!(
+            install_gemini(&settings, Path::new(ND7)).unwrap(),
+            Changed::AlreadyInstalled
+        );
+        assert_eq!(fs::read_to_string(&settings).unwrap(), first);
+
+        let parsed: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(parsed["ui"]["theme"], "Dracula");
+        assert_eq!(parsed["mcpServers"]["nd7"]["command"], ND7);
+        assert_eq!(parsed["mcpServers"]["nd7"]["args"], json!(["mcp"]));
+        assert_eq!(
+            parsed["hooks"]["BeforeTool"][1]["matcher"],
+            "run_shell_command"
+        );
+        assert!(gemini_has_hook(&settings, Path::new(ND7)));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

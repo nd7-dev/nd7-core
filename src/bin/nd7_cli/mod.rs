@@ -2714,20 +2714,24 @@ fn wait_for_sockets_removed(run_dir: &Path) {
     }
 }
 
-/// Maps a Claude Code / Codex hook event to an [`AgentAttentionState`] hint.
+/// Maps a Claude Code / Codex / Antigravity / OpenCode / Gemini CLI hook event
+/// to an [`AgentAttentionState`] hint.
 pub fn attention_hint_for_hook(
     hook_event_name: &str,
     raw: &serde_json::Map<String, Value>,
 ) -> Option<AgentAttentionState> {
     match hook_event_name {
         "SessionStart" | "SessionEnd" => Some(AgentAttentionState::Idle),
-        "UserPromptSubmit" | "PreToolUse" => Some(AgentAttentionState::Working),
+        "UserPromptSubmit" | "PreToolUse" | "PreInvocation" | "BeforeAgent" | "BeforeTool" => {
+            Some(AgentAttentionState::Working)
+        }
         "PermissionRequest" => Some(AgentAttentionState::Blocked),
         "Notification" => {
             // Treat permission/approval/elicitation notifications (or unspecified
             // notifications without an explicit idle type) as `blocked`.
             let ntype = raw
                 .get("notification_type")
+                .or_else(|| raw.get("notificationType"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if ntype.is_empty()
@@ -2741,9 +2745,55 @@ pub fn attention_hint_for_hook(
                 None
             }
         }
-        "Stop" => Some(AgentAttentionState::Done),
+        "Stop" | "AfterAgent" => Some(AgentAttentionState::Done),
         _ => None,
     }
+}
+
+fn infer_agent_name_for_hook(
+    hook_event_name: &str,
+    raw: &serde_json::Map<String, Value>,
+    transcript_path: Option<&str>,
+) -> Option<String> {
+    if let Some(explicit) = raw
+        .get("agent")
+        .or_else(|| raw.get("agent_type"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_ascii_lowercase());
+    }
+    if raw.contains_key("hookEventName") || raw.contains_key("conversationId") {
+        return Some("antigravity".to_owned());
+    }
+    if let Some(path) = transcript_path {
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("antigravity") {
+            return Some("antigravity".to_owned());
+        }
+        if lower.contains(".codex") {
+            return Some("codex".to_owned());
+        }
+        if lower.contains("opencode") {
+            return Some("opencode".to_owned());
+        }
+        if lower.contains(".gemini") {
+            return Some("gemini".to_owned());
+        }
+        if lower.contains(".claude") {
+            return Some("claude".to_owned());
+        }
+    }
+    if matches!(
+        hook_event_name,
+        "BeforeAgent" | "AfterAgent" | "BeforeTool" | "AfterTool"
+    ) {
+        return Some("gemini".to_owned());
+    }
+    if hook_event_name == "SessionStart" {
+        return Some("claude".to_owned());
+    }
+    None
 }
 
 /// Best-effort, strictly time-bounded (50 ms) attention hint pushed from `nd7 record`
@@ -2786,12 +2836,11 @@ pub fn push_record_attention_hint(
     let _ = client.set_read_timeout(timeout);
     let _ = client.set_write_timeout(timeout);
 
-    let agent = if hook_event_name == "SessionStart" {
-        if transcript_path.is_some_and(|p| p.contains(".codex")) {
-            Some("codex".to_owned())
-        } else {
-            Some("claude".to_owned())
-        }
+    let agent = if matches!(
+        hook_event_name,
+        "SessionStart" | "UserPromptSubmit" | "PreInvocation" | "BeforeAgent"
+    ) {
+        infer_agent_name_for_hook(hook_event_name, raw, transcript_path)
     } else {
         None
     };

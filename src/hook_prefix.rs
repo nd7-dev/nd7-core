@@ -58,9 +58,14 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The reply to a `PreToolUse` hook payload that makes Claude Code run its
-/// Bash command through `nd7-exec` at `exit`. `None` means "print nothing":
-/// the tool is not Bash, or the command is already prefixed.
+/// The reply to a `PreToolUse` / `BeforeTool` hook payload that makes the agent
+/// run its shell command through `nd7-exec` at `exit`. Supports:
+/// - Claude Code, Codex CLI, and OpenCode (`PreToolUse` + `tool_name: "Bash"` + `tool_input.command`)
+/// - Antigravity (`agy`) (`hookEventName: "PreToolUse"` + `toolCall.name: "run_command"` + `toolCall.args.CommandLine`)
+/// - Gemini CLI (`hook_event_name: "BeforeTool"` + `tool_name: "run_shell_command"` + `tool_input.command`)
+///
+/// `None` means "print nothing": the tool is not a shell command, or the
+/// command is already prefixed.
 pub fn respond(payload: &str, exit: &Path) -> Result<Option<String>, Error> {
     let value: Value = serde_json::from_str(payload).map_err(Error::Json)?;
     let Value::Object(payload) = value else {
@@ -69,7 +74,41 @@ pub fn respond(payload: &str, exit: &Path) -> Result<Option<String>, Error> {
         ))));
     };
 
-    if let Some(name) = payload.get("hook_event_name").and_then(Value::as_str)
+    // Antigravity (`agy`) camelCase protojson contract.
+    if payload.get("hookEventName").is_some() || payload.get("toolCall").is_some() {
+        return respond_antigravity(&payload, exit);
+    }
+
+    let event_name = payload.get("hook_event_name").and_then(Value::as_str);
+
+    // Gemini CLI (`BeforeTool` + `run_shell_command`).
+    if event_name == Some("BeforeTool") {
+        if payload.get("tool_name").and_then(Value::as_str) != Some("run_shell_command") {
+            return Ok(None);
+        }
+        let Some(Value::Object(tool_input)) = payload.get("tool_input") else {
+            return Err(Error::ToolInput);
+        };
+        let Some(Value::String(command)) = tool_input.get("command") else {
+            return Err(Error::Command);
+        };
+        let Some(prefixed) = prefix_command(command, exit) else {
+            return Ok(None);
+        };
+        let mut updated = tool_input.clone();
+        updated.insert("command".to_owned(), Value::String(prefixed));
+        let reply = json!({
+            "decision": "allow",
+            "hookSpecificOutput": {
+                "hookEventName": "BeforeTool",
+                "tool_input": Value::Object(updated),
+            }
+        });
+        return Ok(Some(reply.to_string()));
+    }
+
+    // Claude Code, Codex CLI, and OpenCode (`PreToolUse` + `Bash`).
+    if let Some(name) = event_name
         && name != "PreToolUse"
     {
         return Ok(None);
@@ -84,7 +123,61 @@ pub fn respond(payload: &str, exit: &Path) -> Result<Option<String>, Error> {
     let Some(Value::String(command)) = tool_input.get("command") else {
         return Err(Error::Command);
     };
+    let Some(prefixed) = prefix_command(command, exit) else {
+        return Ok(None);
+    };
 
+    let mut updated = tool_input.clone();
+    updated.insert("command".to_owned(), Value::String(prefixed));
+
+    let reply = json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "permissionDecisionReason":
+                "nd7: the command runs under this session's sandbox policy",
+            "updatedInput": Value::Object(updated),
+        }
+    });
+    Ok(Some(reply.to_string()))
+}
+
+fn respond_antigravity(
+    payload: &serde_json::Map<String, Value>,
+    exit: &Path,
+) -> Result<Option<String>, Error> {
+    if let Some(name) = payload.get("hookEventName").and_then(Value::as_str)
+        && name != "PreToolUse"
+    {
+        return Ok(None);
+    }
+    let Some(Value::Object(tool_call)) = payload.get("toolCall") else {
+        return Ok(None);
+    };
+    if tool_call.get("name").and_then(Value::as_str) != Some("run_command") {
+        return Ok(None);
+    }
+    let Some(Value::Object(args)) = tool_call.get("args") else {
+        return Err(Error::ToolInput);
+    };
+    let Some(Value::String(command)) = args.get("CommandLine") else {
+        return Err(Error::Command);
+    };
+    let Some(prefixed) = prefix_command(command, exit) else {
+        return Ok(None);
+    };
+
+    let reply = json!({
+        "decision": "allow",
+        "reason": "nd7: the command runs under this session's sandbox policy",
+        "overwrite": {
+            "CommandLine": prefixed,
+        }
+    });
+    Ok(Some(reply.to_string()))
+}
+
+fn prefix_command(command: &str, exit: &Path) -> Option<String> {
     // The exit path comes from `nd7 run`, never from the payload, but it
     // still lands inside a shell command, so anything beyond a bare pathname
     // is quoted like the command itself.
@@ -100,25 +193,9 @@ pub fn respond(payload: &str, exit: &Path) -> Result<Option<String>, Error> {
 
     let prefix = format!("{exit} -c ");
     if command.trim_start().starts_with(&prefix) {
-        return Ok(None);
+        return None;
     }
-
-    let mut updated = tool_input.clone();
-    updated.insert(
-        "command".to_owned(),
-        Value::String(format!("{prefix}{}", shell_single_quote(command))),
-    );
-
-    let reply = json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
-            "permissionDecisionReason":
-                "nd7: the command runs under this session's sandbox policy",
-            "updatedInput": Value::Object(updated),
-        }
-    });
-    Ok(Some(reply.to_string()))
+    Some(format!("{prefix}{}", shell_single_quote(command)))
 }
 
 /// `s` as one POSIX shell word: single-quoted, with each `'` closed, escaped
@@ -286,5 +363,71 @@ mod tests {
             let via_quote = run(&format!("/bin/zsh -c {quoted}"));
             assert_eq!(via_quote, run(original), "{original}");
         }
+    }
+
+    #[test]
+    fn antigravity_run_command_uses_protojson_overwrite_and_is_idempotent() {
+        let agy_payload = r#"{
+          "conversationId": "conv-1",
+          "hookEventName": "PreToolUse",
+          "cwd": "/tmp/proj",
+          "toolCall": {
+            "id": "toolu_01",
+            "name": "run_command",
+            "args": { "CommandLine": "cargo test --offline" }
+          }
+        }"#;
+        let out = reply(agy_payload, EXIT);
+        assert_eq!(out["decision"], "allow");
+        assert_eq!(
+            out["overwrite"]["CommandLine"],
+            format!("{EXIT} -c 'cargo test --offline'")
+        );
+
+        let already = json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": { "CommandLine": format!("{EXIT} -c 'cargo test --offline'") }
+            }
+        })
+        .to_string();
+        assert_eq!(respond(&already, Path::new(EXIT)).unwrap(), None);
+
+        let other_tool = r#"{
+          "hookEventName": "PreToolUse",
+          "toolCall": { "id": "toolu_02", "name": "read_file", "args": { "Path": "/tmp/a" } }
+        }"#;
+        assert_eq!(respond(other_tool, Path::new(EXIT)).unwrap(), None);
+    }
+
+    #[test]
+    fn gemini_before_tool_run_shell_command_rewrites_and_preserves_other_args() {
+        let gem_payload = r#"{
+          "session_id": "gem-1",
+          "hook_event_name": "BeforeTool",
+          "tool_name": "run_shell_command",
+          "tool_input": { "command": "git status", "description": "check status" }
+        }"#;
+        let out = reply(gem_payload, EXIT);
+        assert_eq!(out["decision"], "allow");
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "BeforeTool");
+        assert_eq!(
+            out["hookSpecificOutput"]["tool_input"]["command"],
+            format!("{EXIT} -c 'git status'")
+        );
+        assert_eq!(
+            out["hookSpecificOutput"]["tool_input"]["description"],
+            "check status"
+        );
+
+        let other_tool = r#"{
+          "session_id": "gem-1",
+          "hook_event_name": "BeforeTool",
+          "tool_name": "read_file",
+          "tool_input": { "path": "/tmp/a" }
+        }"#;
+        assert_eq!(respond(other_tool, Path::new(EXIT)).unwrap(), None);
     }
 }

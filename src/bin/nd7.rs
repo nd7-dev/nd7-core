@@ -41,11 +41,11 @@ commands:
                              the floor profile applied; for claude and codex, the Bash hook
                              and the system-prompt note are added too. --profile <file>
                              applies that raw profile instead, with no session
-  init [claude|codex]        write nd7's hooks into the agent's own configuration, once,
-                             and shell aliases that start it under nd7 run. No agent
-                             named: both, skipping one that is not installed. --global
-                             (the default) writes under ~; --project writes .claude in
-                             this directory; --no-alias leaves the shell alone
+  init [AGENTS...]           write nd7's hooks and MCP config into agent configurations, once,
+                             and shell aliases that start them under nd7 run. Agents: claude,
+                             codex, agy (antigravity), opencode, gemini. No agent named: all
+                             detected on this machine. --global (default) writes under ~;
+                             --project writes project-local configs; --no-alias leaves shell rc alone
   hook-prefix                the PreToolUse hook nd7 run installs: reads the payload on
                              stdin, replies with the Bash command routed through nd7-exec
   open <url>                 what the open shim on a session's PATH calls: hands the URL to
@@ -589,16 +589,16 @@ fn open(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-/// `nd7 init [claude|codex] [--global|--project] [--no-alias]`: write nd7's
-/// hooks into the agents' own configuration, and the aliases that start them
-/// under `nd7 run`. Everything it writes is idempotent, so running it again
-/// after an upgrade is safe.
+/// `nd7 init [claude|codex|agy|opencode|gemini ...] [--global|--project] [--no-alias]`:
+/// write nd7's hooks and MCP registration into the agents' own configuration,
+/// and the aliases that start them under `nd7 run`. Everything it writes is
+/// idempotent, so running it again after an upgrade is safe.
 fn init(args: impl Iterator<Item = String>) -> ExitCode {
     match init_agents(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!(
-                "nd7 init: {e}\nusage: nd7 init [claude|codex] [--global|--project] [--no-alias]"
+                "nd7 init: {e}\nusage: nd7 init [claude|codex|agy|opencode|gemini ...] [--global|--project] [--no-alias]"
             );
             ExitCode::from(2)
         }
@@ -606,11 +606,34 @@ fn init(args: impl Iterator<Item = String>) -> ExitCode {
 }
 
 fn init_agents(args: impl Iterator<Item = String>) -> Result<()> {
-    let (mut named, mut project, mut aliases) = (None, false, true);
+    let (mut named, mut project, mut aliases) = (Vec::new(), false, true);
     for arg in args {
         match arg.as_str() {
-            "claude" => named = Some(Agent::Claude),
-            "codex" => named = Some(Agent::Codex),
+            "claude" => {
+                if !named.contains(&Agent::Claude) {
+                    named.push(Agent::Claude);
+                }
+            }
+            "codex" => {
+                if !named.contains(&Agent::Codex) {
+                    named.push(Agent::Codex);
+                }
+            }
+            "agy" | "antigravity" => {
+                if !named.contains(&Agent::Antigravity) {
+                    named.push(Agent::Antigravity);
+                }
+            }
+            "opencode" => {
+                if !named.contains(&Agent::OpenCode) {
+                    named.push(Agent::OpenCode);
+                }
+            }
+            "gemini" => {
+                if !named.contains(&Agent::Gemini) {
+                    named.push(Agent::Gemini);
+                }
+            }
             "--global" => project = false,
             "--project" => project = true,
             "--no-alias" => aliases = false,
@@ -620,22 +643,21 @@ fn init_agents(args: impl Iterator<Item = String>) -> Result<()> {
 
     let home = nd7_core::session::home()?;
     let nd7 = nd7_binary()?;
-    let agents: Vec<Agent> = match named {
-        Some(agent) => vec![agent],
-        // Both, except an agent that has never run on this machine: there is
-        // no configuration of its own to write into.
-        None => {
-            let mut both = Vec::new();
-            for agent in [Agent::Claude, Agent::Codex] {
-                let dir = home.join(format!(".{agent}"));
-                if dir.is_dir() {
-                    both.push(agent);
-                } else {
-                    println!("{agent}: no {}; skipped", dir.display());
-                }
+    let agents: Vec<Agent> = if !named.is_empty() {
+        named
+    } else {
+        // Every supported agent detected on this machine; skip ones that have
+        // no configuration directory/file of their own yet.
+        let mut found = Vec::new();
+        for agent in Agent::ALL {
+            let marker = agent.detect_path(&home);
+            if marker.exists() {
+                found.push(agent);
+            } else {
+                println!("{agent}: no {}; skipped", marker.display());
             }
-            both
         }
+        found
     };
 
     let root = if project {
@@ -644,11 +666,11 @@ fn init_agents(args: impl Iterator<Item = String>) -> Result<()> {
         home.clone()
     };
     for &agent in &agents {
-        let (path, changed) = match agent {
+        let (path, mcp_path, changed) = match agent {
             Agent::Claude => {
-                let path = Agent::Claude.config_path(&root);
+                let path = Agent::Claude.config_path_for(&root, project);
                 let changed = agent_config::install_claude(&path, &nd7)?;
-                (path, changed)
+                (path, None, changed)
             }
             // Codex reads project-level hooks from `.codex/hooks.json`,
             // whose shape nd7 has not verified; `--global` is the one form it
@@ -658,19 +680,43 @@ fn init_agents(args: impl Iterator<Item = String>) -> Result<()> {
                 continue;
             }
             Agent::Codex => {
-                let path = Agent::Codex.config_path(&root);
+                let path = Agent::Codex.config_path_for(&root, project);
                 let changed = agent_config::install_codex(&path, &nd7)?;
-                (path, changed)
+                (path, None, changed)
+            }
+            Agent::Antigravity => {
+                let path = Agent::Antigravity.config_path_for(&root, project);
+                let mcp = Agent::Antigravity.mcp_config_path_for(&root, project);
+                let changed = agent_config::install_antigravity(&path, mcp.as_deref(), &nd7)?;
+                (path, mcp, changed)
+            }
+            Agent::OpenCode => {
+                let path = Agent::OpenCode.config_path_for(&root, project);
+                let mcp = Agent::OpenCode
+                    .mcp_config_path_for(&root, project)
+                    .expect("opencode always has an MCP config path");
+                let changed = agent_config::install_opencode(&path, &mcp, &nd7)?;
+                (path, Some(mcp), changed)
+            }
+            Agent::Gemini => {
+                let path = Agent::Gemini.config_path_for(&root, project);
+                let changed = agent_config::install_gemini(&path, &nd7)?;
+                (path, None, changed)
             }
         };
-        println!(
-            "{agent}: hooks {} in {}",
-            match changed {
-                Changed::Installed => "installed",
-                Changed::AlreadyInstalled => "already installed",
-            },
-            path.display()
-        );
+        let status = match changed {
+            Changed::Installed => "installed",
+            Changed::AlreadyInstalled => "already installed",
+        };
+        if let Some(mcp) = mcp_path {
+            println!(
+                "{agent}: hooks & MCP {status} in {} and {}",
+                path.display(),
+                mcp.display()
+            );
+        } else {
+            println!("{agent}: hooks & MCP {status} in {}", path.display());
+        }
         if agent == Agent::Codex {
             println!(
                 "note: the hooks are recorded as approved, so Codex does not ask about them at its next start."

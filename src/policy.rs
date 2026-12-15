@@ -215,11 +215,17 @@ impl Policy {
             "
 ;; And last of all, for the same reason: a session may not rewrite the hooks
 ;; or the sandbox settings that the next session starts with.
-(deny {WRITE_OPS} (literal {codex_config}) (literal {codex_hooks}) (literal {claude_settings}))
+(deny {WRITE_OPS} (literal {codex_config}) (literal {codex_hooks}) (literal {claude_settings}) (literal {agy_hooks}) (literal {agy_mcp}) (literal {gemini_settings}) (literal {opencode_plugin}) (literal {opencode_json}) (literal {opencode_jsonc}))
 ",
             codex_config = sbpl_string(&self.home.join(".codex/config.toml")),
             codex_hooks = sbpl_string(&self.home.join(".codex/hooks.json")),
             claude_settings = sbpl_string(&self.home.join(".claude/settings.json")),
+            agy_hooks = sbpl_string(&self.home.join(".gemini/config/hooks.json")),
+            agy_mcp = sbpl_string(&self.home.join(".gemini/config/mcp_config.json")),
+            gemini_settings = sbpl_string(&self.home.join(".gemini/settings.json")),
+            opencode_plugin = sbpl_string(&self.home.join(".config/opencode/plugins/nd7.js")),
+            opencode_json = sbpl_string(&self.home.join(".config/opencode/opencode.json")),
+            opencode_jsonc = sbpl_string(&self.home.join(".config/opencode/opencode.jsonc")),
         )
     }
 }
@@ -482,6 +488,30 @@ pub fn immutable_floor_denial(
             canonical_or_join(&home.join(".codex/hooks.json")),
             "~/.codex/hooks.json is protected by the immutable floor",
         ),
+        (
+            canonical_or_join(&home.join(".gemini/config/hooks.json")),
+            "~/.gemini/config/hooks.json is protected by the immutable floor",
+        ),
+        (
+            canonical_or_join(&home.join(".gemini/config/mcp_config.json")),
+            "~/.gemini/config/mcp_config.json is protected by the immutable floor",
+        ),
+        (
+            canonical_or_join(&home.join(".gemini/settings.json")),
+            "~/.gemini/settings.json is protected by the immutable floor",
+        ),
+        (
+            canonical_or_join(&home.join(".config/opencode/plugins/nd7.js")),
+            "~/.config/opencode/plugins/nd7.js is protected by the immutable floor",
+        ),
+        (
+            canonical_or_join(&home.join(".config/opencode/opencode.json")),
+            "~/.config/opencode/opencode.json is protected by the immutable floor",
+        ),
+        (
+            canonical_or_join(&home.join(".config/opencode/opencode.jsonc")),
+            "~/.config/opencode/opencode.jsonc is protected by the immutable floor",
+        ),
     ];
     for (file, reason) in protected_files {
         if canonical_target == file || canonical_target.starts_with(file) {
@@ -576,7 +606,7 @@ mod tests {
     const DENY_AGENT_CONFIG: &str = r#"
 ;; And last of all, for the same reason: a session may not rewrite the hooks
 ;; or the sandbox settings that the next session starts with.
-(deny file-write* file-write-acl file-write-create file-write-data file-write-flags file-write-mode file-write-owner file-write-setugid file-write-unlink file-write-xattr file-link (literal "/Users/ada/.codex/config.toml") (literal "/Users/ada/.codex/hooks.json") (literal "/Users/ada/.claude/settings.json"))
+(deny file-write* file-write-acl file-write-create file-write-data file-write-flags file-write-mode file-write-owner file-write-setugid file-write-unlink file-write-xattr file-link (literal "/Users/ada/.codex/config.toml") (literal "/Users/ada/.codex/hooks.json") (literal "/Users/ada/.claude/settings.json") (literal "/Users/ada/.gemini/config/hooks.json") (literal "/Users/ada/.gemini/config/mcp_config.json") (literal "/Users/ada/.gemini/settings.json") (literal "/Users/ada/.config/opencode/plugins/nd7.js") (literal "/Users/ada/.config/opencode/opencode.json") (literal "/Users/ada/.config/opencode/opencode.jsonc"))
 "#;
 
     fn sample() -> Policy {
@@ -749,6 +779,12 @@ mod tests {
             "~/.claude/settings.json",
             "~/.codex/config.toml",
             "~/.codex/hooks.json",
+            "~/.gemini/config/hooks.json",
+            "~/.gemini/config/mcp_config.json",
+            "~/.gemini/settings.json",
+            "~/.config/opencode/plugins/nd7.js",
+            "~/.config/opencode/opencode.json",
+            "~/.config/opencode/opencode.jsonc",
             "/",
         ] {
             let canon = canonicalize_write_target(denied, &home, &root).unwrap();

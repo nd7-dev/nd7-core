@@ -85,16 +85,24 @@ impl FromStr for HookInput {
             ))));
         };
 
-        let name = raw
+        let is_camel = raw.get("hook_event_name").is_none()
+            && raw.get("hookEventName").and_then(Value::as_str).is_some();
+
+        let normalized = normalize_payload(raw, is_camel);
+        let norm_obj = normalized
+            .as_object()
+            .expect("normalized payload is object");
+
+        let name = norm_obj
             .get("hook_event_name")
             .and_then(Value::as_str)
             .ok_or(ParseError::MissingEventName)?;
 
-        // Both halves deserialize from a borrow, so the payload is copied
-        // once: for the `raw` the event keeps.
-        let common = Common::deserialize(&value).map_err(ParseError::Common)?;
+        // Both halves deserialize from a borrow, so the original payload is
+        // kept untouched in `HookInput::raw`.
+        let common = Common::deserialize(&normalized).map_err(ParseError::Common)?;
         let event = if HookEvent::TYPED_NAMES.contains(&name) {
-            HookEvent::deserialize(&value).map_err(|source| ParseError::Event {
+            HookEvent::deserialize(&normalized).map_err(|source| ParseError::Event {
                 name: name.to_owned(),
                 source,
             })?
@@ -110,6 +118,110 @@ impl FromStr for HookInput {
             raw: raw.clone(),
         })
     }
+}
+
+/// Normalizes multi-agent hook payloads (Antigravity camelCase `hookEventName`,
+/// Gemini CLI, OpenCode) into the snake_case shape [`Common`] and [`HookEvent`]
+/// deserialize from, while keeping Claude Code / Codex payloads strictly checked.
+fn normalize_payload(raw: &Map<String, Value>, is_camel: bool) -> Value {
+    let mut map = raw.clone();
+
+    if is_camel {
+        if let Some(ev) = map.get("hookEventName").cloned() {
+            map.insert("hook_event_name".to_owned(), ev);
+        }
+        if !map.contains_key("session_id")
+            && let Some(cid) = map.get("conversationId").cloned()
+        {
+            map.insert("session_id".to_owned(), cid);
+        }
+        if !map.contains_key("transcript_path")
+            && let Some(tp) = map.get("transcriptPath").cloned()
+        {
+            map.insert("transcript_path".to_owned(), tp);
+        }
+        if !map.contains_key("cwd") {
+            let fallback = map
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .unwrap_or(".");
+            map.insert("cwd".to_owned(), Value::String(fallback.to_owned()));
+        }
+        if !map.contains_key("agent_type") {
+            map.insert(
+                "agent_type".to_owned(),
+                Value::String("antigravity".to_owned()),
+            );
+        }
+        if let Some(Value::Object(tool_call)) = map.get("toolCall").cloned() {
+            if !map.contains_key("tool_name")
+                && let Some(name) = tool_call.get("name").cloned()
+            {
+                map.insert("tool_name".to_owned(), name);
+            }
+            if !map.contains_key("tool_use_id") {
+                let id = tool_call
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(String::new()));
+                map.insert("tool_use_id".to_owned(), id);
+            }
+            if !map.contains_key("tool_input") {
+                let args = tool_call
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                map.insert("tool_input".to_owned(), args);
+            }
+        }
+        match map.get("hook_event_name").and_then(Value::as_str) {
+            Some("SessionStart") => {
+                map.entry("source".to_owned())
+                    .or_insert_with(|| Value::String("startup".to_owned()));
+            }
+            Some("Stop") => {
+                if !map.contains_key("stop_hook_active") {
+                    let active = map
+                        .get("continuationActive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    map.insert("stop_hook_active".to_owned(), Value::Bool(active));
+                }
+            }
+            Some("PostToolUse") => {
+                let has_error = map
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| !e.is_empty());
+                if has_error {
+                    map.insert(
+                        "hook_event_name".to_owned(),
+                        Value::String("PostToolUseFailure".to_owned()),
+                    );
+                } else {
+                    map.entry("tool_response".to_owned())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                }
+            }
+            _ => {}
+        }
+    } else {
+        match map.get("hook_event_name").and_then(Value::as_str) {
+            Some("SessionStart") => {
+                map.entry("source".to_owned())
+                    .or_insert_with(|| Value::String("startup".to_owned()));
+            }
+            Some("SessionEnd") => {
+                map.entry("reason".to_owned())
+                    .or_insert_with(|| Value::String("other".to_owned()));
+            }
+            _ => {}
+        }
+    }
+
+    Value::Object(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +645,85 @@ mod tests {
         assert!(matches!(
             r#"{"session_id": "s", "transcript_path": "/t", "cwd": "/", "hook_event_name": "Stop"}"#.parse::<HookInput>(),
             Err(ParseError::Event { .. })
+        ));
+    }
+
+    #[test]
+    fn antigravity_camel_case_payloads_normalize_cleanly() {
+        let pre = parse(
+            r#"{
+              "conversationId": "conv-123",
+              "workspacePaths": ["/tmp/proj"],
+              "transcriptPath": "/Users/a/.gemini/antigravity-cli/brain/conv-123/transcript.jsonl",
+              "hookEventName": "PreToolUse",
+              "cwd": "/tmp/proj",
+              "toolCall": {
+                "id": "toolu_agy_1",
+                "name": "run_command",
+                "args": { "CommandLine": "cargo test" }
+              }
+            }"#,
+        );
+        assert_eq!(pre.common.session_id, "conv-123");
+        assert_eq!(pre.common.hook_event_name, "PreToolUse");
+        assert_eq!(pre.common.agent_type.as_deref(), Some("antigravity"));
+        let HookEvent::PreToolUse(e) = pre.event else {
+            panic!("expected PreToolUse");
+        };
+        assert_eq!(e.tool.tool_name, "run_command");
+        assert_eq!(e.tool.tool_input["CommandLine"], "cargo test");
+
+        let post_err = parse(
+            r#"{
+              "conversationId": "conv-123",
+              "hookEventName": "PostToolUse",
+              "cwd": "/tmp/proj",
+              "error": "exit status 1",
+              "toolCall": { "id": "toolu_agy_1", "name": "run_command", "args": {} }
+            }"#,
+        );
+        assert!(matches!(post_err.event, HookEvent::PostToolUseFailure(_)));
+
+        let stop = parse(
+            r#"{
+              "conversationId": "conv-123",
+              "hookEventName": "Stop",
+              "cwd": "/tmp/proj",
+              "terminationReason": "NO_TOOL_CALL",
+              "continuationActive": false
+            }"#,
+        );
+        let HookEvent::Stop(s) = stop.event else {
+            panic!("expected Stop");
+        };
+        assert!(!s.stop_hook_active);
+
+        let pre_inv = parse(
+            r#"{
+              "conversationId": "conv-123",
+              "hookEventName": "PreInvocation",
+              "cwd": "/tmp/proj",
+              "invocationNum": 0
+            }"#,
+        );
+        assert!(matches!(
+            pre_inv.event,
+            HookEvent::Other { ref name } if name == "PreInvocation"
+        ));
+    }
+
+    #[test]
+    fn gemini_and_opencode_payloads_parse_cleanly() {
+        let gemini_start =
+            parse(r#"{"session_id":"gem-1","cwd":"/tmp/proj","hook_event_name":"SessionStart"}"#);
+        assert!(matches!(gemini_start.event, HookEvent::SessionStart(_)));
+
+        let gemini_tool = parse(
+            r#"{"session_id":"gem-1","cwd":"/tmp/proj","hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":"ls"}}"#,
+        );
+        assert!(matches!(
+            gemini_tool.event,
+            HookEvent::Other { ref name } if name == "BeforeTool"
         ));
     }
 }
