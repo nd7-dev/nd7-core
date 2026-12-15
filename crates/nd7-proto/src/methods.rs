@@ -5,9 +5,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    id::{BlockId, SessionId, SplitId, WindowId},
+    id::{BlockId, DelegateId, SessionId, SplitId, WindowId},
     layout::{
         AgentAttentionState, BlockView, FocusDirection, SessionSummary, SessionView, SplitSide,
+    },
+    permissions::{
+        PermissionCancelParams, PermissionIssueDelegateTokenParams,
+        PermissionIssueDelegateTokenResult, PermissionListParams, PermissionListResult,
+        PermissionMarkConsumedParams, PermissionMarkConsumedResult, PermissionMyPermissionsParams,
+        PermissionMyPermissionsResult, PermissionRequestParams, PermissionRequestView,
+        PermissionResolveParams, PermissionWaitParams,
     },
 };
 
@@ -31,6 +38,7 @@ pub struct ServerVersionResult {
 pub enum PrincipalInfo {
     Owner,
     Block { block_id: BlockId },
+    ApproveDelegate { delegate_id: DelegateId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -583,6 +591,38 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
             "grant.list",
             "List active capability grants, optionally filtered by target_block or grantee_block (owner only).",
         ),
+        doc::<PermissionRequestParams, PermissionRequestView>(
+            "permission.request",
+            "Create an interactive permission request (write_access, block_access, or open_url) and optionally long-poll for resolution.",
+        ),
+        doc::<PermissionWaitParams, PermissionRequestView>(
+            "permission.wait",
+            "Re-attach to an existing permission request without emitting a duplicate notification.",
+        ),
+        doc::<PermissionCancelParams, PermissionRequestView>(
+            "permission.cancel",
+            "Cancel an open permission request (requesting block or owner).",
+        ),
+        doc::<PermissionListParams, PermissionListResult>(
+            "permission.list",
+            "List pending and recently resolved permission requests (owner or approve delegate only).",
+        ),
+        doc::<PermissionResolveParams, PermissionRequestView>(
+            "permission.resolve",
+            "Approve or deny a pending permission request with optional scope override (owner or approve delegate only).",
+        ),
+        doc::<PermissionMarkConsumedParams, PermissionMarkConsumedResult>(
+            "permission.mark_consumed",
+            "Report atomic consumption of a once-scoped Seatbelt grant by nd7-exec.",
+        ),
+        doc::<PermissionMyPermissionsParams, PermissionMyPermissionsResult>(
+            "permission.my_permissions",
+            "Return active write roots, active block capability grants, and pending requests for the caller's block.",
+        ),
+        doc::<PermissionIssueDelegateTokenParams, PermissionIssueDelegateTokenResult>(
+            "permission.issue_delegate_token",
+            "Mint a scoped approve-only delegate token restricted to permission.list and permission.resolve (owner only).",
+        ),
     ]
 }
 
@@ -608,6 +648,17 @@ mod tests {
         assert!(docs.iter().any(|m| m.name == "grant.list"));
         assert!(docs.iter().any(|m| m.name == "window.set_label"));
         assert!(docs.iter().any(|m| m.name == "block.report_status"));
+        assert!(docs.iter().any(|m| m.name == "permission.request"));
+        assert!(docs.iter().any(|m| m.name == "permission.wait"));
+        assert!(docs.iter().any(|m| m.name == "permission.cancel"));
+        assert!(docs.iter().any(|m| m.name == "permission.list"));
+        assert!(docs.iter().any(|m| m.name == "permission.resolve"));
+        assert!(docs.iter().any(|m| m.name == "permission.mark_consumed"));
+        assert!(docs.iter().any(|m| m.name == "permission.my_permissions"));
+        assert!(
+            docs.iter()
+                .any(|m| m.name == "permission.issue_delegate_token")
+        );
     }
 
     #[test]

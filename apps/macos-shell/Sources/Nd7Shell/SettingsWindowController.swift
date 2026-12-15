@@ -10,6 +10,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     case interface
     case themes
     case terminal
+    case notifications
     case shortcuts
 
     public var id: String { rawValue }
@@ -20,6 +21,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .interface: "Interface"
         case .themes: "Themes"
         case .terminal: "Terminal"
+        case .notifications: "Notifications"
         case .shortcuts: "Shortcuts"
         }
     }
@@ -30,6 +32,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .interface: "macwindow"
         case .themes: "paintpalette.fill"
         case .terminal: "terminal.fill"
+        case .notifications: "bell.badge.fill"
         case .shortcuts: "command"
         }
     }
@@ -40,6 +43,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .interface: .indigo
         case .themes: .purple
         case .terminal: .teal
+        case .notifications: .red
         case .shortcuts: .orange
         }
     }
@@ -50,6 +54,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .interface: "interface sidebar busy dots headers spacing chrome stats htop cpu ram memory heat temperature disk"
         case .themes: "themes colors palette dark light rex appearance"
         case .terminal: "terminal font typography size cursor block underline bar blink"
+        case .notifications: "notifications alerts sound dock badge claude agent blocked done osc 9 777"
         case .shortcuts: "shortcuts keys keybindings split zoom switcher"
         }
     }
@@ -78,7 +83,10 @@ public final class SettingsWindowController: NSWindowController {
     private let settings: AppSettings
     private let navigation = SettingsNavigation()
 
-    public init(settings: AppSettings) {
+    public init(
+        settings: AppSettings,
+        onSendTestNotification: (@MainActor () -> Void)? = nil
+    ) {
         self.settings = settings
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 780, height: 560),
@@ -95,7 +103,11 @@ public final class SettingsWindowController: NSWindowController {
 
         super.init(window: window)
 
-        let root = SettingsRootView(settings: settings, navigation: navigation)
+        let root = SettingsRootView(
+            settings: settings,
+            navigation: navigation,
+            onSendTestNotification: onSendTestNotification
+        )
         let hosting = NSHostingController(rootView: root)
         hosting.sizingOptions = []
         window.contentViewController = hosting
@@ -129,6 +141,7 @@ public final class SettingsWindowController: NSWindowController {
 private struct SettingsRootView: View {
     @Bindable var settings: AppSettings
     @Bindable var navigation: SettingsNavigation
+    let onSendTestNotification: (@MainActor () -> Void)?
     @State private var searchQuery = ""
 
     private var visibleSections: [SettingsSection] {
@@ -185,6 +198,11 @@ private struct SettingsRootView: View {
                         ThemesSettingsPane(settings: settings)
                     case .terminal:
                         TerminalSettingsPane(settings: settings)
+                    case .notifications:
+                        NotificationsSettingsPane(
+                            settings: settings,
+                            onSendTest: onSendTestNotification
+                        )
                     case .shortcuts:
                         ShortcutsSettingsPane()
                     }
@@ -740,6 +758,85 @@ private struct ShortcutsSettingsPane: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(.primary.opacity(0.08), in: .rect(cornerRadius: 5))
+                }
+            }
+        }
+    }
+}
+
+private struct NotificationsSettingsPane: View {
+    @Bindable var settings: AppSettings
+    let onSendTest: (@MainActor () -> Void)?
+
+    var body: some View {
+        SettingsCard(title: "System Notifications") {
+            SettingsToggleRow(
+                title: "Enable notifications",
+                subtitle: "Deliver native macOS Notification Center alerts ([notifications] enabled in config.toml). Clicking a notification jumps directly to that window and pane.",
+                isOn: $settings.notificationsEnabled
+            )
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Play notification sound",
+                subtitle: "Use the default macOS alert chime when delivering notifications.",
+                isOn: $settings.notificationsSound
+            )
+            .disabled(!settings.notificationsEnabled)
+            .opacity(settings.notificationsEnabled ? 1.0 : 0.5)
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Show Dock badge",
+                subtitle: "Badge the Aim Dock icon with the count of blocked or unread completed agent tasks.",
+                isOn: $settings.notificationsDockBadge
+            )
+            .disabled(!settings.notificationsEnabled)
+            .opacity(settings.notificationsEnabled ? 1.0 : 0.5)
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Notify even when pane is focused",
+                subtitle: "By default, banners are suppressed while you are actively looking at the notifying pane.",
+                isOn: $settings.notificationsWhenFocused
+            )
+            .disabled(!settings.notificationsEnabled)
+            .opacity(settings.notificationsEnabled ? 1.0 : 0.5)
+        }
+
+        SettingsCard(title: "Triggers") {
+            SettingsToggleRow(
+                title: "Agent waiting for input or approval",
+                subtitle: "Notify when Claude Code, Codex, or another hooked agent enters the blocked state.",
+                isOn: $settings.notificationsOnBlocked
+            )
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Agent task finished",
+                subtitle: "Notify when an agent transitions from working to done.",
+                isOn: $settings.notificationsOnDone
+            )
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Terminal OSC 9 / OSC 777 notifications",
+                subtitle: "Surface desktop notifications emitted directly by CLI tools and coding agents.",
+                isOn: $settings.notificationsOnOsc
+            )
+        }
+        .disabled(!settings.notificationsEnabled)
+        .opacity(settings.notificationsEnabled ? 1.0 : 0.5)
+
+        if let onSendTest {
+            SettingsCard(title: "Test") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Send a test notification")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("Prompts for macOS Notification permission if needed and delivers a sample banner.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Send Test") {
+                        onSendTest()
+                    }
                 }
             }
         }

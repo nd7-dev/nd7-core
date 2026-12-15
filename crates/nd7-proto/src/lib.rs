@@ -10,5 +10,6 @@ pub mod data;
 pub mod id;
 pub mod layout;
 pub mod methods;
+pub mod permissions;
 
 pub const PROTOCOL_VERSION: u32 = 1;

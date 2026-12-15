@@ -69,6 +69,10 @@ multiplexer commands (nd7d):
   window <new|ls|inspect|rename|close>  manage windows (tabs)
   block <ls|inspect|rename|status|respawn|close|label> manage blocks (panes)
   grant <add|remove|list>    manage cross-block capability grants (owner only)
+  approvals [--all|--watch]  list or stream pending F6 permission requests
+  approve <req-id> [OPTS]    approve a pending permission request (--once|--ttl|--session)
+  deny <req-id|path> [OPTS]  deny a pending permission request (or revoke an nd7 allow path)
+  mcp                        run the stdio MCP server for interactive permission requests
   api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
   server <start|stop|status> manage the background nd7d daemon";
 
@@ -154,16 +158,37 @@ fn main() -> ExitCode {
         Some("init") => init(args),
         Some("hook-prefix") => hook_prefix(),
         Some("open") => open(args),
-        Some(verb @ ("allow" | "deny")) => match grant(verb, args) {
+        Some("allow") => match grant("allow", args) {
             Ok(msg) => {
                 println!("{msg}");
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("nd7 {verb}: {e}\nusage: nd7 {verb} [--session <pid>] <path>");
+                eprintln!("nd7 allow: {e}\nusage: nd7 allow [--session <pid>] <path>");
                 ExitCode::from(2)
             }
         },
+        Some("deny") => {
+            let rest: Vec<String> = args.collect();
+            if mux::looks_like_permission_deny(&rest) {
+                mux::cmd_deny(rest.into_iter())
+            } else {
+                match grant("deny", rest.into_iter()) {
+                    Ok(msg) => {
+                        println!("{msg}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "nd7 deny: {e}\nusage: nd7 deny <req-id> [--note TEXT] | nd7 deny [--session <pid>] <path>"
+                        );
+                        ExitCode::from(2)
+                    }
+                }
+            }
+        }
+        Some("approvals") => mux::cmd_approvals(args),
+        Some("approve") => mux::cmd_approve(args),
         Some("new") => mux::cmd_new(args),
         Some("ls") => mux::cmd_ls(args),
         Some("spawn") => mux::cmd_spawn_or_split(false, args),
@@ -178,6 +203,7 @@ fn main() -> ExitCode {
         Some("window") => mux::cmd_window(args),
         Some("block") => mux::cmd_block(args),
         Some("grant") => mux::cmd_grant(args),
+        Some("mcp") => mux::mcp::cmd_mcp(args),
         Some("api") => mux::cmd_api(args),
         Some("server") => mux::cmd_server(args),
         Some("-h" | "--help") => {

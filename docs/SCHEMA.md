@@ -175,10 +175,70 @@ human keystrokes typed over the binary data plane (`0x02`).
 
 | field           | type   | req | source | notes |
 |-----------------|--------|-----|--------|-------|
-| `verb`          | string | yes | nd7    | `"add"` or `"remove"`. |
+| `verb`          | string | yes | nd7    | `"add"`, `"remove"`, or `"expire"`. |
 | `target_block`  | string | yes | nd7    | Target `block:<uuid>` ID whose access is modified. |
 | `grantee_block` | string | yes | nd7    | Grantee `block:<uuid>` ID receiving or losing capabilities. |
 | `capabilities`  | array  | yes | nd7    | Capability class names (`"read"`, `"input"`, `"lifecycle"`). |
+
+### `permission_request`
+
+Recorded when an interactive F6 permission request (`permission.request`) passes
+floor validation and enters the pending queue.
+
+| field              | type   | req | source | notes |
+|--------------------|--------|-----|--------|-------|
+| `request_id`       | string | yes | nd7    | `req:<uuidv7>` identifier. |
+| `block`            | string | yes | nd7    | Verified requesting `block:<uuid>` ID. |
+| `session`          | string | yes | nd7    | Owning `session:<uuid>` ID. |
+| `kind`             | string | yes | nd7    | `"write_access"`, `"block_access"`, or `"open_url"`. |
+| `canonical_target` | string | yes | nd7    | Canonicalized filesystem path, target block + caps, or validated URL. |
+| `requested_scope`  | string | yes | nd7    | Requested grant lifetime (`"once"`, `"ttl(<N>s)"`, or `"session"`). |
+| `reason`           | string | yes | nd7    | Sanitized caller reason (<= 512 UTF-8 bytes, no control chars). |
+
+### `permission_decision`
+
+Recorded when a permission request reaches a terminal state (`approved`,
+`denied`, `cancelled`, or `timeout`).
+
+| field           | type   | req | source | notes |
+|-----------------|--------|-----|--------|-------|
+| `request_id`    | string | yes | nd7    | `req:<uuidv7>` identifier. |
+| `block`         | string | yes | nd7    | Requesting `block:<uuid>` ID. |
+| `decision`      | string | yes | nd7    | `"approved"`, `"denied"`, `"cancelled"`, or `"timeout"`. |
+| `granted_scope` | string | opt | nd7    | Effective granted scope when approved (may be narrower than requested). |
+| `grant_id`      | string | opt | nd7    | `grant:<uuidv7>` identifier for approved grants. |
+| `channel`       | string | opt | nd7    | Resolution surface (`"cli"`, `"macos_notification"`, `"macos_app"`, `"nd7_app"`, `"server"`). |
+| `approver`      | string | opt | nd7    | Approving principal label (`"owner"`, `"delegate:<uuid>"`, or `"server"`). |
+| `note`          | string | opt | nd7    | Optional sanitized approver note. |
+
+### `permission_consumed`
+
+Recorded when a `once`-scoped permission grant is atomically claimed and
+consumed (either by `nd7-exec` for `write_access` or by a single API call for
+`block_access`).
+
+| field              | type   | req | source | notes |
+|--------------------|--------|-----|--------|-------|
+| `request_id`       | string | yes | nd7    | Originating `req:<uuidv7>` identifier. |
+| `grant_id`         | string | yes | nd7    | Consumed `grant:<uuidv7>` identifier. |
+| `block`            | string | yes | nd7    | Owning `block:<uuid>` ID. |
+| `kind`             | string | yes | nd7    | `"write_access"` or `"block_access"`. |
+| `canonical_target` | string | yes | nd7    | Canonical path or target block + consumed capability. |
+| `command_argv`     | array  | opt | nd7    | Command argv executed by `nd7-exec` when a `write_access` `once` grant is consumed. |
+
+### `policy_change`
+
+Recorded whenever a block's live Seatbelt command policy or `once` grant file is
+granted, revoked on TTL expiry, or expired unused.
+
+| field              | type   | req | source | notes |
+|--------------------|--------|-----|--------|-------|
+| `verb`             | string | yes | nd7    | `"grant"`, `"revoke"`, or `"expire"`. |
+| `block`            | string | yes | nd7    | Target `block:<uuid>` ID. |
+| `canonical_target` | string | yes | nd7    | Canonicalized filesystem write root. |
+| `scope`            | string | yes | nd7    | Grant scope (`"once"`, `"ttl(<N>s)"`, or `"session"`). |
+| `grant_id`         | string | opt | nd7    | `grant:<uuidv7>` identifier. |
+| `policy_hash`      | string | yes | nd7    | BLAKE3 hex digest of the rendered Seatbelt profile. |
 
 ## 3. Join keys stored on purpose
 

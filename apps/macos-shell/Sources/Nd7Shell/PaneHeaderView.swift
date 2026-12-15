@@ -368,10 +368,12 @@ final class PaneCardView: NSView {
     static let cornerRadius: CGFloat = 11
 
     let header = PaneHeaderView()
+    let approvalBanner = PaneApprovalBannerHost()
     private let contentContainer = NSView()
     private let surroundFillView = NSView()
     private let surroundMask = CAShapeLayer()
     private var terminalView: NSView?
+    private var pendingPermissions: [PermissionRequest] = []
     private var theme: AppTheme = ThemeCatalog.defaultTheme
     private var isFocusedState = false
     private var showRingState = false
@@ -400,6 +402,7 @@ final class PaneCardView: NSView {
         contentContainer.autoresizingMask = [.width, .height]
         contentContainer.addSubview(surroundFillView)
         contentContainer.addSubview(header)
+        contentContainer.addSubview(approvalBanner)
         addSubview(contentContainer)
 
         applyTheme(theme, backgroundOpacity: backgroundOpacity)
@@ -439,8 +442,17 @@ final class PaneCardView: NSView {
         surroundFillView.layer?.backgroundColor = theme.backgroundNSColor
             .withAlphaComponent(CGFloat(clamped)).cgColor
         header.applyTheme(theme)
+        approvalBanner.configure(requests: pendingPermissions, theme: theme)
         updateBorderAppearance()
         updateSurroundMask()
+    }
+
+    func setPendingPermissions(_ requests: [PermissionRequest]) {
+        pendingPermissions = requests
+        let changed = approvalBanner.configure(requests: requests, theme: theme)
+        if changed {
+            layOutChildren()
+        }
     }
 
     func setContentPadding(_ padding: CGFloat) {
@@ -531,10 +543,28 @@ final class PaneCardView: NSView {
             width: bounds.width,
             height: headerHeight
         )
+        let availableBelowHeader = max(0, bounds.height - headerHeight)
+        let bannerHeight: CGFloat
+        if approvalBanner.hasPendingRequest && availableBelowHeader > 120 {
+            bannerHeight = min(
+                approvalBanner.preferredHeight(forWidth: bounds.width),
+                availableBelowHeader * 0.45
+            )
+            approvalBanner.frame = NSRect(
+                x: 0,
+                y: bounds.height - headerHeight - bannerHeight,
+                width: bounds.width,
+                height: bannerHeight
+            )
+        } else {
+            bannerHeight = 0
+            approvalBanner.frame = .zero
+        }
+        let topChromeHeight = headerHeight + bannerHeight
         let padX = min(contentPadding, bounds.width / 4)
-        let padBottom = min(contentPadding, max(0, bounds.height - headerHeight) / 4)
-        let padTop: CGFloat = headerVisible ? min(4, contentPadding / 2) : padBottom
-        let terminalHeight = max(0, bounds.height - headerHeight - padBottom - padTop)
+        let padBottom = min(contentPadding, max(0, bounds.height - topChromeHeight) / 4)
+        let padTop: CGFloat = (headerVisible || bannerHeight > 0) ? min(4, contentPadding / 2) : padBottom
+        let terminalHeight = max(0, bounds.height - topChromeHeight - padBottom - padTop)
         terminalView?.frame = NSRect(
             x: padX,
             y: padBottom,

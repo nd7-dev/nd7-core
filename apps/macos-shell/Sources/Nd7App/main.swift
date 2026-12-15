@@ -126,7 +126,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             program: .shell
         )
         if let firstWindow = backend.sessions.first(where: { $0.id == session })?.windows.first {
-            backend.setLabel("Shell", forWindow: firstWindow.id)
             return firstWindow.id
         }
         return backend.sessions[0].windows[0].id

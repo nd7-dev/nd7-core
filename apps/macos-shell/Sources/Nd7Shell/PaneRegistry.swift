@@ -11,6 +11,9 @@ public final class PaneRegistry {
     /// The panes alive right now.
     public private(set) var panes: [BlockID: TerminalPaneController] = [:]
 
+    /// Fires when any pane receives an `OSC 9` / `OSC 777` desktop notification.
+    public var onDesktopNotification: ((BlockID, String, String) -> Void)?
+
     private let backend: any Nd7Backend
     private let factory: any TerminalSurfaceFactory
     private var appearance: TerminalAppearance?
@@ -24,6 +27,9 @@ public final class PaneRegistry {
     public func pane(for block: BlockID) -> TerminalPaneController {
         if let pane = panes[block] { return pane }
         let pane = TerminalPaneController(backend: backend, block: block, factory: factory)
+        pane.onDesktopNotification = { [weak self] blockID, title, body in
+            self?.onDesktopNotification?(blockID, title, body)
+        }
         if let appearance {
             pane.applyAppearance(appearance)
         }

@@ -52,6 +52,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Settings window.
     public let settings: AppSettings
 
+    /// Native macOS notification & Dock badge coordinator (OSC 9/777 + agent status).
+    public let notifications: AimNotificationCenter
+
     private let backend: any Nd7Backend
     private let factory: any TerminalSurfaceFactory
     private let host: AimWindow
@@ -93,11 +96,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         backend: any Nd7Backend,
         showing window: WindowID,
         factory: any TerminalSurfaceFactory,
-        settings: AppSettings = AppSettings()
+        settings: AppSettings = AppSettings(),
+        notificationCenter: AimNotificationCenter? = nil
     ) {
         self.backend = backend
         self.factory = factory
         self.settings = settings
+        self.notifications = notificationCenter ?? AimNotificationCenter(settings: settings)
         self.registry = PaneRegistry(backend: backend, factory: factory)
         self.shown = ShownWindow(id: window)
         self.railWidth = min(
@@ -140,8 +145,48 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         host.layoutIfNeeded()
         host.center()
 
+        wireNotifications()
         followSettings()
         follow()
+    }
+
+    private func wireNotifications() {
+        notifications.requestAuthorizationIfNeeded()
+        notifications.onSelectTarget = { [weak self] windowID, blockID in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.host.makeKeyAndOrderFront(nil)
+            if let windowID {
+                self.show(windowID)
+            }
+            if let blockID {
+                self.backend.focusBlock(blockID)
+                self.paneLayout.focus(blockID)
+            }
+        }
+        notifications.onResolvePermission = { [weak self] requestID, approved, scope in
+            self?.backend.resolvePermission(
+                requestID,
+                approved: approved,
+                scope: scope,
+                channel: .macosNotification,
+                note: nil
+            )
+        }
+        registry.onDesktopNotification = { [weak self] blockID, title, body in
+            guard let self else { return }
+            let isFocused = NSApp.isActive
+                && self.host.isKeyWindow
+                && self.currentFocusedBlock() == blockID
+                && (self.currentWindow()?.blocks[blockID] != nil)
+            self.notifications.handleOSCNotification(
+                title: title,
+                body: body,
+                blockID: blockID,
+                sessions: self.backend.sessions,
+                isBlockActivelyFocused: isFocused
+            )
+        }
     }
 
     @available(*, unavailable)
@@ -156,6 +201,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             settings.setSessionFolded(parent.id, folded: false)
         }
         shown.id = window
+        notifications.markWindowViewed(window, in: backend.sessions)
         layOut()
     }
 
@@ -194,6 +240,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     public func windowDidBecomeKey(_ notification: Notification) {
         applyWindowBackdrop()
         updateBaseTintMask()
+        notifications.markWindowViewed(shown.id, in: backend.sessions)
     }
 
     public func windowWillUseStandardFrame(
@@ -307,6 +354,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         paneLayout.onResizeSplit = { [weak self] split, ratio in
             guard let self else { return }
             self.backend.setRatio(ratio, ofSplit: split, in: self.shown.id)
+        }
+        paneLayout.onResolvePermission = { [weak self] requestID, approved, scope in
+            self?.backend.resolvePermission(
+                requestID,
+                approved: approved,
+                scope: scope,
+                channel: .macosApp,
+                note: nil
+            )
         }
         paneLayout.onLayoutChanged = { [weak self] in
             self?.updateBaseTintMask()
@@ -585,7 +641,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func openSettings(section: SettingsSection?) {
         settings.ensureConfigFileExists()
-        let controller = settingsController ?? SettingsWindowController(settings: settings)
+        let controller = settingsController ?? SettingsWindowController(
+            settings: settings,
+            onSendTestNotification: { [weak self] in
+                self?.notifications.sendTestNotification()
+            }
+        )
         settingsController = controller
         if let section {
             controller.selectSection(section)
@@ -1812,6 +1873,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if shown.id != target.id {
             shown.id = target.id
         }
+        let pendingPermissions = backend.pendingPermissions
+        let pendingByBlock = Dictionary(grouping: pendingPermissions, by: \.blockID)
         host.title = target.label
         let transition = pendingPaneTransition
         pendingPaneTransition = .automatic
@@ -1823,13 +1886,26 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             },
             isSandboxed: backend.isSandboxed,
             zoomedBlock: target.zoomedBlock,
-            transition: transition
+            transition: transition,
+            pendingPermissionsByBlock: pendingByBlock
         )
         if switcherView == nil && quickActionsView == nil && railEditing.target == nil,
            let focused = target.focusedBlock
         {
             paneLayout.focus(focused)
         }
+        let isKeyAndActive = NSApp.isActive && host.isKeyWindow
+        notifications.reconcile(
+            sessions: backend.sessions,
+            activeWindowID: shown.id,
+            isAppKeyAndActive: isKeyAndActive
+        )
+        notifications.reconcilePermissions(
+            pendingPermissions,
+            sessions: backend.sessions,
+            activeWindowID: shown.id,
+            isAppKeyAndActive: isKeyAndActive
+        )
     }
 }
 

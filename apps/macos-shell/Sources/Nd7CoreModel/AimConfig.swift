@@ -212,11 +212,40 @@ public struct AimConfig: Equatable, Sendable {
         }
     }
 
+    public struct Notifications: Equatable, Sendable {
+        public var enabled: Bool
+        public var sound: Bool
+        public var dockBadge: Bool
+        public var onBlocked: Bool
+        public var onDone: Bool
+        public var onOsc: Bool
+        public var whenFocused: Bool
+
+        public init(
+            enabled: Bool = true,
+            sound: Bool = true,
+            dockBadge: Bool = true,
+            onBlocked: Bool = true,
+            onDone: Bool = true,
+            onOsc: Bool = true,
+            whenFocused: Bool = false
+        ) {
+            self.enabled = enabled
+            self.sound = sound
+            self.dockBadge = dockBadge
+            self.onBlocked = onBlocked
+            self.onDone = onDone
+            self.onOsc = onOsc
+            self.whenFocused = whenFocused
+        }
+    }
+
     public var font: Font
     public var colors: Colors
     public var window: Window
     public var terminal: Terminal
     public var stats: Stats
+    public var notifications: Notifications
     public var keybindings: Keybindings
 
     public init(
@@ -225,6 +254,7 @@ public struct AimConfig: Equatable, Sendable {
         window: Window = Window(),
         terminal: Terminal = Terminal(),
         stats: Stats = Stats(),
+        notifications: Notifications = Notifications(),
         keybindings: Keybindings = Keybindings()
     ) {
         self.font = font
@@ -232,6 +262,7 @@ public struct AimConfig: Equatable, Sendable {
         self.window = window
         self.terminal = terminal
         self.stats = stats
+        self.notifications = notifications
         self.keybindings = keybindings
     }
 }
@@ -354,7 +385,9 @@ extension AimConfig {
 
         var config = AimConfig()
         var warnings: [String] = []
-        let knownSections: Set<String> = ["font", "colors", "window", "terminal", "stats", "keybindings"]
+        let knownSections: Set<String> = [
+            "font", "colors", "window", "terminal", "stats", "notifications", "keybindings",
+        ]
 
         for (key, value) in document.sorted(by: { $0.key < $1.key }) {
             guard knownSections.contains(key) else {
@@ -376,6 +409,8 @@ extension AimConfig {
                 applyTerminal(table, to: &config.terminal, warnings: &warnings)
             case "stats":
                 applyStats(table, to: &config.stats, warnings: &warnings)
+            case "notifications":
+                applyNotifications(table, to: &config.notifications, warnings: &warnings)
             case "keybindings":
                 applyKeybindings(table, to: &config.keybindings, warnings: &warnings)
             default:
@@ -437,6 +472,17 @@ extension AimConfig {
                 "stats",
                 "interval_seconds",
                 formatTOMLDouble(Stats.clampInterval(config.stats.intervalSeconds), places: 1)
+            ),
+            ("notifications", "enabled", config.notifications.enabled ? "true" : "false"),
+            ("notifications", "sound", config.notifications.sound ? "true" : "false"),
+            ("notifications", "dock_badge", config.notifications.dockBadge ? "true" : "false"),
+            ("notifications", "on_blocked", config.notifications.onBlocked ? "true" : "false"),
+            ("notifications", "on_done", config.notifications.onDone ? "true" : "false"),
+            ("notifications", "on_osc", config.notifications.onOsc ? "true" : "false"),
+            (
+                "notifications",
+                "when_focused",
+                config.notifications.whenFocused ? "true" : "false"
             ),
         ]
 
@@ -676,6 +722,16 @@ extension AimConfig {
     disk = true
     # Polling interval in seconds (0.5..30.0):
     interval_seconds = 2.0
+
+    [notifications]
+    # Native macOS notifications for agent status (Claude/Codex/etc.) and OSC 9/777:
+    enabled = true
+    sound = true
+    dock_badge = true
+    on_blocked = true
+    on_done = true
+    on_osc = true
+    when_focused = false
 
     [keybindings]
     # Optional shortcut overrides (e.g. "cmd+t", "cmd+shift+d", "ctrl+cmd+s"):
@@ -948,6 +1004,30 @@ extension AimConfig {
                 }
             default:
                 warnings.append("aim config: unknown key 'stats.\(key)' ignored")
+            }
+        }
+    }
+
+    private static func applyNotifications(
+        _ table: [String: TomlValue],
+        to notifications: inout Notifications,
+        warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            guard let b = value.boolValue else {
+                warnings.append("aim config: notifications.\(key) must be a boolean")
+                continue
+            }
+            switch key {
+            case "enabled": notifications.enabled = b
+            case "sound": notifications.sound = b
+            case "dock_badge": notifications.dockBadge = b
+            case "on_blocked": notifications.onBlocked = b
+            case "on_done": notifications.onDone = b
+            case "on_osc": notifications.onOsc = b
+            case "when_focused": notifications.whenFocused = b
+            default:
+                warnings.append("aim config: unknown key 'notifications.\(key)' ignored")
             }
         }
     }

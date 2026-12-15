@@ -7,6 +7,9 @@ use nd7_proto::{
     id::{BlockId, SessionId, WindowId},
     layout::{AgentAttentionState, BlockView, SessionView, WindowView},
     methods::all_method_docs,
+    permissions::{
+        PermissionChannel, PermissionDecision, PermissionKind, PermissionScope, PermissionStatus,
+    },
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -153,4 +156,26 @@ fn forward_compat_serde_other_and_default_attention_fields() {
     let parsed_win: &WindowView = &parsed_sess.windows[0];
     assert_eq!(parsed_win.attention_state, AgentAttentionState::Unknown);
     assert_eq!(parsed_win.completion_seq, 0);
+
+    // Future F6 permission enum variants deserialize cleanly to Unknown via #[serde(other)].
+    assert_eq!(
+        serde_json::from_value::<PermissionKind>(json!({"type": "network_egress_v2"})).unwrap(),
+        PermissionKind::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<PermissionScope>(json!({"type": "until_restart_v2"})).unwrap(),
+        PermissionScope::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<PermissionDecision>(json!("escalated_v2")).unwrap(),
+        PermissionDecision::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<PermissionStatus>(json!("queued_v2")).unwrap(),
+        PermissionStatus::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<PermissionChannel>(json!("watch_os_v2")).unwrap(),
+        PermissionChannel::Unknown
+    );
 }

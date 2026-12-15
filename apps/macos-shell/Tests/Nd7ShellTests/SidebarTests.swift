@@ -59,6 +59,18 @@ struct SidebarTests {
         #expect(BlockProcessInfo.classify(foreground: BlockProcessInfo(pid: 401, name: "cargo")).kind == .rust)
         #expect(BlockProcessInfo.classify(foreground: BlockProcessInfo(pid: 402, name: "ssh")).kind == .ssh)
         #expect(BlockProcessInfo.classify(foreground: BlockProcessInfo(pid: 403, name: "docker")).kind == .docker)
+
+        // Exiting Claude back to zsh clears the Claude badge even if stale
+        // `agentName == "claude"` remains on the server block.
+        let backAtShell = BlockProcessInfo.classify(
+            foreground: zsh,
+            ancestors: [],
+            agentName: "claude",
+            homeDirectory: "/Users/me"
+        )
+        #expect(backAtShell.kind == .shell)
+        #expect(backAtShell.displayName == "nd7-core")
+        #expect(backAtShell.isAtShellPrompt)
     }
 
     @Test func everyProgramKindHasValidNerdGlyphAndTint() {

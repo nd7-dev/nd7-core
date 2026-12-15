@@ -155,10 +155,22 @@ public protocol TerminalSurfaceDelegate: AnyObject {
 
     /// The user clicked a link in the surface.
     func surface(_ surface: any TerminalSurface, didClickLink url: URL)
+
+    /// The running program emitted a desktop notification (`OSC 9` or `OSC 777`).
+    func surface(
+        _ surface: any TerminalSurface,
+        didReceiveDesktopNotification title: String,
+        body: String
+    )
 }
 
 public extension TerminalSurfaceDelegate {
     func surface(_ surface: any TerminalSurface, didChangeWorkingDirectory path: String) {}
+    func surface(
+        _ surface: any TerminalSurface,
+        didReceiveDesktopNotification title: String,
+        body: String
+    ) {}
 }
 
 /// One live terminal view, drawn by whichever engine the app was built with.

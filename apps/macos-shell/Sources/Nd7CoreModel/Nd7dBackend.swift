@@ -16,6 +16,7 @@ import Observation
 public final class Nd7dBackend: Nd7Backend {
     public private(set) var sessions: [Session] = []
     public private(set) var auditEntries: [AuditEntry] = []
+    public private(set) var pendingPermissions: [PermissionRequest] = []
 
     /// Blocks spawned by `nd7d` run inside its Seatbelt sandbox by default;
     /// each `Block.sandbox.sandboxed` reflects the daemon's per-block truth.
@@ -93,6 +94,7 @@ public final class Nd7dBackend: Nd7Backend {
         )
 
         try refreshAllSessionsSync()
+        refreshPendingPermissionsAsync()
     }
 
     /// Cleanly disconnects control, event, and data sockets WITHOUT killing
@@ -358,6 +360,48 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
+    public func resolvePermission(
+        _ requestID: RequestID,
+        approved: Bool,
+        scope: PermissionScope?,
+        channel: PermissionResolutionChannel,
+        note: String?
+    ) {
+        pendingPermissions.removeAll { $0.id == requestID }
+
+        struct Params: Encodable {
+            let request_id: String
+            let decision: String
+            let scope: Nd7dPermissionScope?
+            let note: String?
+            let channel: String
+        }
+        let params = Params(
+            request_id: requestID.rawValue,
+            decision: approved ? "approved" : "denied",
+            scope: approved ? scope.map(Nd7dPermissionScope.init(from:)) : nil,
+            note: note,
+            channel: channel.rawValue
+        )
+        let client = controlClient
+        refreshQueue.async { [weak self] in
+            do {
+                let _: Nd7dPermissionRequestView = try client.call(
+                    "permission.resolve", params: params
+                )
+            } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
+                // Older nd7d without F6 permission RPCs.
+            } catch {
+                fputs("aim: permission.resolve failed: \(error.localizedDescription)\n", stderr)
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.refreshPendingPermissionsAsync()
+                }
+            }
+        }
+    }
+
     public func moveFocus(_ direction: FocusDirection, in window: WindowID) {
         guard let place = place(ofWindow: window) else { return }
         let sessionID = sessions[place.session].id
@@ -569,6 +613,7 @@ public final class Nd7dBackend: Nd7Backend {
                     }
                 }
                 sessions.removeAll { $0.id == sid }
+                pendingPermissions.removeAll { $0.sessionID == sid }
             }
 
         case "block.exited":
@@ -576,8 +621,15 @@ public final class Nd7dBackend: Nd7Backend {
             let bid = BlockID(rawValue: rawBlock)
             let code = event.payload.exitCode ?? 0
             setActivity(.exited(code: code), for: bid)
+            pendingPermissions.removeAll { $0.blockID == bid }
             if closeOnCleanExit && code == 0 {
                 closeBlock(bid)
+            }
+
+        case "permission.requested", "permission.resolved", "permission.expired", "permission.consumed":
+            refreshPendingPermissionsAsync()
+            if let rawSession = event.payload.session {
+                refreshSessionAsync(SessionID(rawValue: rawSession))
             }
 
         default:
@@ -609,6 +661,31 @@ public final class Nd7dBackend: Nd7Backend {
             }
         }
         sessions = loaded
+    }
+
+    private func refreshPendingPermissionsAsync() {
+        guard !disconnected else { return }
+        struct Params: Encodable {
+            let status_filter: String
+        }
+        let client = controlClient
+        refreshQueue.async { [weak self] in
+            guard let res: Nd7dPermissionListResult = try? client.call(
+                "permission.list", params: Params(status_filter: "pending")
+            ) else { return }
+            let mapped = res.requests
+                .map { $0.toPermissionRequest() }
+                .filter { $0.status == .pending }
+                .sorted { $0.createdAt < $1.createdAt }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, !self.disconnected else { return }
+                    if self.pendingPermissions != mapped {
+                        self.pendingPermissions = mapped
+                    }
+                }
+            }
+        }
     }
 
     private func refreshSessionAsync(_ sessionID: SessionID) {
