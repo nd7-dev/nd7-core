@@ -85,8 +85,21 @@ fn is_rtl_or_bidi_ctrl(ch: char) -> bool {
 
 use crate::atlas::{CachedGlyph, GlyphAtlas};
 use crate::builtin;
-use crate::font::{CellMetrics, FontEngine, FontStyle};
+use crate::font::{CellMetrics, FontEngine, FontStyle, is_nerd_font_codepoint};
 use crate::shaper::{Direction, ShapedGlyph};
+
+/// Invisible Unicode space codepoints (ASCII space, NBSP `U+00A0`,
+/// fixed-width spaces `U+2000..=U+200A`, narrow NBSP `U+202F`, medium
+/// mathematical space `U+205F`, and ideographic space `U+3000`). Treated as
+/// blank cells (matching Ghostty and Kitty) so they never trigger unnecessary
+/// fallback font lookups or break shaping runs.
+#[inline]
+pub(crate) const fn is_blank_space(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0020 | 0x00A0 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+    )
+}
 
 /// Maximum cached shaped runs before the cache is cleared.
 const MAX_CACHED_RUNS: usize = 4096;
@@ -516,7 +529,7 @@ impl LayoutEngine {
                 let kind = if wide == CellWide::SpacerHead || tag >= 2 || cp == 0 {
                     self.para_text.push(' ');
                     CellKind::Empty
-                } else if tag == 0 && cp == b' ' as u32 {
+                } else if tag == 0 && is_blank_space(cp) {
                     self.para_text.push(' ');
                     CellKind::Space
                 } else if tag == 0 && builtin::is_builtin(cp) {
@@ -1057,8 +1070,14 @@ fn place_item_glyphs(
                 .partition_point(|c| c.byte_end <= abs_start)
                 .min(item_cells.len() - 1);
 
-            let cached =
-                fonts.rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, atlas);
+            let cached = fonts.rasterize_shaped_glyph(
+                font_idx,
+                g.glyph_id,
+                synth_bold,
+                any_wide,
+                false,
+                atlas,
+            );
             if cached.width > 0 && cached.height > 0 {
                 let (x_off_px, width_px) = if (x_scale - 1.0).abs() < 0.005 {
                     (pen_x + g.x_offset + cached.left as f32, cached.width as f32)
@@ -1128,6 +1147,11 @@ fn place_item_glyphs(
         }
 
         let rel_left = f32::from(vis_min.saturating_sub(item_vis_min)) * cw;
+        let cluster_text = &item_text[cluster_start..cluster_end.min(item_text.len())];
+        let constrain_icon = cluster_text
+            .chars()
+            .next()
+            .is_some_and(|ch| is_nerd_font_codepoint(ch) && !builtin::is_builtin(ch as u32));
 
         let mut pen_x = 0.0f32;
         for g in cluster_glyphs {
@@ -1135,8 +1159,14 @@ fn place_item_glyphs(
                 pen_x += g.x_advance;
                 continue;
             }
-            let cached =
-                fonts.rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, atlas);
+            let cached = fonts.rasterize_shaped_glyph(
+                font_idx,
+                g.glyph_id,
+                synth_bold,
+                any_wide,
+                constrain_icon,
+                atlas,
+            );
             if cached.width > 0 && cached.height > 0 {
                 out_glyphs.push(CachedPlacedGlyph {
                     cached,
@@ -1621,5 +1651,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn blank_unicode_spaces_emit_no_glyphs_and_skip_fallback() {
+        use nd7term::grid::{Config, Terminal};
+        use nd7term::render::RenderState;
+
+        assert!(is_blank_space(0x0020));
+        assert!(is_blank_space(0x00A0));
+        assert!(is_blank_space(0x2003));
+        assert!(is_blank_space(0x3000));
+        assert!(!is_blank_space('A' as u32));
+
+        let mut term = Terminal::new(Config::new(20, 2));
+        // NBSP (U+00A0) and em-space (U+2003) between ASCII words.
+        term.feed("a\u{00A0}b\u{2003}c".as_bytes());
+
+        let mut rs = RenderState::new();
+        rs.update(&mut term);
+
+        let mut fonts = FontEngine::new(14.0, 2.0, None);
+        let loaded_before = fonts.loaded_font_count();
+        let mut atlas = GlyphAtlas::new();
+        let mut layout = LayoutEngine::new();
+        let mut out = vec![RowLayout::default()];
+        layout.layout_paragraph(rs.row_data(), 0..1, 20, &mut fonts, &mut atlas, &mut out);
+
+        // Only 'a', 'b', 'c' emit glyphs; blank Unicode spaces emit nothing and
+        // never trigger fallback font loading.
+        assert_eq!(out[0].glyphs.len(), 3);
+        assert_eq!(
+            out[0].glyphs.iter().map(|g| g.logical_col).collect::<Vec<_>>(),
+            vec![0, 2, 4]
+        );
+        assert_eq!(fonts.loaded_font_count(), loaded_before);
     }
 }
