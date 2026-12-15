@@ -52,6 +52,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Settings window.
     public let settings: AppSettings
 
+    /// Native macOS notification & Dock badge coordinator (OSC 9/777 + agent status).
+    public let notifications: AimNotificationCenter
+
     private let backend: any Nd7Backend
     private let factory: any TerminalSurfaceFactory
     private let host: AimWindow
@@ -92,11 +95,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         backend: any Nd7Backend,
         showing window: WindowID,
         factory: any TerminalSurfaceFactory,
-        settings: AppSettings = AppSettings()
+        settings: AppSettings = AppSettings(),
+        notificationCenter: AimNotificationCenter? = nil
     ) {
         self.backend = backend
         self.factory = factory
         self.settings = settings
+        self.notifications = notificationCenter ?? AimNotificationCenter(settings: settings)
         self.registry = PaneRegistry(backend: backend, factory: factory)
         self.shown = ShownWindow(id: window)
         self.railWidth = min(
@@ -139,8 +144,39 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         host.layoutIfNeeded()
         host.center()
 
+        wireNotifications()
         followSettings()
         follow()
+    }
+
+    private func wireNotifications() {
+        notifications.requestAuthorizationIfNeeded()
+        notifications.onSelectTarget = { [weak self] windowID, blockID in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.host.makeKeyAndOrderFront(nil)
+            if let windowID {
+                self.show(windowID)
+            }
+            if let blockID {
+                self.backend.focusBlock(blockID)
+                self.paneLayout.focus(blockID)
+            }
+        }
+        registry.onDesktopNotification = { [weak self] blockID, title, body in
+            guard let self else { return }
+            let isFocused = NSApp.isActive
+                && self.host.isKeyWindow
+                && self.currentFocusedBlock() == blockID
+                && (self.currentWindow()?.blocks[blockID] != nil)
+            self.notifications.handleOSCNotification(
+                title: title,
+                body: body,
+                blockID: blockID,
+                sessions: self.backend.sessions,
+                isBlockActivelyFocused: isFocused
+            )
+        }
     }
 
     @available(*, unavailable)
@@ -155,6 +191,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             settings.setSessionFolded(parent.id, folded: false)
         }
         shown.id = window
+        notifications.markWindowViewed(window, in: backend.sessions)
         layOut()
     }
 
@@ -180,6 +217,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     public func windowDidBecomeKey(_ notification: Notification) {
         applyWindowBackdrop()
         updateBaseTintMask()
+        notifications.markWindowViewed(shown.id, in: backend.sessions)
     }
 
     public func windowWillUseStandardFrame(
@@ -552,7 +590,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func openSettings(section: SettingsSection?) {
         settings.ensureConfigFileExists()
-        let controller = settingsController ?? SettingsWindowController(settings: settings)
+        let controller = settingsController ?? SettingsWindowController(
+            settings: settings,
+            onSendTestNotification: { [weak self] in
+                self?.notifications.sendTestNotification()
+            }
+        )
         settingsController = controller
         if let section {
             controller.selectSection(section)
@@ -1753,6 +1796,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         {
             paneLayout.focus(focused)
         }
+        notifications.reconcile(
+            sessions: backend.sessions,
+            activeWindowID: shown.id,
+            isAppKeyAndActive: NSApp.isActive && host.isKeyWindow
+        )
     }
 }
 

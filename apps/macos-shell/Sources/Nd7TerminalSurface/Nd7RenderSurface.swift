@@ -417,7 +417,37 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                     surface.delegate?.surfaceDidRingBell(surface)
                 }
             },
-            desktop_notification: nil,
+            desktop_notification: { userData, titlePtr, titleLen, bodyPtr, bodyLen in
+                guard let userData else { return }
+                MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    let title: String
+                    if let titlePtr, titleLen > 0 {
+                        title = String(
+                            decoding: UnsafeBufferPointer(start: titlePtr, count: Int(titleLen)),
+                            as: UTF8.self
+                        )
+                    } else {
+                        title = ""
+                    }
+                    let body: String
+                    if let bodyPtr, bodyLen > 0 {
+                        body = String(
+                            decoding: UnsafeBufferPointer(start: bodyPtr, count: Int(bodyLen)),
+                            as: UTF8.self
+                        )
+                    } else {
+                        body = ""
+                    }
+                    guard !title.isEmpty || !body.isEmpty else { return }
+                    surface.delegate?.surface(
+                        surface,
+                        didReceiveDesktopNotification: title,
+                        body: body
+                    )
+                }
+            },
             // The shell decides what reaches the clipboard. Answering `true`
             // tells the terminal its request was taken, which is as much as
             // the surface knows: the shell may still refuse it.

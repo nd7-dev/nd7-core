@@ -22,6 +22,10 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     /// takes it from the others, so whoever holds all of them does it.
     public var onClick: (() -> Void)?
 
+    /// Called when the program inside this pane emits an `OSC 9` or `OSC 777`
+    /// desktop notification.
+    public var onDesktopNotification: ((BlockID, String, String) -> Void)?
+
     private let backend: any Nd7Backend
     private let surface: any TerminalSurface
     private var subscription: OutputSubscription?
@@ -118,5 +122,13 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
               ["http", "https", "mailto"].contains(scheme)
         else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    public func surface(
+        _ surface: any TerminalSurface,
+        didReceiveDesktopNotification title: String,
+        body: String
+    ) {
+        onDesktopNotification?(block, title, body)
     }
 }

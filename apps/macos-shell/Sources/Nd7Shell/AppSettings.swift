@@ -158,6 +158,41 @@ public final class AppSettings {
             if !isApplyingConfig { syncAndScheduleConfigSave() }
         }
     }
+    public var notificationsEnabled: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var notificationsSound: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var notificationsDockBadge: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var notificationsOnBlocked: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var notificationsOnDone: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var notificationsOnOsc: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var notificationsWhenFocused: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
     public var keybindings: AimConfig.Keybindings
 
     public var cursorStyle: TerminalCursorStyle {
@@ -273,6 +308,13 @@ public final class AppSettings {
         self.copyOnSelect = loaded.config.terminal.copyOnSelect
         self.optionAsAlt = loaded.config.terminal.optionAsAlt
         self.macosEditingShortcuts = loaded.config.terminal.macosEditingShortcuts
+        self.notificationsEnabled = loaded.config.notifications.enabled
+        self.notificationsSound = loaded.config.notifications.sound
+        self.notificationsDockBadge = loaded.config.notifications.dockBadge
+        self.notificationsOnBlocked = loaded.config.notifications.onBlocked
+        self.notificationsOnDone = loaded.config.notifications.onDone
+        self.notificationsOnOsc = loaded.config.notifications.onOsc
+        self.notificationsWhenFocused = loaded.config.notifications.whenFocused
         self.keybindings = loaded.config.keybindings
 
         self.showBusyIndicators = defaults.object(forKey: Keys.showBusyIndicators) as? Bool ?? true
@@ -361,6 +403,13 @@ public final class AppSettings {
             copyOnSelect = result.config.terminal.copyOnSelect
             optionAsAlt = result.config.terminal.optionAsAlt
             macosEditingShortcuts = result.config.terminal.macosEditingShortcuts
+            notificationsEnabled = result.config.notifications.enabled
+            notificationsSound = result.config.notifications.sound
+            notificationsDockBadge = result.config.notifications.dockBadge
+            notificationsOnBlocked = result.config.notifications.onBlocked
+            notificationsOnDone = result.config.notifications.onDone
+            notificationsOnOsc = result.config.notifications.onOsc
+            notificationsWhenFocused = result.config.notifications.whenFocused
             keybindings = result.config.keybindings
             isApplyingConfig = false
         }
@@ -405,6 +454,13 @@ public final class AppSettings {
         config.terminal.copyOnSelect = copyOnSelect
         config.terminal.optionAsAlt = optionAsAlt
         config.terminal.macosEditingShortcuts = macosEditingShortcuts
+        config.notifications.enabled = notificationsEnabled
+        config.notifications.sound = notificationsSound
+        config.notifications.dockBadge = notificationsDockBadge
+        config.notifications.onBlocked = notificationsOnBlocked
+        config.notifications.onDone = notificationsOnDone
+        config.notifications.onOsc = notificationsOnOsc
+        config.notifications.whenFocused = notificationsWhenFocused
     }
 
     private func syncAndScheduleConfigSave() {
@@ -499,6 +555,13 @@ public final class AppSettings {
         copyOnSelect = false
         optionAsAlt = .left
         macosEditingShortcuts = true
+        notificationsEnabled = true
+        notificationsSound = true
+        notificationsDockBadge = true
+        notificationsOnBlocked = true
+        notificationsOnDone = true
+        notificationsOnOsc = true
+        notificationsWhenFocused = false
         showBusyIndicators = true
         showPaneHeaders = true
         closeOnCleanExit = true
