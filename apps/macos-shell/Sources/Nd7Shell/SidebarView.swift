@@ -315,9 +315,13 @@ struct SidebarView: View {
 
                     ForEach(backend.sessions) { session in
                         let folded = settings.isSessionFolded(session.id)
+                        let sessionPendingCount = backend.pendingPermissions.filter {
+                            $0.sessionID == session.id
+                        }.count
                         SessionHeaderRow(
                             session: session,
                             folded: folded,
+                            pendingPermissionCount: sessionPendingCount,
                             showBusy: settings.showBusyIndicators,
                             animationStyle: settings.animationStyle,
                             theme: theme,
@@ -351,8 +355,12 @@ struct SidebarView: View {
                         if !folded {
                             ForEach(session.windows) { window in
                                 let selected = window.id == shown.id
+                                let windowPendingCount = backend.pendingPermissions.filter {
+                                    window.blocks[$0.blockID] != nil
+                                }.count
                                 WindowRow(
                                     window: window,
+                                    pendingPermissionCount: windowPendingCount,
                                     showBusy: settings.showBusyIndicators,
                                     animationStyle: settings.animationStyle,
                                     preferredFontFamily: settings.fontFamily,
@@ -424,6 +432,7 @@ struct SidebarView: View {
 private struct SessionHeaderRow: View {
     let session: Session
     let folded: Bool
+    let pendingPermissionCount: Int
     let showBusy: Bool
     let animationStyle: AimAnimationStyle
     let theme: AppTheme
@@ -498,7 +507,24 @@ private struct SessionHeaderRow: View {
 
             Spacer(minLength: 6)
 
-            if folded && showBusy {
+            if folded && pendingPermissionCount > 0 {
+                HStack(spacing: 3) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                    if pendingPermissionCount > 1 {
+                        Text("\(pendingPermissionCount)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    }
+                }
+                .foregroundStyle(Color(red: 0.96, green: 0.66, blue: 0.19))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    Capsule()
+                        .fill(Color(red: 0.96, green: 0.66, blue: 0.19).opacity(0.18))
+                )
+                .help("Pending permission approval")
+            } else if folded && showBusy {
                 if rolledUpAttention == .blocked {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -610,6 +636,7 @@ private struct RailIconButton: View {
 /// (with double-click inline rename), busy indicator, and hover close button.
 private struct WindowRow: View {
     let window: Nd7CoreModel.Window
+    let pendingPermissionCount: Int
     let showBusy: Bool
     let animationStyle: AimAnimationStyle
     let preferredFontFamily: String
@@ -659,7 +686,24 @@ private struct WindowRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            if showBusy {
+            if pendingPermissionCount > 0 {
+                HStack(spacing: 3) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    if pendingPermissionCount > 1 {
+                        Text("\(pendingPermissionCount)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    }
+                }
+                .foregroundStyle(Color(red: 0.96, green: 0.66, blue: 0.19))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    Capsule()
+                        .fill(Color(red: 0.96, green: 0.66, blue: 0.19).opacity(0.18))
+                )
+                .help("Pending permission approval")
+            } else if showBusy {
                 if attentionState == .blocked {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 11.5, weight: .semibold))

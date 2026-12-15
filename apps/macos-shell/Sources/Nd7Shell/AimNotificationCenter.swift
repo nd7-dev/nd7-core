@@ -4,13 +4,15 @@ import UserNotifications
 
 import Nd7CoreModel
 
-/// A ready-to-deliver notification payload produced by Aim for either terminal
-/// `OSC 9`/`OSC 777` sequences or `nd7d` agent attention transitions.
+/// A ready-to-deliver notification payload produced by Aim for terminal
+/// `OSC 9`/`OSC 777` sequences, `nd7d` agent attention transitions, or F6
+/// interactive permission approval requests.
 public struct AimNotificationPayload: Equatable, Sendable {
     public enum Kind: String, Equatable, Sendable {
         case osc
         case blocked
         case done
+        case permissionRequest = "permission_request"
         case test
     }
 
@@ -22,6 +24,8 @@ public struct AimNotificationPayload: Equatable, Sendable {
     public let sound: Bool
     public let windowID: WindowID?
     public let blockID: BlockID?
+    public let requestID: RequestID?
+    public let categoryIdentifier: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -31,7 +35,9 @@ public struct AimNotificationPayload: Equatable, Sendable {
         body: String,
         sound: Bool = true,
         windowID: WindowID? = nil,
-        blockID: BlockID? = nil
+        blockID: BlockID? = nil,
+        requestID: RequestID? = nil,
+        categoryIdentifier: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -41,6 +47,8 @@ public struct AimNotificationPayload: Equatable, Sendable {
         self.sound = sound
         self.windowID = windowID
         self.blockID = blockID
+        self.requestID = requestID
+        self.categoryIdentifier = categoryIdentifier
     }
 }
 
@@ -51,13 +59,19 @@ public struct AimNotificationPayload: Equatable, Sendable {
 public protocol AimNotificationSink: AnyObject {
     func requestAuthorizationIfNeeded()
     func deliver(_ payload: AimNotificationPayload)
+    func removeDeliveredNotifications(identifiers: [String])
     func setDockBadge(_ label: String?)
+}
+
+public extension AimNotificationSink {
+    func removeDeliveredNotifications(identifiers: [String]) {}
 }
 
 /// Native macOS `UNUserNotificationCenter` sink (safe-guarded for `.app` bundles).
 @MainActor
 public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserNotificationCenterDelegate {
     public var onSelectTarget: ((WindowID?, BlockID?) -> Void)?
+    public var onResolvePermission: ((RequestID, Bool, PermissionScope?) -> Void)?
 
     private let isBundledApp: Bool
     private var authorizationRequested = false
@@ -67,8 +81,47 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
             && Bundle.main.bundleIdentifier != nil
         super.init()
         if isBundledApp {
-            UNUserNotificationCenter.current().delegate = self
+            let center = UNUserNotificationCenter.current()
+            center.delegate = self
+            registerCategories(on: center)
         }
+    }
+
+    private func registerCategories(on center: UNUserNotificationCenter) {
+        let allowOnce = UNNotificationAction(
+            identifier: AimNotificationCenter.allowOnceActionID,
+            title: "Allow Once",
+            options: []
+        )
+        let openOnce = UNNotificationAction(
+            identifier: AimNotificationCenter.allowOnceActionID,
+            title: "Open Once",
+            options: []
+        )
+        let allowSession = UNNotificationAction(
+            identifier: AimNotificationCenter.allowSessionActionID,
+            title: "Allow Session",
+            options: []
+        )
+        let deny = UNNotificationAction(
+            identifier: AimNotificationCenter.denyActionID,
+            title: "Deny",
+            options: [.destructive]
+        )
+
+        let generalPermission = UNNotificationCategory(
+            identifier: AimNotificationCenter.permissionCategoryID,
+            actions: [allowOnce, allowSession, deny],
+            intentIdentifiers: [],
+            options: []
+        )
+        let urlPermission = UNNotificationCategory(
+            identifier: AimNotificationCenter.permissionURLCategoryID,
+            actions: [openOnce, deny],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([generalPermission, urlPermission])
     }
 
     public func requestAuthorizationIfNeeded() {
@@ -92,12 +145,18 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
         if payload.sound {
             content.sound = .default
         }
+        if let categoryIdentifier = payload.categoryIdentifier {
+            content.categoryIdentifier = categoryIdentifier
+        }
         var info: [String: String] = ["kind": payload.kind.rawValue]
         if let windowID = payload.windowID {
             info["window_id"] = windowID.rawValue
         }
         if let blockID = payload.blockID {
             info["block_id"] = blockID.rawValue
+        }
+        if let requestID = payload.requestID {
+            info["request_id"] = requestID.rawValue
         }
         content.userInfo = info
         if let windowID = payload.windowID {
@@ -110,6 +169,11 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
             trigger: nil
         )
         UNUserNotificationCenter.current().add(request) { _ in }
+    }
+
+    public func removeDeliveredNotifications(identifiers: [String]) {
+        guard isBundledApp, !identifiers.isEmpty else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
     }
 
     public func setDockBadge(_ label: String?) {
@@ -135,21 +199,49 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
         let info = response.notification.request.content.userInfo
         let winRaw = info["window_id"] as? String
         let blkRaw = info["block_id"] as? String
-        Task { @MainActor [weak self] in
-            self?.onSelectTarget?(
-                winRaw.map(WindowID.init(rawValue:)),
-                blkRaw.map(BlockID.init(rawValue:))
-            )
+        let reqRaw = info["request_id"] as? String
+        let actionID = response.actionIdentifier
+
+        if let reqRaw,
+           actionID == AimNotificationCenter.allowOnceActionID
+            || actionID == AimNotificationCenter.allowSessionActionID
+            || actionID == AimNotificationCenter.denyActionID
+        {
+            let approved = actionID != AimNotificationCenter.denyActionID
+            let scope: PermissionScope? = switch actionID {
+            case AimNotificationCenter.allowOnceActionID: .once
+            case AimNotificationCenter.allowSessionActionID: .session
+            default: nil
+            }
+            let reqID = RequestID(rawValue: reqRaw)
+            Task { @MainActor [weak self] in
+                self?.onResolvePermission?(reqID, approved, scope)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.onSelectTarget?(
+                    winRaw.map(WindowID.init(rawValue:)),
+                    blkRaw.map(BlockID.init(rawValue:))
+                )
+            }
         }
         completionHandler()
     }
 }
 
-/// Coordinates Aim's terminal (`OSC 9`/`777`) and agent-attention (`blocked`/`done`)
-/// notifications, focus-aware suppression, deduplication, and Dock badge count.
+/// Coordinates Aim's terminal (`OSC 9`/`777`), agent-attention (`blocked`/`done`),
+/// and F6 interactive permission notifications, focus-aware suppression,
+/// deduplication, and Dock badge count.
 @MainActor
 public final class AimNotificationCenter {
+    public nonisolated static let permissionCategoryID = "AIM_PERMISSION_REQUEST"
+    public nonisolated static let permissionURLCategoryID = "AIM_PERMISSION_OPEN_URL"
+    public nonisolated static let allowOnceActionID = "AIM_ALLOW_ONCE"
+    public nonisolated static let allowSessionActionID = "AIM_ALLOW_SESSION"
+    public nonisolated static let denyActionID = "AIM_DENY"
+
     public var onSelectTarget: ((WindowID?, BlockID?) -> Void)?
+    public var onResolvePermission: ((RequestID, Bool, PermissionScope?) -> Void)?
 
     private let settings: AppSettings
     private let sink: any AimNotificationSink
@@ -157,6 +249,9 @@ public final class AimNotificationCenter {
     private var lastCompletionSeq: [BlockID: UInt64] = [:]
     private var seededBlocks: Set<BlockID> = []
     private var unreadDoneBlocks: Set<BlockID> = []
+    private var notifiedPermissionIDs: Set<RequestID> = []
+    private var pendingPermissionBlocks: Set<BlockID> = []
+    private var pendingPermissionCount: Int = 0
     private var lastNotificationTime: [String: Date] = [:]
     private let now: () -> Date
 
@@ -177,6 +272,9 @@ public final class AimNotificationCenter {
             self.sink = macSink
             macSink.onSelectTarget = { [weak self] windowID, blockID in
                 self?.onSelectTarget?(windowID, blockID)
+            }
+            macSink.onResolvePermission = { [weak self] requestID, approved, scope in
+                self?.onResolvePermission?(requestID, approved, scope)
             }
         }
     }
@@ -338,15 +436,131 @@ public final class AimNotificationCenter {
         updateDockBadge(sessions: sessions)
     }
 
+    /// Reconciles live F6 pending permission requests, delivering interactive
+    /// macOS notification banners (Allow Once / Allow Session / Deny) for newly
+    /// arrived requests when Aim is unfocused or on another window, clearing
+    /// stale delivered banners once resolved, and updating the Dock badge.
+    public func reconcilePermissions(
+        _ pending: [PermissionRequest],
+        sessions: [Session],
+        activeWindowID: WindowID?,
+        isAppKeyAndActive: Bool
+    ) {
+        let activePending = pending.filter { $0.status == .pending }
+        let liveIDs = Set(activePending.map(\.id))
+
+        let resolvedIDs = notifiedPermissionIDs.subtracting(liveIDs)
+        if !resolvedIDs.isEmpty {
+            sink.removeDeliveredNotifications(
+                identifiers: resolvedIDs.map { "perm:\($0.rawValue)" }
+            )
+            notifiedPermissionIDs = notifiedPermissionIDs.intersection(liveIDs)
+        }
+
+        for request in activePending where !notifiedPermissionIDs.contains(request.id) {
+            notifiedPermissionIDs.insert(request.id)
+
+            let context = locate(blockID: request.blockID, in: sessions)
+            let isWindowFocused = isAppKeyAndActive && activeWindowID == context?.windowID
+            let isBlockFocused: Bool
+            if isWindowFocused, let context,
+               let window = sessions.flatMap(\.windows).first(where: { $0.id == context.windowID })
+            {
+                isBlockFocused = window.focusedBlock == request.blockID || window.blocks.count <= 1
+            } else {
+                isBlockFocused = false
+            }
+
+            guard settings.notificationsEnabled
+                && settings.notificationsOnBlocked
+                && (!isBlockFocused || settings.notificationsWhenFocused)
+            else { continue }
+
+            let (title, verifiedTarget, categoryID) = Self.formatPermissionSummary(request)
+            let locSuffix = context.map { "\($0.sessionLabel) · \($0.windowLabel)" } ?? ""
+            let subtitle = locSuffix.isEmpty ? verifiedTarget : "\(verifiedTarget) · \(locSuffix)"
+            let body: String
+            if request.reason.isEmpty {
+                body = "Requested scope: \(Self.scopeLabel(request.requestedScope))."
+            } else {
+                body = "Agent reason (untrusted): \(request.reason)"
+            }
+
+            sink.deliver(
+                AimNotificationPayload(
+                    id: "perm:\(request.id.rawValue)",
+                    kind: .permissionRequest,
+                    title: title,
+                    subtitle: subtitle,
+                    body: body,
+                    sound: settings.notificationsSound,
+                    windowID: context?.windowID,
+                    blockID: request.blockID,
+                    requestID: request.id,
+                    categoryIdentifier: categoryID
+                )
+            )
+        }
+
+        pendingPermissionBlocks = Set(activePending.map(\.blockID))
+        pendingPermissionCount = activePending.count
+        updateDockBadge(sessions: sessions)
+    }
+
+    private static func formatPermissionSummary(
+        _ request: PermissionRequest
+    ) -> (title: String, target: String, categoryID: String) {
+        switch request.kind {
+        case let .writeAccess(path):
+            let resolved = request.canonicalTarget.isEmpty ? path : request.canonicalTarget
+            return (
+                "Allow write access?",
+                abbreviateHomePath(resolved),
+                permissionCategoryID
+            )
+        case let .blockAccess(target, capabilities):
+            let caps = capabilities.map(\.rawValue).sorted().joined(separator: ", ")
+            let capsText = caps.isEmpty ? "access" : caps
+            let shortTarget = String(target.rawValue.prefix(12))
+            return (
+                "Allow block \(capsText)?",
+                "block:\(shortTarget)",
+                permissionCategoryID
+            )
+        case let .openURL(url):
+            let target = request.canonicalTarget.isEmpty ? url.absoluteString : request.canonicalTarget
+            return (
+                "Open URL in browser?",
+                target,
+                permissionURLCategoryID
+            )
+        }
+    }
+
+    private static func scopeLabel(_ scope: PermissionScope) -> String {
+        switch scope {
+        case .once:
+            return "once"
+        case let .ttl(seconds):
+            let mins = max(1, Int((seconds / 60.0).rounded()))
+            return "\(mins)m"
+        case .session:
+            return "session"
+        }
+    }
+
     private func updateDockBadge(sessions: [Session]) {
         guard settings.notificationsEnabled && settings.notificationsDockBadge else {
             sink.setDockBadge(nil)
             return
         }
-        var attentionCount = 0
+        var attentionCount = pendingPermissionCount
         for session in sessions {
             for window in session.windows {
                 for (blockID, block) in window.blocks {
+                    if pendingPermissionBlocks.contains(blockID) {
+                        continue
+                    }
                     if block.attentionState == .blocked || unreadDoneBlocks.contains(blockID) {
                         attentionCount += 1
                     }

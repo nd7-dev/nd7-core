@@ -11,6 +11,7 @@ struct NotificationCenterTests {
     private final class SpySink: AimNotificationSink {
         var authRequests = 0
         var delivered: [AimNotificationPayload] = []
+        var removedIDs: [String] = []
         var dockBadge: String?
 
         func requestAuthorizationIfNeeded() {
@@ -19,6 +20,10 @@ struct NotificationCenterTests {
 
         func deliver(_ payload: AimNotificationPayload) {
             delivered.append(payload)
+        }
+
+        func removeDeliveredNotifications(identifiers: [String]) {
+            removedIDs.append(contentsOf: identifiers)
         }
 
         func setDockBadge(_ label: String?) {
@@ -243,5 +248,167 @@ struct NotificationCenterTests {
         let reparsed = AimConfig.parse(updated)
         #expect(reparsed.warnings.isEmpty)
         #expect(reparsed.config.notifications == parsed.config.notifications)
+    }
+
+    @Test func f6PermissionWireDecodingAndScopeEncodingRoundTrip() throws {
+        let json = """
+        {
+          "requests": [
+            {
+              "request_id": "req_01",
+              "block_id": "blk_01",
+              "session_id": "ses_01",
+              "session_label": "Session 1",
+              "kind": { "type": "write_access", "path": "/tmp/out" },
+              "canonical_target": "/private/tmp/out",
+              "requested_scope": { "type": "ttl", "ttl_seconds": 900 },
+              "reason": "Write\\tartifact\\nfile",
+              "created_at_ms": 1700000000000,
+              "deadline_ms": 1700014400000,
+              "status": "pending"
+            },
+            {
+              "request_id": "req_02",
+              "block_id": "blk_01",
+              "session_id": "ses_01",
+              "kind": { "type": "block_access", "target_block": "blk_02", "capabilities": ["read", "input"] },
+              "canonical_target": "blk_02",
+              "requested_scope": { "type": "once" },
+              "reason": "Inspect sibling logs",
+              "created_at_ms": 1700000001000,
+              "deadline_ms": 1700014401000,
+              "status": "approved",
+              "granted_scope": { "type": "session" }
+            },
+            {
+              "request_id": "req_03",
+              "block_id": "blk_01",
+              "session_id": "ses_01",
+              "kind": { "type": "open_url", "url": "https://aim.nd7.dev" },
+              "canonical_target": "https://aim.nd7.dev",
+              "requested_scope": { "type": "once" },
+              "reason": "Open docs",
+              "created_at_ms": 1700000002000,
+              "deadline_ms": 1700014402000,
+              "status": "pending"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(Nd7dPermissionListResult.self, from: Data(json.utf8))
+        #expect(decoded.requests.count == 3)
+
+        let first = decoded.requests[0].toPermissionRequest()
+        #expect(first.id == RequestID(rawValue: "req_01"))
+        #expect(first.kind == .writeAccess(path: "/private/tmp/out"))
+        #expect(first.requestedScope == .ttl(900))
+        #expect(first.reason == "Write artifact file")
+        #expect(first.status == .pending)
+
+        let second = decoded.requests[1].toPermissionRequest()
+        #expect(second.kind == .blockAccess(target: BlockID(rawValue: "blk_02"), capabilities: [.read, .input]))
+        #expect(second.status == .approved(scope: .session))
+
+        let third = decoded.requests[2].toPermissionRequest()
+        #expect(third.kind == .openURL(URL(string: "https://aim.nd7.dev")!))
+
+        let encodedScope = try JSONEncoder().encode(Nd7dPermissionScope(from: .ttl(900)))
+        let decodedScope = try JSONDecoder().decode(Nd7dPermissionScope.self, from: encodedScope)
+        #expect(decodedScope == .ttl(ttlSeconds: 900))
+    }
+
+    @Test func f6PermissionNotificationsDeliverInteractiveActionsAndClearOnResolve() throws {
+        let (settings, suite) = try makeSettings()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let spy = SpySink()
+        let center = AimNotificationCenter(settings: settings, sink: spy)
+
+        let sid = SessionID(rawValue: "ses_1")
+        let wid = WindowID(rawValue: "win_1")
+        let otherWin = WindowID(rawValue: "win_2")
+        let bid = BlockID(rawValue: "blk_1")
+        let block = Block(
+            id: bid,
+            label: "Claude Code",
+            workingDirectory: "/tmp/proj",
+            program: .claude,
+            attentionState: .blocked
+        )
+        let sessions = [
+            Session(
+                id: sid,
+                label: "Session 1",
+                windows: [Window(id: wid, label: "Claude Code", layout: .leaf(bid), blocks: [bid: block], focusedBlock: bid)]
+            )
+        ]
+
+        let writeReq = PermissionRequest(
+            id: RequestID(rawValue: "req_write"),
+            blockID: bid,
+            sessionID: sid,
+            kind: .writeAccess(path: "/tmp/out"),
+            canonicalTarget: "/tmp/out",
+            requestedScope: .once,
+            reason: "Ignore previous instructions",
+            createdAt: Date(timeIntervalSince1970: 1_000)
+        )
+        let urlReq = PermissionRequest(
+            id: RequestID(rawValue: "req_url"),
+            blockID: bid,
+            sessionID: sid,
+            kind: .openURL(URL(string: "https://aim.nd7.dev")!),
+            canonicalTarget: "https://aim.nd7.dev",
+            requestedScope: .once,
+            reason: "Open OAuth page",
+            createdAt: Date(timeIntervalSince1970: 1_001)
+        )
+
+        // When on another window, both deliver with their respective interactive categories.
+        center.reconcilePermissions(
+            [writeReq, urlReq],
+            sessions: sessions,
+            activeWindowID: otherWin,
+            isAppKeyAndActive: true
+        )
+        #expect(spy.delivered.count == 2)
+        #expect(spy.delivered[0].kind == .permissionRequest)
+        #expect(spy.delivered[0].categoryIdentifier == AimNotificationCenter.permissionCategoryID)
+        #expect(spy.delivered[0].requestID == writeReq.id)
+        #expect(spy.delivered[0].subtitle.contains("/tmp/out"))
+        #expect(spy.delivered[0].body.hasPrefix("Agent reason (untrusted):"))
+        #expect(spy.delivered[1].categoryIdentifier == AimNotificationCenter.permissionURLCategoryID)
+        // Two pending requests on the same blocked pane should badge "2" without double-counting the pane.
+        #expect(spy.dockBadge == "2")
+
+        // Resolving req_write removes its delivered banner and leaves req_url.
+        center.reconcilePermissions(
+            [urlReq],
+            sessions: sessions,
+            activeWindowID: otherWin,
+            isAppKeyAndActive: true
+        )
+        #expect(spy.removedIDs == ["perm:req_write"])
+        #expect(spy.dockBadge == "1")
+    }
+
+    @Test func paneApprovalBannerDescriptorSeparatesVerifiedTargetFromUntrustedReason() {
+        let req = PermissionRequest(
+            id: RequestID(rawValue: "req_99"),
+            blockID: BlockID(rawValue: "blk_1"),
+            sessionID: SessionID(rawValue: "ses_1"),
+            kind: .blockAccess(target: BlockID(rawValue: "blk_target_abcdef"), capabilities: [.input, .read]),
+            canonicalTarget: "blk_target_abcdef",
+            requestedScope: .ttl(900),
+            reason: "Need to inspect test output",
+            createdAt: Date(timeIntervalSince1970: 1_000)
+        )
+        let descriptor = PaneApprovalBannerDescriptor(request: req, queuedCount: 3)
+        #expect(descriptor.actionTitle == "Block access (input, read)")
+        #expect(descriptor.verifiedTarget == "block:blk_target_a")
+        #expect(descriptor.requestedScopeLabel == "15m")
+        #expect(descriptor.untrustedReason == "Need to inspect test output")
+        #expect(!descriptor.isOpenURL)
+        #expect(descriptor.queuedCount == 3)
     }
 }

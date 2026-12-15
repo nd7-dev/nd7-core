@@ -31,6 +31,7 @@ public final class PaneLayoutView: NSView {
     public var onToggleZoom: ((BlockID) -> Void)?
     public var onClose: ((BlockID) -> Void)?
     public var onResizeSplit: ((SplitID, Double) -> Void)?
+    public var onResolvePermission: ((RequestID, Bool, PermissionScope?) -> Void)?
     public var onLayoutChanged: (() -> Void)?
 
     /// Returns the frames and corner radii of all visible pane cards converted
@@ -100,7 +101,8 @@ public final class PaneLayoutView: NSView {
         blocks: [BlockID: Block],
         panes: [BlockID: TerminalPaneController],
         isSandboxed: Bool,
-        zoomedBlock: BlockID?
+        zoomedBlock: BlockID?,
+        pendingPermissionsByBlock: [BlockID: [PermissionRequest]] = [:]
     ) {
         let hadLayout = self.layout != nil
         let previousVisible = Set(cards.compactMap { $0.value.isHidden ? nil : $0.key })
@@ -125,6 +127,7 @@ public final class PaneLayoutView: NSView {
                     isZoomed: zoomedBlock == block
                 )
             }
+            card.setPendingPermissions(pendingPermissionsByBlock[block] ?? [])
             card.attachTerminal(pane.view)
             if card.superview !== self {
                 addSubview(card)
@@ -218,6 +221,9 @@ public final class PaneLayoutView: NSView {
         card.header.onSplit = { [weak self] axis in self?.onSplit?(block, axis) }
         card.header.onToggleZoom = { [weak self] in self?.onToggleZoom?(block) }
         card.header.onClose = { [weak self] in self?.onClose?(block) }
+        card.approvalBanner.onResolve = { [weak self] reqID, approved, scope in
+            self?.onResolvePermission?(reqID, approved, scope)
+        }
         cards[block] = card
         return card
     }

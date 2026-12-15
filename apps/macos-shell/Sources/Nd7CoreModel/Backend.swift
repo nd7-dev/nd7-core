@@ -27,6 +27,12 @@ public final class OutputSubscription {
     }
 }
 
+/// Which approval surface resolved an F6 permission request.
+public enum PermissionResolutionChannel: String, Sendable {
+    case macosApp = "macos_app"
+    case macosNotification = "macos_notification"
+}
+
 /// What the UI asks the server for. `LocalNd7Backend` stands in for `nd7d`
 /// until the real client exists.
 ///
@@ -90,6 +96,18 @@ public protocol Nd7Backend: AnyObject {
     /// Moves the focus to a block.
     func focusBlock(_ block: BlockID)
 
+    /// Pending interactive F6 permission requests across all sessions.
+    var pendingPermissions: [PermissionRequest] { get }
+
+    /// Resolves a pending F6 permission request (`permission.resolve` on `owner.sock`).
+    func resolvePermission(
+        _ requestID: RequestID,
+        approved: Bool,
+        scope: PermissionScope?,
+        channel: PermissionResolutionChannel,
+        note: String?
+    )
+
     /// Moves the focus to the pane next to the focused one (⌥⌘ and an arrow).
     func moveFocus(_ direction: FocusDirection, in window: WindowID)
 
@@ -110,4 +128,16 @@ public protocol Nd7Backend: AnyObject {
     func subscribeToOutput(
         of block: BlockID, handler: @escaping (Data) -> Void
     ) -> OutputSubscription
+}
+
+public extension Nd7Backend {
+    var pendingPermissions: [PermissionRequest] { [] }
+
+    func resolvePermission(
+        _ requestID: RequestID,
+        approved: Bool,
+        scope: PermissionScope?,
+        channel: PermissionResolutionChannel,
+        note: String?
+    ) {}
 }

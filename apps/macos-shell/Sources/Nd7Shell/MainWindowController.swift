@@ -163,6 +163,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self.paneLayout.focus(blockID)
             }
         }
+        notifications.onResolvePermission = { [weak self] requestID, approved, scope in
+            self?.backend.resolvePermission(
+                requestID,
+                approved: approved,
+                scope: scope,
+                channel: .macosNotification,
+                note: nil
+            )
+        }
         registry.onDesktopNotification = { [weak self] blockID, title, body in
             guard let self else { return }
             let isFocused = NSApp.isActive
@@ -330,6 +339,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         paneLayout.onResizeSplit = { [weak self] split, ratio in
             guard let self else { return }
             self.backend.setRatio(ratio, ofSplit: split, in: self.shown.id)
+        }
+        paneLayout.onResolvePermission = { [weak self] requestID, approved, scope in
+            self?.backend.resolvePermission(
+                requestID,
+                approved: approved,
+                scope: scope,
+                channel: .macosApp,
+                note: nil
+            )
         }
         paneLayout.onLayoutChanged = { [weak self] in
             self?.updateBaseTintMask()
@@ -1781,6 +1799,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if shown.id != target.id {
             shown.id = target.id
         }
+        let pendingPermissions = backend.pendingPermissions
+        let pendingByBlock = Dictionary(grouping: pendingPermissions, by: \.blockID)
         host.title = target.label
         paneLayout.show(
             layout: target.layout,
@@ -1789,17 +1809,25 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 panes[block] = registry.pane(for: block)
             },
             isSandboxed: backend.isSandboxed,
-            zoomedBlock: target.zoomedBlock
+            zoomedBlock: target.zoomedBlock,
+            pendingPermissionsByBlock: pendingByBlock
         )
         if switcherView == nil && quickActionsView == nil && railEditing.target == nil,
            let focused = target.focusedBlock
         {
             paneLayout.focus(focused)
         }
+        let isKeyAndActive = NSApp.isActive && host.isKeyWindow
         notifications.reconcile(
             sessions: backend.sessions,
             activeWindowID: shown.id,
-            isAppKeyAndActive: NSApp.isActive && host.isKeyWindow
+            isAppKeyAndActive: isKeyAndActive
+        )
+        notifications.reconcilePermissions(
+            pendingPermissions,
+            sessions: backend.sessions,
+            activeWindowID: shown.id,
+            isAppKeyAndActive: isKeyAndActive
         )
     }
 }

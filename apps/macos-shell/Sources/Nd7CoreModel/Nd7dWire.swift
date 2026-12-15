@@ -731,3 +731,173 @@ public struct Nd7dDataAttachResult: Decodable, Equatable, Sendable {
     public let cols: UInt16
     public let rows: UInt16
 }
+
+// MARK: - F6 Interactive Permission Request Wire Types
+
+public enum Nd7dPermissionKind: Decodable, Equatable, Sendable {
+    case writeAccess(path: String)
+    case blockAccess(targetBlock: String, capabilities: [String])
+    case openURL(url: String)
+    case unknown
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case path
+        case targetBlock = "target_block"
+        case capabilities
+        case url
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try c.decode(String.self, forKey: .type)
+        switch type {
+        case "write_access":
+            self = .writeAccess(path: try c.decode(String.self, forKey: .path))
+        case "block_access":
+            self = .blockAccess(
+                targetBlock: try c.decode(String.self, forKey: .targetBlock),
+                capabilities: (try? c.decode([String].self, forKey: .capabilities)) ?? []
+            )
+        case "open_url":
+            self = .openURL(url: try c.decode(String.self, forKey: .url))
+        default:
+            self = .unknown
+        }
+    }
+
+    public func toModel(canonicalTarget: String) -> PermissionKind {
+        switch self {
+        case let .writeAccess(path):
+            return .writeAccess(path: canonicalTarget.isEmpty ? path : canonicalTarget)
+        case let .blockAccess(targetBlock, capabilities):
+            let caps = Set(capabilities.compactMap(BlockCapability.init(rawValue:)))
+            return .blockAccess(target: BlockID(rawValue: targetBlock), capabilities: caps)
+        case let .openURL(url):
+            let parsed = URL(string: canonicalTarget) ?? URL(string: url) ?? URL(string: "https://invalid.local")!
+            return .openURL(parsed)
+        case .unknown:
+            return .writeAccess(path: canonicalTarget)
+        }
+    }
+}
+
+public enum Nd7dPermissionScope: Codable, Equatable, Sendable {
+    case once
+    case ttl(ttlSeconds: UInt64)
+    case session
+    case unknown
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case ttlSeconds = "ttl_seconds"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try c.decode(String.self, forKey: .type)
+        switch type {
+        case "once":
+            self = .once
+        case "ttl":
+            self = .ttl(ttlSeconds: (try? c.decode(UInt64.self, forKey: .ttlSeconds)) ?? 900)
+        case "session":
+            self = .session
+        default:
+            self = .unknown
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .once, .unknown:
+            try c.encode("once", forKey: .type)
+        case let .ttl(ttlSeconds):
+            try c.encode("ttl", forKey: .type)
+            try c.encode(ttlSeconds, forKey: .ttlSeconds)
+        case .session:
+            try c.encode("session", forKey: .type)
+        }
+    }
+
+    public init(from model: PermissionScope) {
+        switch model {
+        case .once: self = .once
+        case let .ttl(seconds): self = .ttl(ttlSeconds: UInt64(max(1, seconds.rounded())))
+        case .session: self = .session
+        }
+    }
+
+    public func toModel() -> PermissionScope {
+        switch self {
+        case .once, .unknown: .once
+        case let .ttl(ttlSeconds): .ttl(TimeInterval(ttlSeconds))
+        case .session: .session
+        }
+    }
+}
+
+public struct Nd7dPermissionRequestView: Decodable, Equatable, Sendable {
+    public let requestId: String
+    public let blockId: String
+    public let sessionId: String
+    public let sessionLabel: String?
+    public let kind: Nd7dPermissionKind
+    public let canonicalTarget: String
+    public let requestedScope: Nd7dPermissionScope
+    public let reason: String
+    public let createdAtMs: UInt64
+    public let deadlineMs: UInt64
+    public let status: String
+    public let grantedScope: Nd7dPermissionScope?
+
+    enum CodingKeys: String, CodingKey {
+        case requestId = "request_id"
+        case blockId = "block_id"
+        case sessionId = "session_id"
+        case sessionLabel = "session_label"
+        case kind
+        case canonicalTarget = "canonical_target"
+        case requestedScope = "requested_scope"
+        case reason
+        case createdAtMs = "created_at_ms"
+        case deadlineMs = "deadline_ms"
+        case status
+        case grantedScope = "granted_scope"
+    }
+
+    public func toPermissionRequest() -> PermissionRequest {
+        let resolvedStatus: PermissionStatus
+        switch status {
+        case "pending":
+            resolvedStatus = .pending
+        case "approved":
+            resolvedStatus = .approved(scope: (grantedScope ?? requestedScope).toModel())
+        case "denied":
+            resolvedStatus = .denied
+        case "cancelled":
+            resolvedStatus = .cancelled
+        case "timeout":
+            resolvedStatus = .timedOut
+        default:
+            resolvedStatus = .pending
+        }
+        return PermissionRequest(
+            id: RequestID(rawValue: requestId),
+            blockID: BlockID(rawValue: blockId),
+            sessionID: SessionID(rawValue: sessionId),
+            kind: kind.toModel(canonicalTarget: canonicalTarget),
+            canonicalTarget: canonicalTarget,
+            requestedScope: requestedScope.toModel(),
+            reason: reason,
+            createdAt: Date(timeIntervalSince1970: Double(createdAtMs) / 1000.0),
+            deadline: Date(timeIntervalSince1970: Double(deadlineMs) / 1000.0),
+            status: resolvedStatus
+        )
+    }
+}
+
+public struct Nd7dPermissionListResult: Decodable, Equatable, Sendable {
+    public let requests: [Nd7dPermissionRequestView]
+}
