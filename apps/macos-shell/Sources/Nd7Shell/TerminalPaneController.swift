@@ -64,6 +64,12 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
         surface.applyAppearance(appearance)
     }
 
+    /// Forces an immediate Metal frame render before a window or split
+    /// crossfade begins so a newly attached pane never flashes a stale drawable.
+    public func prepareForDisplay() {
+        (surface as? Nd7RenderSurface)?.renderForced()
+    }
+
     /// Stops listening to the block. Whoever made the pane calls this: the
     /// subscription belongs to the main actor and `deinit` does not run on it,
     /// so the pane cannot let go of it on its own.

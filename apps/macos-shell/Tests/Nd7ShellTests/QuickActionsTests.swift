@@ -189,6 +189,20 @@ struct QuickActionsTests {
         #expect(controller.runQuickAction(id: "view.toggle_headers"))
         #expect(settings.showPaneHeaders == !startHeaders)
 
+        // Per-stat sidebar footer toggles
+        let startCPU = settings.showCpuStat
+        let startRAM = settings.showRamStat
+        let startHeat = settings.showHeatStat
+        let startDisk = settings.showDiskStat
+        #expect(controller.runQuickAction(id: "view.toggle_stat_cpu"))
+        #expect(controller.runQuickAction(id: "view.toggle_stat_ram"))
+        #expect(controller.runQuickAction(id: "view.toggle_stat_heat"))
+        #expect(controller.runQuickAction(id: "view.toggle_stat_disk"))
+        #expect(settings.showCpuStat == !startCPU)
+        #expect(settings.showRamStat == !startRAM)
+        #expect(settings.showHeatStat == !startHeat)
+        #expect(settings.showDiskStat == !startDisk)
+
         // Windows cycling
         #expect(controller.runQuickAction(id: "windows.new"))
         #expect(backend.sessions[0].windows.count == 2)

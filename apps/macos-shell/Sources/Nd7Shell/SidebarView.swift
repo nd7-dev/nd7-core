@@ -227,6 +227,7 @@ struct SidebarView: View {
     let shown: ShownWindow
     let editing: RailEditingState
     let settings: AppSettings
+    let statsMonitor: SystemStatsMonitor
     let select: (WindowID) -> Void
     let toggleRail: () -> Void
     let toggleSwitcher: () -> Void
@@ -253,9 +254,41 @@ struct SidebarView: View {
         return .spring(response: 0.22 * motionMultiplier, dampingFraction: 0.84)
     }
 
+    private var listAnimation: Animation? {
+        guard motionMultiplier > 0 else { return nil }
+        return .spring(response: 0.24 * motionMultiplier, dampingFraction: 0.86)
+    }
+
     private var foldAnimation: Animation? {
         guard motionMultiplier > 0 else { return nil }
         return .spring(response: 0.20 * motionMultiplier, dampingFraction: 0.88)
+    }
+
+    private var rowTransition: AnyTransition {
+        guard motionMultiplier > 0 else { return .identity }
+        return .asymmetric(
+            insertion: .opacity
+                .combined(with: .move(edge: .top))
+                .combined(with: .scale(scale: 0.96, anchor: .top)),
+            removal: .opacity
+                .combined(with: .scale(scale: 0.96, anchor: .center))
+        )
+    }
+
+    private struct StructureEntry: Equatable {
+        let sessionID: SessionID
+        let folded: Bool
+        let windowIDs: [WindowID]
+    }
+
+    private var structureKey: [StructureEntry] {
+        backend.sessions.map { session in
+            StructureEntry(
+                sessionID: session.id,
+                folded: settings.isSessionFolded(session.id),
+                windowIDs: session.windows.map(\.id)
+            )
+        }
     }
 
     var body: some View {
@@ -351,6 +384,7 @@ struct SidebarView: View {
                             onFinishEditing: onFinishEditing,
                             onDestroy: { destroySession(session) }
                         )
+                        .transition(rowTransition)
 
                         if !folded {
                             ForEach(session.windows) { window in
@@ -375,11 +409,7 @@ struct SidebarView: View {
                                     onFinishEditing: onFinishEditing,
                                     onClose: { closeWindow(window.id, session.id) }
                                 )
-                                .transition(
-                                    motionMultiplier > 0
-                                        ? .opacity.combined(with: .move(edge: .top))
-                                        : .identity
-                                )
+                                .transition(rowTransition)
                                 .contextMenu {
                                     Button("Rename Window…") {
                                         editing.beginRenaming(window: window)
@@ -403,10 +433,17 @@ struct SidebarView: View {
                         }
                     }
                 }
+                .animation(listAnimation, value: structureKey)
                 .animation(selectionAnimation, value: shown.id)
                 .padding(.horizontal, 6)
                 .padding(.bottom, 8)
             }
+
+            SystemStatsFooterView(
+                monitor: statsMonitor,
+                settings: settings,
+                theme: theme
+            )
 
             HStack(spacing: 7) {
                 AimMarkView(size: 15, darkMode: theme.isDark)
@@ -463,19 +500,31 @@ private struct SessionHeaderRow: View {
         }
     }
 
+    private var hoverAnimation: Animation? {
+        animationStyle.isEnabled
+            ? .easeOut(duration: 0.12 * animationStyle.durationMultiplier)
+            : nil
+    }
+
     var body: some View {
+        let showAddButton = hovered && !isEditing
         HStack(spacing: 5) {
-            Image(systemName: "chevron.right")
-                .font(.system(size: 8.5, weight: .bold))
-                .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.65 : 0.38))
-                .rotationEffect(.degrees(folded ? 0 : 90))
-                .animation(
-                    animationStyle.isEnabled
-                        ? .easeOut(duration: 0.14 * animationStyle.durationMultiplier)
-                        : nil,
-                    value: folded
-                )
-                .frame(width: 11, height: 11)
+            Button(action: onToggleFold) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.65 : 0.38))
+                    .animation(hoverAnimation, value: hovered)
+                    .rotationEffect(.degrees(folded ? 0 : 90))
+                    .animation(
+                        animationStyle.isEnabled
+                            ? .easeOut(duration: 0.14 * animationStyle.durationMultiplier)
+                            : nil,
+                        value: folded
+                    )
+                    .frame(width: 14, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
             if isEditing {
                 FocusableTextField(
@@ -491,9 +540,8 @@ private struct SessionHeaderRow: View {
                     onEscape: { cancelRename() },
                     onBlur: { commitRename() }
                 )
-                .frame(height: 17)
+                .frame(height: 16)
                 .padding(.horizontal, 4)
-                .padding(.vertical, 1)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(theme.foregroundColor.opacity(0.12))
@@ -502,6 +550,7 @@ private struct SessionHeaderRow: View {
                 Text(session.label)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.68 : 0.45))
+                    .animation(hoverAnimation, value: hovered)
                     .lineLimit(1)
             }
 
@@ -553,21 +602,25 @@ private struct SessionHeaderRow: View {
                     )
             }
 
-            if hovered && !isEditing {
-                Button(action: onNewWindow) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(theme.foregroundColor.opacity(0.62))
-                        .frame(width: 16, height: 16)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("New Window in \(session.label)")
+            // Keep the add button permanently in layout so hovering never shifts
+            // row height or width; only opacity/hit-testing transitions.
+            Button(action: onNewWindow) {
+                Image(systemName: "plus")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.62))
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .opacity(showAddButton ? 1 : 0)
+            .allowsHitTesting(showAddButton)
+            .animation(hoverAnimation, value: showAddButton)
+            .help("New Window in \(session.label)")
         }
+        .frame(height: 18)
         .padding(.horizontal, 8)
-        .padding(.top, 9)
-        .padding(.bottom, 3)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .onTapGesture(count: 2) {
@@ -655,7 +708,14 @@ private struct WindowRow: View {
         editing.target == .window(window.id)
     }
 
+    private var hoverAnimation: Animation? {
+        animationStyle.isEnabled
+            ? .easeOut(duration: 0.12 * animationStyle.durationMultiplier)
+            : nil
+    }
+
     var body: some View {
+        let showCloseButton = hovered && !isEditing
         HStack(spacing: 8) {
             ProgramIcon(program: program, preferredFontFamily: preferredFontFamily)
             if isEditing {
@@ -674,7 +734,6 @@ private struct WindowRow: View {
                 )
                 .frame(height: 18)
                 .padding(.horizontal, 4)
-                .padding(.vertical, 1)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(theme.foregroundColor.opacity(0.12))
@@ -685,43 +744,55 @@ private struct WindowRow: View {
                     .foregroundStyle(theme.foregroundColor.opacity(selected ? 0.96 : 0.74))
                     .lineLimit(1)
             }
-            Spacer(minLength: 8)
-            if pendingPermissionCount > 0 {
-                HStack(spacing: 3) {
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    if pendingPermissionCount > 1 {
-                        Text("\(pendingPermissionCount)")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+            Spacer(minLength: 4)
+            // Trailing slot hosting either the pending-permission badge,
+            // attention/busy glyph, or the hover close button so hovering never
+            // shifts row height or width.
+            ZStack(alignment: .trailing) {
+                if pendingPermissionCount > 0 {
+                    HStack(spacing: 3) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        if pendingPermissionCount > 1 {
+                            Text("\(pendingPermissionCount)")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        }
                     }
+                    .foregroundStyle(Color(red: 0.96, green: 0.66, blue: 0.19))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule()
+                            .fill(Color(red: 0.96, green: 0.66, blue: 0.19).opacity(0.18))
+                    )
+                    .opacity(showCloseButton ? 0 : 1)
+                    .allowsHitTesting(!showCloseButton)
+                    .animation(hoverAnimation, value: showCloseButton)
+                    .help("Pending permission approval")
+                } else if showBusy {
+                    Group {
+                        if attentionState == .blocked {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Color.orange)
+                                .help("Waiting for input or approval")
+                        } else if attentionState == .working || isBusy {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(theme.cursorColor)
+                                .symbolEffect(.variableColor.iterative)
+                        } else if attentionState == .done && !selected {
+                            Circle()
+                                .fill(Color(red: 0.14, green: 0.63, blue: 0.28))
+                                .frame(width: 6, height: 6)
+                                .help("Completed")
+                        }
+                    }
+                    .opacity(showCloseButton ? 0 : 1)
+                    .allowsHitTesting(!showCloseButton)
+                    .animation(hoverAnimation, value: showCloseButton)
                 }
-                .foregroundStyle(Color(red: 0.96, green: 0.66, blue: 0.19))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1.5)
-                .background(
-                    Capsule()
-                        .fill(Color(red: 0.96, green: 0.66, blue: 0.19).opacity(0.18))
-                )
-                .help("Pending permission approval")
-            } else if showBusy {
-                if attentionState == .blocked {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.orange)
-                        .help("Waiting for input or approval")
-                } else if attentionState == .working || isBusy {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(theme.cursorColor)
-                        .symbolEffect(.variableColor.iterative)
-                } else if attentionState == .done && !selected {
-                    Circle()
-                        .fill(Color(red: 0.14, green: 0.63, blue: 0.28))
-                        .frame(width: 6, height: 6)
-                        .help("Completed")
-                }
-            }
-            if hovered && !isEditing {
+
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
@@ -730,11 +801,16 @@ private struct WindowRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .opacity(showCloseButton ? 1 : 0)
+                .allowsHitTesting(showCloseButton)
+                .animation(hoverAnimation, value: showCloseButton)
                 .help("Close Window")
             }
+            .frame(minWidth: 18, minHeight: 18, maxHeight: 18, alignment: .trailing)
         }
+        .frame(height: 20)
         .padding(.horizontal, 9)
-        .padding(.vertical, 5.5)
+        .padding(.vertical, 5)
         .background {
             if selected {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -744,24 +820,21 @@ private struct WindowRow: View {
                             .strokeBorder(theme.sidebarSelectionBorderColor, lineWidth: 0.75)
                     )
                     .matchedGeometryEffect(id: "activeWindowPill", in: selectionNamespace)
-            } else if hovered {
+            } else {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(theme.foregroundColor.opacity(0.05))
+                    .fill(theme.foregroundColor.opacity(hovered ? 0.055 : 0))
+                    .animation(hoverAnimation, value: hovered)
             }
         }
-        .animation(
-            animationStyle.isEnabled
-                ? .easeOut(duration: 0.12 * animationStyle.durationMultiplier)
-                : nil,
-            value: hovered
-        )
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
-        .onTapGesture(count: 2) {
-            editing.beginRenaming(window: window)
-        }
-        .onTapGesture(count: 1) {
-            if !isEditing {
+        // Use a single tap gesture instead of pairing count:1 + count:2 so
+        // SwiftUI never waits for macOS's doubleClickInterval (~0.4–0.5 s)
+        // before selecting the clicked window.
+        .onTapGesture {
+            if (NSApp.currentEvent?.clickCount ?? 1) >= 2 {
+                editing.beginRenaming(window: window)
+            } else if !isEditing {
                 onSelect()
             }
         }

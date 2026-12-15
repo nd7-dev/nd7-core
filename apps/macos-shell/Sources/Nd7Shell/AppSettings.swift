@@ -28,6 +28,11 @@ public final class AppSettings {
         static let backgroundBlur = "aim.settings.backgroundBlur"
         static let blurRadius = "aim.settings.blurRadius"
         static let animationStyle = "aim.settings.animationStyle"
+        static let showCpuStat = "aim.settings.stats.cpu"
+        static let showRamStat = "aim.settings.stats.ram"
+        static let showHeatStat = "aim.settings.stats.heat"
+        static let showDiskStat = "aim.settings.stats.disk"
+        static let statsIntervalSeconds = "aim.settings.stats.intervalSeconds"
         static let foldedSessionIDs = "aim.settings.foldedSessionIDs"
     }
 
@@ -217,6 +222,70 @@ public final class AppSettings {
         didSet { defaults.set(showBusyIndicators, forKey: Keys.showBusyIndicators) }
     }
 
+    public var showCpuStat: Bool {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(showCpuStat, forKey: Keys.showCpuStat)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+
+    public var showRamStat: Bool {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(showRamStat, forKey: Keys.showRamStat)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+
+    public var showHeatStat: Bool {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(showHeatStat, forKey: Keys.showHeatStat)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+
+    public var showDiskStat: Bool {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(showDiskStat, forKey: Keys.showDiskStat)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+
+    public var statsIntervalSeconds: Double {
+        didSet {
+            let clamped = AimConfig.Stats.clampInterval(statsIntervalSeconds)
+            if clamped != statsIntervalSeconds {
+                statsIntervalSeconds = clamped
+                return
+            }
+            if !isApplyingConfig {
+                defaults.set(statsIntervalSeconds, forKey: Keys.statsIntervalSeconds)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+
+    public var hasAnySystemStatEnabled: Bool {
+        showCpuStat || showRamStat || showHeatStat || showDiskStat
+    }
+
+    public var statsConfig: AimConfig.Stats {
+        AimConfig.Stats(
+            cpu: showCpuStat,
+            ram: showRamStat,
+            heat: showHeatStat,
+            disk: showDiskStat,
+            intervalSeconds: statsIntervalSeconds
+        )
+    }
+
     public var showPaneHeaders: Bool {
         didSet { defaults.set(showPaneHeaders, forKey: Keys.showPaneHeaders) }
     }
@@ -318,6 +387,23 @@ public final class AppSettings {
         self.keybindings = loaded.config.keybindings
 
         self.showBusyIndicators = defaults.object(forKey: Keys.showBusyIndicators) as? Bool ?? true
+        if loaded.fileExisted {
+            self.showCpuStat = loaded.config.stats.cpu
+            self.showRamStat = loaded.config.stats.ram
+            self.showHeatStat = loaded.config.stats.heat
+            self.showDiskStat = loaded.config.stats.disk
+            self.statsIntervalSeconds = AimConfig.Stats.clampInterval(loaded.config.stats.intervalSeconds)
+        } else {
+            self.showCpuStat = defaults.object(forKey: Keys.showCpuStat) as? Bool ?? loaded.config.stats.cpu
+            self.showRamStat = defaults.object(forKey: Keys.showRamStat) as? Bool ?? loaded.config.stats.ram
+            self.showHeatStat = defaults.object(forKey: Keys.showHeatStat) as? Bool ?? loaded.config.stats.heat
+            self.showDiskStat = defaults.object(forKey: Keys.showDiskStat) as? Bool ?? loaded.config.stats.disk
+            if let storedInterval = defaults.object(forKey: Keys.statsIntervalSeconds) as? Double {
+                self.statsIntervalSeconds = AimConfig.Stats.clampInterval(storedInterval)
+            } else {
+                self.statsIntervalSeconds = AimConfig.Stats.clampInterval(loaded.config.stats.intervalSeconds)
+            }
+        }
         self.showPaneHeaders = defaults.object(forKey: Keys.showPaneHeaders) as? Bool ?? true
         self.closeOnCleanExit = defaults.object(forKey: Keys.closeOnCleanExit) as? Bool ?? true
         self.foldedSessionIDs = Set(defaults.stringArray(forKey: Keys.foldedSessionIDs) ?? [])
@@ -403,6 +489,11 @@ public final class AppSettings {
             copyOnSelect = result.config.terminal.copyOnSelect
             optionAsAlt = result.config.terminal.optionAsAlt
             macosEditingShortcuts = result.config.terminal.macosEditingShortcuts
+            showCpuStat = result.config.stats.cpu
+            showRamStat = result.config.stats.ram
+            showHeatStat = result.config.stats.heat
+            showDiskStat = result.config.stats.disk
+            statsIntervalSeconds = AimConfig.Stats.clampInterval(result.config.stats.intervalSeconds)
             notificationsEnabled = result.config.notifications.enabled
             notificationsSound = result.config.notifications.sound
             notificationsDockBadge = result.config.notifications.dockBadge
@@ -454,6 +545,11 @@ public final class AppSettings {
         config.terminal.copyOnSelect = copyOnSelect
         config.terminal.optionAsAlt = optionAsAlt
         config.terminal.macosEditingShortcuts = macosEditingShortcuts
+        config.stats.cpu = showCpuStat
+        config.stats.ram = showRamStat
+        config.stats.heat = showHeatStat
+        config.stats.disk = showDiskStat
+        config.stats.intervalSeconds = AimConfig.Stats.clampInterval(statsIntervalSeconds)
         config.notifications.enabled = notificationsEnabled
         config.notifications.sound = notificationsSound
         config.notifications.dockBadge = notificationsDockBadge
@@ -563,6 +659,11 @@ public final class AppSettings {
         notificationsOnOsc = true
         notificationsWhenFocused = false
         showBusyIndicators = true
+        showCpuStat = true
+        showRamStat = true
+        showHeatStat = true
+        showDiskStat = true
+        statsIntervalSeconds = AimConfig.Stats.defaultIntervalSeconds
         showPaneHeaders = true
         closeOnCleanExit = true
         isApplyingConfig = false
@@ -576,6 +677,11 @@ public final class AppSettings {
         defaults.set(animationStyle.rawValue, forKey: Keys.animationStyle)
         defaults.set(cursorStyle.rawValue, forKey: Keys.cursorStyle)
         defaults.set(cursorBlink, forKey: Keys.cursorBlink)
+        defaults.set(showCpuStat, forKey: Keys.showCpuStat)
+        defaults.set(showRamStat, forKey: Keys.showRamStat)
+        defaults.set(showHeatStat, forKey: Keys.showHeatStat)
+        defaults.set(showDiskStat, forKey: Keys.showDiskStat)
+        defaults.set(statsIntervalSeconds, forKey: Keys.statsIntervalSeconds)
         persistConfigNow()
     }
 

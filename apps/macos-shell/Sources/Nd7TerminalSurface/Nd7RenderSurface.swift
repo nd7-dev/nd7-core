@@ -888,7 +888,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         updateRefreshInterval()
         renderLink?.invalidate()
         renderLink = nil
-        if needsRender {
+        guard window != nil else { return }
+        if bounds.width >= 1, bounds.height >= 1 {
+            // Re-attaching a previously hidden window's CAMetalLayer can leave
+            // its drawable stale if bounds did not change; render a fresh frame
+            // immediately so window-switch crossfades never show a torn/blank pane.
+            needsRender = false
+            renderForced()
+        } else if needsRender {
             needsRender = false
             renderFrame()
         }

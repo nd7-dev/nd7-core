@@ -2,6 +2,16 @@ import AppKit
 
 import Nd7CoreModel
 
+/// Describes why the visible pane set changed so `PaneLayoutView` can pick the
+/// matching motion choreography (directional split glide, Liquid Glass lift-in
+/// for newly created windows/sessions, or a crisp crossfade on window switch).
+public enum PaneTransitionHint: Equatable, Sendable {
+    case automatic
+    case newWindow
+    case newSession
+    case switchWindow
+}
+
 /// A draggable divider between the two halves of a split, in AppKit view
 /// coordinates (y growing upward).
 public struct SplitDivider: Equatable, Sendable {
@@ -51,6 +61,7 @@ public final class PaneLayoutView: NSView {
     private var showHeaders: Bool = true
     private var panes: [BlockID: TerminalPaneController] = [:]
     private var cards: [BlockID: PaneCardView] = [:]
+    private var departingCards: [BlockID: PaneCardView] = [:]
     private var dividerViews: [SplitID: SplitDividerView] = [:]
 
     /// Internal breathing room inside each pane around the terminal canvas.
@@ -102,16 +113,47 @@ public final class PaneLayoutView: NSView {
         panes: [BlockID: TerminalPaneController],
         isSandboxed: Bool,
         zoomedBlock: BlockID?,
+        transition: PaneTransitionHint = .automatic,
         pendingPermissionsByBlock: [BlockID: [PermissionRequest]] = [:]
     ) {
         let hadLayout = self.layout != nil
         let previousVisible = Set(cards.compactMap { $0.value.isHidden ? nil : $0.key })
         let previousZoom = self.zoomedBlock
+        let nextVisible = Set(Self.effectiveLayout(of: layout, zoomed: zoomedBlock).leaves)
+        let shouldAnimate = hadLayout
+            && window?.isVisible == true
+            && animationStyle.isEnabled
+            && (previousVisible != nextVisible || previousZoom != zoomedBlock)
+
+        // Cancel any in-flight departing animations cleanly before re-attaching
+        // incoming panes so rapid switching (A -> B -> A) never double-attaches
+        // a terminal view or leaves stale ghost cards behind.
+        flushDepartingCards()
+
+        let isWindowSwitch = !previousVisible.isEmpty
+            && previousVisible.isDisjoint(with: nextVisible)
+        let isCreation = transition == .newWindow || transition == .newSession
+        let departingDuration: Double = (isWindowSwitch && !isCreation)
+            ? 0.18 * animationStyle.durationMultiplier
+            : 0.16 * animationStyle.durationMultiplier
 
         for (block, card) in cards where panes[block] == nil {
-            card.detachTerminal()
-            card.removeFromSuperview()
+            let wasVisible = !card.isHidden && card.frame.width > 1 && card.frame.height > 1
             cards[block] = nil
+            if shouldAnimate && wasVisible {
+                // Keep the departing card's live Metal pixels intact while it
+                // fades smoothly behind the incoming window/sibling, then detach
+                // and remove on completion (zero blank flash or visual tear).
+                animateDepartingCard(
+                    card,
+                    for: block,
+                    duration: departingDuration,
+                    targetScale: isWindowSwitch ? 0.988 : 0.965
+                )
+            } else {
+                card.detachTerminal()
+                card.removeFromSuperview()
+            }
         }
         self.layout = layout
         self.zoomedBlock = zoomedBlock
@@ -133,13 +175,43 @@ public final class PaneLayoutView: NSView {
                 addSubview(card)
             }
         }
-        let nextVisible = Set(Self.effectiveLayout(of: layout, zoomed: zoomedBlock).leaves)
-        let shouldAnimate = hadLayout
-            && window != nil
-            && animationStyle.isEnabled
-            && (previousVisible != nextVisible || previousZoom != zoomedBlock)
-        layOutPanes(animated: shouldAnimate)
+        layOutPanes(
+            animated: shouldAnimate,
+            previousVisible: previousVisible,
+            transition: transition
+        )
         updateFocusAppearance()
+    }
+
+    /// Computes the directional starting offset (in AppKit coordinates, where y
+    /// grows upward) for a newly inserted pane so it glides cleanly away from
+    /// its parent split seam, or lifts gently upward for a new single-pane
+    /// window/session.
+    public static func splitEntranceOffset(for block: BlockID, in layout: SplitNode) -> CGVector {
+        if let offset = deepestSplitOffset(for: block, in: layout) {
+            return offset
+        }
+        return CGVector(dx: 0, dy: -10)
+    }
+
+    private static func deepestSplitOffset(for block: BlockID, in node: SplitNode) -> CGVector? {
+        guard case let .split(_, axis, _, first, second) = node else { return nil }
+        let inFirst = first.leaves.contains(block)
+        let inSecond = second.leaves.contains(block)
+        guard inFirst || inSecond else { return nil }
+
+        let child = inFirst ? first : second
+        if let deeper = deepestSplitOffset(for: block, in: child) {
+            return deeper
+        }
+        let distance: CGFloat = 18
+        switch axis {
+        case .horizontal:
+            return inSecond ? CGVector(dx: -distance, dy: 0) : CGVector(dx: distance, dy: 0)
+        case .vertical:
+            // In AppKit y grows upward: `first` is top, `second` is bottom.
+            return inSecond ? CGVector(dx: 0, dy: distance) : CGVector(dx: 0, dy: -distance)
+        }
     }
 
     /// The layout actually drawn: a zoomed block fills the window on its own
@@ -228,7 +300,11 @@ public final class PaneLayoutView: NSView {
         return card
     }
 
-    private func layOutPanes(animated: Bool = false) {
+    private func layOutPanes(
+        animated: Bool = false,
+        previousVisible: Set<BlockID> = [],
+        transition: PaneTransitionHint = .automatic
+    ) {
         guard let layout else { return }
         let active = Self.effectiveLayout(of: layout, zoomed: zoomedBlock)
         // Each popped-up Liquid Glass pane sits over the translucent base
@@ -248,25 +324,43 @@ public final class PaneLayoutView: NSView {
         }
 
         if animated {
-            let duration = 0.16 * animationStyle.durationMultiplier
+            let nextVisible = Set(frames.keys)
+            let isWindowChange = !previousVisible.isEmpty && previousVisible.isDisjoint(with: nextVisible)
+            let isCreation = transition == .newWindow || transition == .newSession
+            let baseDuration: Double = (isWindowChange && !isCreation) ? 0.18 : 0.22
+            let duration = baseDuration * animationStyle.durationMultiplier
+            let timing = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+
+            var enteringBlocks: [BlockID] = []
             for (block, card) in cards {
                 if let frame = frames[block] {
-                    let wasHiddenOrZero = card.isHidden || card.frame.width < 1 || card.frame.height < 1
+                    let isEntering = card.isHidden
+                        || card.frame.width < 1
+                        || card.frame.height < 1
+                        || !previousVisible.contains(block)
                     card.isHidden = false
-                    if wasHiddenOrZero {
+                    if isEntering {
                         card.frame = frame
-                        card.alphaValue = 0
+                        card.alphaValue = 1
+                        enteringBlocks.append(block)
                     }
                 } else {
                     card.isHidden = true
                 }
             }
+
+            // Ensure every entering terminal surface has rendered its fresh
+            // Metal drawable at the target size before starting the crossfade.
+            for block in enteringBlocks {
+                panes[block]?.prepareForDisplay()
+            }
+
             NSAnimationContext.runAnimationGroup({ context in
                 context.duration = duration
-                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                context.timingFunction = timing
                 context.allowsImplicitAnimation = true
                 for (block, card) in cards {
-                    if let frame = frames[block] {
+                    if let frame = frames[block], !enteringBlocks.contains(block) {
                         card.animator().frame = frame
                         card.animator().alphaValue = 1
                     }
@@ -276,6 +370,38 @@ public final class PaneLayoutView: NSView {
                     self?.onLayoutChanged?()
                 }
             })
+
+            for block in enteringBlocks {
+                guard let card = cards[block] else { continue }
+                if isWindowChange && !isCreation {
+                    animateCardEntrance(
+                        card,
+                        offset: CGVector(dx: 0, dy: 0),
+                        initialScale: 0.988,
+                        initialOpacity: 0,
+                        duration: duration,
+                        timing: timing
+                    )
+                } else if isCreation {
+                    animateCardEntrance(
+                        card,
+                        offset: CGVector(dx: 0, dy: -10),
+                        initialScale: 0.972,
+                        initialOpacity: 0,
+                        duration: duration,
+                        timing: timing
+                    )
+                } else {
+                    animateCardEntrance(
+                        card,
+                        offset: Self.splitEntranceOffset(for: block, in: active),
+                        initialScale: 0.96,
+                        initialOpacity: 0,
+                        duration: duration,
+                        timing: timing
+                    )
+                }
+            }
         } else {
             for (block, card) in cards {
                 if let frame = frames[block] {
@@ -303,6 +429,98 @@ public final class PaneLayoutView: NSView {
             }
         }
         onLayoutChanged?()
+    }
+
+    private func animateCardEntrance(
+        _ card: PaneCardView,
+        offset: CGVector,
+        initialScale: CGFloat,
+        initialOpacity: Float,
+        duration: Double,
+        timing: CAMediaTimingFunction
+    ) {
+        card.wantsLayer = true
+        guard let layer = card.layer else { return }
+
+        let bounds = layer.bounds
+        let cx = bounds.midX
+        let cy = bounds.midY
+        var start = CATransform3DIdentity
+        start = CATransform3DTranslate(start, cx + offset.dx, cy + offset.dy, 0)
+        start = CATransform3DScale(start, initialScale, initialScale, 1)
+        start = CATransform3DTranslate(start, -cx, -cy, 0)
+
+        let transformAnim = CABasicAnimation(keyPath: "transform")
+        transformAnim.fromValue = NSValue(caTransform3D: start)
+        transformAnim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        transformAnim.duration = duration
+        transformAnim.timingFunction = timing
+        layer.add(transformAnim, forKey: "aimPaneEntranceTransform")
+
+        let opacityAnim = CABasicAnimation(keyPath: "opacity")
+        opacityAnim.fromValue = initialOpacity
+        opacityAnim.toValue = Float(1)
+        opacityAnim.duration = duration * 0.85
+        opacityAnim.timingFunction = timing
+        layer.add(opacityAnim, forKey: "aimPaneEntranceOpacity")
+    }
+
+    private func flushDepartingCards() {
+        guard !departingCards.isEmpty else { return }
+        let stale = departingCards
+        departingCards.removeAll()
+        for (_, card) in stale {
+            card.layer?.removeAllAnimations()
+            card.detachTerminal()
+            card.removeFromSuperview()
+        }
+    }
+
+    private func animateDepartingCard(
+        _ card: PaneCardView,
+        for block: BlockID,
+        duration: Double,
+        targetScale: CGFloat
+    ) {
+        // Place the departing card behind live panes so expanding siblings or
+        // incoming windows crossfade cleanly over its rendered terminal frame.
+        departingCards[block] = card
+        card.removeFromSuperview()
+        addSubview(card, positioned: .below, relativeTo: nil)
+        card.wantsLayer = true
+
+        if let layer = card.layer {
+            let bounds = layer.bounds
+            let cx = bounds.midX
+            let cy = bounds.midY
+            var end = CATransform3DIdentity
+            end = CATransform3DTranslate(end, cx, cy, 0)
+            end = CATransform3DScale(end, targetScale, targetScale, 1)
+            end = CATransform3DTranslate(end, -cx, -cy, 0)
+
+            let scaleAnim = CABasicAnimation(keyPath: "transform")
+            scaleAnim.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+            scaleAnim.toValue = NSValue(caTransform3D: end)
+            scaleAnim.duration = duration
+            scaleAnim.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+            scaleAnim.fillMode = .forwards
+            scaleAnim.isRemovedOnCompletion = false
+            layer.add(scaleAnim, forKey: "aimPaneDepartScale")
+        }
+
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+            card.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.departingCards[block] === card else { return }
+                self.departingCards[block] = nil
+                card.layer?.removeAllAnimations()
+                card.detachTerminal()
+                card.removeFromSuperview()
+            }
+        })
     }
 
     private func makeDividerView(for divider: SplitDivider) -> SplitDividerView {
@@ -426,7 +644,7 @@ private final class SplitDividerView: NSView {
         indicator.wantsLayer = true
         indicator.layer?.cornerRadius = 1.5
         indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
-        indicator.isHidden = true
+        indicator.alphaValue = 0
         addSubview(indicator)
     }
 
@@ -504,7 +722,12 @@ private final class SplitDividerView: NSView {
     }
 
     private func updateIndicatorVisibility() {
-        indicator.isHidden = !(hovered || dragging)
+        let target: CGFloat = (hovered || dragging) ? 1 : 0
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            indicator.animator().alphaValue = target
+        }
     }
 
     private func layOutIndicator() {
