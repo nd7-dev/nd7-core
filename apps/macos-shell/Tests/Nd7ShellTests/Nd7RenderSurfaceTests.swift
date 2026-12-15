@@ -315,4 +315,19 @@ struct Nd7RenderSurfaceTests {
         )
         #expect(notchLines == 1)
     }
+
+    @Test func suppressFeedAnswerbackDropsDuplicateVTQueryRepliesWhileKeepingUserInput() {
+        let (surface, recorder) = surfaceAndRecorder()
+        surface.suppressFeedAnswerback = true
+
+        // Queries like DSR CPR (`ESC [ 6 n`) and DA1 (`ESC [ c`) are already
+        // answered by nd7d on the server side; feeding them to the attached GUI
+        // surface must not emit duplicate replies back to the PTY.
+        surface.feed(Data("\u{1B}[6n\u{1B}[c".utf8))
+        #expect(recorder.input.isEmpty)
+
+        // User-initiated input (typing) must still be forwarded.
+        surface.insertText("hello", replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(recorder.input == Data("hello".utf8))
+    }
 }

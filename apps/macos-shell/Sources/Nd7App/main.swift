@@ -56,7 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             optionAsAlt: settings.optionAsAlt.renderCode,
             macosEditingShortcuts: settings.macosEditingShortcuts,
             backgroundOpacity: settings.opacity,
-            scrollbackBytes: scrollbackBytes
+            scrollbackBytes: scrollbackBytes,
+            suppressFeedAnswerback: backend is Nd7dBackend
         )
 
         let controller = MainWindowController(

@@ -22,8 +22,10 @@ use bytes::Bytes;
 use nd7_core::agent_config;
 use nd7_proto::{id::BlockId, methods::CaptureFormat};
 use nd7term::{
-    Config as TermConfig, Event as TermEvent, Terminal,
+    Config as TermConfig, Event as TermEvent, EventCollector, Terminal,
     formatter::{Format, FormatterOptions, extras, format_terminal},
+    grid::{ColorScheme, DeviceAttributes},
+    size_report::Size as SizeReportSize,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -357,6 +359,23 @@ impl Drop for BlockRuntime {
     }
 }
 
+/// Builds the daemon's authoritative `EventCollector` for answering VT queries
+/// (`DSR`, `DA1`/`DA2`, `XTVERSION`, `CSI ? u`, color scheme, size) once on the
+/// server side so attached GUI clients never emit duplicate answerback.
+fn daemon_event_collector(cols: u16, rows: u16) -> EventCollector {
+    let mut collector = EventCollector::new();
+    collector.device_attributes = Some(DeviceAttributes::default());
+    collector.xtversion = Some(format!("nd7d {}", env!("CARGO_PKG_VERSION")));
+    collector.color_scheme = Some(ColorScheme::Dark);
+    collector.size = Some(SizeReportSize {
+        rows,
+        columns: cols,
+        cell_width: 0,
+        cell_height: 0,
+    });
+    collector
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pty_reader_loop(
     block_id: BlockId,
@@ -424,8 +443,9 @@ fn pty_reader_loop(
                     let mut pty_replies = Vec::new();
                     {
                         let mut term = terminal.lock().expect("terminal lock poisoned");
-                        let events = term.feed_events(&chunk);
-                        for ev in events {
+                        let mut collector = daemon_event_collector(term.cols(), term.rows());
+                        term.feed_with_effects(&chunk, &mut collector);
+                        for ev in collector.take_events() {
                             match ev {
                                 TermEvent::TitleChanged(new_title) => {
                                     if let Ok(mut t) = title.lock() {
@@ -715,5 +735,21 @@ mod tests {
         assert!(args.ends_with(&["-p".to_owned(), "hi".to_owned()]));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn daemon_event_collector_answers_dsr_and_da1() {
+        let mut term = Terminal::new(TermConfig::new(80, 24));
+        let mut collector = daemon_event_collector(80, 24);
+        term.feed_with_effects(b"\x1b[6n\x1b[c", &mut collector);
+        let mut replied = Vec::new();
+        for ev in collector.take_events() {
+            if let TermEvent::WritePty(bytes) = ev {
+                replied.extend_from_slice(&bytes);
+            }
+        }
+        let s = String::from_utf8_lossy(&replied);
+        assert!(s.contains("\x1b[1;1R"), "expected DSR CPR reply, got {s:?}");
+        assert!(s.contains("\x1b[?") && s.ends_with('c'), "expected DA1 reply, got {s:?}");
     }
 }

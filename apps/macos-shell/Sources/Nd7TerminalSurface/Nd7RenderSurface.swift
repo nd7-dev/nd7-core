@@ -242,6 +242,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// sub-pixel momentum tail ticks never turn into runaway line steps.
     private var scrollAccumulator = ScrollAccumulator()
 
+    /// When `true` (used when backed by `nd7d`, which already owns the PTY and
+    /// answers VT queries on the server side), `write_pty` replies emitted
+    /// during `feed(_:)` are dropped so queries like `ESC [ 6 n` (CPR) are
+    /// never answered twice and leaked into the shell after a TUI exits.
+    public var suppressFeedAnswerback: Bool
+
+    /// `true` while `nd7_surface_feed` is executing synchronously on the main thread.
+    private var isFeedingOutput = false
+
     /// The text an input method is composing, empty when none is in flight.
     private var markedText = ""
 
@@ -269,6 +278,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         macosEditingShortcuts: Bool = true,
         backgroundOpacity: Double = 1.0,
         scrollbackBytes: UInt = 10 * 1024 * 1024,
+        suppressFeedAnswerback: Bool = false,
         sharedContext: SharedRenderContext? = nil,
         onFrameOnScreen: (@Sendable (UInt64, CFTimeInterval) -> Void)?
     ) {
@@ -278,6 +288,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         self.macosEditingShortcuts = macosEditingShortcuts
         self.backgroundOpacity = Self.clampOpacity(backgroundOpacity)
         self.initialScrollbackBytes = scrollbackBytes
+        self.suppressFeedAnswerback = suppressFeedAnswerback
         super.init(frame: frameRect)
         self.fontSize = fontSize
         metalLayer.onPresented = onFrameOnScreen
@@ -365,6 +376,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                 MainActor.assumeIsolated {
                     let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
                         .takeUnretainedValue()
+                    if surface.suppressFeedAnswerback && surface.isFeedingOutput {
+                        return
+                    }
                     let data = Data(UnsafeBufferPointer(start: bytes, count: Int(length)))
                     surface.delegate?.surface(surface, didProduceInput: data)
                 }
@@ -469,6 +483,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         if onFramePresented != nil {
             lastFedChunk = vtBytes
         }
+        isFeedingOutput = true
+        defer { isFeedingOutput = false }
         vtBytes.withUnsafeBytes { raw in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             _ = nd7_surface_feed(surface, base, UInt(vtBytes.count))
@@ -1163,6 +1179,7 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
     public var macosEditingShortcuts: Bool
     public var backgroundOpacity: Double
     public var scrollbackBytes: UInt
+    public var suppressFeedAnswerback: Bool
 
     public init(
         fontFamily: String? = nil,
@@ -1170,7 +1187,8 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
         optionAsAlt: Int32 = 2,
         macosEditingShortcuts: Bool = true,
         backgroundOpacity: Double = 1.0,
-        scrollbackBytes: UInt = 10 * 1024 * 1024
+        scrollbackBytes: UInt = 10 * 1024 * 1024,
+        suppressFeedAnswerback: Bool = false
     ) {
         self.fontFamily = fontFamily
         self.fontSize = fontSize
@@ -1178,6 +1196,7 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
         self.macosEditingShortcuts = macosEditingShortcuts
         self.backgroundOpacity = Nd7RenderSurface.clampOpacity(backgroundOpacity)
         self.scrollbackBytes = scrollbackBytes
+        self.suppressFeedAnswerback = suppressFeedAnswerback
     }
 
     /// The surface only draws, so neither the block nor its directory reaches
@@ -1191,6 +1210,7 @@ public final class Nd7RenderSurfaceFactory: TerminalSurfaceFactory {
             macosEditingShortcuts: macosEditingShortcuts,
             backgroundOpacity: backgroundOpacity,
             scrollbackBytes: scrollbackBytes,
+            suppressFeedAnswerback: suppressFeedAnswerback,
             sharedContext: sharedContext,
             onFrameOnScreen: nil
         )
