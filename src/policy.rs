@@ -519,6 +519,18 @@ pub fn immutable_floor_denial(
         }
     }
 
+    if let Some(raw_dir) = std::env::var_os("CLAUDE_CONFIG_DIR")
+        && !raw_dir.is_empty()
+    {
+        let custom_settings = canonical_or_join(
+            &crate::agent_config::expand_tilde(&PathBuf::from(raw_dir), &home)
+                .join("settings.json"),
+        );
+        if canonical_target == custom_settings || canonical_target.starts_with(&custom_settings) {
+            return Some("$CLAUDE_CONFIG_DIR/settings.json is protected by the immutable floor");
+        }
+    }
+
     None
 }
 

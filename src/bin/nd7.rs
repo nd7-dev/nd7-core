@@ -45,7 +45,9 @@ commands:
                              and shell aliases that start them under nd7 run. Agents: claude,
                              codex, agy (antigravity), opencode, gemini. No agent named: all
                              detected on this machine. --global (default) writes under ~;
-                             --project writes project-local configs; --no-alias leaves shell rc alone
+                             --project writes project-local configs; --config-dir <DIR>
+                             targets an alternate profile (e.g. ~/.claude-p, or honors
+                             CLAUDE_CONFIG_DIR); --no-alias leaves shell rc alone
   hook-prefix                the PreToolUse hook nd7 run installs: reads the payload on
                              stdin, replies with the Bash command routed through nd7-exec
   open <url>                 what the open shim on a session's PATH calls: hands the URL to
@@ -589,7 +591,7 @@ fn open(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-/// `nd7 init [claude|codex|agy|opencode|gemini ...] [--global|--project] [--no-alias]`:
+/// `nd7 init [claude|codex|agy|opencode|gemini ...] [--global|--project] [--config-dir DIR] [--no-alias]`:
 /// write nd7's hooks and MCP registration into the agents' own configuration,
 /// and the aliases that start them under `nd7 run`. Everything it writes is
 /// idempotent, so running it again after an upgrade is safe.
@@ -598,16 +600,16 @@ fn init(args: impl Iterator<Item = String>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!(
-                "nd7 init: {e}\nusage: nd7 init [claude|codex|agy|opencode|gemini ...] [--global|--project] [--no-alias]"
+                "nd7 init: {e}\nusage: nd7 init [claude|codex|agy|opencode|gemini ...] [--global|--project] [--config-dir DIR] [--no-alias]"
             );
             ExitCode::from(2)
         }
     }
 }
 
-fn init_agents(args: impl Iterator<Item = String>) -> Result<()> {
-    let (mut named, mut project, mut aliases) = (Vec::new(), false, true);
-    for arg in args {
+fn init_agents(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let (mut named, mut project, mut aliases, mut config_dir) = (Vec::new(), false, true, None);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "claude" => {
                 if !named.contains(&Agent::Claude) {
@@ -637,11 +639,16 @@ fn init_agents(args: impl Iterator<Item = String>) -> Result<()> {
             "--global" => project = false,
             "--project" => project = true,
             "--no-alias" => aliases = false,
+            "--config-dir" => {
+                let dir = args.next().ok_or("--config-dir needs a directory path")?;
+                config_dir = Some(PathBuf::from(dir));
+            }
             other => return Err(format!("unexpected argument `{other}`").into()),
         }
     }
 
     let home = nd7_core::session::home()?;
+    let config_dir = config_dir.map(|d| agent_config::expand_tilde(&d, &home));
     let nd7 = nd7_binary()?;
     let agents: Vec<Agent> = if !named.is_empty() {
         named
@@ -650,7 +657,13 @@ fn init_agents(args: impl Iterator<Item = String>) -> Result<()> {
         // no configuration directory/file of their own yet.
         let mut found = Vec::new();
         for agent in Agent::ALL {
-            let marker = agent.detect_path(&home);
+            let marker = if agent == Agent::Claude {
+                config_dir
+                    .clone()
+                    .unwrap_or_else(|| agent_config::claude_config_dir(&home))
+            } else {
+                agent.detect_path(&home)
+            };
             if marker.exists() {
                 found.push(agent);
             } else {
@@ -668,7 +681,13 @@ fn init_agents(args: impl Iterator<Item = String>) -> Result<()> {
     for &agent in &agents {
         let (path, mcp_path, changed) = match agent {
             Agent::Claude => {
-                let path = Agent::Claude.config_path_for(&root, project);
+                let path = if let Some(dir) = &config_dir {
+                    dir.join("settings.json")
+                } else if project {
+                    Agent::Claude.config_path_for(&root, true)
+                } else {
+                    agent_config::claude_config_dir(&home).join("settings.json")
+                };
                 let changed = agent_config::install_claude(&path, &nd7)?;
                 (path, None, changed)
             }

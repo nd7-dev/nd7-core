@@ -1561,17 +1561,38 @@ pub fn agent_of(program: &str) -> Option<Agent> {
     }
 }
 
+/// Resolves the Claude Code configuration directory under `home`, honoring
+/// `CLAUDE_CONFIG_DIR` when set (e.g. `CLAUDE_CONFIG_DIR=~/.claude-p` for
+/// `claudep`), and falling back to `<home>/.claude`.
+pub fn claude_config_dir(home: &Path) -> PathBuf {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(raw) if !raw.is_empty() => expand_tilde(&PathBuf::from(raw), home),
+        _ => home.join(".claude"),
+    }
+}
+
+/// Expands a leading `~` or `~/` path against `home`.
+pub fn expand_tilde(path: &Path, home: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Whether this agent's own configuration already runs this nd7 as its
 /// `PreToolUse` / `BeforeTool` hook, in which case per-invocation flags leave
 /// the hook out.
 pub fn installed(agent: Agent, home: &Path, nd7: &Path) -> bool {
-    let config = agent.config_path(home);
     match agent {
-        Agent::Claude => claude_has_hook(&config, nd7),
-        Agent::Codex => codex_has_hook(&config, nd7),
-        Agent::Antigravity => antigravity_has_hook(&config, nd7),
-        Agent::OpenCode => opencode_has_hook(&config, nd7),
-        Agent::Gemini => gemini_has_hook(&config, nd7),
+        Agent::Claude => claude_has_hook(&claude_config_dir(home).join("settings.json"), nd7),
+        Agent::Codex => codex_has_hook(&agent.config_path(home), nd7),
+        Agent::Antigravity => antigravity_has_hook(&agent.config_path(home), nd7),
+        Agent::OpenCode => opencode_has_hook(&agent.config_path(home), nd7),
+        Agent::Gemini => gemini_has_hook(&agent.config_path(home), nd7),
     }
 }
 
@@ -2238,5 +2259,22 @@ mod tests {
         );
         assert!(gemini_has_hook(&settings, Path::new(ND7)));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expand_tilde_handles_custom_claude_profile_dir() {
+        let home = Path::new("/Users/ada");
+        assert_eq!(
+            expand_tilde(Path::new("~"), home),
+            PathBuf::from("/Users/ada")
+        );
+        assert_eq!(
+            expand_tilde(Path::new("~/.claude-p"), home),
+            PathBuf::from("/Users/ada/.claude-p")
+        );
+        assert_eq!(
+            expand_tilde(Path::new("/tmp/custom-claude"), home),
+            PathBuf::from("/tmp/custom-claude")
+        );
     }
 }
