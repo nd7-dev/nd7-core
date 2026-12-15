@@ -480,6 +480,11 @@ public struct Nd7dBlockView: Decodable, Equatable, Sendable {
     public let rows: UInt16
     public let title: String?
     public let creator: String?
+    public let attentionState: AgentAttentionState?
+    public let agentName: String?
+    public let completionSeq: UInt64?
+    public let foregroundProcess: BlockProcessInfo?
+    public let processAncestors: [BlockProcessInfo]?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -494,15 +499,35 @@ public struct Nd7dBlockView: Decodable, Equatable, Sendable {
         case rows
         case title
         case creator
+        case attentionState = "attention_state"
+        case agentName = "agent_name"
+        case completionSeq = "completion_seq"
+        case foregroundProcess = "foreground_process"
+        case processAncestors = "process_ancestors"
     }
 
     public func toBlock(existing: Block? = nil) -> Block {
         let blockID = BlockID(rawValue: id)
+        let workingDir = foregroundProcess?.cwd.flatMap { $0.isEmpty ? nil : $0 }
+            ?? (existing?.workingDirectory.isEmpty == false && existing?.workingDirectory != cwd
+                ? existing!.workingDirectory
+                : cwd)
+
+        let classified = BlockProcessInfo.classify(
+            foreground: foregroundProcess,
+            ancestors: processAncestors ?? [],
+            agentName: agentName,
+            fallbackArgv: argv,
+            cwd: workingDir
+        )
+
         let resolvedLabel: String
         if let label, !label.isEmpty {
             resolvedLabel = label
         } else if let title, !title.isEmpty {
             resolvedLabel = title
+        } else if !classified.displayName.isEmpty {
+            resolvedLabel = classified.displayName
         } else if let existingLabel = existing?.label, !existingLabel.isEmpty {
             resolvedLabel = existingLabel
         } else if let exe = argv.first, !exe.isEmpty {
@@ -511,38 +536,36 @@ public struct Nd7dBlockView: Decodable, Equatable, Sendable {
             resolvedLabel = "Shell"
         }
 
+        let attention = attentionState ?? .unknown
         let activity: ActivityState
         if !alive {
             activity = .exited(code: exitCode ?? 0)
+        } else if attention == .working {
+            activity = .busy
+        } else if attention == .idle || attention == .done || attention == .blocked {
+            activity = .idle
+        } else if classified.isAtShellPrompt {
+            // An idle interactive shell prompt never shows a loading indicator.
+            activity = .idle
         } else if let existing, case .busy = existing.activity {
             activity = .busy
         } else {
             activity = .idle
         }
 
-        let program = Self.inferProgram(argv: argv)
-        let workingDir = existing?.workingDirectory.isEmpty == false && existing?.workingDirectory != cwd
-            ? existing!.workingDirectory
-            : cwd
-
         return Block(
             id: blockID,
             label: resolvedLabel,
             workingDirectory: workingDir,
-            program: program,
+            program: classified.kind,
             activity: activity,
+            attentionState: attention,
+            foregroundName: classified.displayName,
+            isAtShellPrompt: classified.isAtShellPrompt,
+            completionSeq: completionSeq ?? 0,
             sandbox: SandboxState(sandboxed: sandboxed, projectRoot: cwd),
             creator: creator.map(BlockID.init(rawValue:))
         )
-    }
-
-    private static func inferProgram(argv: [String]) -> ProgramKind {
-        let joined = argv.joined(separator: " ").lowercased()
-        if joined.contains("claude") { return .claude }
-        if joined.contains("codex") { return .codex }
-        if joined.contains("gemini") { return .gemini }
-        if joined.contains("antigravity") { return .antigravity }
-        return .shell
     }
 }
 
@@ -571,9 +594,12 @@ public struct Nd7dWindowView: Decodable, Equatable, Sendable {
             let bid = BlockID(rawValue: view.id)
             map[bid] = view.toBlock(existing: existing?.blocks[bid])
         }
+        let focusedBlockID = BlockID(rawValue: focusedBlock)
         let resolvedLabel: String
         if let label, !label.isEmpty {
             resolvedLabel = label
+        } else if let fgName = blockMap[focusedBlockID]?.foregroundName, !fgName.isEmpty {
+            resolvedLabel = fgName
         } else if let existingLabel = existing?.label, !existingLabel.isEmpty {
             resolvedLabel = existingLabel
         } else {
@@ -584,7 +610,7 @@ public struct Nd7dWindowView: Decodable, Equatable, Sendable {
             label: resolvedLabel,
             layout: layout.toSplitNode(),
             blocks: blockMap,
-            focusedBlock: BlockID(rawValue: focusedBlock),
+            focusedBlock: focusedBlockID,
             zoomedBlock: zoomedBlock.map(BlockID.init(rawValue:))
         )
     }

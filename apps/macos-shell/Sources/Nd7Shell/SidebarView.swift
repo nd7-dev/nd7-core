@@ -1,3 +1,5 @@
+import AppKit
+import CoreText
 import SwiftUI
 
 import Nd7CoreModel
@@ -48,15 +50,172 @@ final class RailEditingState {
     }
 }
 
-/// The symbol and tint the session rail draws a program's icon with. Plain SF
-/// Symbols on flat colour: nothing here imitates a vendor's mark.
-public func sidebarIcon(for program: ProgramKind) -> (symbol: String, tint: Color) {
+/// Visual badge spec for one `ProgramKind`: verified BMP Nerd Font glyph,
+/// SF Symbol fallback (when no Nerd Font is installed), and signature tint.
+public struct ProgramBadgeStyle: Sendable {
+    public let nerdGlyph: String
+    public let sfSymbol: String
+    public let tint: Color
+
+    public init(nerdGlyph: String, sfSymbol: String, tint: Color) {
+        self.nerdGlyph = nerdGlyph
+        self.sfSymbol = sfSymbol
+        self.tint = tint
+    }
+}
+
+/// Full Nerd Font + SF Symbol badge specification for every recognized program.
+public func sidebarBadge(for program: ProgramKind) -> ProgramBadgeStyle {
     switch program {
-    case .shell: ("terminal.fill", .gray)
-    case .claude: ("bubble.left.fill", .orange)
-    case .codex: ("curlybraces", .teal)
-    case .antigravity: ("arrow.up.circle.fill", .indigo)
-    case .gemini: ("circle.hexagongrid.fill", .purple)
+    case .shell:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F489}", sfSymbol: "terminal.fill",
+            tint: Color(red: 0.42, green: 0.46, blue: 0.53)
+        )
+    case .claude:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F069}", sfSymbol: "bubble.left.fill",
+            tint: Color(red: 0.86, green: 0.47, blue: 0.24)
+        )
+    case .antigravity:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F135}", sfSymbol: "arrow.up.circle.fill",
+            tint: Color(red: 0.36, green: 0.44, blue: 0.92)
+        )
+    case .codex:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F121}", sfSymbol: "curlybraces",
+            tint: Color(red: 0.13, green: 0.67, blue: 0.64)
+        )
+    case .gemini:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F005}", sfSymbol: "circle.hexagongrid.fill",
+            tint: Color(red: 0.63, green: 0.38, blue: 0.89)
+        )
+    case .opencode:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F120}", sfSymbol: "sparkles",
+            tint: Color(red: 0.16, green: 0.69, blue: 0.86)
+        )
+    case .neovim:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{E62B}", sfSymbol: "pencil.and.outline",
+            tint: Color(red: 0.18, green: 0.72, blue: 0.38)
+        )
+    case .vim:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{E62B}", sfSymbol: "chevron.left.forwardslash.chevron.right",
+            tint: Color(red: 0.14, green: 0.54, blue: 0.26)
+        )
+    case .git:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{E702}", sfSymbol: "arrow.triangle.branch",
+            tint: Color(red: 0.90, green: 0.34, blue: 0.24)
+        )
+    case .ssh:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F233}", sfSymbol: "network",
+            tint: Color(red: 0.22, green: 0.57, blue: 0.91)
+        )
+    case .docker:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F308}", sfSymbol: "shippingbox.fill",
+            tint: Color(red: 0.12, green: 0.55, blue: 0.87)
+        )
+    case .rust:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{E7A8}", sfSymbol: "gearshape.2.fill",
+            tint: Color(red: 0.80, green: 0.36, blue: 0.17)
+        )
+    case .python:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{E73C}", sfSymbol: "chevron.left.slash.chevron.right",
+            tint: Color(red: 0.24, green: 0.50, blue: 0.76)
+        )
+    case .node:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{E718}", sfSymbol: "cube.fill",
+            tint: Color(red: 0.36, green: 0.68, blue: 0.29)
+        )
+    case .go:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{E627}", sfSymbol: "bolt.fill",
+            tint: Color(red: 0.00, green: 0.68, blue: 0.85)
+        )
+    case .monitor:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F080}", sfSymbol: "chart.bar.fill",
+            tint: Color(red: 0.84, green: 0.28, blue: 0.58)
+        )
+    case .pager:
+        ProgramBadgeStyle(
+            nerdGlyph: "\u{F02D}", sfSymbol: "doc.text.fill",
+            tint: Color(red: 0.78, green: 0.60, blue: 0.22)
+        )
+    }
+}
+
+/// The symbol and tint the session rail / pane header draws a program's icon with.
+public func sidebarIcon(for program: ProgramKind) -> (symbol: String, tint: Color) {
+    let badge = sidebarBadge(for: program)
+    return (badge.sfSymbol, badge.tint)
+}
+
+/// Resolves an installed Nerd Font once per process so sidebar badges render
+/// crisp Nerd Font glyphs when available and seamlessly fall back to SF Symbols
+/// on machines without a Nerd Font installed.
+@MainActor
+private enum NerdFontBadgeResolver {
+    private static var cachedFontName: String??
+
+    static func fontName(preferredFamily: String, supporting glyph: String) -> String? {
+        if let preferred = resolveFont(named: preferredFamily), supports(glyph, in: preferred) {
+            return preferred.fontName
+        }
+        if cachedFontName == nil {
+            cachedFontName = discoverInstalledNerdFont()
+        }
+        if let name = cachedFontName ?? nil, let font = NSFont(name: name, size: 11),
+           supports(glyph, in: font)
+        {
+            return name
+        }
+        return nil
+    }
+
+    private static func resolveFont(named family: String) -> NSFont? {
+        guard !family.isEmpty, family != "SF Mono" else { return nil }
+        return NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: 11)
+            ?? NSFont(name: family, size: 11)
+    }
+
+    private static func discoverInstalledNerdFont() -> String? {
+        let preferred = [
+            "JetBrainsMono Nerd Font Mono",
+            "JetBrainsMono Nerd Font",
+            "Hack Nerd Font Mono",
+            "FiraCode Nerd Font Mono",
+            "MesloLGS NF",
+            "CaskaydiaCove Nerd Font Mono",
+        ]
+        for family in preferred {
+            if let font = resolveFont(named: family) {
+                return font.fontName
+            }
+        }
+        for family in NSFontManager.shared.availableFontFamilies where family.localizedCaseInsensitiveContains("nerd") {
+            if let font = resolveFont(named: family) {
+                return font.fontName
+            }
+        }
+        return nil
+    }
+
+    private static func supports(_ glyph: String, in font: NSFont) -> Bool {
+        var chars = Array(glyph.utf16)
+        guard !chars.isEmpty else { return false }
+        var glyphs = [CGGlyph](repeating: 0, count: chars.count)
+        return CTFontGetGlyphsForCharacters(font as CTFont, &chars, &glyphs, chars.count)
     }
 }
 
@@ -196,6 +355,7 @@ struct SidebarView: View {
                                     window: window,
                                     showBusy: settings.showBusyIndicators,
                                     animationStyle: settings.animationStyle,
+                                    preferredFontFamily: settings.fontFamily,
                                     theme: theme,
                                     selected: selected,
                                     selectionNamespace: selectionNamespace,
@@ -280,9 +440,17 @@ private struct SessionHeaderRow: View {
         editing.target == .session(session.id)
     }
 
+    private var rolledUpAttention: AgentAttentionState {
+        AgentAttentionState.rollup(
+            session.windows.flatMap { $0.blocks.values.map(\.attentionState) }
+        )
+    }
+
     private var hasBusyWindow: Bool {
         session.windows.contains { window in
-            window.blocks.values.contains { $0.activity == .busy }
+            window.blocks.values.contains {
+                $0.attentionState == .unknown && !$0.isAtShellPrompt && $0.activity == .busy
+            }
         }
     }
 
@@ -330,11 +498,21 @@ private struct SessionHeaderRow: View {
 
             Spacer(minLength: 6)
 
-            if folded && showBusy && hasBusyWindow {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(theme.cursorColor)
-                    .symbolEffect(.variableColor.iterative)
+            if folded && showBusy {
+                if rolledUpAttention == .blocked {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                } else if rolledUpAttention == .working || hasBusyWindow {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(theme.cursorColor)
+                        .symbolEffect(.variableColor.iterative)
+                } else if rolledUpAttention == .done {
+                    Circle()
+                        .fill(Color(red: 0.14, green: 0.63, blue: 0.28))
+                        .frame(width: 6, height: 6)
+                }
             }
 
             if folded {
@@ -434,6 +612,7 @@ private struct WindowRow: View {
     let window: Nd7CoreModel.Window
     let showBusy: Bool
     let animationStyle: AimAnimationStyle
+    let preferredFontFamily: String
     let theme: AppTheme
     let selected: Bool
     let selectionNamespace: Namespace.ID
@@ -451,7 +630,7 @@ private struct WindowRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            ProgramIcon(program: program)
+            ProgramIcon(program: program, preferredFontFamily: preferredFontFamily)
             if isEditing {
                 FocusableTextField(
                     text: $editing.draft,
@@ -480,11 +659,23 @@ private struct WindowRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            if showBusy && isBusy {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.cursorColor)
-                    .symbolEffect(.variableColor.iterative)
+            if showBusy {
+                if attentionState == .blocked {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                        .help("Waiting for input or approval")
+                } else if attentionState == .working || isBusy {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.cursorColor)
+                        .symbolEffect(.variableColor.iterative)
+                } else if attentionState == .done && !selected {
+                    Circle()
+                        .fill(Color(red: 0.14, green: 0.63, blue: 0.28))
+                        .frame(width: 6, height: 6)
+                        .help("Completed")
+                }
             }
             if hovered && !isEditing {
                 Button(action: onClose) {
@@ -548,10 +739,17 @@ private struct WindowRow: View {
         onFinishEditing()
     }
 
-    /// One pane working marks the whole row, as in Rex: the row stands for
-    /// the window, and the user wants to know that something in it is moving.
+    /// Semantic 5-state attention rollup across all panes in this window.
+    private var attentionState: AgentAttentionState {
+        AgentAttentionState.rollup(window.blocks.values.map(\.attentionState))
+    }
+
+    /// One non-idle-shell pane working marks the whole row, as in Rex: the row
+    /// stands for the window, and an idle shell prompt never triggers loading.
     private var isBusy: Bool {
-        window.blocks.values.contains { $0.activity == .busy }
+        window.blocks.values.contains {
+            $0.attentionState == .unknown && !$0.isAtShellPrompt && $0.activity == .busy
+        }
     }
 
     /// What the window's focused pane runs, or its first pane when nothing
@@ -564,13 +762,25 @@ private struct WindowRow: View {
 
 private struct ProgramIcon: View {
     let program: ProgramKind
+    let preferredFontFamily: String
 
     var body: some View {
-        let icon = sidebarIcon(for: program)
-        Image(systemName: icon.symbol)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 18, height: 18)
-            .background(icon.tint.gradient, in: .rect(cornerRadius: 5, style: .continuous))
+        let badge = sidebarBadge(for: program)
+        Group {
+            if let nerdFont = NerdFontBadgeResolver.fontName(
+                preferredFamily: preferredFontFamily,
+                supporting: badge.nerdGlyph
+            ) {
+                Text(badge.nerdGlyph)
+                    .font(.custom(nerdFont, size: 11))
+                    .foregroundStyle(.white)
+            } else {
+                Image(systemName: badge.sfSymbol)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: 18, height: 18)
+        .background(badge.tint.gradient, in: .rect(cornerRadius: 5, style: .continuous))
     }
 }

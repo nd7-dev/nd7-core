@@ -4,6 +4,7 @@
 pub mod audit;
 pub mod keys;
 pub mod peer;
+pub mod proc_inspect;
 pub mod pty;
 pub mod server;
 pub mod state;

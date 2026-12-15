@@ -1,0 +1,430 @@
+//! Live foreground process & ancestor inspection for PTY-backed blocks.
+//!
+//! Security rule (matching Rex's `process_changed`): only `argv0` and, for
+//! known interpreters (`node`, `bun`, `deno`, `python*`, `ruby`, `perl`), the
+//! first non-flag script path are ever extracted. Arbitrary CLI arguments and
+//! flags are never exposed because they can contain secrets or tokens.
+
+use std::os::unix::io::RawFd;
+use std::path::Path;
+
+use nd7_proto::layout::ProcessInfo;
+
+/// Snapshot of a block's live foreground process and intermediate ancestors
+/// between `foreground` and the block's root process (exclusive).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForegroundSnapshot {
+    pub generation: u64,
+    pub foreground: Option<ProcessInfo>,
+    pub ancestors: Vec<ProcessInfo>,
+}
+
+impl ForegroundSnapshot {
+    /// Returns `true` when the meaningful process state changed compared to `other`.
+    pub fn differs_from(&self, other: &Self) -> bool {
+        self.foreground != other.foreground || self.ancestors != other.ancestors
+    }
+}
+
+/// Inspects the live foreground process group of `master_fd` and walks its
+/// ancestors up to (but excluding) `root_pid`.
+pub fn inspect_foreground(master_fd: RawFd, root_pid: u32) -> (Option<ProcessInfo>, Vec<ProcessInfo>) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::inspect_foreground_macos(master_fd, root_pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (master_fd, root_pid);
+        (None, Vec::new())
+    }
+}
+
+fn is_interpreter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "ruby" | "perl"
+    ) || lower.starts_with("python3.")
+}
+
+/// Safely extracts `(argv0, optional_script)` from a NUL-separated `KERN_PROCARGS2`
+/// argument slice without ever exposing arbitrary flags or secret arguments.
+fn extract_safe_argv0_and_script(
+    exec_name: &str,
+    args: &[&str],
+) -> (Option<String>, Option<String>) {
+    let argv0 = args
+        .first()
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8(s, 256));
+
+    let script = if is_interpreter_name(exec_name) {
+        extract_interpreter_script(args.get(1..).unwrap_or(&[]))
+    } else {
+        None
+    };
+
+    (argv0, script)
+}
+
+fn extract_interpreter_script(rest: &[&str]) -> Option<String> {
+    let mut skip_next = false;
+    for arg in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg.is_empty() {
+            continue;
+        }
+        if *arg == "--" {
+            continue;
+        }
+        if arg.starts_with('-') {
+            // Common interpreter flags that take an inline parameter value (e.g.
+            // `node -r mod`, `python -m pkg`, `node --require mod`). Skip their
+            // value so we don't mistake a flag value for a script path or leak it.
+            if matches!(
+                *arg,
+                "-r" | "-e"
+                    | "-p"
+                    | "-c"
+                    | "-m"
+                    | "-W"
+                    | "-X"
+                    | "--require"
+                    | "--import"
+                    | "--loader"
+                    | "--eval"
+                    | "--print"
+                    | "--conditions"
+                    | "--env-file"
+            ) {
+                skip_next = true;
+            }
+            continue;
+        }
+        // Only treat the first non-flag argument as a script if it looks like a
+        // filesystem path or script filename (never arbitrary key=value tokens).
+        if !arg.contains('=') {
+            return Some(truncate_utf8(arg, 512));
+        }
+        return None;
+    }
+    None
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn basename(path: &str) -> Option<&str> {
+    Path::new(path).file_name().and_then(|s| s.to_str())
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::ffi::CStr;
+
+    pub fn inspect_foreground_macos(
+        master_fd: RawFd,
+        root_pid: u32,
+    ) -> (Option<ProcessInfo>, Vec<ProcessInfo>) {
+        if master_fd < 0 || root_pid == 0 {
+            return (None, Vec::new());
+        }
+
+        let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
+        let fg_pid = if pgrp > 0 {
+            pick_foreground_pid(pgrp as u32).unwrap_or(pgrp as u32)
+        } else {
+            root_pid
+        };
+
+        let Some((foreground, mut cur_ppid)) = inspect_pid_with_ppid(fg_pid) else {
+            return (None, Vec::new());
+        };
+
+        let mut ancestors = Vec::new();
+        if fg_pid != root_pid {
+            let mut visited = vec![fg_pid];
+            for _ in 0..16 {
+                if cur_ppid <= 1 || cur_ppid == root_pid || visited.contains(&cur_ppid) {
+                    break;
+                }
+                visited.push(cur_ppid);
+                let Some((info, next_ppid)) = inspect_pid_with_ppid(cur_ppid) else {
+                    break;
+                };
+                ancestors.push(info);
+                cur_ppid = next_ppid;
+            }
+        }
+
+        (Some(foreground), ancestors)
+    }
+
+    /// macOS `<sys/proc_info.h>` constant: list PIDs belonging to a process group.
+    const PROC_PGRP_ONLY: u32 = 2;
+
+    fn pick_foreground_pid(pgrp: u32) -> Option<u32> {
+        let mut pids = vec![0i32; 64];
+        let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+        let rc = unsafe {
+            libc::proc_listpids(
+                PROC_PGRP_ONLY,
+                pgrp,
+                pids.as_mut_ptr().cast(),
+                buf_bytes,
+            )
+        };
+        if rc <= 0 {
+            return Some(pgrp);
+        }
+        let count = (rc as usize) / std::mem::size_of::<i32>();
+        let live: Vec<u32> = pids[..count]
+            .iter()
+            .copied()
+            .filter(|&p| p > 0)
+            .map(|p| p as u32)
+            .collect();
+        if live.is_empty() {
+            return Some(pgrp);
+        }
+        if live.len() == 1 {
+            return Some(live[0]);
+        }
+
+        // Prefer a leaf process in the foreground process group (one that is not
+        // the parent of another process in the same pgrp), falling back to pgrp.
+        let mut parents = Vec::with_capacity(live.len());
+        for &pid in &live {
+            if let Some(ppid) = bsd_ppid(pid) {
+                parents.push(ppid);
+            }
+        }
+        let leaf = live
+            .iter()
+            .copied()
+            .filter(|pid| !parents.contains(pid))
+            .max();
+        leaf.or(Some(pgrp))
+    }
+
+    fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if rc == size { Some(info) } else { None }
+    }
+
+    fn bsd_ppid(pid: u32) -> Option<u32> {
+        bsd_info(pid).map(|i| i.pbi_ppid)
+    }
+
+    fn proc_path(pid: u32) -> Option<String> {
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let rc = unsafe {
+            libc::proc_pidpath(
+                pid as libc::c_int,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+            )
+        };
+        if rc <= 0 {
+            return None;
+        }
+        let slice = &buf[..rc as usize];
+        String::from_utf8(slice.to_vec())
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    fn proc_cwd(pid: u32) -> Option<String> {
+        let mut vnode: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut vnode as *mut libc::proc_vnodepathinfo).cast(),
+                size,
+            )
+        };
+        if rc != size {
+            return None;
+        }
+        let cstr = unsafe { CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast::<libc::c_char>()) };
+        cstr.to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Reads `KERN_PROCARGS2` for `pid` and returns only `(argv0, interpreter_script)`.
+    fn proc_safe_argv(pid: u32, exec_name: &str) -> (Option<String>, Option<String>) {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut size: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size < std::mem::size_of::<i32>() {
+            return (None, None);
+        }
+        // Cap allocation to keep inspection bounded even for huge environments.
+        let cap = size.min(64 * 1024);
+        let mut buf = vec![0u8; cap];
+        let mut actual = cap;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut actual,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || actual < std::mem::size_of::<i32>() {
+            return (None, None);
+        }
+        let argc = i32::from_ne_bytes(buf[..4].try_into().unwrap_or([0; 4]));
+        if argc <= 0 {
+            return (None, None);
+        }
+        let mut pos = 4usize;
+        // Skip exec_path (NUL-terminated).
+        while pos < actual && buf[pos] != 0 {
+            pos += 1;
+        }
+        // Skip trailing NUL padding after exec_path.
+        while pos < actual && buf[pos] == 0 {
+            pos += 1;
+        }
+        let max_args = (argc as usize).min(16);
+        let mut args = Vec::with_capacity(max_args);
+        for _ in 0..max_args {
+            if pos >= actual {
+                break;
+            }
+            let start = pos;
+            while pos < actual && buf[pos] != 0 {
+                pos += 1;
+            }
+            if let Ok(s) = std::str::from_utf8(&buf[start..pos]) {
+                args.push(s);
+            }
+            pos += 1;
+        }
+        extract_safe_argv0_and_script(exec_name, &args)
+    }
+
+    pub fn inspect_pid_with_ppid(pid: u32) -> Option<(ProcessInfo, u32)> {
+        let bsd = bsd_info(pid)?;
+        let path = proc_path(pid);
+        let comm = unsafe { CStr::from_ptr(bsd.pbi_comm.as_ptr()) }
+            .to_str()
+            .unwrap_or("")
+            .to_owned();
+        let name = path
+            .as_deref()
+            .and_then(basename)
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(comm);
+        if name.is_empty() {
+            return None;
+        }
+
+        let (argv0, script) = proc_safe_argv(pid, &name);
+        let invoked_path = argv0.as_deref().and_then(|a0| {
+            if a0.starts_with('/') && path.as_deref() != Some(a0) {
+                Some(a0.to_owned())
+            } else {
+                None
+            }
+        });
+        let cwd = proc_cwd(pid);
+
+        Some((
+            ProcessInfo {
+                pid,
+                name,
+                path,
+                invoked_path,
+                argv0,
+                script,
+                cwd,
+            },
+            bsd.pbi_ppid,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_interpreter_script_without_leaking_flags_or_secrets() {
+        let (argv0, script) = extract_safe_argv0_and_script(
+            "node",
+            &[
+                "node",
+                "--max-old-space-size=4096",
+                "-r",
+                "dotenv/config",
+                "/opt/homebrew/bin/claude",
+                "--api-key",
+                "sk-secret-1234",
+            ],
+        );
+        assert_eq!(argv0.as_deref(), Some("node"));
+        assert_eq!(script.as_deref(), Some("/opt/homebrew/bin/claude"));
+
+        // Non-interpreters never expose script/arguments beyond argv0.
+        let (argv0_curl, script_curl) = extract_safe_argv0_and_script(
+            "curl",
+            &["curl", "-H", "Authorization: Bearer SECRET", "https://example.com"],
+        );
+        assert_eq!(argv0_curl.as_deref(), Some("curl"));
+        assert_eq!(script_curl, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inspects_current_process_on_macos() {
+        let pid = std::process::id();
+        let (info, ppid) = macos::inspect_pid_with_ppid(pid).expect("inspect self");
+        assert_eq!(info.pid, pid);
+        assert!(!info.name.is_empty());
+        assert!(info.path.is_some());
+        assert!(info.cwd.is_some());
+        assert!(ppid > 0);
+    }
+}

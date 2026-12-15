@@ -30,6 +30,7 @@ use nd7term::{
 use tokio::sync::{broadcast, watch};
 
 use crate::peer::{ProcessIdentity, process_identity};
+use crate::proc_inspect::{ForegroundSnapshot, inspect_foreground};
 
 /// Default server-side scrollback cap in lines (per F1 specification).
 pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
@@ -76,6 +77,7 @@ pub struct BlockRuntime {
     process_id: ProcessIdentity,
     terminal: Arc<Mutex<Terminal>>,
     title: Arc<Mutex<Option<String>>>,
+    foreground: Mutex<ForegroundSnapshot>,
     output_tx: broadcast::Sender<Bytes>,
     exit_rx: watch::Receiver<ExitState>,
     /// Resolved argv actually launched (for `BlockView`).
@@ -195,6 +197,13 @@ impl BlockRuntime {
                 );
             })?;
 
+        let (initial_fg, initial_anc) = inspect_foreground(master_raw, pid);
+        let initial_snapshot = ForegroundSnapshot {
+            generation: if initial_fg.is_some() { 1 } else { 0 },
+            foreground: initial_fg,
+            ancestors: initial_anc,
+        };
+
         Ok(Self {
             master_write: Mutex::new(master_write_file),
             master_fd: master_raw,
@@ -202,6 +211,7 @@ impl BlockRuntime {
             process_id,
             terminal,
             title,
+            foreground: Mutex::new(initial_snapshot),
             output_tx,
             exit_rx,
             argv: display_argv,
@@ -237,6 +247,36 @@ impl BlockRuntime {
 
     pub fn title(&self) -> Option<String> {
         self.title.lock().ok().and_then(|t| t.clone())
+    }
+
+    pub fn foreground_snapshot(&self) -> ForegroundSnapshot {
+        self.foreground
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Re-inspects the PTY's foreground process group and returns `Some(snapshot)`
+    /// only when the foreground process, cwd, or ancestor chain changed.
+    pub fn refresh_foreground(&self) -> Option<ForegroundSnapshot> {
+        let (fg, anc) = if self.exit_state().exited {
+            (None, Vec::new())
+        } else {
+            inspect_foreground(self.master_fd, self.pid)
+        };
+        let mut guard = self.foreground.lock().ok()?;
+        let candidate = ForegroundSnapshot {
+            generation: guard.generation,
+            foreground: fg,
+            ancestors: anc,
+        };
+        if !candidate.differs_from(&guard) {
+            return None;
+        }
+        guard.generation += 1;
+        guard.foreground = candidate.foreground;
+        guard.ancestors = candidate.ancestors;
+        Some(guard.clone())
     }
 
     pub fn dims(&self) -> (u16, u16) {
