@@ -400,6 +400,27 @@ struct Nd7dIntegrationTests {
         #expect(replayed.contains("STILL_ALIVE_AFTER_MOVE"))
     }
 
+    @Test func daemonPathEnvironmentPrefersResourcesBinAndStripsMacOSDir() throws {
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("aim-path-test-\(UUID().uuidString)/Aim.app", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp.deletingLastPathComponent()) }
+
+        let macOSDir = tmp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let resourcesBin = tmp.appendingPathComponent("Contents/Resources/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: resourcesBin, withIntermediateDirectories: true)
+
+        let daemonURL = macOSDir.appendingPathComponent("nd7d")
+        let computed = Nd7dLocator.daemonPathEnvironment(
+            daemonURL: daemonURL,
+            existingPath: "\(macOSDir.path):/usr/local/bin:/usr/bin:/bin"
+        )
+        let parts = computed.split(separator: ":").map(String.init)
+        #expect(parts.first == resourcesBin.standardizedFileURL.path)
+        #expect(!parts.contains(macOSDir.standardizedFileURL.path))
+        #expect(parts.contains("/usr/local/bin"))
+    }
+
     private func waitUntil(
         timeoutSeconds: Double,
         condition: @escaping @MainActor () -> Bool

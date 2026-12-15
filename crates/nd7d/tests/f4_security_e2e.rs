@@ -25,6 +25,16 @@ use serde_json::Value;
 const ND7D: &str = env!("CARGO_BIN_EXE_nd7d");
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn aim_bin() -> PathBuf {
+    let sibling = Path::new(ND7D).with_file_name("aim");
+    assert!(
+        sibling.is_file(),
+        "expected `aim` binary next to `nd7d` at {} (build with `cargo build --workspace --bins`)",
+        sibling.display()
+    );
+    sibling
+}
+
 fn nd7_bin() -> PathBuf {
     let sibling = Path::new(ND7D).with_file_name("nd7");
     assert!(
@@ -61,7 +71,7 @@ impl F4Env {
     }
 
     fn nd7(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(nd7_bin());
+        let mut cmd = Command::new(aim_bin());
         cmd.args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", &self.state_dir)
@@ -71,6 +81,19 @@ impl F4Env {
             .env_remove("ND7_SERVER")
             .env_remove("ND7_NO_AUTOSTART");
         cmd
+    }
+
+    fn run_nd7(&self, args: &[&str]) -> Output {
+        Command::new(nd7_bin())
+            .args(args)
+            .env("ND7_RUN_DIR", &self.run_dir)
+            .env("ND7_STATE_DIR", &self.state_dir)
+            .env("ND7D_BIN", ND7D)
+            .env_remove("ND7_BLOCK")
+            .env_remove("ND7_TOKEN")
+            .env_remove("ND7_SERVER")
+            .output()
+            .expect("run nd7")
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -130,7 +153,7 @@ fn stderr(out: &Output) -> String {
 fn owner_sock_eperm_for_block_child_grandchild_exec_and_missing_token_exit_5() {
     let env = F4Env::new("eperm");
     let _audit_id = env.start_server();
-    let nd7 = nd7_bin();
+    let nd7 = aim_bin();
 
     // Verify direct, child, grandchild, and `exec` attempts to connect to owner.sock
     // all fail with EPERM, and `nd7` without ND7_TOKEN prints sandboxed-without-token + exits 5.
@@ -176,7 +199,7 @@ echo "NOTOKEN_MSG=$OUT"
 fn stolen_sibling_token_and_missing_token_on_nd7d_sock_refused_exit_5() {
     let env = F4Env::new("stolen");
     let _audit_id = env.start_server();
-    let nd7 = nd7_bin();
+    let nd7 = aim_bin();
     let tok_file = env.run_dir.join("victim.tok");
 
     // Victim block writes its ND7_TOKEN to a readable temp file (modeling
@@ -271,7 +294,7 @@ ND7_TOKEN="$STOLEN" "{nd7}" capture -b "{victim_bid}" >/dev/null 2>&1; echo "STO
 fn block_permissions_sibling_isolation_grants_and_revocation() {
     let env = F4Env::new("grants");
     let _audit_id = env.start_server();
-    let nd7 = nd7_bin();
+    let nd7 = aim_bin();
 
     // Block A (`alpha`): interactive shell we drive with `nd7 send --submit`.
     let s = env.run(&["new", "grant-sess", "--json", "--", "/bin/sh"]);
@@ -407,7 +430,7 @@ printf 'STEP4_%s\n' DONE"#,
 fn block_creator_owns_spawned_child_and_enforces_no_widening() {
     let env = F4Env::new("creator");
     let _audit_id = env.start_server();
-    let nd7 = nd7_bin();
+    let nd7 = aim_bin();
 
     // Parent block spawns a child block via `nd7 spawn`, sends to it, captures it,
     // verifies the child CANNOT capture the parent (no-widening), and closes the child.
@@ -545,7 +568,7 @@ fn server_audit_log_records_all_kinds_redacts_tokens_and_detects_single_byte_tam
     drop(owner);
 
     // 5. `nd7 verify nd7d-<uuidv7>` passes cleanly on the live server audit log!
-    let verify_ok = env.run(&["verify", &audit_id]);
+    let verify_ok = env.run_nd7(&["verify", &audit_id]);
     assert!(
         verify_ok.status.success(),
         "nd7 verify failed: stdout={} stderr={}",
@@ -623,7 +646,7 @@ fn server_audit_log_records_all_kinds_redacts_tokens_and_detects_single_byte_tam
     bytes[pos] = b'X';
     fs::write(&events_path, &bytes).unwrap();
 
-    let verify_bad = env.run(&["verify", &audit_id]);
+    let verify_bad = env.run_nd7(&["verify", &audit_id]);
     assert_eq!(
         verify_bad.status.code(),
         Some(1),

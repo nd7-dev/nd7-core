@@ -17,6 +17,16 @@ use serde_json::Value;
 const ND7D: &str = env!("CARGO_BIN_EXE_nd7d");
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn aim_bin() -> PathBuf {
+    let sibling = Path::new(ND7D).with_file_name("aim");
+    assert!(
+        sibling.is_file(),
+        "expected `aim` binary next to `nd7d` at {} (build with `cargo build --bin aim` or `cargo test --workspace`)",
+        sibling.display()
+    );
+    sibling
+}
+
 fn nd7_bin() -> PathBuf {
     let sibling = Path::new(ND7D).with_file_name("nd7");
     assert!(
@@ -43,7 +53,7 @@ impl TestEnv {
     }
 
     fn nd7(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(nd7_bin());
+        let mut cmd = Command::new(aim_bin());
         cmd.args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", self.run_dir.join("state"))
@@ -363,6 +373,7 @@ fn cli_f2_sandbox_inside_block_blocks_owner_sock_no_sandbox_nd7_writes_and_allow
     let env = TestEnv::new("f2");
     assert!(env.run(&["server", "start"]).status.success());
 
+    let aim = aim_bin();
     let nd7 = nd7_bin();
     let home = nd7_core::session::home().unwrap();
     let nd7_probe = home.join(format!(".nd7/.nd7-cli-e2e-probe-{}", std::process::id()));
@@ -375,25 +386,26 @@ fn cli_f2_sandbox_inside_block_blocks_owner_sock_no_sandbox_nd7_writes_and_allow
     // Run a comprehensive F2 verification script inside a sandboxed block:
     // 1. touch outside succeeds
     // 2. writing under ~/.nd7 fails with EPERM
-    // 3. nd7 api call server.whoami with ND7_TOKEN succeeds and reports block principal
-    // 4. nd7 spawn --no-sandbox with ND7_TOKEN is refused (exit 5)
-    // 5. nd7 server stop with ND7_TOKEN is refused (exit 5)
-    // 6. nd7 ls without ND7_TOKEN hits EPERM on owner.sock and exits 5
+    // 3. aim api call server.whoami with ND7_TOKEN succeeds and reports block principal
+    // 4. aim spawn --no-sandbox with ND7_TOKEN is refused (exit 5)
+    // 5. aim server stop with ND7_TOKEN is refused (exit 5)
+    // 6. aim ls without ND7_TOKEN hits EPERM on owner.sock and exits 5
     // 7. nested `nd7 run /bin/sh -c "echo NESTED_OK"` succeeds without Seatbelt EPERM
     let script = format!(
         r#"
 export ND7_RUN_DIR="{run_dir}"
 touch "{outside}" && echo "OUTSIDE=ok" || echo "OUTSIDE=fail"
 (echo x > "{nd7_probe}") 2>/dev/null && echo "ND7WRITE=allowed" || echo "ND7WRITE=denied"
-"{nd7}" api call server.whoami | tr '\n' ' '; echo ""
-"{nd7}" spawn --no-sandbox -- /usr/bin/true >/dev/null 2>&1; echo "NOSANDBOX_RC=$?"
-"{nd7}" server stop >/dev/null 2>&1; echo "STOP_RC=$?"
-env -u ND7_TOKEN "{nd7}" ls >/dev/null 2>&1; echo "NOTOKEN_RC=$?"
+"{aim}" api call server.whoami | tr '\n' ' '; echo ""
+"{aim}" spawn --no-sandbox -- /usr/bin/true >/dev/null 2>&1; echo "NOSANDBOX_RC=$?"
+"{aim}" server stop >/dev/null 2>&1; echo "STOP_RC=$?"
+env -u ND7_TOKEN "{aim}" ls >/dev/null 2>&1; echo "NOTOKEN_RC=$?"
 "{nd7}" run /bin/sh -c "echo NESTED_OK"; echo "NESTED_RC=$?"
 "#,
         run_dir = env.run_dir.display(),
         outside = outside.display(),
         nd7_probe = nd7_probe.display(),
+        aim = aim.display(),
         nd7 = nd7.display(),
     );
 

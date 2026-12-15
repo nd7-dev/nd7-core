@@ -19,6 +19,10 @@ name = "nd7_core"
 path = "src/lib.rs"
 
 [[bin]]
+name = "aim"
+path = "src/bin/aim.rs"
+
+[[bin]]
 name = "nd7"
 path = "src/bin/nd7.rs"
 

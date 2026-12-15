@@ -54,6 +54,10 @@ fn sibling_bin(name: &str) -> PathBuf {
     p
 }
 
+fn aim_bin() -> PathBuf {
+    sibling_bin("aim")
+}
+
 fn nd7_bin() -> PathBuf {
     sibling_bin("nd7")
 }
@@ -85,7 +89,7 @@ impl EnvHarness {
         }
         fs::create_dir_all(&state_dir).unwrap();
 
-        let out = Command::new(nd7_bin())
+        let out = Command::new(aim_bin())
             .args(["server", "start", "--json"])
             .env("ND7_RUN_DIR", &run_dir)
             .env("ND7_STATE_DIR", &state_dir)
@@ -135,6 +139,20 @@ impl EnvHarness {
     }
 
     fn nd7(&self, args: &[&str]) -> Output {
+        Command::new(aim_bin())
+            .args(args)
+            .env("ND7_RUN_DIR", &self.run_dir)
+            .env("ND7_STATE_DIR", &self.state_dir)
+            .env("ND7D_BIN", ND7D_BIN)
+            .env("ND7_NO_AUTOSTART", "1")
+            .env_remove("ND7_TOKEN")
+            .env_remove("ND7_BLOCK")
+            .env_remove("ND7_SERVER")
+            .output()
+            .expect("run aim")
+    }
+
+    fn run_nd7_sandbox(&self, args: &[&str]) -> Output {
         Command::new(nd7_bin())
             .args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
@@ -219,7 +237,7 @@ impl EnvHarness {
     }
 
     fn verify_audit_chain(&self) -> Vec<Value> {
-        let out = self.nd7(&["verify", &self.audit_session_id]);
+        let out = self.run_nd7_sandbox(&["verify", &self.audit_session_id]);
         assert!(
             out.status.success(),
             "nd7 verify failed: stdout={} stderr={}",
@@ -248,7 +266,7 @@ fn write_access_once_flow_concurrent_race_and_blake3_audit_verify() {
     let h = EnvHarness::start("once");
     let (_sid, bid) = h.create_shell_session("once-agent");
     let nd7_exec = nd7_exec_bin();
-    let nd7 = nd7_bin();
+    let nd7 = aim_bin();
     let target = h.protected_dir.canonicalize().unwrap();
     let f_before = target.join("before.txt");
     let f_first = target.join("first.txt");
@@ -434,7 +452,7 @@ fn write_access_once_flow_concurrent_race_and_blake3_audit_verify() {
 fn principal_separation_immutable_floor_denials_and_wait_resume() {
     let h = EnvHarness::start("sec");
     let (_sid, bid) = h.create_shell_session("sec-agent");
-    let nd7 = nd7_bin();
+    let nd7 = aim_bin();
 
     // Subscribe to owner event stream BEFORE running floor-denial and wait-resume checks.
     let mut ev_client = h.owner_client();
@@ -827,8 +845,8 @@ fn approve_only_delegate_token_allowlist_and_denials() {
         "expected PermissionDenied, got {deny_stop:?}"
     );
 
-    // Also verify CLI exit code 5 when using delegate token via ND7_TOKEN on `nd7 capture`.
-    let cli_denied = Command::new(nd7_bin())
+    // Also verify CLI exit code 5 when using delegate token via ND7_TOKEN on `aim capture`.
+    let cli_denied = Command::new(aim_bin())
         .args(["capture", "-b", &bid.to_string()])
         .env("ND7_RUN_DIR", &h.run_dir)
         .env("ND7_SERVER", h.block_sock())
@@ -853,10 +871,11 @@ fn mcp_stdio_end_to_end_and_once_block_access_grant() {
     );
 
     // Baseline: block_a CANNOT capture block_b (exit 5).
+    let aim = aim_bin();
     let nd7 = nd7_bin();
     let base_cap_cmd = format!(
         "{} capture -b {} >/dev/null 2>&1; printf 'BASE_CAP_RC_%s\\n' $?",
-        nd7.display(),
+        aim.display(),
         block_b
     );
     h.send_and_wait(block_a, &base_cap_cmd, "BASE_CAP_RC_5");
@@ -1031,10 +1050,10 @@ fn mcp_stdio_end_to_end_and_once_block_access_grant() {
     // Close MCP stdin so `nd7 mcp` exits cleanly.
     drop(fifo_w);
 
-    // 3. First `nd7 capture -b block_b` from inside block_a SUCCEEDS and sees SECRET_TARGET_777!
+    // 3. First `aim capture -b block_b` from inside block_a SUCCEEDS and sees SECRET_TARGET_777!
     let cap1_cmd = format!(
         "{} capture -b {} > {}/cap1.txt; printf 'CAP1_RC_%s\\n' $?",
-        nd7.display(),
+        aim.display(),
         block_b,
         h.work_dir.display()
     );
@@ -1042,10 +1061,10 @@ fn mcp_stdio_end_to_end_and_once_block_access_grant() {
     let cap1 = fs::read_to_string(h.work_dir.join("cap1.txt")).unwrap();
     assert!(cap1.contains("SECRET_TARGET_777"), "cap1: {cap1}");
 
-    // 4. Second `nd7 capture -b block_b` from inside block_a FAILS with exit 5 (once consumed)!
+    // 4. Second `aim capture -b block_b` from inside block_a FAILS with exit 5 (once consumed)!
     let cap2_cmd = format!(
         "{} capture -b {} >/dev/null 2>&1; printf 'CAP2_RC_%s\\n' $?",
-        nd7.display(),
+        aim.display(),
         block_b
     );
     h.send_and_wait(block_a, &cap2_cmd, "CAP2_RC_5");

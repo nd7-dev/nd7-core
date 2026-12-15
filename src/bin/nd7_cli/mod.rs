@@ -125,11 +125,22 @@ fn find_nd7d_binary() -> Result<PathBuf, String> {
         if sibling.is_file() {
             return Ok(sibling);
         }
+        // When `aim` lives in `Aim.app/Contents/Resources/bin/aim`, `nd7d`
+        // lives in `Aim.app/Contents/MacOS/nd7d`.
+        if let Some(macos_nd7d) = canon
+            .parent()
+            .and_then(|bin| bin.parent())
+            .and_then(|res| res.parent())
+            .map(|contents| contents.join("MacOS/nd7d"))
+            && macos_nd7d.is_file()
+        {
+            return Ok(macos_nd7d);
+        }
     }
     if let Some(found) = nd7_core::agent_config::resolve("nd7d") {
         return Ok(found);
     }
-    Err("could not locate `nd7d` binary next to `nd7` or on PATH".to_owned())
+    Err("could not locate `nd7d` binary next to `aim` or on PATH".to_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -184,19 +195,36 @@ fn try_start_daemon_via_launchd(nd7d: &Path, run_dir: &Path) -> bool {
 
     let label = nd7d_launchd_label(run_dir);
     let plist_path = plist_dir.join(format!("{label}.plist"));
-    let daemon_dir = nd7d
-        .parent()
+    // Prefer `Aim.app/Contents/Resources/bin` over `Contents/MacOS` on PATH so
+    // the macOS GUI `Aim` executable is never exposed to shells (on
+    // case-insensitive APFS, `aim` would otherwise launch the GUI binary).
+    let daemon_dir = nd7d.parent().map(Path::to_path_buf);
+    let resources_bin = daemon_dir
+        .as_ref()
+        .filter(|d| d.file_name().and_then(|n| n.to_str()) == Some("MacOS"))
+        .and_then(|d| d.parent())
+        .map(|contents| contents.join("Resources/bin"))
+        .filter(|dir| dir.is_dir());
+    let path_bin_dir = resources_bin
+        .as_deref()
+        .or(daemon_dir.as_deref())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let strip_macos_dir = resources_bin
+        .is_some()
+        .then(|| daemon_dir.as_deref().map(|p| p.to_string_lossy().into_owned()))
+        .flatten();
     let existing_path = std::env::var("PATH").unwrap_or_else(|_| {
         "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into()
     });
-    let full_path =
-        if !daemon_dir.is_empty() && !existing_path.split(':').any(|part| part == daemon_dir) {
-            format!("{daemon_dir}:{existing_path}")
-        } else {
-            existing_path
-        };
+    let mut parts: Vec<&str> = existing_path
+        .split(':')
+        .filter(|p| !p.is_empty() && strip_macos_dir.as_deref() != Some(*p))
+        .collect();
+    if !path_bin_dir.is_empty() && !parts.contains(&path_bin_dir.as_str()) {
+        parts.insert(0, &path_bin_dir);
+    }
+    let full_path = parts.join(":");
     let log_path = run_dir.join("nd7d.log");
     let user_entry = std::env::var("USER")
         .ok()
@@ -354,7 +382,7 @@ fn emit_error(cmd: &str, msg: &str, code: u8, json_mode: bool) -> ExitCode {
         let obj = json!({ "error": msg, "exit_code": code });
         eprintln!("{obj}");
     } else {
-        eprintln!("nd7 {cmd}: {msg}");
+        eprintln!("aim {cmd}: {msg}");
     }
     ExitCode::from(code)
 }
@@ -651,6 +679,12 @@ pub fn cmd_spawn_or_split(is_split: bool, args: impl Iterator<Item = String>) ->
             },
             "--no-sandbox" => no_sandbox = true,
             "--json" => json_mode = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: aim window new [LABEL] [-s SESSION] [-c DIR] [-l LABEL] [--no-focus] [--no-sandbox] [--json] [-- CMD...]"
+                );
+                return ExitCode::SUCCESS;
+            }
             other => {
                 return emit_error(
                     cmd_name,
@@ -1155,7 +1189,7 @@ pub fn cmd_wait(mut args: impl Iterator<Item = String>) -> ExitCode {
             }
             if res.timed_out {
                 if !json_mode {
-                    eprintln!("nd7 wait: timed out waiting for {}", res.block);
+                    eprintln!("aim wait: timed out waiting for {}", res.block);
                 }
                 return ExitCode::from(1);
             }
@@ -1319,7 +1353,7 @@ pub fn cmd_session(mut args: impl Iterator<Item = String>) -> ExitCode {
         ),
         None => emit_error(
             "session",
-            "usage: nd7 session <new|ls|inspect|rename|kill>",
+            "usage: aim session <new|ls|inspect|rename|kill>",
             2,
             false,
         ),
@@ -1417,7 +1451,7 @@ fn cmd_session_rename(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(new_label) = label else {
         return emit_error(
             "session rename",
-            "usage: nd7 session rename <LABEL> [-s SESSION] [--json]",
+            "usage: aim session rename <LABEL> [-s SESSION] [--json]",
             2,
             json_mode,
         );
@@ -1477,7 +1511,7 @@ pub fn cmd_window(mut args: impl Iterator<Item = String>) -> ExitCode {
         ),
         None => emit_error(
             "window",
-            "usage: nd7 window <new|ls|inspect|rename|close>",
+            "usage: aim window <new|ls|inspect|rename|close>",
             2,
             false,
         ),
@@ -1516,6 +1550,12 @@ fn cmd_window_new(args: impl Iterator<Item = String>) -> ExitCode {
             "--focus=false" | "--no-focus" => focus = false,
             "--no-sandbox" => no_sandbox = true,
             "--json" => json_mode = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: aim window new [LABEL] [-s SESSION] [-c DIR] [-l LABEL] [--no-focus] [--no-sandbox] [--json] [-- CMD...]"
+                );
+                return ExitCode::SUCCESS;
+            }
             s if s.starts_with('-') => {
                 return emit_error("window new", &format!("unknown flag `{s}`"), 2, json_mode);
             }
@@ -1737,7 +1777,7 @@ fn cmd_window_rename(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(new_label) = label else {
         return emit_error(
             "window rename",
-            "usage: nd7 window rename <LABEL> [-s SESSION] [-w WINDOW] [--json]",
+            "usage: aim window rename <LABEL> [-s SESSION] [-w WINDOW] [--json]",
             2,
             json_mode,
         );
@@ -1866,7 +1906,7 @@ pub fn cmd_block(mut args: impl Iterator<Item = String>) -> ExitCode {
         ),
         None => emit_error(
             "block",
-            "usage: nd7 block <ls|inspect|rename|status|respawn|close|label> [-b B] [-s S] [-w W]",
+            "usage: aim block <ls|inspect|rename|status|respawn|close|label> [-b B] [-s S] [-w W]",
             2,
             false,
         ),
@@ -2089,7 +2129,7 @@ fn cmd_block_status(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(raw_state) = state_arg else {
         return emit_error(
             "block status",
-            "usage: nd7 block status <unknown|idle|working|done|blocked> [--agent NAME] [--agent-session-id ID] [-b BLOCK] [--json]",
+            "usage: aim block status <unknown|idle|working|done|blocked> [--agent NAME] [--agent-session-id ID] [-b BLOCK] [--json]",
             2,
             json_mode,
         );
@@ -2190,6 +2230,12 @@ fn cmd_block_respawn(args: impl Iterator<Item = String>) -> ExitCode {
             },
             "--no-sandbox" => no_sandbox = true,
             "--json" => json_mode = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: aim window new [LABEL] [-s SESSION] [-c DIR] [-l LABEL] [--no-focus] [--no-sandbox] [--json] [-- CMD...]"
+                );
+                return ExitCode::SUCCESS;
+            }
             other => {
                 return emit_error(
                     "block respawn",
@@ -2382,7 +2428,7 @@ pub fn cmd_grant(mut args: impl Iterator<Item = String>) -> ExitCode {
             2,
             false,
         ),
-        None => emit_error("grant", "usage: nd7 grant <add|remove|list> ...", 2, false),
+        None => emit_error("grant", "usage: aim grant <add|remove|list> ...", 2, false),
     }
 }
 
@@ -2437,7 +2483,7 @@ fn cmd_grant_modify(is_add: bool, mut args: impl Iterator<Item = String>) -> Exi
         return emit_error(
             cmd_name,
             &format!(
-                "usage: nd7 {cmd_name} <target-block> --to <grantee-block> <read|input|lifecycle>..."
+                "usage: aim {cmd_name} <target-block> --to <grantee-block> <read|input|lifecycle>..."
             ),
             2,
             json_mode,
@@ -2648,7 +2694,7 @@ pub fn cmd_api(mut args: impl Iterator<Item = String>) -> ExitCode {
             let Some(method_name) = method_name else {
                 return emit_error(
                     "api describe",
-                    "usage: nd7 api describe <method> [--json]",
+                    "usage: aim api describe <method> [--json]",
                     2,
                     json_mode,
                 );
@@ -2715,7 +2761,7 @@ pub fn cmd_api(mut args: impl Iterator<Item = String>) -> ExitCode {
             let Some(method_name) = method_name else {
                 return emit_error(
                     "api call",
-                    "usage: nd7 api call <method> [json-params]",
+                    "usage: aim api call <method> [json-params]",
                     2,
                     json_mode,
                 );
@@ -2771,7 +2817,7 @@ pub fn cmd_api(mut args: impl Iterator<Item = String>) -> ExitCode {
             2,
             false,
         ),
-        None => emit_error("api", "usage: nd7 api <list|describe|call>", 2, false),
+        None => emit_error("api", "usage: aim api <list|describe|call>", 2, false),
     }
 }
 
@@ -2780,7 +2826,7 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(sub) = args.next() else {
         return emit_error(
             "server",
-            "usage: nd7 server <start|stop|status> [--json]",
+            "usage: aim server <start|stop|status> [--json]",
             2,
             false,
         );
@@ -3176,7 +3222,7 @@ pub fn cmd_approvals(args: impl Iterator<Item = String>) -> ExitCode {
             "--all" => all = true,
             "--watch" => watch = true,
             "-h" | "--help" => {
-                println!("usage: nd7 approvals [--json] [--all] [--watch]");
+                println!("usage: aim approvals [--json] [--all] [--watch]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -3333,7 +3379,7 @@ pub fn cmd_approve(mut args: impl Iterator<Item = String>) -> ExitCode {
             "--json" => json_mode = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: nd7 approve <req-id> [--once | --ttl <duration> | --session] [--note TEXT] [--json]"
+                    "usage: aim approve <req-id> [--once | --ttl <duration> | --session] [--note TEXT] [--json]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -3355,7 +3401,7 @@ pub fn cmd_approve(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(req_arg) = target else {
         return emit_error(
             "approve",
-            "usage: nd7 approve <req-id> [--once | --ttl <duration> | --session] [--note TEXT] [--json]",
+            "usage: aim approve <req-id> [--once | --ttl <duration> | --session] [--note TEXT] [--json]",
             2,
             json_mode,
         );
@@ -3408,7 +3454,7 @@ pub fn cmd_deny(mut args: impl Iterator<Item = String>) -> ExitCode {
             },
             "--json" => json_mode = true,
             "-h" | "--help" => {
-                println!("usage: nd7 deny <req-id> [--note TEXT] [--json]");
+                println!("usage: aim deny <req-id> [--note TEXT] [--json]");
                 return ExitCode::SUCCESS;
             }
             s if s.starts_with('-') => {
@@ -3429,7 +3475,7 @@ pub fn cmd_deny(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(req_arg) = target else {
         return emit_error(
             "deny",
-            "usage: nd7 deny <req-id> [--note TEXT] [--json]",
+            "usage: aim deny <req-id> [--note TEXT] [--json]",
             2,
             json_mode,
         );

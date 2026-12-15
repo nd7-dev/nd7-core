@@ -50,8 +50,12 @@ UID_NUM="$(id -u)"
 launchctl bootout "gui/$UID_NUM/dev.nd7.aim.menubar" >/dev/null 2>&1 || true
 
 # 3. Optionally stop a running nd7d so the new nd7d binary starts fresh.
-if [[ "$RESTART_DAEMON" -eq 1 ]] && [[ -x "$DEST_APP/Contents/MacOS/nd7" ]]; then
-    "$DEST_APP/Contents/MacOS/nd7" server stop >/dev/null 2>&1 || true
+if [[ "$RESTART_DAEMON" -eq 1 ]]; then
+    if [[ -x "$DEST_APP/Contents/Resources/bin/aim" ]]; then
+        "$DEST_APP/Contents/Resources/bin/aim" server stop >/dev/null 2>&1 || true
+    elif [[ -x "$DEST_APP/Contents/MacOS/nd7" ]]; then
+        "$DEST_APP/Contents/MacOS/nd7" server stop >/dev/null 2>&1 || true
+    fi
     sleep 0.3
 fi
 
@@ -60,7 +64,16 @@ rm -rf "$DEST_APP"
 ditto "$SRC_APP" "$DEST_APP"
 xattr -dr com.apple.quarantine "$DEST_APP" >/dev/null 2>&1 || true
 
-# 5. Launch the new Aim.app (auto-bootstraps nd7d + Aim Menu Bar via launchd).
+# 5. Refresh ~/.local/bin symlinks (if ~/.local/bin exists) so `aim`, `nd7`,
+#    `nd7-exec`, and `nd7d` resolve cleanly without exposing Contents/MacOS/Aim.
+if [[ -d "$HOME/.local/bin" ]]; then
+    ln -sf "$DEST_APP/Contents/Resources/bin/aim" "$HOME/.local/bin/aim"
+    ln -sf "$DEST_APP/Contents/MacOS/nd7" "$HOME/.local/bin/nd7"
+    ln -sf "$DEST_APP/Contents/MacOS/nd7-exec" "$HOME/.local/bin/nd7-exec"
+    ln -sf "$DEST_APP/Contents/MacOS/nd7d" "$HOME/.local/bin/nd7d"
+fi
+
+# 6. Launch the new Aim.app (auto-bootstraps nd7d + Aim Menu Bar via launchd).
 open "$DEST_APP"
 sleep 1.2
 

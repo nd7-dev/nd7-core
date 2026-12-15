@@ -64,6 +64,41 @@ public enum Nd7dLocator {
             .appendingPathComponent("Library/Application Support/dev.nd7.aim/launchd", isDirectory: true)
     }
 
+    /// Computes the `PATH` exported to `nd7d` (and inherited by its shells).
+    ///
+    /// When `nd7d` lives inside `Aim.app/Contents/MacOS/nd7d` and the dedicated
+    /// `Aim.app/Contents/Resources/bin` directory exists, prepends
+    /// `Contents/Resources/bin` and strips `Contents/MacOS` so the macOS GUI
+    /// `Aim` executable is never exposed on shell `PATH` (preventing APFS
+    /// case-insensitive `aim` -> `Aim` collisions).
+    public static func daemonPathEnvironment(
+        daemonURL: URL,
+        existingPath: String?,
+        fileManager: FileManager = .default
+    ) -> String {
+        let daemonDirURL = daemonURL.deletingLastPathComponent().standardizedFileURL
+        let daemonDir = daemonDirURL.path
+        let resourcesBinURL = daemonDirURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/bin", isDirectory: true)
+        var isDir: ObjCBool = false
+        let useResourcesBin = daemonDirURL.lastPathComponent == "MacOS"
+            && fileManager.fileExists(atPath: resourcesBinURL.path, isDirectory: &isDir)
+            && isDir.boolValue
+        let preferredDir = useResourcesBin ? resourcesBinURL.path : daemonDir
+
+        let base = existingPath
+            ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        var parts = base
+            .split(separator: ":")
+            .map(String.init)
+            .filter { !$0.isEmpty && (!useResourcesBin || $0 != daemonDir) }
+        if !parts.contains(preferredDir) {
+            parts.insert(preferredDir, at: 0)
+        }
+        return parts.joined(separator: ":")
+    }
+
     /// Builds the `launchd` LaunchAgent plist dictionary for `nd7d`.
     public static func makeDaemonLaunchdPlist(
         daemonURL: URL,
@@ -71,15 +106,10 @@ public enum Nd7dLocator {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: Any] {
         let label = launchdLabel(for: runDir)
-        let daemonDir = daemonURL.deletingLastPathComponent().path
-        let existingPath = environment["PATH"]
-            ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        let fullPath: String
-        if existingPath.split(separator: ":").contains(Substring(daemonDir)) {
-            fullPath = existingPath
-        } else {
-            fullPath = "\(daemonDir):\(existingPath)"
-        }
+        let fullPath = daemonPathEnvironment(
+            daemonURL: daemonURL,
+            existingPath: environment["PATH"]
+        )
 
         var envVars: [String: String] = [
             "PATH": fullPath,
@@ -357,11 +387,7 @@ public enum Nd7dLocator {
 
         var env = environment
         env["ND7_RUN_DIR"] = runDir.path
-        let daemonDir = daemonURL.deletingLastPathComponent().path
-        let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-        if !existingPath.split(separator: ":").contains(Substring(daemonDir)) {
-            env["PATH"] = "\(daemonDir):\(existingPath)"
-        }
+        env["PATH"] = daemonPathEnvironment(daemonURL: daemonURL, existingPath: env["PATH"])
 
         let argvStrings = [daemonURL.path, "--run-dir", runDir.path]
         var argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]

@@ -6,6 +6,7 @@
 //! `sessions` and `show` arrive with milestone M5.
 
 #[path = "nd7_cli/mod.rs"]
+#[allow(dead_code)]
 mod mux;
 
 use std::{
@@ -55,28 +56,7 @@ commands:
   allow <path>               let the running session write under <path>, from the next
                              command on; --session <pid> picks one when several run
   deny <path>                take that grant back
-
-multiplexer commands (nd7d):
-  new [LABEL] [-- CMD]       create a new multiplexer session
-  ls [-s S] [-q] [--short]   list sessions (or blocks in a session)
-  spawn [OPTS] -- CMD        spawn a command in a new window or split (--split, --wait)
-  split [OPTS] [-- CMD]      split a block (--split right|left|down|up, --ratio, --wait)
-  send [--submit] [TEXT]     send text (and optional Enter atomically) to a block
-  send-key KEY...            send named terminal keys to a block
-  capture [OPTS]             capture a block's scrollback and screen (--format text|vt|unwrapped, --trim)
-  wait [--for DUR] [TARGET]  wait for a block to exit and return its exit code
-  kill SESSION...            destroy one or more sessions (resolves all targets first)
-  events [-s S] [--all]      stream monotonic server events (--json emits flushed NDJSON)
-  session <new|ls|inspect|rename|kill>  manage multiplexer sessions
-  window <new|ls|inspect|rename|close>  manage windows (tabs)
-  block <ls|inspect|rename|status|respawn|close|label> manage blocks (panes)
-  grant <add|remove|list>    manage cross-block capability grants (owner only)
-  approvals [--all|--watch]  list or stream pending F6 permission requests
-  approve <req-id> [OPTS]    approve a pending permission request (--once|--ttl|--session)
-  deny <req-id|path> [OPTS]  deny a pending permission request (or revoke an nd7 allow path)
-  mcp                        run the stdio MCP server for interactive permission requests
-  api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
-  server <start|stop|status> manage the background nd7d daemon";
+  mcp                        run the stdio MCP server for interactive permission requests";
 
 /// What a clean verify does and does not prove. Printed with every success so
 /// nobody reads it as more than it is.
@@ -170,44 +150,21 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Some("deny") => {
-            let rest: Vec<String> = args.collect();
-            if mux::looks_like_permission_deny(&rest) {
-                mux::cmd_deny(rest.into_iter())
-            } else {
-                match grant("deny", rest.into_iter()) {
-                    Ok(msg) => {
-                        println!("{msg}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "nd7 deny: {e}\nusage: nd7 deny <req-id> [--note TEXT] | nd7 deny [--session <pid>] <path>"
-                        );
-                        ExitCode::from(2)
-                    }
-                }
+        Some("deny") => match grant("deny", args) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
             }
-        }
-        Some("approvals") => mux::cmd_approvals(args),
-        Some("approve") => mux::cmd_approve(args),
-        Some("new") => mux::cmd_new(args),
-        Some("ls") => mux::cmd_ls(args),
-        Some("spawn") => mux::cmd_spawn_or_split(false, args),
-        Some("split") => mux::cmd_spawn_or_split(true, args),
-        Some("send") => mux::cmd_send(args),
-        Some("send-key") => mux::cmd_send_key(args),
-        Some("capture") => mux::cmd_capture(args),
-        Some("wait") => mux::cmd_wait(args),
-        Some("kill") => mux::cmd_kill(args),
-        Some("events") => mux::cmd_events(args),
-        Some("session") => mux::cmd_session(args),
-        Some("window") => mux::cmd_window(args),
-        Some("block") => mux::cmd_block(args),
-        Some("grant") => mux::cmd_grant(args),
+            Err(e) => {
+                eprintln!("nd7 deny: {e}\nusage: nd7 deny [--session <pid>] <path>");
+                ExitCode::from(2)
+            }
+        },
         Some("mcp") => mux::mcp::cmd_mcp(args),
-        Some("api") => mux::cmd_api(args),
-        Some("server") => mux::cmd_server(args),
+        Some("-V" | "--version") => {
+            println!("nd7 {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Some("-h" | "--help") => {
             println!("{USAGE}");
             ExitCode::SUCCESS

@@ -1,0 +1,75 @@
+//! `aim`: the Aim terminal multiplexer & workspace CLI.
+//!
+//! Controls sessions, windows, blocks (panes), live events, permissions, and the
+//! background `nd7d` daemon. Sandbox & audit log commands live on `nd7`.
+
+#[path = "nd7_cli/mod.rs"]
+#[allow(dead_code)]
+mod mux;
+
+use std::{env, process::ExitCode};
+
+const USAGE: &str = "usage: aim <command>
+
+multiplexer commands:
+  new [LABEL] [-- CMD]       create a new session
+  ls [-s S] [-q] [--short]   list sessions (or blocks in a session)
+  spawn [OPTS] -- CMD        spawn a command in a new window or split (--split, --wait)
+  split [OPTS] [-- CMD]      split a block (--split right|left|down|up, --ratio, --wait)
+  send [--submit] [TEXT]     send text (and optional Enter atomically) to a block
+  send-key KEY...            send named terminal keys to a block
+  capture [OPTS]             capture a block's scrollback and screen (--format text|vt|unwrapped, --trim)
+  wait [--for DUR] [TARGET]  wait for a block to exit and return its exit code
+  kill SESSION...            destroy one or more sessions (resolves all targets first)
+  events [-s S] [--all]      stream monotonic server events (--json emits flushed NDJSON)
+  session <new|ls|inspect|rename|kill>  manage sessions
+  window <new|ls|inspect|rename|close>  manage windows (tabs)
+  block <ls|inspect|rename|status|respawn|close|label> manage blocks (panes)
+  grant <add|remove|list>    manage cross-block capability grants (owner only)
+  approvals [--all|--watch]  list or stream pending permission requests
+  approve <req-id> [OPTS]    approve a pending permission request (--once|--ttl|--session)
+  deny <req-id> [OPTS]       deny a pending permission request
+  api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
+  server <start|stop|status> manage the background nd7d daemon";
+
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+
+    match args.next().as_deref() {
+        Some("new") => mux::cmd_new(args),
+        Some("ls") => mux::cmd_ls(args),
+        Some("spawn") => mux::cmd_spawn_or_split(false, args),
+        Some("split") => mux::cmd_spawn_or_split(true, args),
+        Some("send") => mux::cmd_send(args),
+        Some("send-key") => mux::cmd_send_key(args),
+        Some("capture") => mux::cmd_capture(args),
+        Some("wait") => mux::cmd_wait(args),
+        Some("kill") => mux::cmd_kill(args),
+        Some("events") => mux::cmd_events(args),
+        Some("session") => mux::cmd_session(args),
+        Some("window") => mux::cmd_window(args),
+        Some("block") => mux::cmd_block(args),
+        Some("grant") => mux::cmd_grant(args),
+        Some("approvals") => mux::cmd_approvals(args),
+        Some("approve") => mux::cmd_approve(args),
+        Some("deny") => mux::cmd_deny(args),
+        Some("api") => mux::cmd_api(args),
+        Some("server") => mux::cmd_server(args),
+        Some("-V" | "--version") => {
+            println!("aim {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("aim: unknown command `{other}`\n{USAGE}");
+            ExitCode::from(2)
+        }
+        None => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}

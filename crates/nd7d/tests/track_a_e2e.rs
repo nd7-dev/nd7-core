@@ -19,6 +19,16 @@ use serde_json::Value;
 const ND7D: &str = env!("CARGO_BIN_EXE_nd7d");
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn aim_bin() -> PathBuf {
+    let sibling = Path::new(ND7D).with_file_name("aim");
+    assert!(
+        sibling.is_file(),
+        "expected `aim` binary next to `nd7d` at {} (build with `cargo build --workspace --bins`)",
+        sibling.display()
+    );
+    sibling
+}
+
 fn nd7_bin() -> PathBuf {
     let sibling = Path::new(ND7D).with_file_name("nd7");
     assert!(
@@ -47,7 +57,7 @@ impl TrackAEnv {
     }
 
     fn nd7(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(nd7_bin());
+        let mut cmd = Command::new(aim_bin());
         cmd.args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", &self.state_dir)
@@ -57,6 +67,19 @@ impl TrackAEnv {
             .env_remove("ND7_SERVER")
             .env_remove("ND7_NO_AUTOSTART");
         cmd
+    }
+
+    fn run_nd7(&self, args: &[&str]) -> Output {
+        Command::new(nd7_bin())
+            .args(args)
+            .env("ND7_RUN_DIR", &self.run_dir)
+            .env("ND7_STATE_DIR", &self.state_dir)
+            .env("ND7D_BIN", ND7D)
+            .env_remove("ND7_BLOCK")
+            .env_remove("ND7_TOKEN")
+            .env_remove("ND7_SERVER")
+            .output()
+            .expect("run nd7")
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -112,7 +135,7 @@ fn stderr(out: &Output) -> String {
 fn agent_self_rename_session_window_block_and_cross_session_denied_exit_5() {
     let env = TrackAEnv::new("rename");
     let audit_id = env.start_server();
-    let nd7 = nd7_bin();
+    let nd7 = aim_bin();
 
     // Session 1 with two panes (`pane-a` and `pane-b`).
     let s1 = env.run(&["session", "new", "orig-s1", "--json", "--", "/bin/sh"]);
@@ -212,7 +235,7 @@ fn agent_self_rename_session_window_block_and_cross_session_denied_exit_5() {
     );
 
     // BLAKE3 audit log verifies cleanly and recorded the denied cross-session rename.
-    let verify = env.run(&["verify", &audit_id]);
+    let verify = env.run_nd7(&["verify", &audit_id]);
     assert!(verify.status.success(), "stderr: {}", stderr(&verify));
     let events_raw = fs::read_to_string(
         env.state_dir

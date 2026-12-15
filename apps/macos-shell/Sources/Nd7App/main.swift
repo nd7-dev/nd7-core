@@ -1,14 +1,75 @@
 import AppKit
+import Darwin
 import QuartzCore
 
 import Nd7CoreModel
 import Nd7Shell
 import Nd7TerminalSurface
 
+/// If the macOS GUI binary (`Aim.app/Contents/MacOS/Aim`) is ever invoked from a
+/// shell with CLI subcommand arguments (e.g. via APFS case-insensitive `aim ls`),
+/// immediately `execv` the bundled `Contents/Resources/bin/aim` CLI binary before
+/// touching AppKit/WindowServer so it never spawns a nested GUI or freezes.
+private func delegateToAimCLIIfNeeded(arguments: [String]) {
+    let args = Array(arguments.dropFirst())
+    let isKnownGUIFlag: (String) -> Bool = { arg in
+        arg == "--config"
+            || arg == "--run-dir"
+            || arg == "--local"
+            || arg == "--seed-demo"
+            || arg.hasPrefix("--bench")
+            || arg.hasPrefix("-psn_")
+            || arg.hasPrefix("-Apple")
+            || arg.hasPrefix("-NS")
+            || arg.hasPrefix("-com.apple.")
+    }
+
+    let firstArg = args.first
+    let wantsCLI = firstArg != nil && !isKnownGUIFlag(firstArg!)
+    let insideSandboxedBlock = ProcessInfo.processInfo.environment["ND7_BLOCK"] != nil
+        && !args.contains("--local")
+        && !args.contains(where: { $0.hasPrefix("--bench") })
+
+    guard wantsCLI || insideSandboxedBlock else { return }
+
+    let exeURL = URL(fileURLWithPath: arguments[0]).resolvingSymlinksInPath()
+    let candidates = [
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/bin/aim"),
+        exeURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/bin/aim"),
+        exeURL.deletingLastPathComponent().appendingPathComponent("aim"),
+    ]
+    for candidate in candidates where candidate.standardizedFileURL != exeURL.standardizedFileURL
+        && FileManager.default.isExecutableFile(atPath: candidate.path)
+    {
+        let argvStrings = ["aim"] + args
+        var cArgs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        execv(candidate.path, &cArgs)
+        cArgs.forEach { free($0) }
+    }
+
+    if insideSandboxedBlock && !wantsCLI {
+        fputs(
+            "aim: already running inside an Aim session; run `aim --help` for CLI commands\n",
+            stderr
+        )
+    } else {
+        fputs(
+            "aim: CLI binary not found inside Aim.app (expected Contents/Resources/bin/aim)\n",
+            stderr
+        )
+    }
+    exit(2)
+}
+
+let launchArguments = CommandLine.arguments
+delegateToAimCLIIfNeeded(arguments: launchArguments)
+
 // Every benchmark timestamp, including the presented times Core Animation
 // reports for a drawable, uses the `CACurrentMediaTime` clock.
 let processStartSec = CACurrentMediaTime()
-let launchArguments = CommandLine.arguments
 let benchMode = BenchMode.parse(arguments: launchArguments)
 
 @MainActor
