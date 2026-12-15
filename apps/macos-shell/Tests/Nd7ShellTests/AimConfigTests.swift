@@ -351,6 +351,11 @@ struct AimConfigTests {
         settings.copyOnSelect = true
         settings.optionAsAlt = .left
         settings.macosEditingShortcuts = false
+        settings.showCpuStat = false
+        settings.showRamStat = true
+        settings.showHeatStat = false
+        settings.showDiskStat = true
+        settings.statsIntervalSeconds = 3.5
         settings.persistConfigNow()
 
         #expect(FileManager.default.fileExists(atPath: configURL.path))
@@ -382,5 +387,56 @@ struct AimConfigTests {
         #expect(reloaded.copyOnSelect)
         #expect(reloaded.optionAsAlt == .left)
         #expect(!reloaded.macosEditingShortcuts)
+        #expect(!reloaded.showCpuStat)
+        #expect(reloaded.showRamStat)
+        #expect(!reloaded.showHeatStat)
+        #expect(reloaded.showDiskStat)
+        #expect(abs(reloaded.statsIntervalSeconds - 3.5) < 0.001)
+    }
+
+    @Test func parsesPerStatSectionAndWarnsOnInvalidValues() {
+        let valid = AimConfig.parse(
+            """
+            [stats]
+            cpu = true
+            ram = false
+            heat = true
+            disk = false
+            interval_seconds = 1.5
+            """
+        )
+        #expect(valid.succeeded)
+        #expect(valid.warnings.isEmpty)
+        #expect(valid.config.stats.cpu)
+        #expect(!valid.config.stats.ram)
+        #expect(valid.config.stats.heat)
+        #expect(!valid.config.stats.disk)
+        #expect(abs(valid.config.stats.intervalSeconds - 1.5) < 0.001)
+        #expect(valid.config.stats.anyEnabled)
+
+        let allOff = AimConfig.parse(
+            """
+            [stats]
+            cpu = false
+            ram = false
+            heat = false
+            disk = false
+            """
+        )
+        #expect(allOff.succeeded)
+        #expect(!allOff.config.stats.anyEnabled)
+
+        let invalid = AimConfig.parse(
+            """
+            [stats]
+            cpu = "yes"
+            interval_seconds = 0.1
+            unknown_metric = true
+            """
+        )
+        #expect(invalid.succeeded)
+        #expect(invalid.warnings.count == 3)
+        #expect(invalid.config.stats.cpu)
+        #expect(invalid.config.stats.intervalSeconds == AimConfig.Stats.defaultIntervalSeconds)
     }
 }

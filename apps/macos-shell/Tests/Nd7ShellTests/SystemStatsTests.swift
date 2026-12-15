@@ -1,0 +1,133 @@
+import Foundation
+import Testing
+
+import Nd7CoreModel
+@testable import Nd7Shell
+
+@MainActor
+struct SystemStatsTests {
+    @Test func computesCPUTickDeltasCleanlyAndGuardsZeroAndWrap() {
+        let prev = CPUTickSample(user: 1000, system: 500, idle: 8500)
+        let curr = CPUTickSample(user: 1250, system: 600, idle: 9150)
+        // Delta: 250 user, 100 sys, 650 idle -> total 1000 -> 25% user, 10% sys = 35%
+        let reading = CPUReading.delta(from: prev, to: curr)
+        #expect(abs(reading.userFraction - 0.25) < 0.0001)
+        #expect(abs(reading.systemFraction - 0.10) < 0.0001)
+        #expect(abs(reading.totalFraction - 0.35) < 0.0001)
+        #expect(reading.compactLabel == "35%")
+        #expect(reading.detailTooltip.contains("25% user"))
+        #expect(reading.detailTooltip.contains("10% sys"))
+
+        // Zero delta stays 0%.
+        let idle = CPUReading.delta(from: curr, to: curr)
+        #expect(idle.totalFraction == 0)
+        #expect(idle.compactLabel == "0%")
+
+        // Decreasing counter (wrap/reset) stays non-negative and finite.
+        let wrapped = CPUReading.delta(from: curr, to: prev)
+        #expect(wrapped.totalFraction == 0)
+    }
+
+    @Test func formatsRAMAndDiskRatiosCompactlyAcrossUnits() {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        let ram = MemoryReading(activeBytes: 18 * gib, compressedBytes: 4 * gib, totalBytes: 32 * gib)
+        #expect(ram.compactLabel == "22/32G")
+        #expect(abs(ram.totalFraction - (22.0 / 32.0)) < 0.0001)
+        #expect(ram.detailTooltip.contains("22.0 GB / 32.0 GB"))
+
+        let gb: UInt64 = 1_000_000_000
+        let diskGB = DiskReading(usedBytes: 312 * gb, totalBytes: 500 * gb)
+        #expect(diskGB.compactLabel == "312/500G")
+        #expect(abs(diskGB.usedFraction - 0.624) < 0.0001)
+        #expect(diskGB.detailTooltip.contains("188.0 GB free"))
+
+        let tb: UInt64 = 1_000_000_000_000
+        let diskTB = DiskReading(usedBytes: 1_200 * gb, totalBytes: 2 * tb)
+        #expect(diskTB.compactLabel == "1.2/2T")
+    }
+
+    @Test func mapsThermalReadingsForBothCelsiusAndThermalStateFallback() {
+        let cool = ThermalReading(celsius: 48.2, state: .nominal)
+        #expect(cool.compactLabel == "48°C")
+        #expect(cool.effectiveSeverity == .nominal)
+        #expect(cool.barFraction > 0.2 && cool.barFraction < 0.35)
+        #expect(cool.detailTooltip.contains("48.2°C"))
+
+        let warm = ThermalReading(celsius: 68.0, state: .nominal)
+        #expect(warm.effectiveSeverity == .fair)
+
+        let serious = ThermalReading(celsius: 82.0, state: .nominal)
+        #expect(serious.effectiveSeverity == .serious)
+
+        let critical = ThermalReading(celsius: 94.0, state: .nominal)
+        #expect(critical.effectiveSeverity == .critical)
+
+        // OS thermal state escalates severity even if sensor temp is lower.
+        let escalated = ThermalReading(celsius: 50.0, state: .serious)
+        #expect(escalated.effectiveSeverity == .serious)
+
+        // Fallback when HID sensor is unavailable.
+        let fallback = ThermalReading(celsius: nil, state: .fair)
+        #expect(fallback.compactLabel == "Warm")
+        #expect(fallback.effectiveSeverity == .fair)
+        #expect(fallback.barFraction == ThermalSeverity.fair.fallbackBarFraction)
+
+        // Out-of-range bogus sensor values fall back cleanly to thermalState.
+        let bogus = ThermalReading(celsius: 999.0, state: .nominal)
+        #expect(bogus.celsius == nil)
+        #expect(bogus.compactLabel == "Cool")
+    }
+
+    @Test func nativeMacOSSamplerProducesValidLiveReadings() throws {
+        let ticks = try #require(NativeSystemStatsSampler.readCPUTicks())
+        #expect(ticks.user + ticks.system + ticks.idle > 0)
+
+        let mem = try #require(NativeSystemStatsSampler.readMemory())
+        #expect(mem.totalBytes > 0)
+        #expect(mem.usedBytes > 0 && mem.usedBytes <= mem.totalBytes)
+
+        let disk = try #require(NativeSystemStatsSampler.readDisk())
+        #expect(disk.totalBytes > 0)
+        #expect(disk.usedBytes <= disk.totalBytes)
+
+        let thermal = NativeSystemStatsSampler.readThermal()
+        #expect(!thermal.compactLabel.isEmpty)
+        #expect(thermal.barFraction > 0 && thermal.barFraction <= 1.0)
+    }
+
+    @Test func monitorStopsPollingWhenAllStatsDisabledOrPaused() async throws {
+        let monitor = SystemStatsMonitor()
+        defer { monitor.stop() }
+
+        // All disabled -> must not start polling.
+        monitor.update(config: AimConfig.Stats(cpu: false, ram: false, heat: false, disk: false))
+        #expect(!monitor.isRunning)
+
+        // Enable RAM + Disk -> starts polling and populates only enabled metrics.
+        monitor.update(
+            config: AimConfig.Stats(cpu: false, ram: true, heat: false, disk: true, intervalSeconds: 0.5)
+        )
+        #expect(monitor.isRunning)
+
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline, (monitor.snapshot.ram == nil || monitor.snapshot.disk == nil) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(monitor.snapshot.ram != nil)
+        #expect(monitor.snapshot.disk != nil)
+        #expect(monitor.snapshot.cpu == nil)
+        #expect(monitor.snapshot.heat == nil)
+
+        // Pausing stops polling immediately; disabling clears individual snapshots.
+        monitor.setPaused(true)
+        #expect(!monitor.isRunning)
+
+        monitor.setPaused(false)
+        #expect(monitor.isRunning)
+
+        monitor.update(config: AimConfig.Stats(cpu: false, ram: false, heat: false, disk: false))
+        #expect(!monitor.isRunning)
+        #expect(monitor.snapshot.ram == nil)
+        #expect(monitor.snapshot.disk == nil)
+    }
+}

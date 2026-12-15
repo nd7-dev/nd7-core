@@ -65,6 +65,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let paneLayout = PaneLayoutView()
     private let shown: ShownWindow
     private let railEditing = RailEditingState()
+    private let statsMonitor = SystemStatsMonitor()
     private var railController: NSHostingController<SidebarView>?
     private var railWidthConstraint: NSLayoutConstraint?
     private var paneTopConstraint: NSLayoutConstraint?
@@ -169,7 +170,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     public func windowWillClose(_ notification: Notification) {
+        statsMonitor.stop()
         registry.closeAll()
+    }
+
+    public func windowDidChangeOcclusionState(_ notification: Notification) {
+        syncStatsMonitorPauseState()
+    }
+
+    public func windowDidMiniaturize(_ notification: Notification) {
+        syncStatsMonitorPauseState()
+    }
+
+    public func windowDidDeminiaturize(_ notification: Notification) {
+        syncStatsMonitorPauseState()
     }
 
     public func windowDidResize(_ notification: Notification) {
@@ -222,6 +236,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 shown: shown,
                 editing: railEditing,
                 settings: settings,
+                statsMonitor: statsMonitor,
                 select: { [weak self] window in self?.show(window) },
                 toggleRail: { [weak self] in self?.toggleSidebar(nil) },
                 toggleSwitcher: { [weak self] in self?.toggleSwitcherAction(nil) },
@@ -406,9 +421,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                     self.railResizeHandle.isHidden = self.isRailCollapsed
                     self.collapsedToggleButton.isHidden = !self.isRailCollapsed
                     self.updateBaseTintMask()
+                    self.syncStatsMonitorPauseState()
                 }
             })
             updateBaseTintMask()
+            syncStatsMonitorPauseState()
             return
         }
 
@@ -422,6 +439,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         paneLeadingConstraint?.constant = targetPaneLeading
         rootView.layoutSubtreeIfNeeded()
         updateBaseTintMask()
+        syncStatsMonitorPauseState()
+    }
+
+    private func syncStatsMonitorPauseState() {
+        let windowHidden = host.isMiniaturized
+            || (host.isVisible && !host.occlusionState.contains(.visible))
+        statsMonitor.setPaused(isRailCollapsed || windowHidden)
     }
 
     // MARK: - Window and pane actions
@@ -1191,6 +1215,38 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 keywords: "busy activity dots indicator sidebar"
             ),
             QuickActionItem(
+                id: "view.toggle_stat_cpu",
+                title: "Toggle System Stat: CPU",
+                category: .view,
+                symbol: "cpu",
+                badge: settings.showCpuStat ? "On" : "Off",
+                keywords: "stats footer htop cpu processor load sidebar"
+            ),
+            QuickActionItem(
+                id: "view.toggle_stat_ram",
+                title: "Toggle System Stat: RAM",
+                category: .view,
+                symbol: "memorychip",
+                badge: settings.showRamStat ? "On" : "Off",
+                keywords: "stats footer htop ram memory usage sidebar"
+            ),
+            QuickActionItem(
+                id: "view.toggle_stat_heat",
+                title: "Toggle System Stat: Heat",
+                category: .view,
+                symbol: "thermometer.medium",
+                badge: settings.showHeatStat ? "On" : "Off",
+                keywords: "stats footer htop heat temperature thermal celsius sidebar"
+            ),
+            QuickActionItem(
+                id: "view.toggle_stat_disk",
+                title: "Toggle System Stat: Disk",
+                category: .view,
+                symbol: "internaldrive",
+                badge: settings.showDiskStat ? "On" : "Off",
+                keywords: "stats footer htop disk storage space sidebar"
+            ),
+            QuickActionItem(
                 id: "view.toggle_close_clean_exit",
                 title: "Toggle Close Pane on Clean Exit",
                 category: .view,
@@ -1448,6 +1504,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             settings.expandAllSessions()
         case "view.toggle_headers": settings.showPaneHeaders.toggle()
         case "view.toggle_busy": settings.showBusyIndicators.toggle()
+        case "view.toggle_stat_cpu": settings.showCpuStat.toggle()
+        case "view.toggle_stat_ram": settings.showRamStat.toggle()
+        case "view.toggle_stat_heat": settings.showHeatStat.toggle()
+        case "view.toggle_stat_disk": settings.showDiskStat.toggle()
         case "view.toggle_close_clean_exit": settings.closeOnCleanExit.toggle()
         case "view.fullscreen": host.toggleFullScreen(nil)
         case "view.zoom_window": host.performZoom(nil)
@@ -1675,6 +1735,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
             host.appearance = NSAppearance(named: appearanceName)
             _ = settings.blurRadius
+            statsMonitor.update(config: settings.statsConfig)
+            syncStatsMonitorPauseState()
             applyWindowBackdrop()
             collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)
             paneLayout.animationStyle = settings.animationStyle

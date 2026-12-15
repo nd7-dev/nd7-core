@@ -148,6 +148,41 @@ public struct AimConfig: Equatable, Sendable {
         }
     }
 
+    public struct Stats: Equatable, Sendable {
+        public static let minIntervalSeconds: Double = 0.5
+        public static let maxIntervalSeconds: Double = 30.0
+        public static let defaultIntervalSeconds: Double = 2.0
+
+        public var cpu: Bool
+        public var ram: Bool
+        public var heat: Bool
+        public var disk: Bool
+        public var intervalSeconds: Double
+
+        public var anyEnabled: Bool {
+            cpu || ram || heat || disk
+        }
+
+        public init(
+            cpu: Bool = true,
+            ram: Bool = true,
+            heat: Bool = true,
+            disk: Bool = true,
+            intervalSeconds: Double = defaultIntervalSeconds
+        ) {
+            self.cpu = cpu
+            self.ram = ram
+            self.heat = heat
+            self.disk = disk
+            self.intervalSeconds = Self.clampInterval(intervalSeconds)
+        }
+
+        public static func clampInterval(_ value: Double) -> Double {
+            guard value.isFinite else { return defaultIntervalSeconds }
+            return min(maxIntervalSeconds, max(minIntervalSeconds, value))
+        }
+    }
+
     public struct Keybindings: Equatable, Sendable {
         public static let knownCommands: Set<String> = [
             "new_window",
@@ -181,6 +216,7 @@ public struct AimConfig: Equatable, Sendable {
     public var colors: Colors
     public var window: Window
     public var terminal: Terminal
+    public var stats: Stats
     public var keybindings: Keybindings
 
     public init(
@@ -188,12 +224,14 @@ public struct AimConfig: Equatable, Sendable {
         colors: Colors = Colors(),
         window: Window = Window(),
         terminal: Terminal = Terminal(),
+        stats: Stats = Stats(),
         keybindings: Keybindings = Keybindings()
     ) {
         self.font = font
         self.colors = colors
         self.window = window
         self.terminal = terminal
+        self.stats = stats
         self.keybindings = keybindings
     }
 }
@@ -316,7 +354,7 @@ extension AimConfig {
 
         var config = AimConfig()
         var warnings: [String] = []
-        let knownSections: Set<String> = ["font", "colors", "window", "terminal", "keybindings"]
+        let knownSections: Set<String> = ["font", "colors", "window", "terminal", "stats", "keybindings"]
 
         for (key, value) in document.sorted(by: { $0.key < $1.key }) {
             guard knownSections.contains(key) else {
@@ -336,6 +374,8 @@ extension AimConfig {
                 applyWindow(table, to: &config.window, warnings: &warnings)
             case "terminal":
                 applyTerminal(table, to: &config.terminal, warnings: &warnings)
+            case "stats":
+                applyStats(table, to: &config.stats, warnings: &warnings)
             case "keybindings":
                 applyKeybindings(table, to: &config.keybindings, warnings: &warnings)
             default:
@@ -388,6 +428,15 @@ extension AimConfig {
                 "terminal",
                 "macos_editing_shortcuts",
                 config.terminal.macosEditingShortcuts ? "true" : "false"
+            ),
+            ("stats", "cpu", config.stats.cpu ? "true" : "false"),
+            ("stats", "ram", config.stats.ram ? "true" : "false"),
+            ("stats", "heat", config.stats.heat ? "true" : "false"),
+            ("stats", "disk", config.stats.disk ? "true" : "false"),
+            (
+                "stats",
+                "interval_seconds",
+                formatTOMLDouble(Stats.clampInterval(config.stats.intervalSeconds), places: 1)
             ),
         ]
 
@@ -618,6 +667,16 @@ extension AimConfig {
     # Translate macOS line/word editing shortcuts (Cmd+Arrows/Delete, Opt+Arrows/Delete):
     macos_editing_shortcuts = true
 
+    [stats]
+    # Compact htop-style system stats footer in the sidebar rail.
+    # Toggle each metric individually; setting all to false hides the footer.
+    cpu = true
+    ram = true
+    heat = true
+    disk = true
+    # Polling interval in seconds (0.5..30.0):
+    interval_seconds = 2.0
+
     [keybindings]
     # Optional shortcut overrides (e.g. "cmd+t", "cmd+shift+d", "ctrl+cmd+s"):
     # new_window = "cmd+t"
@@ -844,6 +903,51 @@ extension AimConfig {
                 }
             default:
                 warnings.append("aim config: unknown key 'terminal.\(key)' ignored")
+            }
+        }
+    }
+
+    private static func applyStats(
+        _ table: [String: TomlValue], to stats: inout Stats, warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            switch key {
+            case "cpu":
+                if let b = value.boolValue {
+                    stats.cpu = b
+                } else {
+                    warnings.append("aim config: stats.cpu must be a boolean")
+                }
+            case "ram":
+                if let b = value.boolValue {
+                    stats.ram = b
+                } else {
+                    warnings.append("aim config: stats.ram must be a boolean")
+                }
+            case "heat":
+                if let b = value.boolValue {
+                    stats.heat = b
+                } else {
+                    warnings.append("aim config: stats.heat must be a boolean")
+                }
+            case "disk":
+                if let b = value.boolValue {
+                    stats.disk = b
+                } else {
+                    warnings.append("aim config: stats.disk must be a boolean")
+                }
+            case "interval_seconds":
+                if let d = value.doubleValue, d.isFinite,
+                   d >= Stats.minIntervalSeconds, d <= Stats.maxIntervalSeconds
+                {
+                    stats.intervalSeconds = d
+                } else {
+                    warnings.append(
+                        "aim config: stats.interval_seconds must be a number between \(Stats.minIntervalSeconds) and \(Stats.maxIntervalSeconds)"
+                    )
+                }
+            default:
+                warnings.append("aim config: unknown key 'stats.\(key)' ignored")
             }
         }
     }

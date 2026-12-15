@@ -227,6 +227,7 @@ struct SidebarView: View {
     let shown: ShownWindow
     let editing: RailEditingState
     let settings: AppSettings
+    let statsMonitor: SystemStatsMonitor
     let select: (WindowID) -> Void
     let toggleRail: () -> Void
     let toggleSwitcher: () -> Void
@@ -399,6 +400,12 @@ struct SidebarView: View {
                 .padding(.horizontal, 6)
                 .padding(.bottom, 8)
             }
+
+            SystemStatsFooterView(
+                monitor: statsMonitor,
+                settings: settings,
+                theme: theme
+            )
 
             HStack(spacing: 7) {
                 AimMarkView(size: 15, darkMode: theme.isDark)

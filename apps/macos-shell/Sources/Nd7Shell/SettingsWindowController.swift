@@ -47,7 +47,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     var searchKeywords: String {
         switch self {
         case .general: "general exit close shell process reset defaults"
-        case .interface: "interface sidebar busy dots headers spacing chrome"
+        case .interface: "interface sidebar busy dots headers spacing chrome stats htop cpu ram memory heat temperature disk"
         case .themes: "themes colors palette dark light rex appearance"
         case .terminal: "terminal font typography size cursor block underline bar blink"
         case .shortcuts: "shortcuts keys keybindings split zoom switcher"
@@ -298,6 +298,50 @@ private struct InterfaceSettingsPane: View {
                     .font(.system(size: 12, design: .monospaced))
                     .frame(width: 38, alignment: .trailing)
             }
+        }
+
+        SettingsCard(title: "System Stats Footer (htop)") {
+            SettingsToggleRow(
+                title: "CPU usage",
+                subtitle: "Show user + system CPU micro-bar ([stats] cpu in config.toml).",
+                isOn: $settings.showCpuStat
+            )
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Memory (RAM)",
+                subtitle: "Show active + compressed RAM micro-bar ([stats] ram in config.toml).",
+                isOn: $settings.showRamStat
+            )
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Temperature (Heat)",
+                subtitle: "Show Apple Silicon die °C or macOS thermal state ([stats] heat in config.toml).",
+                isOn: $settings.showHeatStat
+            )
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Disk space",
+                subtitle: "Show boot volume used/total space ([stats] disk in config.toml).",
+                isOn: $settings.showDiskStat
+            )
+            Divider().opacity(0.25)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Refresh interval")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Sampling cadence in seconds ([stats] interval_seconds in config.toml).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Slider(value: $settings.statsIntervalSeconds, in: 0.5...10.0, step: 0.5)
+                    .frame(width: 120)
+                    .disabled(!settings.hasAnySystemStatEnabled)
+                Text(String(format: "%.1fs", settings.statsIntervalSeconds))
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 42, alignment: .trailing)
+            }
+            .opacity(settings.hasAnySystemStatEnabled ? 1.0 : 0.5)
         }
 
         SettingsCard(title: "Frosted Glass & Opacity") {
