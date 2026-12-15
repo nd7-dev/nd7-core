@@ -14,6 +14,9 @@ public final class PaneRegistry {
     /// Fires when any pane receives an `OSC 9` / `OSC 777` desktop notification.
     public var onDesktopNotification: ((BlockID, String, String) -> Void)?
 
+    /// Fires when any pane rings the terminal bell (`BEL`, `\x07`).
+    public var onBell: ((BlockID) -> Void)?
+
     private let backend: any Nd7Backend
     private let factory: any TerminalSurfaceFactory
     private var appearance: TerminalAppearance?
@@ -29,6 +32,9 @@ public final class PaneRegistry {
         let pane = TerminalPaneController(backend: backend, block: block, factory: factory)
         pane.onDesktopNotification = { [weak self] blockID, title, body in
             self?.onDesktopNotification?(blockID, title, body)
+        }
+        pane.onBell = { [weak self] blockID in
+            self?.onBell?(blockID)
         }
         if let appearance {
             pane.applyAppearance(appearance)

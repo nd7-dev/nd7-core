@@ -411,4 +411,62 @@ struct NotificationCenterTests {
         #expect(!descriptor.isOpenURL)
         #expect(descriptor.queuedCount == 3)
     }
+
+    @Test func terminalBellNotifiesForUnfocusedAgentsAndIgnoresIdleShellPrompts() throws {
+        let (settings, suite) = try makeSettings()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var clock = Date(timeIntervalSince1970: 5_000)
+        let spy = SpySink()
+        let center = AimNotificationCenter(settings: settings, sink: spy, now: { clock })
+
+        let agyBid = BlockID(rawValue: "blk_agy")
+        let agyWid = WindowID(rawValue: "win_agy")
+        let shellBid = BlockID(rawValue: "blk_sh")
+        let shellWid = WindowID(rawValue: "win_sh")
+
+        let agyBlock = Block(
+            id: agyBid,
+            label: "agy",
+            workingDirectory: "/tmp/proj",
+            program: .antigravity
+        )
+        let shellBlock = Block(
+            id: shellBid,
+            label: "zsh",
+            workingDirectory: "/tmp/proj",
+            program: .shell,
+            isAtShellPrompt: true
+        )
+        let sessions = [
+            Session(
+                label: "Session 1",
+                windows: [
+                    Window(id: agyWid, label: "Antigravity", layout: .leaf(agyBid), blocks: [agyBid: agyBlock], focusedBlock: agyBid),
+                    Window(id: shellWid, label: "zsh", layout: .leaf(shellBid), blocks: [shellBid: shellBlock], focusedBlock: shellBid),
+                ]
+            )
+        ]
+
+        // Idle shell prompt bell (e.g. tab completion) is ignored for banners.
+        #expect(!center.handleBell(blockID: shellBid, sessions: sessions, isBlockActivelyFocused: false))
+        #expect(spy.delivered.isEmpty)
+
+        // Focused agy bell falls back to beep when whenFocused == false.
+        #expect(!center.handleBell(blockID: agyBid, sessions: sessions, isBlockActivelyFocused: true))
+        #expect(spy.delivered.isEmpty)
+
+        // Unfocused agy bell delivers banner + sets Dock badge.
+        #expect(center.handleBell(blockID: agyBid, sessions: sessions, isBlockActivelyFocused: false))
+        #expect(spy.delivered.count == 1)
+        #expect(spy.delivered[0].kind == .bell)
+        #expect(spy.delivered[0].title == "Antigravity needs attention")
+        #expect(spy.delivered[0].windowID == agyWid)
+        #expect(spy.dockBadge == "1")
+
+        // Immediate second bell within cooldown does not duplicate.
+        clock = clock.addingTimeInterval(1.0)
+        #expect(center.handleBell(blockID: agyBid, sessions: sessions, isBlockActivelyFocused: false))
+        #expect(spy.delivered.count == 1)
+    }
 }

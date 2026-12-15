@@ -10,6 +10,7 @@ import Nd7CoreModel
 public struct AimNotificationPayload: Equatable, Sendable {
     public enum Kind: String, Equatable, Sendable {
         case osc
+        case bell
         case blocked
         case done
         case permissionRequest = "permission_request"
@@ -340,6 +341,64 @@ public final class AimNotificationCenter {
                 blockID: blockID
             )
         )
+    }
+
+    /// Handles a terminal bell (`BEL`, `0x07`) emitted by a pane (used by
+    /// Antigravity `agy` and other TUIs when prompting for permission or user
+    /// input). Returns `true` when delivered as a macOS notification.
+    @discardableResult
+    public func handleBell(
+        blockID: BlockID,
+        sessions: [Session],
+        isBlockActivelyFocused: Bool
+    ) -> Bool {
+        guard settings.notificationsEnabled
+            && (settings.notificationsOnBlocked || settings.notificationsOnOsc)
+        else { return false }
+        guard !isBlockActivelyFocused || settings.notificationsWhenFocused else {
+            return false
+        }
+
+        let context = locate(blockID: blockID, in: sessions)
+        let block = sessions
+            .flatMap(\.windows)
+            .compactMap { $0.blocks[blockID] }
+            .first
+
+        // Ignore interactive shell-prompt bells (e.g., zsh tab-completion / backspace).
+        if let block, block.program == .shell && block.isAtShellPrompt {
+            return false
+        }
+
+        guard allowAfterCooldown(key: "\(blockID.rawValue):bell") else {
+            return true
+        }
+
+        if !isBlockActivelyFocused {
+            unreadDoneBlocks.insert(blockID)
+            updateDockBadge(sessions: sessions)
+        }
+
+        let programTitle = block.map { displayTitle(for: $0, windowLabel: context?.windowLabel ?? "") }
+            ?? (context?.windowLabel ?? AimBrand.productName)
+        let subtitle = context.map { "\($0.sessionLabel) · \($0.windowLabel)" } ?? ""
+        let location = block.map { abbreviateHomePath($0.workingDirectory) } ?? ""
+        let body = location.isEmpty
+            ? "Waiting for your approval or input."
+            : "Waiting for your approval or input in \(location)."
+
+        sink.deliver(
+            AimNotificationPayload(
+                kind: .bell,
+                title: "\(programTitle) needs attention",
+                subtitle: subtitle,
+                body: body,
+                sound: settings.notificationsSound,
+                windowID: context?.windowID,
+                blockID: blockID
+            )
+        )
+        return true
     }
 
     /// Reconciles live session state from `nd7d`, emitting notifications on

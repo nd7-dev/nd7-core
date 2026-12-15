@@ -26,6 +26,9 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     /// desktop notification.
     public var onDesktopNotification: ((BlockID, String, String) -> Void)?
 
+    /// Called when the program inside this pane rings the terminal bell (`BEL`, `\x07`).
+    public var onBell: ((BlockID) -> Void)?
+
     private let backend: any Nd7Backend
     private let surface: any TerminalSurface
     private var subscription: OutputSubscription?
@@ -90,7 +93,11 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     }
 
     public func surfaceDidRingBell(_ surface: any TerminalSurface) {
-        NSSound.beep()
+        if let onBell {
+            onBell(block)
+        } else {
+            NSSound.beep()
+        }
     }
 
     public func surfaceDidReceiveClick(_ surface: any TerminalSurface) {

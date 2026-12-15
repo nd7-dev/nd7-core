@@ -186,6 +186,21 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 isBlockActivelyFocused: isFocused
             )
         }
+        registry.onBell = { [weak self] blockID in
+            guard let self else { return }
+            let isFocused = NSApp.isActive
+                && self.host.isKeyWindow
+                && self.currentFocusedBlock() == blockID
+                && (self.currentWindow()?.blocks[blockID] != nil)
+            let notified = self.notifications.handleBell(
+                blockID: blockID,
+                sessions: self.backend.sessions,
+                isBlockActivelyFocused: isFocused
+            )
+            if !notified && isFocused {
+                NSSound.beep()
+            }
+        }
     }
 
     @available(*, unavailable)
