@@ -17,7 +17,7 @@ while [[ $# -gt 0 ]]; do
             cat <<'USAGE'
 Usage: scripts/install-aim-app.sh [options]
   --build           rebuild build/Aim.app via scripts/build-aim-app.sh first
-  --restart-daemon  also stop any running aimd/nd7d so the new aimd starts fresh
+  --restart-daemon  gracefully restart aimd after install (sessions are saved & restored automatically)
 USAGE
             exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;

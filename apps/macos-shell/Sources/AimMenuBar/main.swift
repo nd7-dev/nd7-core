@@ -418,7 +418,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
            runningVer != bundled
         {
             let updateItem = NSMenuItem(
-                title: "Update available: Restart aimd to v\(bundled)…",
+                title: "Update Available: Restart aimd to v\(bundled) (Restores Sessions)…",
                 action: #selector(restartDaemonAction),
                 keyEquivalent: ""
             )
@@ -463,7 +463,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         menu.addItem(openItem)
 
         let restartItem = NSMenuItem(
-            title: snapshot.running ? "Restart aimd Daemon…" : "Start aimd Daemon",
+            title: snapshot.running ? "Restart aimd (Preserve Sessions)…" : "Start aimd Daemon",
             action: #selector(restartDaemonAction),
             keyEquivalent: ""
         )
@@ -472,7 +472,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
 
         if snapshot.running {
             let stopItem = NSMenuItem(
-                title: "Stop aimd & End All Sessions…",
+                title: "Stop aimd…",
                 action: #selector(stopDaemonAction),
                 keyEquivalent: ""
             )
@@ -506,31 +506,25 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     @objc private func restartDaemonAction() {
         if snapshot.running {
             let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "Restart aimd daemon?"
+            alert.alertStyle = .informational
+            if let bundled = bundledVersion, !bundled.isEmpty, snapshot.version != bundled {
+                alert.messageText = "Update aimd to v\(bundled)?"
+            } else {
+                alert.messageText = "Restart aimd daemon?"
+            }
             let panes = snapshot.totalPanes
             alert.informativeText = panes > 0
-                ? "This will terminate \(panes) running \(panes == 1 ? "pane" : "panes") and start a fresh aimd daemon."
-                : "This will stop and restart the background aimd daemon."
-            alert.addButton(withTitle: "Restart aimd")
+                ? "Aim will save your \(panes) \(panes == 1 ? "pane" : "panes") (layouts, directories, scrollback, and resumable coding agents) and restore them automatically once the new daemon starts. Active in-flight shell commands will stop."
+                : "This will restart the background aimd daemon."
+            alert.addButton(withTitle: "Restart & Restore")
             alert.addButton(withTitle: "Cancel")
-            if let destructive = alert.buttons.first {
-                destructive.hasDestructiveAction = true
-            }
             NSApp.activate(ignoringOtherApps: true)
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
 
-        let sock = socketPath
         let dir = runDir
         ioQueue.async { [weak self] in
-            if let client = try? Nd7dControlClient(socketPath: sock) {
-                let _: Nd7dServerStopResult? = try? client.call("server.stop", params: Nd7dEmptyParams())
-                client.close()
-                Self.waitForSocketRemoval(socketPath: sock, timeout: 2.0)
-            }
-            Nd7dLocator.bootoutDaemonJob(runDir: dir)
-            _ = try? Nd7dLocator.ensureDaemonRunning(runDir: dir)
+            _ = try? Nd7dLocator.restartDaemon(runDir: dir, discardSnapshot: false)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self?.eventStream?.stop()
@@ -544,27 +538,28 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
 
     @objc private func stopDaemonAction() {
         let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = "Stop aimd and end all sessions?"
+        alert.alertStyle = .warning
+        alert.messageText = "Stop aimd daemon?"
         let panes = snapshot.totalPanes
-        alert.informativeText = "This will terminate \(panes) running \(panes == 1 ? "pane" : "panes") and stop the background aimd daemon."
-        alert.addButton(withTitle: "Stop aimd")
+        alert.informativeText = panes > 0
+            ? "Choose \"Stop & Save Sessions\" to automatically restore your \(panes) \(panes == 1 ? "pane" : "panes") next time Aim starts, or \"Discard & Stop\" to end all sessions permanently."
+            : "This will stop the background aimd daemon."
+        alert.addButton(withTitle: "Stop & Save Sessions")
+        alert.addButton(withTitle: "Discard & Stop")
         alert.addButton(withTitle: "Cancel")
-        if let destructive = alert.buttons.first {
-            destructive.hasDestructiveAction = true
+        if alert.buttons.count > 1 {
+            alert.buttons[1].hasDestructiveAction = true
         }
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn || response == .alertSecondButtonReturn else {
+            return
+        }
+        let discard = (response == .alertSecondButtonReturn)
 
-        let sock = socketPath
         let dir = runDir
         ioQueue.async { [weak self] in
-            if let client = try? Nd7dControlClient(socketPath: sock) {
-                let _: Nd7dServerStopResult? = try? client.call("server.stop", params: Nd7dEmptyParams())
-                client.close()
-                Self.waitForSocketRemoval(socketPath: sock, timeout: 2.0)
-            }
-            Nd7dLocator.bootoutDaemonJob(runDir: dir)
+            Nd7dLocator.stopDaemon(runDir: dir, discardSnapshot: discard)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self?.eventStream?.stop()
@@ -602,20 +597,6 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         }
         return nil
     }
-
-    private nonisolated static func waitForSocketRemoval(socketPath: String, timeout: TimeInterval) {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if !FileManager.default.fileExists(atPath: socketPath) {
-                return
-            }
-            Thread.sleep(forTimeInterval: 0.03)
-        }
-    }
-}
-
-private struct Nd7dServerStopResult: Decodable {
-    let stopped: Bool
 }
 
 let app = NSApplication.shared

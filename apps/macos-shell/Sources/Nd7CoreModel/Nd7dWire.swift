@@ -414,7 +414,7 @@ public struct Nd7dServerStopParams: Encodable, Equatable, Sendable {
 }
 
 public struct Nd7dServerStopResult: Decodable, Equatable, Sendable {
-    public let stopping: Bool
+    public let stopped: Bool
 }
 
 public struct Nd7dServerSnapshotResult: Decodable, Equatable, Sendable {
