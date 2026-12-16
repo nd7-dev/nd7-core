@@ -469,6 +469,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 },
                 openSettings: { [weak self] in self?.openSettingsAction(nil) },
                 openSandboxSettings: { [weak self] in self?.openSettings(section: .sandbox) },
+                openRemoteHostsSettings: { [weak self] in self?.openSettings(section: .remoteHosts) },
                 connectRemoteHost: { [weak self] host in
                     self?.connectRemoteHost(host)
                 },
@@ -477,6 +478,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 },
                 probeRemoteHost: { [weak self] host in
                     self?.probeRemoteHost(host)
+                },
+                editRemoteHost: { [weak self] host in
+                    self?.presentEditRemoteHostSheet(for: host)
                 },
                 removeRemoteHost: { [weak self] host in
                     self?.removeRemoteHost(host)

@@ -400,9 +400,11 @@ struct SidebarView: View {
     let onFinishEditing: () -> Void
     let openSettings: () -> Void
     let openSandboxSettings: () -> Void
+    let openRemoteHostsSettings: () -> Void
     let connectRemoteHost: (String) -> Void
     let disconnectRemoteHost: (String) -> Void
     let probeRemoteHost: (String) -> Void
+    let editRemoteHost: (RemoteHostInfo) -> Void
     let removeRemoteHost: (String) -> Void
     let newSessionOnHost: (String) -> Void
     let presentConnectHostSheet: () -> Void
@@ -555,6 +557,20 @@ struct SidebarView: View {
         persistedLocalFolded: Bool
     ) -> Bool {
         hasAnyRemoteHosts && activeFilter.isEmpty && persistedLocalFolded
+    }
+
+    static func remoteHostsDisclosureTitle(availableCount: Int, hiddenCount: Int) -> String? {
+        if availableCount > 0 {
+            return availableCount == 1 ? "1 Remote Host" : "\(availableCount) Remote Hosts"
+        }
+        if hiddenCount > 0 {
+            return "Remote Hosts"
+        }
+        return nil
+    }
+
+    static func hiddenHostsButtonLabel(count: Int) -> String {
+        count == 1 ? "1 Hidden Host…" : "\(count) Hidden Hosts…"
     }
 
     @MainActor
@@ -1124,6 +1140,7 @@ struct SidebarView: View {
                                 onConnect: { connectRemoteHost(host.name) },
                                 onDisconnect: { disconnectRemoteHost(host.name) },
                                 onProbe: { probeRemoteHost(host.name) },
+                                onEdit: { editRemoteHost(host) },
                                 onRemove: { removeRemoteHost(host.name) }
                             )
                             .padding(.top, 8)
@@ -1250,8 +1267,13 @@ struct SidebarView: View {
                             }
                         }
 
-                        // Quiet collapsed disclosure for discovered disconnected SSH hosts.
-                        if !visibleAvailableHosts.isEmpty {
+                        // Quiet collapsed disclosure for discovered disconnected SSH hosts
+                        // (kept reachable when all discovered hosts were hidden so users can restore them).
+                        let hiddenHostCount = activeFilter.isEmpty ? backend.hiddenSSHHosts.count : 0
+                        if let disclosureTitle = Self.remoteHostsDisclosureTitle(
+                            availableCount: visibleAvailableHosts.count,
+                            hiddenCount: hiddenHostCount
+                        ) {
                             let showAvailable = availableHostsExpanded || !activeFilter.isEmpty
                             Button {
                                 if let foldAnimation {
@@ -1266,9 +1288,7 @@ struct SidebarView: View {
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 8.5, weight: .bold))
                                         .rotationEffect(.degrees(showAvailable ? 90 : 0))
-                                    Text(visibleAvailableHosts.count == 1
-                                        ? "1 Remote Host"
-                                        : "\(visibleAvailableHosts.count) Remote Hosts")
+                                    Text(disclosureTitle)
                                         .font(.system(size: 11, weight: .medium))
                                     Spacer(minLength: 0)
                                 }
@@ -1285,7 +1305,9 @@ struct SidebarView: View {
                                     AvailableRemoteHostRow(
                                         host: host,
                                         theme: theme,
-                                        onConnect: { connectRemoteHost(host.name) }
+                                        onConnect: { connectRemoteHost(host.name) },
+                                        onEdit: { editRemoteHost(host) },
+                                        onRemove: { removeRemoteHost(host.name) }
                                     )
                                 }
 
@@ -1303,6 +1325,24 @@ struct SidebarView: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+
+                                if hiddenHostCount > 0 {
+                                    Button(action: openRemoteHostsSettings) {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "eye.slash")
+                                                .font(.system(size: 10.5))
+                                            Text(Self.hiddenHostsButtonLabel(count: hiddenHostCount))
+                                                .font(.system(size: 11.5))
+                                            Spacer(minLength: 0)
+                                        }
+                                        .foregroundStyle(theme.foregroundColor.opacity(0.42))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 4.5)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Manage hidden ~/.ssh/config hosts in Settings")
+                                }
                             }
                         }
                     }
@@ -2266,6 +2306,7 @@ private struct RemoteHostHeaderRow: View {
     let onConnect: () -> Void
     let onDisconnect: () -> Void
     let onProbe: () -> Void
+    let onEdit: () -> Void
     let onRemove: () -> Void
 
     @State private var hovered = false
@@ -2470,13 +2511,14 @@ private struct RemoteHostHeaderRow: View {
             Button("Disconnect \(host.name)") { onDisconnect() }
         }
         Divider()
+        Button("Edit Host…") { onEdit() }
         Button("Copy SSH Target (\(host.sshTarget))") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(host.sshTarget, forType: .string)
         }
-        if !host.adHoc {
-            Divider()
-            Button("Remove Host", role: .destructive) { onRemove() }
+        Divider()
+        Button(host.adHoc ? "Hide from Sidebar" : "Remove Host", role: .destructive) {
+            onRemove()
         }
     }
 }
@@ -2542,43 +2584,80 @@ private struct AvailableRemoteHostRow: View {
     let host: RemoteHostInfo
     let theme: AppTheme
     let onConnect: () -> Void
+    let onEdit: () -> Void
+    let onRemove: () -> Void
 
     @State private var hovered = false
 
+    private var destructiveLabel: String {
+        host.adHoc ? "Hide from Sidebar" : "Remove Host"
+    }
+
     var body: some View {
-        Button(action: onConnect) {
-            HStack(spacing: 8) {
-                Image(systemName: host.hostSymbolName)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.42))
-                    .frame(width: 16, height: 16)
-                Text(host.name)
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.86 : 0.58))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if hovered {
-                    Text("Connect")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Color(nsColor: PaneHeaderView.remoteAccentColor))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            Capsule()
-                                .fill(Color(nsColor: PaneHeaderView.remoteAccentColor).opacity(0.14))
-                        )
+        HStack(spacing: 4) {
+            Button(action: onConnect) {
+                HStack(spacing: 8) {
+                    Image(systemName: host.hostSymbolName)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.42))
+                        .frame(width: 16, height: 16)
+                    Text(host.name)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.86 : 0.58))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
                 }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4.5)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            HStack(spacing: 2) {
+                Button(action: onEdit) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.65))
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Edit Host…")
+
+                Menu {
+                    hostMenuItems
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.65))
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+            .frame(minHeight: 18, maxHeight: 18, alignment: .trailing)
+            .opacity(hovered ? 1 : 0)
+            .allowsHitTesting(hovered)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4.5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
+        )
+        .contentShape(Rectangle())
         .onHover { hovered = $0 }
+        .contextMenu {
+            hostMenuItems
+        }
         .help("Connect to \(host.name) (\(host.sshTarget)) via Aim Roam")
+    }
+
+    @ViewBuilder
+    private var hostMenuItems: some View {
+        Button("Connect") { onConnect() }
+        Button("Edit Host…") { onEdit() }
+        Divider()
+        Button(destructiveLabel, role: .destructive) { onRemove() }
     }
 }
