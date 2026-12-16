@@ -86,6 +86,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var railWidth: CGFloat
     private var isRailCollapsed: Bool
     private var lastAppliedKeybindings: AimConfig.Keybindings?
+    private var lastNotificationsBadgeEnabled: Bool?
     private var mruWindowOrder: [WindowID] = []
     private var lastSidebarWindowOrder: [WindowID] = []
     private var navBackStack: [(WindowID, BlockID?)] = []
@@ -2998,6 +2999,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Applies theme, typography, padding, cursor, keybinding, and lifecycle
     /// preferences live whenever `AppSettings` or `config.toml` changes.
     private func followSettings() {
+        var shouldRefreshDockBadge = false
         withObservationTracking {
             let theme = settings.theme
             let appearanceName: NSAppearance.Name = theme.isDark ? .darkAqua : .aqua
@@ -3036,6 +3038,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             if badgeModeChanged {
                 layOut()
             }
+            let notifEnabled = settings.notificationsEnabled
+            let dockBadgeEnabled = settings.notificationsDockBadge
+            let badgeEnabled = notifEnabled && dockBadgeEnabled
+            if lastNotificationsBadgeEnabled != badgeEnabled {
+                lastNotificationsBadgeEnabled = badgeEnabled
+                shouldRefreshDockBadge = true
+            }
             if lastAppliedKeybindings != settings.keybindings {
                 lastAppliedKeybindings = settings.keybindings
                 if NSApp.mainMenu != nil {
@@ -3044,6 +3053,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
         } onChange: { [weak self] in
             Task { @MainActor in self?.followSettings() }
+        }
+        if shouldRefreshDockBadge {
+            notifications.refreshDockBadge(sessions: backend.sessions)
         }
     }
 

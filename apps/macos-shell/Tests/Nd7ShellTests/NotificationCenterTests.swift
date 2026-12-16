@@ -598,4 +598,97 @@ struct NotificationCenterTests {
         #expect(AimNotificationSoundPlayer.resolveSound(named: "Tink") != nil)
         #expect(AimNotificationSoundPlayer.resolveSound(named: "none") == nil)
     }
+
+    @Test func customSoundGatingRespectsAuthorizationAndSoundSettings() {
+        #expect(MacOSNotificationSink.shouldPlayCustomSound(authorizationStatus: .authorized, soundSetting: .enabled))
+        #expect(MacOSNotificationSink.shouldPlayCustomSound(authorizationStatus: .provisional, soundSetting: .enabled))
+        #expect(!MacOSNotificationSink.shouldPlayCustomSound(authorizationStatus: .authorized, soundSetting: .disabled))
+        #expect(!MacOSNotificationSink.shouldPlayCustomSound(authorizationStatus: .denied, soundSetting: .enabled))
+        #expect(!MacOSNotificationSink.shouldPlayCustomSound(authorizationStatus: .notDetermined, soundSetting: .enabled))
+    }
+
+    @Test func muteClearsPendingPermissionAndDoneNotificationsAndExcludesDockBadge() throws {
+        let (settings, suite) = try makeSettings()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var clock = Date(timeIntervalSince1970: 9_000)
+        let spy = SpySink()
+        let center = AimNotificationCenter(settings: settings, sink: spy, now: { clock })
+
+        let bid = BlockID()
+        let wid = WindowID()
+        let otherWin = WindowID()
+        let reqID = RequestID()
+
+        func makeSessions(state: AgentAttentionState, completionSeq: UInt64) -> [Session] {
+            let block = Block(
+                id: bid,
+                label: "Claude Code",
+                workingDirectory: "/tmp/proj",
+                program: .claude,
+                attentionState: state,
+                completionSeq: completionSeq
+            )
+            return [
+                Session(
+                    label: "Session 1",
+                    windows: [Window(id: wid, label: "Claude Code", layout: .leaf(bid), blocks: [bid: block], focusedBlock: bid)]
+                )
+            ]
+        }
+
+        let initialSessions = makeSessions(state: .working, completionSeq: 0)
+        center.reconcile(sessions: initialSessions, activeWindowID: otherWin, isAppKeyAndActive: true)
+
+        // Deliver a .done notification and verify deterministic ID.
+        let doneSessions = makeSessions(state: .done, completionSeq: 1)
+        center.reconcile(sessions: doneSessions, activeWindowID: otherWin, isAppKeyAndActive: true)
+        #expect(spy.delivered.last?.id == "done:\(bid.rawValue)")
+
+        // Viewing the window clears the delivered done notification too.
+        center.markWindowViewed(wid, in: doneSessions)
+        #expect(spy.removedIDs.contains("done:\(bid.rawValue)"))
+
+        // Deliver a pending permission request on this window.
+        let req = PermissionRequest(
+            id: reqID,
+            blockID: bid,
+            sessionID: doneSessions[0].id,
+            kind: .writeAccess(path: "/tmp/file.txt"),
+            canonicalTarget: "/tmp/file.txt",
+            requestedScope: .once,
+            reason: "edit file",
+            createdAt: clock,
+            status: .pending
+        )
+        center.reconcilePermissions([req], sessions: doneSessions, activeWindowID: otherWin, isAppKeyAndActive: true)
+        #expect(spy.dockBadge == "1")
+
+        // Muting the window clears perm:<id> and done:<bid>, and excludes the pending permission from the Dock badge.
+        spy.removedIDs.removeAll()
+        let muted = center.toggleMute(windowID: wid, in: doneSessions)
+        #expect(muted)
+        #expect(spy.removedIDs.contains("perm:\(reqID.rawValue)"))
+        #expect(spy.removedIDs.contains("done:\(bid.rawValue)"))
+        #expect(spy.dockBadge == nil)
+
+        // Unmuting restores the Dock badge, and toggling settings live clears it via refreshDockBadge.
+        _ = center.toggleMute(windowID: wid, in: doneSessions)
+        #expect(spy.dockBadge == "1")
+        settings.notificationsDockBadge = false
+        center.refreshDockBadge(sessions: doneSessions)
+        #expect(spy.dockBadge == nil)
+        settings.notificationsDockBadge = true
+        settings.notificationsEnabled = false
+        center.refreshDockBadge(sessions: doneSessions)
+        #expect(spy.dockBadge == nil)
+        settings.notificationsEnabled = true
+        center.refreshDockBadge(sessions: doneSessions)
+        #expect(spy.dockBadge == "1")
+
+        // Prune closed blocks and expired cooldown entries from lastNotificationTime.
+        clock = clock.addingTimeInterval(10.0)
+        center.reconcile(sessions: [], activeWindowID: nil, isAppKeyAndActive: false)
+        #expect(center.trackedCooldownCountForTesting == 0)
+    }
 }

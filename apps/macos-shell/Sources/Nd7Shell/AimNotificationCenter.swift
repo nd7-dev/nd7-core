@@ -276,8 +276,27 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
             }
         }
         if wantsSound && !useSystemDefaultSound {
-            soundPlayer.play(name: payload.soundName, volume: payload.soundVolume)
+            let soundName = payload.soundName
+            let soundVolume = payload.soundVolume
+            UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+                let allowed = Self.shouldPlayCustomSound(
+                    authorizationStatus: settings.authorizationStatus,
+                    soundSetting: settings.soundSetting
+                )
+                guard allowed else { return }
+                Task { @MainActor [weak self] in
+                    self?.soundPlayer.play(name: soundName, volume: soundVolume)
+                }
+            }
         }
+    }
+
+    nonisolated static func shouldPlayCustomSound(
+        authorizationStatus: UNAuthorizationStatus,
+        soundSetting: UNNotificationSetting
+    ) -> Bool {
+        (authorizationStatus == .authorized || authorizationStatus == .provisional)
+            && soundSetting == .enabled
     }
 
     public func removeDeliveredNotifications(identifiers: [String]) {
@@ -361,11 +380,13 @@ public final class AimNotificationCenter {
     public private(set) var mutedWindowIDs: Set<WindowID> = []
     public private(set) var manuallyUnreadWindowIDs: Set<WindowID> = []
     private var notifiedPermissionIDs: Set<RequestID> = []
+    private var activePendingPermissions: [(id: RequestID, blockID: BlockID)] = []
     private var pendingPermissionBlocks: Set<BlockID> = []
-    private var pendingPermissionCount: Int = 0
     private var lastNotificationTime: [String: Date] = [:]
     private var lastBellTime: [BlockID: Date] = [:]
     private let now: () -> Date
+
+    var trackedCooldownCountForTesting: Int { lastNotificationTime.count }
 
     /// Minimum interval between repeated notifications for the same `(block, kind)`.
     private static let dedupCooldownSeconds: TimeInterval = 3.0
@@ -376,6 +397,14 @@ public final class AimNotificationCenter {
 
     private static func attentionNotificationID(for blockID: BlockID) -> String {
         "attention:\(blockID.rawValue)"
+    }
+
+    private static func doneNotificationID(for blockID: BlockID) -> String {
+        "done:\(blockID.rawValue)"
+    }
+
+    private static func permissionNotificationID(for requestID: RequestID) -> String {
+        "perm:\(requestID.rawValue)"
     }
 
     public init(
@@ -449,7 +478,14 @@ public final class AimNotificationCenter {
             mutedWindowIDs.insert(windowID)
             nowMuted = true
             if let window = sessions.flatMap(\.windows).first(where: { $0.id == windowID }) {
-                let clearIDs = window.blocks.keys.map { Self.attentionNotificationID(for: $0) }
+                var clearIDs: [String] = []
+                for bid in window.blocks.keys {
+                    clearIDs.append(Self.attentionNotificationID(for: bid))
+                    clearIDs.append(Self.doneNotificationID(for: bid))
+                }
+                for entry in activePendingPermissions where window.blocks[entry.blockID] != nil {
+                    clearIDs.append(Self.permissionNotificationID(for: entry.id))
+                }
                 if !clearIDs.isEmpty {
                     sink.removeDeliveredNotifications(identifiers: clearIDs)
                 }
@@ -485,7 +521,9 @@ public final class AimNotificationCenter {
     public func markWindowViewed(_ windowID: WindowID, in sessions: [Session]) {
         manuallyUnreadWindowIDs.remove(windowID)
         if let window = sessions.flatMap(\.windows).first(where: { $0.id == windowID }) {
-            let clearIDs = window.blocks.keys.map { Self.attentionNotificationID(for: $0) }
+            let clearIDs = window.blocks.keys.flatMap { bid in
+                [Self.attentionNotificationID(for: bid), Self.doneNotificationID(for: bid)]
+            }
             if !clearIDs.isEmpty {
                 sink.removeDeliveredNotifications(identifiers: clearIDs)
             }
@@ -702,6 +740,7 @@ public final class AimNotificationCenter {
                         {
                             sink.deliver(
                                 AimNotificationPayload(
+                                    id: Self.doneNotificationID(for: blockID),
                                     kind: .done,
                                     title: "\(programTitle) finished",
                                     subtitle: subtitle,
@@ -727,6 +766,18 @@ public final class AimNotificationCenter {
         lastAttention = lastAttention.filter { liveBlockIDs.contains($0.key) }
         lastCompletionSeq = lastCompletionSeq.filter { liveBlockIDs.contains($0.key) }
         lastBellTime = lastBellTime.filter { liveBlockIDs.contains($0.key) }
+        let current = now()
+        let liveBlockRawIDs = Set(liveBlockIDs.map(\.rawValue))
+        lastNotificationTime = lastNotificationTime.filter { key, timestamp in
+            guard current.timeIntervalSince(timestamp) < Self.dedupCooldownSeconds else {
+                return false
+            }
+            if let colon = key.lastIndex(of: ":") {
+                let blockRawID = String(key[..<colon])
+                return liveBlockRawIDs.contains(blockRawID)
+            }
+            return true
+        }
 
         updateDockBadge(sessions: sessions)
     }
@@ -747,7 +798,7 @@ public final class AimNotificationCenter {
         let resolvedIDs = notifiedPermissionIDs.subtracting(liveIDs)
         if !resolvedIDs.isEmpty {
             sink.removeDeliveredNotifications(
-                identifiers: resolvedIDs.map { "perm:\($0.rawValue)" }
+                identifiers: resolvedIDs.map { Self.permissionNotificationID(for: $0) }
             )
             notifiedPermissionIDs = notifiedPermissionIDs.intersection(liveIDs)
         }
@@ -786,7 +837,7 @@ public final class AimNotificationCenter {
 
             sink.deliver(
                 AimNotificationPayload(
-                    id: "perm:\(request.id.rawValue)",
+                    id: Self.permissionNotificationID(for: request.id),
                     kind: .permissionRequest,
                     title: title,
                     subtitle: subtitle,
@@ -802,8 +853,8 @@ public final class AimNotificationCenter {
             )
         }
 
+        activePendingPermissions = activePending.map { ($0.id, $0.blockID) }
         pendingPermissionBlocks = Set(activePending.map(\.blockID))
-        pendingPermissionCount = activePending.count
         updateDockBadge(sessions: sessions)
     }
 
@@ -849,12 +900,30 @@ public final class AimNotificationCenter {
         }
     }
 
+    /// Refreshes the Dock badge immediately (for example, when notification
+    /// settings are toggled live in Settings).
+    public func refreshDockBadge(sessions: [Session]) {
+        updateDockBadge(sessions: sessions)
+    }
+
     private func updateDockBadge(sessions: [Session]) {
         guard settings.notificationsEnabled && settings.notificationsDockBadge else {
             sink.setDockBadge(nil)
             return
         }
-        var attentionCount = pendingPermissionCount
+        var mutedBlockIDs: Set<BlockID> = []
+        for session in sessions {
+            for window in session.windows where mutedWindowIDs.contains(window.id) {
+                for bid in window.blocks.keys {
+                    mutedBlockIDs.insert(bid)
+                }
+            }
+        }
+        var attentionCount = activePendingPermissions.reduce(into: 0) { count, entry in
+            if !mutedBlockIDs.contains(entry.blockID) {
+                count += 1
+            }
+        }
         for session in sessions {
             for window in session.windows {
                 if mutedWindowIDs.contains(window.id) {
