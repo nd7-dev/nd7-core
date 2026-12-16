@@ -1086,10 +1086,20 @@ extension AimConfig {
                 agentKey,
                 (config.sandbox.agents[agentKey] ?? false) ? "true" : "false"
             )
-        } + config.keybindings.overrides.keys.sorted().compactMap { cmd -> (String, String, String)? in
-            guard let val = config.keybindings.overrides[cmd] else { return nil }
-            return ("keybindings", cmd, formatTOMLString(val))
-        }
+        } + {
+            var canonicalOverrides: [String: String] = [:]
+            for cmd in config.keybindings.overrides.keys.sorted() {
+                guard let val = config.keybindings.overrides[cmd] else { continue }
+                let canonical = Keybindings.canonicalCommand(cmd)
+                if canonical == cmd || canonicalOverrides[canonical] == nil {
+                    canonicalOverrides[canonical] = val
+                }
+            }
+            return canonicalOverrides.keys.sorted().compactMap { cmd -> (String, String, String)? in
+                guard let val = canonicalOverrides[cmd] else { return nil }
+                return ("keybindings", cmd, formatTOMLString(val))
+            }
+        }()
 
         var bySection: [String: [(key: String, value: String)]] = [:]
         var sectionOrder: [String] = []
@@ -1112,12 +1122,14 @@ extension AimConfig {
         var currentSection: String? = nil
         var indicesToRemove: [Int] = []
 
-        for idx in lines.indices {
+        var idx = 0
+        while idx < lines.count {
             let line = lines[idx]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if let header = parseSectionHeader(trimmed) {
                 currentSection = header
                 sectionEndIndices[header] = idx
+                idx += 1
                 continue
             }
             if let sec = currentSection {
@@ -1126,26 +1138,51 @@ extension AimConfig {
                 }
                 guard !trimmed.hasPrefix("#"),
                       let eq = line.firstIndex(of: "=")
-                else { continue }
-                let rawKey = line[..<eq].trimmingCharacters(in: .whitespaces)
-                if sec == "keybindings" {
-                    let canonical = Keybindings.canonicalCommand(rawKey)
-                    if Keybindings.knownCommands.contains(rawKey),
-                       config.keybindings.overrides[canonical] == nil
-                    {
-                        indicesToRemove.append(idx)
-                        continue
-                    }
+                else {
+                    idx += 1
+                    continue
                 }
-                guard let pair = bySection[sec]?.first(where: { $0.key == rawKey }) else {
+                let rawKey = line[..<eq].trimmingCharacters(in: .whitespaces)
+                let valuePart = String(line[line.index(after: eq)...])
+                let continuationIndices = multilineArrayContinuationIndices(
+                    startingAfter: idx, initialValuePart: valuePart, in: lines
+                )
+                let lookupKey = sec == "keybindings" ? Keybindings.canonicalCommand(rawKey) : rawKey
+
+                if sec == "keybindings",
+                   Keybindings.knownCommands.contains(rawKey),
+                   bySection[sec]?.contains(where: { $0.key == lookupKey }) != true
+                {
+                    indicesToRemove.append(idx)
+                    indicesToRemove.append(contentsOf: continuationIndices)
+                    idx = (continuationIndices.last ?? idx) + 1
+                    continue
+                }
+                guard let pair = bySection[sec]?.first(where: { $0.key == lookupKey }) else {
+                    if let lastCont = continuationIndices.last {
+                        sectionEndIndices[sec] = lastCont
+                        idx = lastCont + 1
+                    } else {
+                        idx += 1
+                    }
+                    continue
+                }
+                if writtenKeys[sec]?.contains(lookupKey) == true {
+                    indicesToRemove.append(idx)
+                    indicesToRemove.append(contentsOf: continuationIndices)
+                    idx = (continuationIndices.last ?? idx) + 1
                     continue
                 }
                 let leadingIndent = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
-                let valuePart = String(line[line.index(after: eq)...])
                 let trailingComment = extractInlineComment(from: valuePart)
-                lines[idx] = "\(leadingIndent)\(rawKey) = \(pair.value)\(trailingComment)"
-                writtenKeys[sec, default: []].insert(rawKey)
+                let emittedKey = sec == "keybindings" ? lookupKey : rawKey
+                lines[idx] = "\(leadingIndent)\(emittedKey) = \(pair.value)\(trailingComment)"
+                writtenKeys[sec, default: []].insert(lookupKey)
+                indicesToRemove.append(contentsOf: continuationIndices)
+                idx = (continuationIndices.last ?? idx) + 1
+                continue
             }
+            idx += 1
         }
 
         // Remove any known `[keybindings]` lines that were explicitly reset to default.
@@ -1308,6 +1345,61 @@ extension AimConfig {
             index = valuePart.index(after: index)
         }
         return ""
+    }
+
+    /// Computes the net `[` minus `]` bracket delta in a single TOML line fragment,
+    /// ignoring brackets inside basic/literal strings and `#` comments.
+    private static func bracketBalanceDelta(in text: String) -> Int {
+        var inDoubleQuotes = false
+        var inSingleQuotes = false
+        var escaped = false
+        var delta = 0
+        for ch in text {
+            if escaped {
+                escaped = false
+                continue
+            }
+            if inDoubleQuotes {
+                if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDoubleQuotes = false }
+                continue
+            }
+            if inSingleQuotes {
+                if ch == "'" { inSingleQuotes = false }
+                continue
+            }
+            if ch == "\"" {
+                inDoubleQuotes = true
+            } else if ch == "'" {
+                inSingleQuotes = true
+            } else if ch == "#" {
+                break
+            } else if ch == "[" {
+                delta += 1
+            } else if ch == "]" {
+                delta -= 1
+            }
+        }
+        return delta
+    }
+
+    /// When a key assignment's initial value has unclosed `[` brackets, returns the
+    /// indices of all continuation lines through the line that closes the array.
+    private static func multilineArrayContinuationIndices(
+        startingAfter startIdx: Int,
+        initialValuePart: String,
+        in lines: [String]
+    ) -> [Int] {
+        var balance = bracketBalanceDelta(in: initialValuePart)
+        guard balance > 0 else { return [] }
+        var result: [Int] = []
+        var nextIdx = startIdx + 1
+        while nextIdx < lines.count && balance > 0 {
+            result.append(nextIdx)
+            balance += bracketBalanceDelta(in: lines[nextIdx])
+            nextIdx += 1
+        }
+        return result
     }
 
     private static func formatTOMLString(_ raw: String) -> String {

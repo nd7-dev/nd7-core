@@ -701,4 +701,55 @@ struct AimConfigTests {
             #expect(decodedByID[original.id]?.icon == original.icon)
         }
     }
+
+    @Test func updatingTOMLReplacesMultilineArraysWithoutCorruptingTOML() {
+        let source = """
+        [sandbox.policy]
+        allow_write_paths = [ # keep paths
+          "~/scratch",
+          "/tmp/bracket[1]", # comment with ]
+        ]
+        deny_write_paths = [
+          "~/.aws",
+          "~/.ssh"
+        ]
+        allow_network = true
+        """
+
+        var config = AimConfig.parse(source).config
+        config.sandbox.policy.allowWritePaths = ["~/work"]
+        config.sandbox.policy.denyWritePaths = ["~/.gnupg"]
+
+        let updated = AimConfig.updatingTOML(source, with: config)
+        let reparsed = AimConfig.parse(updated)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(reparsed.config.sandbox.policy.allowWritePaths == ["~/work"])
+        #expect(reparsed.config.sandbox.policy.denyWritePaths == ["~/.gnupg"])
+        #expect(reparsed.config.sandbox.policy.allowNetwork)
+        #expect(!updated.contains("~/scratch"))
+        #expect(!updated.contains("~/.aws"))
+    }
+
+    @Test func updatingTOMLCanonicalizesKeybindingAliasesAndDeduplicates() {
+        let source = """
+        [keybindings]
+        open_settings = "cmd+," # user alias
+        settings = "cmd+;"
+        new_window = "cmd+n"
+        """
+
+        var config = AimConfig.parse(source).config
+        config.keybindings["open_config"] = "cmd+shift+,"
+
+        let updated = AimConfig.updatingTOML(source, with: config)
+        let reparsed = AimConfig.parse(updated)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(reparsed.config.keybindings["open_config"] == "cmd+shift+,")
+        #expect(reparsed.config.keybindings["new_window"] == "cmd+n")
+        #expect(!updated.contains("open_settings ="))
+        #expect(!updated.contains("settings ="))
+        #expect(updated.contains("open_config = \"cmd+shift+,\""))
+    }
 }
