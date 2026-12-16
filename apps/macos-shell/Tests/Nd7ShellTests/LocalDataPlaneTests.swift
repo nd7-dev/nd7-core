@@ -156,8 +156,51 @@ struct LocalDataPlaneTests {
 
         backend.closeBlock(block)
 
-        // Closing reaps the process too, so not even a zombie answers for it.
-        #expect(kill(pid, 0) == -1)
+        // Closing reaps the process asynchronously off the main actor so not
+        // even a zombie answers for it.
+        await waitFor("the shell to be reaped") { kill(pid, 0) == -1 }
+    }
+
+    @Test func stoppingAProcessThatIgnoresSighupDoesNotBlockMainActorAndReapsIt() async throws {
+        let pty = PtyProcess()
+        let output = Output()
+        pty.onOutput = { output.data.append($0) }
+        try pty.start(
+            executable: "/bin/sh",
+            arguments: ["-c", "trap '' HUP; echo pid-$$; while true; do sleep 1; done"],
+            directory: "/tmp",
+            grid: GridSize(columns: 80, rows: 24)
+        )
+        await waitFor("trapping child to print pid") { shellPid(in: output.text) != nil }
+        let pid = try #require(shellPid(in: output.text))
+
+        let start = Date()
+        pty.stop()
+        let elapsed = Date().timeIntervalSince(start)
+        // stop() must return immediately without blocking @MainActor in waitpid.
+        #expect(elapsed < 0.2)
+
+        // Escalation to SIGKILL reaps the process cleanly in the background.
+        await waitFor("trapping child to be killed and reaped") { kill(pid, 0) == -1 }
+    }
+
+    @Test func deallocatingPtyProcessWithoutStopTerminatesAndReapsChild() async throws {
+        let output = Output()
+        var pty: PtyProcess? = PtyProcess()
+        pty?.onOutput = { output.data.append($0) }
+        try pty?.start(
+            executable: "/bin/sh",
+            arguments: ["-c", "echo pid-$$; sleep 30"],
+            directory: "/tmp",
+            grid: GridSize(columns: 80, rows: 24)
+        )
+        await waitFor("child to print pid") { shellPid(in: output.text) != nil }
+        let pid = try #require(shellPid(in: output.text))
+
+        // Drop the last strong reference without calling stop().
+        pty = nil
+
+        await waitFor("deallocated pty child to be reaped") { kill(pid, 0) == -1 }
     }
 
     @Test func aShellThatExitsCleanlyClosesItsBlock() async {

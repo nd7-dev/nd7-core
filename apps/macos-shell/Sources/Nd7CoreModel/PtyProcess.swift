@@ -17,10 +17,18 @@ public final class PtyProcess {
 
     public init() {}
 
-    private var masterFd: Int32 = -1
-    private var childPid: pid_t = -1
-    private var reader: (any DispatchSourceRead)?
+    private nonisolated(unsafe) var childPid: pid_t = -1
+    private nonisolated(unsafe) var fdController: FDController?
+    private var wasStopped = false
     private let ioQueue = DispatchQueue(label: "dev.nd7.pty.io", qos: .userInteractive)
+
+    deinit {
+        fdController?.close()
+        let pid = childPid
+        if pid > 0 {
+            Self.reapChildAsync(pid: pid, terminate: true)
+        }
+    }
 
     /// Opens a pseudo-terminal of `grid` cells and starts `executable` in
     /// `directory` on the far side of it. When `arguments` is `nil`, the
@@ -101,48 +109,46 @@ public final class PtyProcess {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(spawned))
         }
 
-        masterFd = master
+        wasStopped = false
         childPid = pid
-        startReading(master)
-    }
-
-    /// Writes bytes to the terminal, which is what the process reads.
-    public func write(_ data: Data) {
-        guard masterFd >= 0, !data.isEmpty else { return }
-        data.withUnsafeBytes { buffer in
-            guard let base = buffer.baseAddress else { return }
-            var offset = 0
-            while offset < buffer.count {
-                let written = Darwin.write(masterFd, base + offset, buffer.count - offset)
-                if written > 0 {
-                    offset += written
-                } else if written < 0, errno == EINTR || errno == EAGAIN {
-                    continue
-                } else {
-                    return
+        let controller = FDController(fd: master, queue: ioQueue)
+        fdController = controller
+        controller.start(
+            onOutput: { [weak self] chunk in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.onOutput?(chunk) }
+                }
+            },
+            onEOF: { [weak self] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.finish() }
                 }
             }
-        }
+        )
+    }
+
+    /// Writes bytes to the terminal asynchronously on `ioQueue` without blocking
+    /// or busy-spinning the main actor.
+    public func write(_ data: Data) {
+        guard !data.isEmpty else { return }
+        fdController?.enqueueWrite(data)
     }
 
     /// Tells the terminal driver how many cells it now holds, which sends the
     /// process a `SIGWINCH`.
     public func resize(to grid: GridSize) {
-        guard masterFd >= 0 else { return }
-        var size = windowSize(grid)
-        _ = ioctl(masterFd, UInt(TIOCSWINSZ), &size)
+        fdController?.resize(windowSize(grid))
     }
 
-    /// Hangs the process up, reaps it and closes the terminal. Stopping twice
-    /// does nothing the second time.
+    /// Hangs the process up, reaps it asynchronously off the main actor, and
+    /// closes the terminal. Stopping twice does nothing the second time.
     public func stop() {
+        wasStopped = true
         stopReading()
         guard childPid > 0 else { return }
         let pid = childPid
         childPid = -1
-        kill(pid, SIGHUP)
-        var status: Int32 = 0
-        waitpid(pid, &status, 0)
+        Self.reapChildAsync(pid: pid, terminate: true)
     }
 
     /// Queries the live working directory of the child process via macOS
@@ -171,55 +177,228 @@ public final class PtyProcess {
         )
     }
 
-    /// Drains the master side on `ioQueue` and forwards what it finds. The
-    /// descriptor belongs to the source from here on: only the source's
-    /// cancel handler closes it, once no read of its own is left running.
-    private func startReading(_ fd: Int32) {
-        let flags = fcntl(fd, F_GETFL)
-        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-
-        // Both handlers run on `ioQueue`, so they are marked as leaving the
-        // main actor rather than inheriting it from here.
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
-        source.setEventHandler { @Sendable [weak self] in
-            var buffer = [UInt8](repeating: 0, count: 65536)
-            while true {
-                let count = Darwin.read(fd, &buffer, buffer.count)
-                if count > 0 {
-                    let chunk = Data(buffer[..<count])
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated { self?.onOutput?(chunk) }
-                    }
-                } else if count < 0, errno == EINTR {
-                    continue
-                } else if count < 0, errno == EAGAIN {
-                    return
-                } else {
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated { self?.finish() }
-                    }
-                    return
+    /// The far side is closed: the process has gone on its own.
+    private func finish() {
+        guard fdController != nil else { return }
+        stopReading()
+        guard childPid > 0 else { return }
+        let pid = childPid
+        childPid = -1
+        Self.reapChildAsync(pid: pid, terminate: false) { [weak self] code in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, !self.wasStopped else { return }
+                    self.onExit?(code)
                 }
             }
         }
-        source.setCancelHandler { @Sendable in close(fd) }
-        reader = source
-        source.resume()
-    }
-
-    /// The far side is closed: the process has gone on its own.
-    private func finish() {
-        guard reader != nil else { return }
-        stopReading()
-        var status: Int32 = 0
-        waitpid(childPid, &status, 0)
-        childPid = -1
-        onExit?((status & 0x7f) == 0 ? (status >> 8) & 0xff : 1)
     }
 
     private func stopReading() {
-        reader?.cancel()
-        reader = nil
-        masterFd = -1
+        fdController?.close()
+        fdController = nil
+    }
+
+    /// Reaps `pid` on a background queue so `@MainActor` never blocks in `waitpid`.
+    /// When `terminate` is `true`, sends `SIGHUP` first and escalates to `SIGKILL`
+    /// if the child ignores hangup after a brief grace period.
+    private nonisolated static func reapChildAsync(
+        pid: pid_t,
+        terminate: Bool,
+        onReaped: (@Sendable (Int32) -> Void)? = nil
+    ) {
+        DispatchQueue.global(qos: .utility).async {
+            if terminate {
+                _ = kill(-pid, SIGHUP)
+                _ = kill(pid, SIGHUP)
+            }
+
+            var status: Int32 = 0
+            let pollIntervalUs: useconds_t = 5_000 // 5ms
+            let maxPolls = terminate ? 60 : 40 // ~300ms grace for SIGHUP, ~200ms for natural exit
+            var reaped = false
+
+            for _ in 0..<maxPolls {
+                let rc = waitpid(pid, &status, WNOHANG)
+                if rc == pid {
+                    reaped = true
+                    break
+                } else if rc < 0 {
+                    if errno == EINTR { continue }
+                    // ECHILD: already reaped.
+                    reaped = true
+                    break
+                }
+                usleep(pollIntervalUs)
+            }
+
+            if !reaped {
+                if terminate {
+                    _ = kill(-pid, SIGKILL)
+                    _ = kill(pid, SIGKILL)
+                }
+                while true {
+                    let rc = waitpid(pid, &status, 0)
+                    if rc == pid || (rc < 0 && errno != EINTR) {
+                        break
+                    }
+                }
+            }
+
+            let exitCode: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 1
+            onReaped?(exitCode)
+        }
+    }
+
+    /// Serializes all master-FD operations (`read`, non-blocking `write` with
+    /// `DispatchSourceWrite` backpressure, `ioctl`, and final `close`) on `ioQueue`
+    /// so `close(fd)` never races an active read/write or blocks `@MainActor`.
+    private final class FDController: @unchecked Sendable {
+        private let fd: Int32
+        private let queue: DispatchQueue
+        private var closed = false
+        private var activeSources = 0
+        private var reader: (any DispatchSourceRead)?
+        private var writer: (any DispatchSourceWrite)?
+        private var writeBuffer = Data()
+        private var writeOffset = 0
+
+        init(fd: Int32, queue: DispatchQueue) {
+            self.fd = fd
+            self.queue = queue
+            let flags = fcntl(fd, F_GETFL)
+            if flags >= 0 {
+                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+        }
+
+        func start(
+            onOutput: @escaping @Sendable (Data) -> Void,
+            onEOF: @escaping @Sendable () -> Void
+        ) {
+            queue.async { [self] in
+                guard !closed else { return }
+                let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                activeSources += 1
+                source.setEventHandler { [weak self] in
+                    guard let self, !self.closed else { return }
+                    var buffer = [UInt8](repeating: 0, count: 65536)
+                    while true {
+                        let count = Darwin.read(self.fd, &buffer, buffer.count)
+                        if count > 0 {
+                            onOutput(Data(buffer[..<count]))
+                        } else if count < 0, errno == EINTR {
+                            continue
+                        } else if count < 0, errno == EAGAIN {
+                            return
+                        } else {
+                            onEOF()
+                            return
+                        }
+                    }
+                }
+                source.setCancelHandler { [self] in
+                    self.releaseSourceOnQueue()
+                }
+                reader = source
+                source.resume()
+            }
+        }
+
+        func enqueueWrite(_ data: Data) {
+            queue.async { [self] in
+                guard !closed else { return }
+                if writeOffset > 0, writeOffset >= writeBuffer.count {
+                    writeBuffer.removeAll(keepingCapacity: true)
+                    writeOffset = 0
+                }
+                writeBuffer.append(data)
+                drainWriteBufferOnQueue()
+            }
+        }
+
+        func resize(_ size: winsize) {
+            queue.async { [self] in
+                guard !closed else { return }
+                var mutableSize = size
+                _ = ioctl(fd, UInt(TIOCSWINSZ), &mutableSize)
+            }
+        }
+
+        func close() {
+            queue.async { [self] in
+                guard !closed else { return }
+                closed = true
+                writeBuffer.removeAll(keepingCapacity: false)
+                writeOffset = 0
+                if let r = reader {
+                    reader = nil
+                    r.cancel()
+                }
+                if let w = writer {
+                    writer = nil
+                    w.cancel()
+                }
+                if activeSources == 0 {
+                    Darwin.close(fd)
+                }
+            }
+        }
+
+        private func drainWriteBufferOnQueue() {
+            guard !closed else { return }
+            while writeOffset < writeBuffer.count {
+                let remaining = writeBuffer.count - writeOffset
+                let result: (written: Int, err: Int32) = writeBuffer.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return (0, 0) }
+                    let n = Darwin.write(fd, base.advanced(by: writeOffset), remaining)
+                    return (n, n < 0 ? errno : 0)
+                }
+                if result.written > 0 {
+                    writeOffset += result.written
+                } else if result.written < 0, result.err == EINTR {
+                    continue
+                } else if result.written < 0, result.err == EAGAIN || result.err == EWOULDBLOCK {
+                    ensureWriteSourceOnQueue()
+                    return
+                } else {
+                    writeBuffer.removeAll(keepingCapacity: false)
+                    writeOffset = 0
+                    cancelWriteSourceOnQueue()
+                    return
+                }
+            }
+            writeBuffer.removeAll(keepingCapacity: false)
+            writeOffset = 0
+            cancelWriteSourceOnQueue()
+        }
+
+        private func ensureWriteSourceOnQueue() {
+            guard writer == nil, !closed else { return }
+            let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+            activeSources += 1
+            source.setEventHandler { [weak self] in
+                self?.drainWriteBufferOnQueue()
+            }
+            source.setCancelHandler { [self] in
+                self.releaseSourceOnQueue()
+            }
+            writer = source
+            source.resume()
+        }
+
+        private func cancelWriteSourceOnQueue() {
+            if let w = writer {
+                writer = nil
+                w.cancel()
+            }
+        }
+
+        private func releaseSourceOnQueue() {
+            activeSources -= 1
+            if closed && activeSources == 0 {
+                Darwin.close(fd)
+            }
+        }
     }
 }
