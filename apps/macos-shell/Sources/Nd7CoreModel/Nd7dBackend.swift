@@ -78,6 +78,7 @@ public final class Nd7dBackend: Nd7Backend {
     @ObservationIgnored private var dataAttachGeneration: [BlockID: UInt64] = [:]
     @ObservationIgnored private var connectingRemoteEventStreams: Set<String> = []
     @ObservationIgnored private var remoteHostGeneration: [String: UInt64] = [:]
+    @ObservationIgnored private var remoteHostsRefreshSeq: UInt64 = 0
     @ObservationIgnored private var pendingDataInput: [BlockID: Data] = [:]
     @ObservationIgnored private var disconnected = false
 
@@ -2052,6 +2053,8 @@ public final class Nd7dBackend: Nd7Backend {
 
     public func refreshRemoteHosts() {
         guard !disconnected else { return }
+        remoteHostsRefreshSeq &+= 1
+        let seq = remoteHostsRefreshSeq
         let sockPath = socketPath
         let configURL = hostsConfigURL
         remoteRpcQueue.async { [weak self] in
@@ -2066,7 +2069,10 @@ public final class Nd7dBackend: Nd7Backend {
                 let mapped = res.hosts.map { $0.toModel() }
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, !self.disconnected else { return }
+                        guard let self,
+                              !self.disconnected,
+                              seq == self.remoteHostsRefreshSeq
+                        else { return }
                         if self.hiddenSSHHosts != ignored {
                             self.hiddenSSHHosts = ignored
                         }
@@ -2080,7 +2086,10 @@ public final class Nd7dBackend: Nd7Backend {
                 // Older aimd without Aim Roam remote host RPCs: stay silently local-only.
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, !self.disconnected else { return }
+                        guard let self,
+                              !self.disconnected,
+                              seq == self.remoteHostsRefreshSeq
+                        else { return }
                         if self.hiddenSSHHosts != ignored {
                             self.hiddenSSHHosts = ignored
                         }
@@ -2234,7 +2243,11 @@ public final class Nd7dBackend: Nd7Backend {
         _ host: String,
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
     ) {
-        guard !disconnected else { return }
+        guard !disconnected else {
+            completion?(.failure(Nd7dWireError.eof))
+            return
+        }
+        remoteHostsRefreshSeq &+= 1
         struct Params: Encodable { let host: String }
         let hostGen = remoteHostGeneration[host] ?? 0
         // Optimistically show `.connecting` immediately in the sidebar.
@@ -2278,7 +2291,11 @@ public final class Nd7dBackend: Nd7Backend {
                         guard let self,
                               !self.disconnected,
                               (self.remoteHostGeneration[host] ?? 0) == hostGen
-                        else { return }
+                        else {
+                            completion?(.failure(Nd7dWireError.eof))
+                            return
+                        }
+                        self.remoteHostsRefreshSeq &+= 1
                         self.upsertRemoteHost(model)
                         self.ensureRemoteEventStream(for: model.name)
                         self.refreshAllSessionsAsync(host: model.name)
@@ -2299,6 +2316,7 @@ public final class Nd7dBackend: Nd7Backend {
 
     public func disconnectRemoteHost(_ host: String) {
         guard !disconnected else { return }
+        remoteHostsRefreshSeq &+= 1
         struct Params: Encodable { let host: String }
         teardownRemoteHost(host)
         if let idx = remoteHosts.firstIndex(where: { $0.name == host }) {
@@ -2408,10 +2426,17 @@ public final class Nd7dBackend: Nd7Backend {
         tags: [String] = [],
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
     ) {
-        guard !disconnected else { return }
+        guard !disconnected else {
+            completion?(.failure(Nd7dWireError.eof))
+            return
+        }
         let trimmedOriginal = originalName.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedNew = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let isRename = !trimmedOriginal.isEmpty && trimmedOriginal != trimmedNew
+        if isRename && remoteHosts.contains(where: { $0.name == trimmedNew }) {
+            completion?(.failure(AimHostValidationError("Host `\(trimmedNew)` already exists")))
+            return
+        }
         performAddRemoteHost(
             name: trimmedNew,
             sshTarget: sshTarget,
@@ -2443,7 +2468,11 @@ public final class Nd7dBackend: Nd7Backend {
         refreshOnSuccess: Bool,
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
     ) {
-        guard !disconnected else { return }
+        guard !disconnected else {
+            completion?(.failure(Nd7dWireError.eof))
+            return
+        }
+        remoteHostsRefreshSeq &+= 1
         let params = Nd7dHostAddParams(
             name: name,
             sshTarget: sshTarget,
@@ -2462,7 +2491,11 @@ public final class Nd7dBackend: Nd7Backend {
                 let model = view.toModel()
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, !self.disconnected else { return }
+                        guard let self, !self.disconnected else {
+                            completion?(.failure(Nd7dWireError.eof))
+                            return
+                        }
+                        self.remoteHostsRefreshSeq &+= 1
                         self.upsertRemoteHost(model)
                         self.hiddenSSHHosts.removeAll { $0 == model.name }
                         if refreshOnSuccess {
@@ -2483,6 +2516,7 @@ public final class Nd7dBackend: Nd7Backend {
 
     public func removeRemoteHost(_ name: String) {
         guard !disconnected else { return }
+        remoteHostsRefreshSeq &+= 1
         struct Params: Encodable { let name: String }
         teardownRemoteHost(name)
         remoteHosts.removeAll { $0.name == name }
@@ -2501,9 +2535,10 @@ public final class Nd7dBackend: Nd7Backend {
 
     public func restoreHiddenSSHHost(_ name: String) {
         guard !disconnected else { return }
+        remoteHostsRefreshSeq &+= 1
         hiddenSSHHosts.removeAll { $0 == name }
         let configURL = hostsConfigURL
-        remoteRpcQueue.async { [weak self] in
+        refreshQueue.async { [weak self] in
             do {
                 try AimHostsConfig.unhideSSHHost(name, at: configURL)
             } catch {
@@ -2519,9 +2554,10 @@ public final class Nd7dBackend: Nd7Backend {
 
     public func restoreAllHiddenSSHHosts() {
         guard !disconnected else { return }
+        remoteHostsRefreshSeq &+= 1
         hiddenSSHHosts.removeAll()
         let configURL = hostsConfigURL
-        remoteRpcQueue.async { [weak self] in
+        refreshQueue.async { [weak self] in
             do {
                 try AimHostsConfig.unhideAllSSHHosts(at: configURL)
             } catch {

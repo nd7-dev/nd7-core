@@ -1,6 +1,9 @@
 import Darwin
 import Foundation
 
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 /// Validation error returned by `AimHostsConfig.validateHostAlias(_:)` and
 /// `AimHostsConfig.validateSSHTarget(_:)`.
 public struct AimHostValidationError: Error, LocalizedError, Equatable, Sendable,
@@ -163,7 +166,136 @@ public enum AimHostsConfig {
         return .success(normalized)
     }
 
+    /// Validates a direct QUIC host override (IPv4, IPv6, bracketed `[IPv6]`, or DNS hostname).
+    /// Rejects empty values, >256 bytes, whitespace/control chars, schemes (`://`), paths (`/`),
+    /// and `host:port` strings (port belongs in `quic_port`).
+    /// Matches `validate_quic_host` in `crates/aimd/src/remote/ssh_config.rs`.
+    public static func validateQuicHost(_ raw: String) -> Result<String, AimHostValidationError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bytes = Array(trimmed.utf8)
+        if bytes.isEmpty {
+            return .failure(AimHostValidationError("QUIC host must not be empty"))
+        }
+        if bytes.count > 256 {
+            return .failure(AimHostValidationError("QUIC host exceeds 256 bytes"))
+        }
+        if bytes.contains(where: { $0 < 0x21 || $0 == 0x7F }) {
+            return .failure(
+                AimHostValidationError(
+                    "invalid QUIC host `\(trimmed)`: contains whitespace or control characters"
+                )
+            )
+        }
+        if trimmed.contains("://") || trimmed.contains("/") {
+            return .failure(
+                AimHostValidationError(
+                    "invalid QUIC host `\(trimmed)`: enter a hostname or IP address without scheme or path"
+                )
+            )
+        }
+        if trimmed.contains("[") || trimmed.contains("]") {
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                let inner = String(trimmed.dropFirst().dropLast())
+                if isValidIPv6(inner) {
+                    return .success(trimmed)
+                }
+                return .failure(
+                    AimHostValidationError("invalid QUIC host `\(trimmed)`: invalid IPv6 address")
+                )
+            }
+            return .failure(
+                AimHostValidationError(
+                    "invalid QUIC host `\(trimmed)`: omit port (use QUIC Port) or enter a valid IPv6 address"
+                )
+            )
+        }
+        if isValidIPv4(trimmed) || isValidIPv6(trimmed) {
+            return .success(trimmed)
+        }
+        if trimmed.contains(":") {
+            return .failure(
+                AimHostValidationError(
+                    "invalid QUIC host `\(trimmed)`: omit port (use QUIC Port) and enter a hostname or IP address"
+                )
+            )
+        }
+
+        let hostNoDot = trimmed.hasSuffix(".") ? String(trimmed.dropLast()) : trimmed
+        let hostBytes = Array(hostNoDot.utf8)
+        if hostBytes.isEmpty || hostBytes.count > 253 || trimmed.hasPrefix(".") {
+            return .failure(AimHostValidationError("invalid QUIC host `\(trimmed)`: invalid hostname"))
+        }
+        let labels = hostNoDot.split(separator: ".", omittingEmptySubsequences: false)
+        var lastLabel: Substring = ""
+        for label in labels {
+            let lBytes = Array(label.utf8)
+            if lBytes.isEmpty || lBytes.count > 63 {
+                return .failure(AimHostValidationError("invalid QUIC host `\(trimmed)`: invalid hostname"))
+            }
+            let first = lBytes[0]
+            let last = lBytes[lBytes.count - 1]
+            let isAsciiAlnum: (UInt8) -> Bool = { b in
+                (b >= 0x30 && b <= 0x39)
+                    || (b >= 0x41 && b <= 0x5A)
+                    || (b >= 0x61 && b <= 0x7A)
+            }
+            if !isAsciiAlnum(first)
+                || !isAsciiAlnum(last)
+                || !lBytes.allSatisfy({ isAsciiAlnum($0) || $0 == 0x2D })
+            {
+                return .failure(AimHostValidationError("invalid QUIC host `\(trimmed)`: invalid hostname"))
+            }
+            lastLabel = label
+        }
+        if lastLabel.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+            return .failure(
+                AimHostValidationError("invalid QUIC host `\(trimmed)`: invalid IP address or hostname")
+            )
+        }
+        return .success(trimmed)
+    }
+
+    private static func isValidIPv4(_ s: String) -> Bool {
+        var addr = in_addr()
+        return s.withCString { Darwin.inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    private static func isValidIPv6(_ s: String) -> Bool {
+        var addr = in6_addr()
+        return s.withCString { Darwin.inet_pton(AF_INET6, $0, &addr) == 1 }
+    }
+
     // MARK: - Private TOML Rewriting & Atomic `0600` Persistence
+
+    private static func withConfigLock<T>(for url: URL, _ body: () throws -> T) throws -> T {
+        let dir = url.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+
+        let lockURL = dir.appendingPathComponent("\(url.lastPathComponent).lock")
+        let lockFD = Darwin.open(lockURL.path, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR)
+        guard lockFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        _ = Darwin.fchmod(lockFD, S_IRUSR | S_IWUSR)
+
+        while posixFlock(lockFD, LOCK_EX) != 0 {
+            let err = errno
+            if err == EINTR { continue }
+            _ = Darwin.close(lockFD)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        defer {
+            _ = posixFlock(lockFD, LOCK_UN)
+            _ = Darwin.close(lockFD)
+        }
+        return try body()
+    }
 
     private static func updateIgnoredSSHHosts(
         at url: URL,
@@ -172,20 +304,25 @@ public enum AimHostsConfig {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return
         }
-        let source = try String(contentsOf: url, encoding: .utf8)
-        let root = try TomlParser.parse(source)
-        let current = Array(
-            Set((root["ignored_ssh_hosts"]?.arrayValue ?? []).compactMap(\.stringValue))
-        ).sorted()
-        let updated = Array(Set(transform(current))).sorted()
-        guard updated != current else {
-            return
-        }
+        try withConfigLock(for: url) {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                return
+            }
+            let source = try String(contentsOf: url, encoding: .utf8)
+            let root = try TomlParser.parse(source)
+            let current = Array(
+                Set((root["ignored_ssh_hosts"]?.arrayValue ?? []).compactMap(\.stringValue))
+            ).sorted()
+            let updated = Array(Set(transform(current))).sorted()
+            guard updated != current else {
+                return
+            }
 
-        let rewritten = rewriteIgnoredSSHHosts(in: source, newHosts: updated)
-        // Sanity check that the rewritten TOML parses cleanly before touching disk.
-        _ = try TomlParser.parse(rewritten)
-        try writeAtomicPrivate(rewritten, to: url)
+            let rewritten = rewriteIgnoredSSHHosts(in: source, newHosts: updated)
+            // Sanity check that the rewritten TOML parses cleanly before touching disk.
+            _ = try TomlParser.parse(rewritten)
+            try writeAtomicPrivate(rewritten, to: url)
+        }
     }
 
     /// Rewrites only the top-level `ignored_ssh_hosts = [...]` assignment while leaving

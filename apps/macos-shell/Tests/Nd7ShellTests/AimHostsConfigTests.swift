@@ -184,6 +184,72 @@ struct AimHostsConfigTests {
         #expect((try? AimHostsConfig.validateSSHTarget(String(repeating: "a", count: 257)).get()) == nil)
     }
 
+    @Test func validateQuicHostMatchesRustRules() {
+        #expect(AimHostsConfig.validateQuicHost("100.64.0.10") == .success("100.64.0.10"))
+        #expect(AimHostsConfig.validateQuicHost("  100.64.0.10  ") == .success("100.64.0.10"))
+        #expect(AimHostsConfig.validateQuicHost("::1") == .success("::1"))
+        #expect(AimHostsConfig.validateQuicHost("fd7a:115c:a1e0::1") == .success("fd7a:115c:a1e0::1"))
+        #expect(AimHostsConfig.validateQuicHost("[::1]") == .success("[::1]"))
+        #expect(AimHostsConfig.validateQuicHost("[2001:db8::1]") == .success("[2001:db8::1]"))
+        #expect(AimHostsConfig.validateQuicHost("gpu1.tailnet.ts.net") == .success("gpu1.tailnet.ts.net"))
+        #expect(AimHostsConfig.validateQuicHost("localhost") == .success("localhost"))
+        #expect(AimHostsConfig.validateQuicHost("box.local.") == .success("box.local."))
+
+        for bad in [
+            "",
+            "   ",
+            "gpu1:4433",
+            "100.64.0.10:4433",
+            "[::1]:4433",
+            "[not-ipv6]",
+            "[::1",
+            "quic://gpu1",
+            "https://gpu1.example.com",
+            "gpu1/path",
+            "gpu 1",
+            "gpu1\nid",
+            "-bad.host",
+            "bad-.host",
+            "a..b",
+            "999.999.999.999",
+            "user@gpu1",
+            String(repeating: "a", count: 257),
+        ] {
+            if case .success = AimHostsConfig.validateQuicHost(bad) {
+                Issue.record("Expected invalid quicHost '\(bad)' to fail validation")
+            }
+        }
+    }
+
+    @Test func unhideSSHHostCreatesPrivateAdvisoryLockAndSerializesConcurrentWrites() async throws {
+        let dir = try makeTempDir(prefix: "aim-hosts-flock")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("hosts.toml")
+        try """
+        ignored_ssh_hosts = ["h1", "h2", "h3", "h4"]
+
+        [hosts.prod]
+        ssh_target = "prod"
+        autoconnect = false
+        """.write(to: url, atomically: true, encoding: .utf8)
+
+        await withTaskGroup(of: Void.self) { group in
+            for name in ["h1", "h2", "h3"] {
+                group.addTask {
+                    try? AimHostsConfig.unhideSSHHost(name, at: url)
+                }
+            }
+        }
+
+        #expect(AimHostsConfig.loadIgnoredSSHHosts(from: url) == ["h4"])
+        let lockURL = dir.appendingPathComponent("hosts.toml.lock")
+        #expect(FileManager.default.fileExists(atPath: lockURL.path))
+        let attrs = try FileManager.default.attributesOfItem(atPath: lockURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+    }
+
     // MARK: - Wire Payload Serialization & Nd7dBackend CRUD
 
     @Test func hostAddParamsSerializesOptionalFieldsAndOmitsEmptyValues() throws {
@@ -498,5 +564,211 @@ struct AimHostsConfigTests {
         }
         #expect(AimHostsConfig.loadIgnoredSSHHosts(from: hostsTomlURL).isEmpty)
         #expect(backend.hiddenSSHHosts.isEmpty)
+
+        // 6. Rename collision is rejected locally without sending host.add or host.remove.
+        backend.setSessionsForTesting(
+            [],
+            remoteHosts: [
+                RemoteHostInfo(name: "alpha", sshTarget: "alpha"),
+                RemoteHostInfo(name: "beta", sshTarget: "beta"),
+            ]
+        )
+        let addsBeforeCollision = recorder.snapshotAdds().count
+        let removesBeforeCollision = recorder.snapshotRemoves().count
+        let collisionResult: Result<RemoteHostInfo, Error> = await withCheckedContinuation { cont in
+            backend.updateRemoteHost(
+                originalName: "alpha",
+                name: "beta",
+                sshTarget: "alpha",
+                autoconnect: false,
+                quicHost: nil,
+                quicPort: nil,
+                tags: []
+            ) { result in
+                cont.resume(returning: result)
+            }
+        }
+        switch collisionResult {
+        case .success:
+            Issue.record("Expected rename collision to fail")
+        case let .failure(error):
+            #expect(error.localizedDescription.contains("already exists"))
+        }
+        #expect(recorder.snapshotAdds().count == addsBeforeCollision)
+        #expect(recorder.snapshotRemoves().count == removesBeforeCollision)
+
+        // 7. Disconnected backend still invokes add/update completion with failure.
+        backend.disconnect()
+        let disconnectedAdd: Result<RemoteHostInfo, Error> = await withCheckedContinuation { cont in
+            backend.addRemoteHost(
+                name: "gamma",
+                sshTarget: "gamma"
+            ) { result in
+                cont.resume(returning: result)
+            }
+        }
+        if case .success = disconnectedAdd {
+            Issue.record("Expected addRemoteHost after disconnect to fail")
+        }
+        let disconnectedUpdate: Result<RemoteHostInfo, Error> = await withCheckedContinuation { cont in
+            backend.updateRemoteHost(
+                originalName: "alpha",
+                name: "alpha",
+                sshTarget: "alpha"
+            ) { result in
+                cont.resume(returning: result)
+            }
+        }
+        if case .success = disconnectedUpdate {
+            Issue.record("Expected updateRemoteHost after disconnect to fail")
+        }
+    }
+
+    @Test @MainActor func refreshRemoteHostsDropsStaleSnapshotAfterMutation() async throws {
+        let runDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nd7-rseq-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+
+        let hostsTomlURL = runDir.appendingPathComponent("hosts.toml")
+        let sockPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        _ = sockPath.withCString { cstr in
+            strncpy(&addr.sun_path.0, cstr, maxLen - 1)
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(listenFD, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRes == 0)
+        #expect(Darwin.listen(listenFD, 16) == 0)
+
+        final class StaleGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var listCallCount = 0
+            private var firstEntered = false
+            private var eventFDs: [Int32] = []
+            let releaseFirstList = DispatchSemaphore(value: 0)
+
+            func nextListIndex() -> Int {
+                lock.withLock {
+                    listCallCount += 1
+                    return listCallCount
+                }
+            }
+
+            func markFirstListEntered() {
+                lock.withLock { firstEntered = true }
+            }
+
+            func hasFirstListEntered() -> Bool {
+                lock.withLock { firstEntered }
+            }
+
+            func trackEventFD(_ fd: Int32) {
+                lock.withLock { eventFDs.append(fd) }
+            }
+
+            func closeEventFDs() {
+                let fds = lock.withLock {
+                    let copy = eventFDs
+                    eventFDs.removeAll()
+                    return copy
+                }
+                for fd in fds {
+                    Darwin.shutdown(fd, SHUT_RDWR)
+                    Darwin.close(fd)
+                }
+            }
+        }
+
+        let gate = StaleGate()
+        defer {
+            gate.releaseFirstList.signal()
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+            gate.closeEventFDs()
+        }
+
+        let serverThread = Thread {
+            while true {
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                if clientFD < 0 { break }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var keepOpen = false
+                    defer {
+                        if !keepOpen { Darwin.close(clientFD) }
+                    }
+                    while let frame = try? Nd7dWire.readControlFrame(fd: clientFD) {
+                        guard let obj = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
+                              let id = obj["id"] as? UInt64,
+                              let method = obj["method"] as? String
+                        else { break }
+                        switch method {
+                        case "server.version":
+                            let reply = #"{"id":\#(id),"result":{"version":"0.1.0-test","protocol_version":1,"pid":123}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                        case "session.attach":
+                            let reply = #"{"id":\#(id),"result":{"subscribed":true,"current_seq":1}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                            keepOpen = true
+                            gate.trackEventFD(clientFD)
+                            return
+                        case "session.list":
+                            let reply = #"{"id":\#(id),"result":{"sessions":[]}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                        case "host.list":
+                            let idx = gate.nextListIndex()
+                            if idx == 1 {
+                                gate.markFirstListEntered()
+                                _ = gate.releaseFirstList.wait(timeout: .now() + .seconds(2))
+                                let reply = #"{"id":\#(id),"result":{"hosts":[{"name":"ghost-host","ssh_target":"ghost","state":"disconnected","transport":"none","autoconnect":false,"ad_hoc":false,"tags":[]}]}}"#
+                                try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                            } else {
+                                let reply = #"{"id":\#(id),"result":{"hosts":[]}}"#
+                                try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                            }
+                        case "host.remove":
+                            let reply = #"{"id":\#(id),"result":{"removed":true,"name":"ghost-host"}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                        default:
+                            let reply = #"{"id":\#(id),"error":{"code":"method_not_found","message":"unknown"}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                        }
+                    }
+                }
+            }
+        }
+        serverThread.start()
+
+        let backend = try Nd7dBackend(
+            runDir: runDir,
+            shellPath: "/bin/sh",
+            autostart: false,
+            hostsConfigURL: hostsTomlURL
+        )
+        defer { backend.disconnect() }
+
+        // Wait until the initial `host.list` RPC is in-flight on the server.
+        for _ in 0..<80 where !gate.hasFirstListEntered() {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(gate.hasFirstListEntered())
+
+        // Mutate remote hosts while the stale `host.list` is still in-flight.
+        backend.removeRemoteHost("ghost-host")
+
+        // Now release the stale `host.list` containing `ghost-host`.
+        gate.releaseFirstList.signal()
+        try? await Task.sleep(for: .milliseconds(150))
+
+        // The stale snapshot must NOT resurrect `ghost-host`.
+        #expect(backend.remoteHosts.isEmpty)
     }
 }
