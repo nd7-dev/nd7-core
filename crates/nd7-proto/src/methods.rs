@@ -59,9 +59,25 @@ pub struct ServerWhoamiResult {
     pub uid: u32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ServerStopParams {
+    /// When `true`, delete any persisted session snapshot instead of saving on shutdown.
+    #[serde(default)]
+    pub discard: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ServerStopResult {
     pub stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ServerSnapshotResult {
+    pub path: String,
+    pub sessions: usize,
+    pub windows: usize,
+    pub blocks: usize,
+    pub vt_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -797,9 +813,13 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
             "server.whoami",
             "Return the authenticated principal (owner or block) and peer UID.",
         ),
-        doc::<EmptyParams, ServerStopResult>(
+        doc::<ServerStopParams, ServerStopResult>(
             "server.stop",
-            "Stop aimd cleanly, terminating all blocks and removing both Unix sockets (owner only).",
+            "Stop aimd cleanly (saving a session snapshot unless discard=true), terminating all blocks and removing both Unix sockets (owner only).",
+        ),
+        doc::<EmptyParams, ServerSnapshotResult>(
+            "server.snapshot",
+            "Flush an immediate session and scrollback snapshot to disk (owner only).",
         ),
         doc::<EmptyParams, HelpAllResult>(
             "help.all",
