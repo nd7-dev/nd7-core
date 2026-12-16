@@ -1309,11 +1309,11 @@ final class PaneCardView: NSView {
     }
 }
 
-/// Quiet centered hairline pill displayed inside an optimistic remote pane
-/// while the remote `aimd` spawns the PTY (~50–200 ms).
+/// Quiet centered macOS 26 Liquid Glass capsule displayed inside an optimistic
+/// remote pane while the remote `aimd` spawns the PTY (~50–200 ms).
 @MainActor
 private final class PaneLoadingOverlayView: NSView {
-    private let pillView = NSView()
+    private let pillGlass = NSGlassEffectView()
     private let spinner = NSProgressIndicator()
     private let label = NSTextField(labelWithString: "")
     private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
@@ -1330,7 +1330,7 @@ private final class PaneLoadingOverlayView: NSView {
         spinner.isDisplayedWhenStopped = false
         spinner.translatesAutoresizingMaskIntoConstraints = false
 
-        label.font = .systemFont(ofSize: 11.5, weight: .medium)
+        label.font = .systemFont(ofSize: 12, weight: .medium)
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1338,26 +1338,31 @@ private final class PaneLoadingOverlayView: NSView {
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 7
-        stack.edgeInsets = NSEdgeInsets(top: 6, left: 11, bottom: 6, right: 12)
+        stack.edgeInsets = NSEdgeInsets(top: 7, left: 13, bottom: 7, right: 14)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        pillView.wantsLayer = true
-        pillView.layer?.cornerRadius = 14
-        pillView.layer?.cornerCurve = .continuous
-        pillView.layer?.borderWidth = 0.5
-        pillView.translatesAutoresizingMaskIntoConstraints = false
-        pillView.addSubview(stack)
-        addSubview(pillView)
+        let container = NSView()
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: container.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        pillGlass.cornerRadius = 16
+        pillGlass.contentView = container
+        pillGlass.wantsLayer = true
+        pillGlass.layer?.shadowColor = NSColor.black.cgColor
+        pillGlass.layer?.shadowRadius = 14
+        pillGlass.layer?.shadowOffset = CGSize(width: 0, height: -4)
+        pillGlass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(pillGlass)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: pillView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: pillView.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: pillView.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: pillView.bottomAnchor),
-
-            pillView.centerXAnchor.constraint(equalTo: centerXAnchor),
-            pillView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            pillView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -24),
+            pillGlass.centerXAnchor.constraint(equalTo: centerXAnchor),
+            pillGlass.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pillGlass.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -24),
         ])
 
         applyTheme(activeTheme)
@@ -1372,10 +1377,9 @@ private final class PaneLoadingOverlayView: NSView {
 
     func applyTheme(_ theme: AppTheme) {
         activeTheme = theme
-        let fg = theme.foregroundNSColor
-        pillView.layer?.backgroundColor = fg.withAlphaComponent(theme.isDark ? 0.065 : 0.055).cgColor
-        pillView.layer?.borderColor = fg.withAlphaComponent(theme.isDark ? 0.11 : 0.10).cgColor
-        label.textColor = fg.withAlphaComponent(0.72)
+        pillGlass.tintColor = theme.sidebarBackgroundNSColor.withAlphaComponent(theme.isDark ? 0.36 : 0.56)
+        pillGlass.layer?.shadowOpacity = theme.isDark ? 0.34 : 0.14
+        label.textColor = theme.foregroundNSColor.withAlphaComponent(0.84)
     }
 
     func setPending(_ isPending: Bool, hostName: String?, animated: Bool) {

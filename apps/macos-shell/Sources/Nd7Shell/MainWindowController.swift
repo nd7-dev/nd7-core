@@ -602,8 +602,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             railResizeHandle.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             railResizeHandle.widthAnchor.constraint(equalToConstant: 6),
 
-            toastHUD.centerXAnchor.constraint(equalTo: rootView.centerXAnchor),
-            toastHUD.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -22),
+            toastHUD.centerXAnchor.constraint(equalTo: paneLayout.centerXAnchor),
+            toastHUD.bottomAnchor.constraint(equalTo: paneLayout.bottomAnchor, constant: -18),
             toastHUD.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
 
             daemonUpdateBanner.centerXAnchor.constraint(equalTo: paneLayout.centerXAnchor),
@@ -3431,14 +3431,14 @@ private final class RailResizeHandleView: NSView {
     }
 }
 
-/// Compact floating Liquid Glass banner shown when the bundled `aimd` binary
-/// is newer than the currently running daemon, offering one-click restart & restore.
+/// Compact floating macOS 26 Liquid Glass banner shown when the bundled `aimd`
+/// binary is newer than the currently running daemon, offering one-click restart & restore.
 @MainActor
 private final class DaemonUpdateBannerView: NSView {
     var onRestart: (() -> Void)?
     var onDismiss: (() -> Void)?
 
-    private let effectView = NSVisualEffectView()
+    private let glass = NSGlassEffectView()
     private let iconView = NSImageView()
     private let messageLabel = NSTextField(labelWithString: "")
     private let restartButton = NSButton(title: "Restart & Restore", target: nil, action: nil)
@@ -3447,19 +3447,10 @@ private final class DaemonUpdateBannerView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 11
-        layer?.cornerCurve = .continuous
-        layer?.borderWidth = 1
-
-        effectView.material = .hudWindow
-        effectView.blendingMode = .withinWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = 11
-        effectView.layer?.cornerCurve = .continuous
-        effectView.layer?.masksToBounds = true
-        effectView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(effectView)
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowRadius = 14
+        layer?.shadowOffset = CGSize(width: 0, height: -4)
 
         iconView.image = NSImage(
             systemSymbolName: "arrow.triangle.2.circlepath.circle.fill",
@@ -3468,7 +3459,7 @@ private final class DaemonUpdateBannerView: NSView {
         iconView.contentTintColor = .systemBlue
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
-        messageLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        messageLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         messageLabel.lineBreakMode = .byTruncatingMiddle
         messageLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -3491,20 +3482,28 @@ private final class DaemonUpdateBannerView: NSView {
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 8)
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 11, bottom: 6, right: 8)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        effectView.addSubview(stack)
+
+        let container = NSView()
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: container.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        glass.cornerRadius = 16
+        glass.contentView = container
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glass)
 
         NSLayoutConstraint.activate([
-            effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            effectView.topAnchor.constraint(equalTo: topAnchor),
-            effectView.bottomAnchor.constraint(equalTo: bottomAnchor),
-
-            stack.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: effectView.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glass.topAnchor.constraint(equalTo: topAnchor),
+            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             iconView.widthAnchor.constraint(equalToConstant: 15),
             iconView.heightAnchor.constraint(equalToConstant: 15),
@@ -3528,12 +3527,10 @@ private final class DaemonUpdateBannerView: NSView {
     }
 
     func applyTheme(_ theme: AppTheme) {
-        effectView.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
-        messageLabel.textColor = theme.foregroundNSColor.withAlphaComponent(0.92)
+        glass.tintColor = theme.sidebarBackgroundNSColor.withAlphaComponent(theme.isDark ? 0.36 : 0.56)
+        layer?.shadowOpacity = theme.isDark ? 0.34 : 0.14
+        messageLabel.textColor = theme.foregroundNSColor.withAlphaComponent(0.90)
         dismissButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.55)
-        layer?.borderColor = (theme.isDark ? NSColor.white : NSColor.black)
-            .withAlphaComponent(theme.isDark ? 0.14 : 0.12)
-            .cgColor
     }
 
     @objc private func handleRestart() {
