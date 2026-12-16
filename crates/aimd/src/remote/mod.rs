@@ -281,8 +281,15 @@ impl RemoteHub {
                 out_map.insert(name.clone(), g.shadow.to_status_view());
             }
         }
-        // Merge read-only `~/.ssh/config` discovered aliases not yet in `hosts.toml`.
+        let ignored_ssh_hosts = load_hosts_config(&self.config_path)
+            .map(|c| c.ignored_ssh_hosts)
+            .unwrap_or_default();
+        // Merge read-only `~/.ssh/config` discovered aliases not yet in `hosts.toml`
+        // and not explicitly hidden by the user.
         for alias in discover_ssh_config_hosts(&self.home) {
+            if ignored_ssh_hosts.contains(&alias) {
+                continue;
+            }
             out_map.entry(alias.clone()).or_insert_with(|| {
                 ShadowHostState::new(alias.clone(), alias, false, true, Vec::new(), None, None)
                     .to_status_view()
@@ -308,6 +315,7 @@ impl RemoteHub {
         };
 
         let mut cfg = load_hosts_config(&self.config_path).unwrap_or_default();
+        cfg.ignored_ssh_hosts.remove(&name);
         cfg.hosts.insert(name.clone(), entry);
         save_hosts_config(&self.config_path, &cfg).map_err(|e| {
             RpcError::new(
@@ -353,9 +361,14 @@ impl RemoteHub {
         let name = validate_host_alias(&params.name)
             .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e))?;
 
+        let is_discovered_ssh = discover_ssh_config_hosts(&self.home)
+            .iter()
+            .any(|alias| alias == &name);
+
         let mut cfg = load_hosts_config(&self.config_path).unwrap_or_default();
         let removed_cfg = cfg.hosts.remove(&name).is_some();
-        if removed_cfg {
+        let added_ignored = is_discovered_ssh && cfg.ignored_ssh_hosts.insert(name.clone());
+        if removed_cfg || added_ignored {
             save_hosts_config(&self.config_path, &cfg).map_err(|e| {
                 RpcError::new(
                     ErrorCode::Internal,
@@ -382,7 +395,7 @@ impl RemoteHub {
             });
         }
         Ok(HostRemoveResult {
-            removed: removed_cfg,
+            removed: removed_cfg || added_ignored,
             name,
         })
     }
@@ -1415,4 +1428,111 @@ async fn probe_file_upload_support(mut stream: BoxedStream) -> bool {
 #[allow(dead_code)]
 pub fn hosts_config_in_dir(dir: &Path) -> PathBuf {
     dir.join("hosts.toml")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "aimd-remote-test-{prefix}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn host_remove_hides_discovered_ssh_alias_and_host_add_restores_it() {
+        let tmp = TempDirGuard::new("ignored-ssh");
+        let ssh_dir = tmp.0.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).expect("create .ssh");
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Host gpu1\n    HostName 10.0.0.1\n\nHost build-box\n    HostName 10.0.0.2\n",
+        )
+        .expect("write ssh config");
+
+        let config_path = hosts_config_in_dir(&tmp.0);
+        let hub = RemoteHub::new_with_config_path(tmp.0.clone(), config_path.clone());
+
+        // Initially both discovered SSH aliases appear in `host_list`.
+        let initial_names: Vec<String> = hub
+            .host_list()
+            .await
+            .hosts
+            .into_iter()
+            .map(|h| h.name)
+            .collect();
+        assert_eq!(initial_names, vec!["build-box".to_owned(), "gpu1".to_owned()]);
+
+        // Removing a discovered SSH alias hides it via `ignored_ssh_hosts` and returns removed=true.
+        let remove_res = hub
+            .host_remove(HostRemoveParams {
+                name: "gpu1".to_owned(),
+            })
+            .await
+            .expect("host_remove gpu1");
+        assert!(remove_res.removed);
+        assert_eq!(remove_res.name, "gpu1");
+
+        let cfg = load_hosts_config(&config_path).expect("load hosts.toml");
+        assert!(cfg.ignored_ssh_hosts.contains("gpu1"));
+        assert!(!cfg.hosts.contains_key("gpu1"));
+
+        // `host_list` now omits the hidden alias.
+        let after_hide: Vec<String> = hub
+            .host_list()
+            .await
+            .hosts
+            .into_iter()
+            .map(|h| h.name)
+            .collect();
+        assert_eq!(after_hide, vec!["build-box".to_owned()]);
+
+        // Re-adding the alias via `host_add` removes it from `ignored_ssh_hosts` and restores it.
+        let added = hub
+            .host_add(HostAddParams {
+                name: "gpu1".to_owned(),
+                ssh_target: "ubuntu@gpu1".to_owned(),
+                autoconnect: true,
+                quic_port: Some(4433),
+                quic_host: Some("100.64.0.1".to_owned()),
+                tags: vec!["gpu".to_owned()],
+            })
+            .await
+            .expect("host_add gpu1");
+        assert_eq!(added.name, "gpu1");
+        assert_eq!(added.ssh_target, "ubuntu@gpu1");
+        assert!(added.autoconnect);
+        assert!(!added.ad_hoc);
+
+        let cfg_after_add = load_hosts_config(&config_path).expect("load hosts.toml after add");
+        assert!(!cfg_after_add.ignored_ssh_hosts.contains("gpu1"));
+        assert!(cfg_after_add.hosts.contains_key("gpu1"));
+
+        let after_restore: Vec<String> = hub
+            .host_list()
+            .await
+            .hosts
+            .into_iter()
+            .map(|h| h.name)
+            .collect();
+        assert_eq!(after_restore, vec!["build-box".to_owned(), "gpu1".to_owned()]);
+    }
 }

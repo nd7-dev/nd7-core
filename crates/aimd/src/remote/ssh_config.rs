@@ -28,6 +28,8 @@ pub struct HostConfigEntry {
 /// Top-level `~/.config/aim/hosts.toml` schema.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostsConfigFile {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ignored_ssh_hosts: BTreeSet<String>,
     #[serde(default)]
     pub hosts: BTreeMap<String, HostConfigEntry>,
 }
@@ -349,5 +351,40 @@ Host mac-mini
             parse_ssh_config_aliases(cfg),
             vec!["gpu1".to_owned(), "gpu2".to_owned(), "mac-mini".to_owned()]
         );
+    }
+
+    #[test]
+    fn hosts_config_file_round_trips_with_and_without_ignored_ssh_hosts() {
+        // Legacy hosts.toml without `ignored_ssh_hosts` parses cleanly.
+        let legacy_toml = r#"
+[hosts.gpu1]
+ssh_target = "ubuntu@gpu1.internal"
+autoconnect = true
+quic_port = 4433
+quic_host = "100.64.0.10"
+tags = ["gpu", "prod"]
+"#;
+        let parsed: HostsConfigFile = toml::from_str(legacy_toml).expect("parse legacy");
+        assert!(parsed.ignored_ssh_hosts.is_empty());
+        assert_eq!(parsed.hosts.len(), 1);
+        let gpu1 = &parsed.hosts["gpu1"];
+        assert_eq!(gpu1.ssh_target, "ubuntu@gpu1.internal");
+        assert!(gpu1.autoconnect);
+        assert_eq!(gpu1.quic_port, Some(4433));
+        assert_eq!(gpu1.quic_host.as_deref(), Some("100.64.0.10"));
+        assert_eq!(gpu1.tags, vec!["gpu".to_owned(), "prod".to_owned()]);
+
+        // Serializing with empty `ignored_ssh_hosts` omits the key.
+        let serialized_legacy = toml::to_string_pretty(&parsed).expect("serialize legacy");
+        assert!(!serialized_legacy.contains("ignored_ssh_hosts"));
+
+        // Serializing with both `ignored_ssh_hosts` and `[hosts.*]` round-trips cleanly.
+        let mut with_ignored = parsed.clone();
+        with_ignored.ignored_ssh_hosts.insert("bastion".to_owned());
+        with_ignored.ignored_ssh_hosts.insert("staging".to_owned());
+        let serialized = toml::to_string_pretty(&with_ignored).expect("serialize with ignored");
+        assert!(serialized.contains("ignored_ssh_hosts"));
+        let reparsed: HostsConfigFile = toml::from_str(&serialized).expect("reparse");
+        assert_eq!(reparsed, with_ignored);
     }
 }
