@@ -111,6 +111,11 @@ public final class Nd7dBackend: Nd7Backend {
         replacedWindowIDs.removeValue(forKey: windowID)
     }
 
+    internal func setSessionsForTesting(_ testSessions: [Session], remoteHosts testRemoteHosts: [RemoteHostInfo] = []) {
+        sessions = testSessions
+        remoteHosts = testRemoteHosts
+    }
+
     private static let echoWindowSeconds: TimeInterval = 0.25
     private static let quietPeriodSeconds: TimeInterval = 1.5
     private static let reconnectBackoffSeconds: [Double] = [0.25, 0.5, 1.0, 2.0, 5.0]
@@ -1335,14 +1340,12 @@ public final class Nd7dBackend: Nd7Backend {
               let srcHostIdx = hostPositions.firstIndex(of: srcIdx)
         else { return }
 
-        let clampedGlobalDst = min(max(0, index), max(0, sessions.count - 1))
-        var simulated = sessions
-        let moving = simulated.remove(at: srcIdx)
-        simulated.insert(moving, at: clampedGlobalDst)
-        let reorderedHostSessions = simulated.filter { $0.host == targetHost }
-        guard let hostDstIdx = reorderedHostSessions.firstIndex(where: { $0.id == session }),
-              hostDstIdx != srcHostIdx
-        else { return }
+        let hostDstIdx = min(max(0, index), hostPositions.count - 1)
+        guard hostDstIdx != srcHostIdx else { return }
+
+        var reorderedHostSessions = hostPositions.map { sessions[$0] }
+        let moving = reorderedHostSessions.remove(at: srcHostIdx)
+        reorderedHostSessions.insert(moving, at: hostDstIdx)
 
         // Optimistic main-actor update partitioned within the session's own host.
         for (slot, reorderedSession) in zip(hostPositions, reorderedHostSessions) {

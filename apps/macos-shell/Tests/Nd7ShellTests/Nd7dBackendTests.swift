@@ -904,6 +904,174 @@ struct Nd7dIntegrationTests {
         ))
     }
 
+    @Test func moveSessionInterpretsIndexAsHostLocalAcrossInterleavedAndRemoteSessions() async throws {
+        let suffix = String(UUID().uuidString.prefix(8)).lowercased()
+        let runDir = URL(fileURLWithPath: "/tmp/nd7-move-\(suffix)", isDirectory: true)
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+
+        let sockPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+        unlink(sockPath)
+        defer { unlink(sockPath) }
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { Darwin.close(listenFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+        }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(listenFD, 16) == 0)
+
+        struct RecordedReorder: Equatable, Sendable {
+            let host: String?
+            let session: String
+            let index: Int
+        }
+        final class Recorder: @unchecked Sendable {
+            let lock = NSLock()
+            var reorders: [RecordedReorder] = []
+            var stop = false
+            var openEventFDs: [Int32] = []
+            func append(_ r: RecordedReorder) { lock.withLock { reorders.append(r) } }
+            func snapshot() -> [RecordedReorder] { lock.withLock { reorders } }
+            func trackEventFD(_ fd: Int32) { lock.withLock { openEventFDs.append(fd) } }
+            func shutdownAll() {
+                let fds = lock.withLock {
+                    stop = true
+                    let copy = openEventFDs
+                    openEventFDs.removeAll()
+                    return copy
+                }
+                for fd in fds {
+                    Darwin.shutdown(fd, SHUT_RDWR)
+                    Darwin.close(fd)
+                }
+            }
+        }
+
+        let recorder = Recorder()
+        defer {
+            recorder.shutdownAll()
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+        }
+
+        let serverThread = Thread {
+            while !recorder.lock.withLock({ recorder.stop }) {
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                guard clientFD >= 0 else { break }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var keepOpenForEvents = false
+                    defer {
+                        if !keepOpenForEvents {
+                            Darwin.close(clientFD)
+                        }
+                    }
+                    while let frame = try? Nd7dWire.readControlFrame(fd: clientFD) {
+                        guard let obj = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
+                              let id = obj["id"] as? UInt64,
+                              let method = obj["method"] as? String
+                        else { break }
+                        let host = obj["host"] as? String
+                        switch method {
+                        case "server.version":
+                            let reply = #"{"id":\#(id),"result":{"version":"0.1.0-test","protocol_version":1,"pid":123}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                        case "session.attach":
+                            let reply = #"{"id":\#(id),"result":{"subscribed":true,"current_seq":1}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                            keepOpenForEvents = true
+                            recorder.trackEventFD(clientFD)
+                            return
+                        case "session.list":
+                            let reply = #"{"id":\#(id),"result":{"sessions":[]}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                        case "host.list":
+                            let reply = #"{"id":\#(id),"result":{"hosts":[]}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                        case "session.reorder":
+                            let params = obj["params"] as? [String: Any]
+                            let sid = params?["session"] as? String ?? ""
+                            let idx = params?["index"] as? Int ?? -1
+                            recorder.append(RecordedReorder(host: host, session: sid, index: idx))
+                            let reply = #"{"id":\#(id),"error":{"code":"method_not_found","message":"test stub"}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                        default:
+                            let reply = #"{"id":\#(id),"error":{"code":"method_not_found","message":"unknown"}}"#
+                            try? Nd7dWire.writeControlFrame(fd: clientFD, payload: Data(reply.utf8))
+                        }
+                    }
+                }
+            }
+        }
+        serverThread.start()
+
+        let backend = try Nd7dBackend(runDir: runDir, shellPath: "/bin/sh", autostart: false)
+        defer { backend.disconnect() }
+
+        func makeSession(_ id: String, host: String?) -> Session {
+            let blockID = BlockID(rawValue: "block:\(id)")
+            let block = Block(id: blockID, label: id, workingDirectory: "/tmp", program: .shell)
+            let window = Window(
+                id: WindowID(rawValue: "window:\(id)"),
+                label: id,
+                layout: .leaf(blockID),
+                blocks: [blockID: block],
+                focusedBlock: blockID
+            )
+            return Session(id: SessionID(rawValue: id), label: id, windows: [window], host: host)
+        }
+
+        let l0 = makeSession("session:L0", host: nil)
+        let l1 = makeSession("session:L1", host: nil)
+        let r0 = makeSession("session:R0", host: "remote-a")
+        let r1 = makeSession("session:R1", host: "remote-a")
+        let remoteInfo = RemoteHostInfo(
+            name: "remote-a",
+            sshTarget: "remote-a",
+            state: .connected,
+            transport: .quic,
+            rttMs: 12,
+            sessionCount: 2,
+            blockCount: 2,
+            os: "linux",
+            arch: "x86_64",
+            autoconnect: false,
+            adHoc: false
+        )
+
+        // Case 1: Interleaved [L0, R0, R1, L1] — dragging local L0 to host-local index 1.
+        backend.setSessionsForTesting([l0, r0, r1, l1], remoteHosts: [remoteInfo])
+        backend.moveSession(l0.id, toIndex: 1)
+        #expect(backend.sessions.map(\.id) == [l1.id, r0.id, r1.id, l0.id])
+        #expect(recorder.snapshot() == [
+            RecordedReorder(host: nil, session: l0.id.rawValue, index: 1),
+        ])
+
+        // Case 2: [L0, L1, R0, R1] — reordering remote R0 to host-local index 1.
+        backend.setSessionsForTesting([l0, l1, r0, r1], remoteHosts: [remoteInfo])
+        backend.moveSession(r0.id, toIndex: 1)
+        #expect(backend.sessions.map(\.id) == [l0.id, l1.id, r1.id, r0.id])
+
+        try await waitUntil(timeoutSeconds: 3.0) {
+            recorder.snapshot().count == 2
+        }
+        #expect(recorder.snapshot() == [
+            RecordedReorder(host: nil, session: l0.id.rawValue, index: 1),
+            RecordedReorder(host: "remote-a", session: r0.id.rawValue, index: 1),
+        ])
+    }
+
     private func waitUntil(
         timeoutSeconds: Double,
         condition: @escaping @MainActor () -> Bool
