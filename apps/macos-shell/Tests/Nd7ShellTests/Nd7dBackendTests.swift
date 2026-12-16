@@ -455,6 +455,89 @@ struct Nd7dWireTests {
         #expect(errno == EBADF)
     }
 
+    @Test func deferredStreamStartPreventsPreInstallDisconnectRaceAndTracksHasEnded() throws {
+        let sockPath = "/tmp/nd7-r3b1-\(String(UUID().uuidString.prefix(8)).lowercased()).sock"
+        unlink(sockPath)
+        defer { unlink(sockPath) }
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { Darwin.close(listenFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+        }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(listenFD, 8) == 0)
+
+        let serverThread = Thread {
+            // Connection 1: event stream ack then immediate server EOF.
+            let c1 = Darwin.accept(listenFD, nil, nil)
+            if c1 >= 0 {
+                _ = try? Nd7dWire.readControlFrame(fd: c1)
+                let ack = #"{"id":1,"result":{"subscribed":true,"current_seq":1}}"#
+                try? Nd7dWire.writeControlFrame(fd: c1, payload: Data(ack.utf8))
+                Darwin.close(c1)
+            }
+            // Connection 2: data stream ack then immediate server EOF.
+            let c2 = Darwin.accept(listenFD, nil, nil)
+            if c2 >= 0 {
+                _ = try? Nd7dWire.readControlFrame(fd: c2)
+                let ack = #"{"id":1,"result":{"block":"blk-1","cols":80,"rows":24}}"#
+                try? Nd7dWire.writeControlFrame(fd: c2, payload: Data(ack.utf8))
+                Darwin.close(c2)
+            }
+        }
+        serverThread.start()
+
+        // 1. Nd7dEventStream with autoStart: false must not fire onDisconnect until start().
+        let eventDisconnected = DispatchSemaphore(value: 0)
+        let eventID = UUID()
+        let eventStream = try Nd7dEventStream(
+            id: eventID,
+            socketPath: sockPath,
+            autoStart: false,
+            onEvent: { _ in },
+            onDisconnect: { eventDisconnected.signal() }
+        )
+        #expect(eventStream.id == eventID)
+        #expect(!eventStream.hasEnded)
+        #expect(eventDisconnected.wait(timeout: .now() + 0.05) == .timedOut)
+
+        eventStream.start()
+        #expect(eventDisconnected.wait(timeout: .now() + 2) == .success)
+        #expect(eventStream.hasEnded)
+
+        // 2. Nd7dDataStream with autoStart: false must not fire onClose until start().
+        let dataClosed = DispatchSemaphore(value: 0)
+        let dataID = UUID()
+        let dataStream = try Nd7dDataStream(
+            id: dataID,
+            socketPath: sockPath,
+            blockID: BlockID(rawValue: "blk-1"),
+            autoStart: false,
+            onSnapshot: { _ in },
+            onOutput: { _ in },
+            onClose: { dataClosed.signal() }
+        )
+        #expect(dataStream.id == dataID)
+        #expect(!dataStream.hasEnded)
+        #expect(dataClosed.wait(timeout: .now() + 0.05) == .timedOut)
+
+        dataStream.start()
+        #expect(dataClosed.wait(timeout: .now() + 2) == .success)
+        #expect(dataStream.hasEnded)
+    }
+
     @Test func classifiesInteractiveShellArgvAndAutoCloseExitPolicy() {
         // Interactive shells vs one-shot command wrappers / direct launchers.
         #expect(BlockProcessInfo.isInteractiveShellArgv(["/bin/zsh", "-l"]))

@@ -268,16 +268,24 @@ public final class Nd7dEventStream: @unchecked Sendable {
         let all: Bool
     }
 
+    public let id: UUID
+
     private let sharedFD: Nd7dSharedFD
+    private let stateLock = NSLock()
+    private var started = false
+    private var ended = false
     private let onEvent: @Sendable (Nd7dEventFrame) -> Void
     private let onDisconnect: (@Sendable () -> Void)?
 
     public init(
+        id: UUID = UUID(),
         socketPath: String,
         host: String? = nil,
+        autoStart: Bool = true,
         onEvent: @escaping @Sendable (Nd7dEventFrame) -> Void,
         onDisconnect: (@Sendable () -> Void)? = nil
     ) throws {
+        self.id = id
         self.onEvent = onEvent
         self.onDisconnect = onDisconnect
 
@@ -305,19 +313,41 @@ public final class Nd7dEventStream: @unchecked Sendable {
         }
 
         self.sharedFD = Nd7dSharedFD(fd: handle)
-        startReaderThread()
+        if autoStart {
+            start()
+        }
     }
 
     deinit {
         stop()
     }
 
+    /// Returns `true` once the stream has been stopped or its reader loop ended.
+    public var hasEnded: Bool {
+        stateLock.withLock { ended } || sharedFD.isClosed
+    }
+
+    /// Starts the background reader thread if not already started and not stopped.
+    public func start() {
+        let shouldStart: Bool = stateLock.withLock {
+            guard !started, !ended, !sharedFD.isClosed else { return false }
+            started = true
+            return true
+        }
+        guard shouldStart else { return }
+        startReaderThread()
+    }
+
     public func stop() {
+        stateLock.withLock { ended = true }
         sharedFD.close()
     }
 
     private func startReaderThread() {
-        guard let handle = sharedFD.acquire() else { return }
+        guard let handle = sharedFD.acquire() else {
+            stateLock.withLock { ended = true }
+            return
+        }
         let fdBox = sharedFD
         let thread = Thread { [weak self] in
             defer { fdBox.release() }
@@ -329,6 +359,7 @@ public final class Nd7dEventStream: @unchecked Sendable {
                         self.onEvent(event)
                     }
                 } catch {
+                    self.stateLock.withLock { self.ended = true }
                     if !fdBox.isClosed {
                         self.onDisconnect?()
                     }

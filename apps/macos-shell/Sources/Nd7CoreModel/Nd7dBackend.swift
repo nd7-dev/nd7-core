@@ -66,6 +66,7 @@ public final class Nd7dBackend: Nd7Backend {
     @ObservationIgnored private var pendingWindows: [WindowID: (sessionID: SessionID, window: Window, existingWindowIDs: Set<WindowID>, explicitLabel: String?)] = [:]
     @ObservationIgnored private var pendingRemoteSessions: [SessionID: (host: String, placeholderWindowID: WindowID, existingSessionIDs: Set<SessionID>)] = [:]
     @ObservationIgnored private var connectingDataStreams: Set<BlockID> = []
+    @ObservationIgnored private var dataAttachGeneration: [BlockID: UInt64] = [:]
     @ObservationIgnored private var connectingRemoteEventStreams: Set<String> = []
     @ObservationIgnored private var pendingDataInput: [BlockID: Data] = [:]
     @ObservationIgnored private var disconnected = false
@@ -140,23 +141,29 @@ public final class Nd7dBackend: Nd7Backend {
 
         // Subscribe to server events BEFORE fetching the initial snapshot so no
         // mutation between initial list and attach can be missed.
-        self.eventStream = try Nd7dEventStream(
+        let initialEventStreamID = UUID()
+        let initialStream = try Nd7dEventStream(
+            id: initialEventStreamID,
             socketPath: socketPath,
+            autoStart: false,
             onEvent: { [weak self] event in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.handleEvent(event)
+                        guard let self, self.eventStream?.id == initialEventStreamID else { return }
+                        self.handleEvent(event)
                     }
                 }
             },
             onDisconnect: { [weak self] in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.handleEventStreamDisconnect()
+                        self?.handleEventStreamDisconnect(streamID: initialEventStreamID)
                     }
                 }
             }
         )
+        self.eventStream = initialStream
+        initialStream.start()
 
         try refreshAllSessionsSync()
         refreshPendingPermissionsAsync()
@@ -189,6 +196,11 @@ public final class Nd7dBackend: Nd7Backend {
         idleTimers.removeAll()
         eventStream?.stop()
         eventStream = nil
+        for block in Array(connectingDataStreams) {
+            dataAttachGeneration[block, default: 0] &+= 1
+        }
+        connectingDataStreams.removeAll()
+        pendingDataInput.removeAll()
         for stream in dataStreams.values {
             stream.close()
         }
@@ -256,21 +268,25 @@ public final class Nd7dBackend: Nd7Backend {
         eventReconnectTask?.cancel()
         eventReconnectTask = nil
         let queue = refreshQueue
+        let streamID = UUID()
         queue.async { [weak self] in
             do {
                 let stream = try Nd7dEventStream(
+                    id: streamID,
                     socketPath: path,
+                    autoStart: false,
                     onEvent: { [weak self] event in
                         DispatchQueue.main.async {
                             MainActor.assumeIsolated {
-                                self?.handleEvent(event)
+                                guard let self, self.eventStream?.id == streamID else { return }
+                                self.handleEvent(event)
                             }
                         }
                     },
                     onDisconnect: { [weak self] in
                         DispatchQueue.main.async {
                             MainActor.assumeIsolated {
-                                self?.handleEventStreamDisconnect()
+                                self?.handleEventStreamDisconnect(streamID: streamID)
                             }
                         }
                     }
@@ -281,12 +297,13 @@ public final class Nd7dBackend: Nd7Backend {
                             stream.stop()
                             return
                         }
-                        if self.disconnected {
+                        if self.disconnected || self.eventStream != nil || stream.hasEnded {
                             stream.stop()
                             return
                         }
                         self.eventStream = stream
                         self.eventReconnectAttempt = 0
+                        stream.start()
                     }
                 }
             } catch {
@@ -1495,16 +1512,19 @@ public final class Nd7dBackend: Nd7Backend {
         let isReattach = everAttachedBlocks.contains(block)
         let targetHost = hostForBlock(block)
         let sockPath = socketPath
+        let streamID = UUID()
 
         let makeStream: @Sendable () throws -> Nd7dDataStream = { [weak self] in
             try Nd7dDataStream(
+                id: streamID,
                 socketPath: sockPath,
                 blockID: block,
                 host: targetHost,
+                autoStart: false,
                 onSnapshot: { [weak self] data in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            guard let self else { return }
+                            guard let self, self.dataStreams[block]?.id == streamID else { return }
                             self.clearStaleLinkStatusIfConnected(for: block)
                             if isReattach, !data.starts(with: Data("\u{1B}c".utf8)) {
                                 var resetSnapshot = Self.resyncResetPrefix
@@ -1519,14 +1539,18 @@ public final class Nd7dBackend: Nd7Backend {
                 onOutput: { [weak self] data in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            self?.handleLiveOutput(data, from: block)
+                            guard let self, self.dataStreams[block]?.id == streamID else { return }
+                            self.handleLiveOutput(data, from: block)
                         }
                     }
                 },
                 onLinkStatus: { [weak self] status in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            guard let self, !self.disconnected else { return }
+                            guard let self,
+                                  !self.disconnected,
+                                  self.dataStreams[block]?.id == streamID
+                            else { return }
                             self.blockLinkStatus[block] = status
                             if status.state == "connected" {
                                 self.refreshRemoteHosts()
@@ -1537,7 +1561,7 @@ public final class Nd7dBackend: Nd7Backend {
                 onClose: { [weak self] in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            self?.handleDataStreamClose(for: block)
+                            self?.handleDataStreamClose(for: block, streamID: streamID)
                         }
                     }
                 }
@@ -1546,6 +1570,8 @@ public final class Nd7dBackend: Nd7Backend {
 
         if targetHost != nil {
             // Remote `data.attach` crosses the WAN — NEVER block `@MainActor`!
+            let token = (dataAttachGeneration[block] ?? 0) &+ 1
+            dataAttachGeneration[block] = token
             connectingDataStreams.insert(block)
             remoteRpcQueue.async { [weak self] in
                 do {
@@ -1556,8 +1582,13 @@ public final class Nd7dBackend: Nd7Backend {
                                 stream.close()
                                 return
                             }
+                            guard self.dataAttachGeneration[block] == token else {
+                                stream.close()
+                                return
+                            }
                             self.connectingDataStreams.remove(block)
                             guard !self.disconnected,
+                                  !stream.hasEnded,
                                   self.dataStreams[block] == nil,
                                   self.listeners.contains(where: { $0.block == block })
                             else {
@@ -1572,7 +1603,7 @@ public final class Nd7dBackend: Nd7Backend {
                     fputs("aim: data.attach(\(block.rawValue)) failed: \(error.localizedDescription)\n", stderr)
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            guard let self else { return }
+                            guard let self, self.dataAttachGeneration[block] == token else { return }
                             self.connectingDataStreams.remove(block)
                             self.pendingDataInput.removeValue(forKey: block)
                             self.scheduleDataStreamReconnect(for: block)
@@ -1593,10 +1624,16 @@ public final class Nd7dBackend: Nd7Backend {
     }
 
     private func installDataStream(_ stream: Nd7dDataStream, for block: BlockID) {
+        guard !stream.hasEnded else {
+            stream.close()
+            scheduleDataStreamReconnect(for: block)
+            return
+        }
         dataStreams[block] = stream
         dataReconnectAttempts.removeValue(forKey: block)
         everAttachedBlocks.insert(block)
         clearStaleLinkStatusIfConnected(for: block)
+        stream.start()
         if let grid = grids[block] {
             stream.sendResize(
                 columns: grid.columns,
@@ -1610,7 +1647,8 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
-    private func handleDataStreamClose(for block: BlockID) {
+    private func handleDataStreamClose(for block: BlockID, streamID: UUID) {
+        guard dataStreams[block]?.id == streamID else { return }
         dataStreams[block] = nil
         guard !disconnected else { return }
         guard listeners.contains(where: { $0.block == block }),
@@ -1641,8 +1679,8 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
-    private func handleEventStreamDisconnect() {
-        guard !disconnected else { return }
+    private func handleEventStreamDisconnect(streamID: UUID) {
+        guard !disconnected, eventStream?.id == streamID else { return }
         eventStream = nil
         scheduleEventStreamReconnect()
     }
@@ -1660,21 +1698,25 @@ public final class Nd7dBackend: Nd7Backend {
             self.eventReconnectTask = nil
 
             let queue = self.refreshQueue
+            let streamID = UUID()
             queue.async { [weak self] in
                 do {
                     let stream = try Nd7dEventStream(
+                        id: streamID,
                         socketPath: path,
+                        autoStart: false,
                         onEvent: { [weak self] event in
                             DispatchQueue.main.async {
                                 MainActor.assumeIsolated {
-                                    self?.handleEvent(event)
+                                    guard let self, self.eventStream?.id == streamID else { return }
+                                    self.handleEvent(event)
                                 }
                             }
                         },
                         onDisconnect: { [weak self] in
                             DispatchQueue.main.async {
                                 MainActor.assumeIsolated {
-                                    self?.handleEventStreamDisconnect()
+                                    self?.handleEventStreamDisconnect(streamID: streamID)
                                 }
                             }
                         }
@@ -1686,7 +1728,7 @@ public final class Nd7dBackend: Nd7Backend {
                                 stream.stop()
                                 return
                             }
-                            if self.disconnected {
+                            if self.disconnected || self.eventStream != nil || stream.hasEnded {
                                 stream.stop()
                                 return
                             }
@@ -1695,6 +1737,7 @@ public final class Nd7dBackend: Nd7Backend {
                             }
                             self.eventStream = stream
                             self.eventReconnectAttempt = 0
+                            stream.start()
                             self.refreshAllSessionsAsync(reattachDataStreams: true)
                             self.refreshPendingPermissionsAsync()
                         }
@@ -1711,6 +1754,7 @@ public final class Nd7dBackend: Nd7Backend {
     }
 
     private func closeDataStream(for block: BlockID) {
+        dataAttachGeneration[block, default: 0] &+= 1
         connectingDataStreams.remove(block)
         pendingDataInput.removeValue(forKey: block)
         dataReconnectTasks.removeValue(forKey: block)?.cancel()
@@ -1958,22 +2002,27 @@ public final class Nd7dBackend: Nd7Backend {
         else { return }
         connectingRemoteEventStreams.insert(hostName)
         let sock = socketPath
+        let streamID = UUID()
         remoteRpcQueue.async { [weak self] in
             let stream = try? Nd7dEventStream(
+                id: streamID,
                 socketPath: sock,
                 host: hostName,
+                autoStart: false,
                 onEvent: { [weak self] event in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            self?.handleEvent(event, host: hostName)
+                            guard let self, self.remoteEventStreams[hostName]?.id == streamID else { return }
+                            self.handleEvent(event, host: hostName)
                         }
                     }
                 },
                 onDisconnect: { [weak self] in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            self?.remoteEventStreams.removeValue(forKey: hostName)
-                            self?.refreshRemoteHosts()
+                            guard let self, self.remoteEventStreams[hostName]?.id == streamID else { return }
+                            self.remoteEventStreams.removeValue(forKey: hostName)
+                            self.refreshRemoteHosts()
                         }
                     }
                 }
@@ -1985,12 +2034,13 @@ public final class Nd7dBackend: Nd7Backend {
                         return
                     }
                     self.connectingRemoteEventStreams.remove(hostName)
-                    guard let stream, !self.disconnected else {
+                    guard let stream, !self.disconnected, !stream.hasEnded else {
                         stream?.stop()
                         return
                     }
                     self.remoteEventStreams[hostName]?.stop()
                     self.remoteEventStreams[hostName] = stream
+                    stream.start()
                 }
             }
         }

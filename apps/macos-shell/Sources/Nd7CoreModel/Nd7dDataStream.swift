@@ -19,10 +19,14 @@ public final class Nd7dDataStream: @unchecked Sendable {
         let accept_link_status: Bool
     }
 
+    public let id: UUID
     public let blockID: BlockID
     public let initialGrid: GridSize
 
     private let sharedFD: Nd7dSharedFD
+    private let stateLock = NSLock()
+    private var started = false
+    private var ended = false
     private let writeQueue: DispatchQueue
     private let onSnapshot: @Sendable (Data) -> Void
     private let onOutput: @Sendable (Data) -> Void
@@ -30,14 +34,17 @@ public final class Nd7dDataStream: @unchecked Sendable {
     private let onClose: (@Sendable () -> Void)?
 
     public init(
+        id: UUID = UUID(),
         socketPath: String,
         blockID: BlockID,
         host: String? = nil,
+        autoStart: Bool = true,
         onSnapshot: @escaping @Sendable (Data) -> Void,
         onOutput: @escaping @Sendable (Data) -> Void,
         onLinkStatus: (@Sendable (RemoteHostLinkStatus) -> Void)? = nil,
         onClose: (@Sendable () -> Void)? = nil
     ) throws {
+        self.id = id
         self.blockID = blockID
         self.onSnapshot = onSnapshot
         self.onOutput = onOutput
@@ -86,11 +93,29 @@ public final class Nd7dDataStream: @unchecked Sendable {
 
         self.sharedFD = Nd7dSharedFD(fd: handle)
         self.initialGrid = GridSize(columns: Int(ackResult.cols), rows: Int(ackResult.rows))
-        startReaderThread()
+        if autoStart {
+            start()
+        }
     }
 
     deinit {
         close()
+    }
+
+    /// Returns `true` once the stream has been closed or its reader loop ended.
+    public var hasEnded: Bool {
+        stateLock.withLock { ended } || sharedFD.isClosed
+    }
+
+    /// Starts the background reader thread if not already started and not closed.
+    public func start() {
+        let shouldStart: Bool = stateLock.withLock {
+            guard !started, !ended, !sharedFD.isClosed else { return false }
+            started = true
+            return true
+        }
+        guard shouldStart else { return }
+        startReaderThread()
     }
 
     /// Sends raw terminal input (`0x02`) asynchronously to `nd7d`.
@@ -125,11 +150,15 @@ public final class Nd7dDataStream: @unchecked Sendable {
 
     /// Disconnects this pane's data stream without closing the remote block.
     public func close() {
+        stateLock.withLock { ended = true }
         sharedFD.close()
     }
 
     private func startReaderThread() {
-        guard let handle = sharedFD.acquire() else { return }
+        guard let handle = sharedFD.acquire() else {
+            stateLock.withLock { ended = true }
+            return
+        }
         let fdBox = sharedFD
         let thread = Thread { [weak self] in
             defer { fdBox.release() }
@@ -155,6 +184,7 @@ public final class Nd7dDataStream: @unchecked Sendable {
                         break
                     }
                 } catch {
+                    self.stateLock.withLock { self.ended = true }
                     if !fdBox.isClosed {
                         self.onClose?()
                     }
