@@ -57,8 +57,15 @@ public final class PaneLayoutView: NSView {
     /// areas out of the window's back-layer tint so panes never double-blend.
     func visibleCardRects(in targetView: NSView) -> [(rect: CGRect, cornerRadius: CGFloat)] {
         cards.values.compactMap { card in
-            guard !card.isHidden, card.frame.width > 0, card.frame.height > 0 else { return nil }
-            return (convert(card.frame, to: targetView), PaneCardView.cornerRadius)
+            guard !card.isHidden,
+                  !card.frame.isNull, !card.frame.isEmpty,
+                  card.frame.width > 0, card.frame.height > 0
+            else { return nil }
+            let converted = convert(card.frame, to: targetView)
+            guard !converted.isNull, !converted.isEmpty,
+                  converted.width > 0, converted.height > 0
+            else { return nil }
+            return (converted, PaneCardView.cornerRadius)
         }
     }
 
@@ -269,19 +276,58 @@ public final class PaneLayoutView: NSView {
         return layout
     }
 
+    /// Builds a rounded-rect `CGPath` only when `rect` is valid and non-empty,
+    /// clamping `cornerRadius` to `min(cornerRadius, width / 2, height / 2)`
+    /// so CoreGraphics's `2 * r <= dim` invariant is never violated.
+    public static func safeRoundedRectPath(in rect: CGRect, cornerRadius: CGFloat) -> CGPath? {
+        guard !rect.isNull, !rect.isEmpty, rect.width > 0, rect.height > 0 else {
+            return nil
+        }
+        let radius = max(0, min(cornerRadius, rect.width / 2, rect.height / 2))
+        return CGPath(
+            roundedRect: rect,
+            cornerWidth: radius,
+            cornerHeight: radius,
+            transform: nil
+        )
+    }
+
+    /// Returns the expanded bounds used when computing split pane frames and
+    /// split dividers so outer pane edges stay flush with `bounds` while
+    /// interior gaps and dividers align cleanly even for asymmetric ratios.
+    public static func splitLayoutBounds(
+        for bounds: CGRect, leafCount: Int, gap: CGFloat
+    ) -> CGRect {
+        guard leafCount > 1,
+              !bounds.isNull, !bounds.isEmpty,
+              bounds.width > 0, bounds.height > 0
+        else {
+            return bounds
+        }
+        let safeGap = max(0, gap)
+        return bounds.insetBy(dx: -safeGap / 2, dy: -safeGap / 2)
+    }
+
     /// Where each pane goes in a view of `bounds`, with `gap` points between
     /// neighbours. The split tree counts y downward and AppKit counts it up,
     /// so the frames come back flipped.
     public static func paneFrames(
         of layout: SplitNode, in bounds: CGRect, gap: CGFloat
     ) -> [BlockID: CGRect] {
-        layout.frames(in: bounds).mapValues { frame in
-            CGRect(
+        guard !bounds.isNull, !bounds.isEmpty, bounds.width > 0, bounds.height > 0 else {
+            return Dictionary(layout.leaves.map { ($0, CGRect.zero) }, uniquingKeysWith: { first, _ in first })
+        }
+        let safeGap = max(0, gap)
+        return layout.frames(in: bounds).mapValues { frame in
+            let flipped = CGRect(
                 x: frame.minX,
                 y: bounds.minY + bounds.maxY - frame.maxY,
-                width: frame.width,
-                height: frame.height
-            ).insetBy(dx: gap / 2, dy: gap / 2)
+                width: max(0, frame.width),
+                height: max(0, frame.height)
+            )
+            let dx = min(safeGap / 2, flipped.width / 2)
+            let dy = min(safeGap / 2, flipped.height / 2)
+            return flipped.insetBy(dx: dx, dy: dy)
         }
     }
 
@@ -455,16 +501,16 @@ public final class PaneLayoutView: NSView {
         // window controller); splits separate panes by a crisp 6 pt gap while
         // keeping outer edges aligned with `bounds`.
         let splitGap: CGFloat = 6
-        let frames: [BlockID: CGRect]
-        if active.leaves.count > 1 {
-            frames = Self.paneFrames(
-                of: active,
-                in: bounds.insetBy(dx: -splitGap / 2, dy: -splitGap / 2),
-                gap: splitGap
-            )
-        } else {
-            frames = Self.paneFrames(of: active, in: bounds, gap: 0)
-        }
+        let layoutBounds = Self.splitLayoutBounds(
+            for: bounds,
+            leafCount: active.leaves.count,
+            gap: splitGap
+        )
+        let frames = Self.paneFrames(
+            of: active,
+            in: layoutBounds,
+            gap: active.leaves.count > 1 ? splitGap : 0
+        )
 
         if animated {
             let nextVisible = Set(frames.keys)
@@ -563,7 +609,11 @@ public final class PaneLayoutView: NSView {
             cancelPaneDrag()
         }
 
-        let dividers = Self.dividers(of: active, in: bounds, thickness: Self.dividerHitThickness)
+        let dividers = Self.dividers(
+            of: active,
+            in: layoutBounds,
+            thickness: Self.dividerHitThickness
+        )
         let liveSplits = Set(dividers.map(\.splitID))
         for (splitID, view) in dividerViews where !liveSplits.contains(splitID) {
             view.removeFromSuperview()

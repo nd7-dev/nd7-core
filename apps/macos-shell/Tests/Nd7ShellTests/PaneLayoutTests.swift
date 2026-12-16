@@ -145,4 +145,45 @@ struct PaneLayoutTests {
         // Hovering outside all panes returns nil.
         #expect(PaneLayoutView.swapTargetBlock(at: CGPoint(x: 500, y: 100), dragging: left, frames: frames) == nil)
     }
+
+    @Test func clampsNarrowSplitsAndRoundedRectPathsWithoutNullRects() {
+        // A deeply narrow split where leaf width < gap must not produce CGRect.null.
+        let tinyBounds = CGRect(x: 0, y: 0, width: 8, height: 4)
+        let frames = PaneLayoutView.paneFrames(of: split(.horizontal, ratio: 0.25), in: tinyBounds, gap: 6)
+        for frame in frames.values {
+            #expect(!frame.isNull)
+            #expect(frame.width >= 0)
+            #expect(frame.height >= 0)
+        }
+
+        // Empty / null bounds must also return safe non-null frames.
+        let zeroFrames = PaneLayoutView.paneFrames(of: split(.horizontal), in: .zero, gap: 6)
+        #expect(zeroFrames[left] == .zero)
+        #expect(zeroFrames[right] == .zero)
+
+        // safeRoundedRectPath returns nil for null/empty rects and clamps 2*r <= min(w, h).
+        #expect(PaneLayoutView.safeRoundedRectPath(in: .null, cornerRadius: 11) == nil)
+        #expect(PaneLayoutView.safeRoundedRectPath(in: .zero, cornerRadius: 11) == nil)
+        #expect(PaneLayoutView.safeRoundedRectPath(in: CGRect(x: 0, y: 0, width: 10, height: 6), cornerRadius: 11) != nil)
+    }
+
+    @Test func alignsAsymmetricSplitDividersWithExpandedSplitGap() {
+        let gap: CGFloat = 6
+        let tree = split(.horizontal, ratio: 0.25)
+        let expanded = PaneLayoutView.splitLayoutBounds(for: bounds, leafCount: 2, gap: gap)
+        let frames = PaneLayoutView.paneFrames(of: tree, in: expanded, gap: gap)
+        let dividers = PaneLayoutView.dividers(of: tree, in: expanded, thickness: 8)
+
+        guard let leftFrame = frames[left], let rightFrame = frames[right], let divider = dividers.first else {
+            Issue.record("expected two split frames and one divider")
+            return
+        }
+        // Outer edges align flush with `bounds`.
+        #expect(abs(leftFrame.minX - bounds.minX) < 0.001)
+        #expect(abs(rightFrame.maxX - bounds.maxX) < 0.001)
+        // Divider center sits dead-center in the gap between the two panes.
+        let gapMidX = (leftFrame.maxX + rightFrame.minX) / 2
+        #expect(abs(divider.frame.midX - gapMidX) < 0.001)
+        #expect(abs((rightFrame.minX - leftFrame.maxX) - gap) < 0.001)
+    }
 }

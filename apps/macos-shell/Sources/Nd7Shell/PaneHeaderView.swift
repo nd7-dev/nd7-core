@@ -1189,13 +1189,12 @@ final class PaneCardView: NSView {
     private func layOutChildren() {
         contentContainer.frame = bounds
         surroundFillView.frame = bounds
-        let nextShadowPath = CGPath(
-            roundedRect: bounds,
-            cornerWidth: Self.cornerRadius,
-            cornerHeight: Self.cornerRadius,
-            transform: nil
+        let nextShadowPath = PaneLayoutView.safeRoundedRectPath(
+            in: bounds,
+            cornerRadius: Self.cornerRadius
         )
-        if NSAnimationContext.current.allowsImplicitAnimation,
+        if let nextShadowPath,
+           NSAnimationContext.current.allowsImplicitAnimation,
            NSAnimationContext.current.duration > 0,
            let layer,
            let oldShadowPath = layer.shadowPath
@@ -1282,6 +1281,11 @@ final class PaneCardView: NSView {
     }
 
     private func updateSurroundMask() {
+        guard !bounds.isNull, !bounds.isEmpty, bounds.width > 0, bounds.height > 0 else {
+            surroundMask.frame = .zero
+            surroundMask.path = nil
+            return
+        }
         let path = CGMutablePath()
         path.addRect(bounds)
         if backgroundOpacity < 0.999, !isPendingCardState,

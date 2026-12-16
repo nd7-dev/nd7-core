@@ -2903,17 +2903,25 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func updateBaseTintMask() {
         let isTranslucent = settings.opacity < 0.999
-        guard isTranslucent, baseTintView.bounds.width > 0, baseTintView.bounds.height > 0 else {
+        guard isTranslucent,
+              !baseTintView.bounds.isNull,
+              !baseTintView.bounds.isEmpty,
+              baseTintView.bounds.width > 0,
+              baseTintView.bounds.height > 0
+        else {
             baseTintView.layer?.mask = nil
             return
         }
         let path = CGMutablePath()
         path.addRect(baseTintView.bounds)
         for card in paneLayout.visibleCardRects(in: baseTintView) {
+            let rect = card.rect
+            guard !rect.isNull, !rect.isEmpty, rect.width > 0, rect.height > 0 else { continue }
+            let radius = max(0, min(card.cornerRadius, rect.width / 2, rect.height / 2))
             path.addRoundedRect(
-                in: card.rect,
-                cornerWidth: card.cornerRadius,
-                cornerHeight: card.cornerRadius
+                in: rect,
+                cornerWidth: radius,
+                cornerHeight: radius
             )
         }
         baseTintMask.frame = baseTintView.bounds
