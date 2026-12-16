@@ -2279,18 +2279,23 @@ private struct RemoteHostHeaderRow: View {
                     .fill(accent.opacity(0.14))
             )
         case .connecting, .reconnecting:
-            HStack(spacing: 3) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 8.5, weight: .semibold))
-                Text(host.state == .connecting ? "…" : "roam")
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(Color(red: 0.95, green: 0.68, blue: 0.24))
+                    .frame(width: 5, height: 5)
+                Text(host.state == .connecting ? "Connecting" : "Reconnecting")
                     .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.62))
             }
-            .foregroundStyle(Color.orange)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
             .background(
                 Capsule()
-                    .fill(Color.orange.opacity(0.15))
+                    .fill(theme.foregroundColor.opacity(0.06))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(theme.foregroundColor.opacity(0.10), lineWidth: 0.5)
+                    )
             )
         case .authFailed:
             Text("auth")

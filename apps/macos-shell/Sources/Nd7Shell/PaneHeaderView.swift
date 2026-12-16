@@ -253,7 +253,8 @@ public final class PaneHeaderView: NSView {
     private let titleField = NSTextField(labelWithString: "")
     private let directoryField = NSTextField(labelWithString: "")
     private let exitedBadge = NSTextField(labelWithString: "")
-    private let remoteGlass = NSGlassEffectView()
+    private let remoteChip = NSView()
+    private let remoteDot = NSView()
     private let remoteIcon = NSImageView()
     private let remoteLabel = NSTextField(labelWithString: "")
     private let badgeGlass = NSGlassEffectView()
@@ -311,8 +312,8 @@ public final class PaneHeaderView: NSView {
     /// Whether the pane-zoom ("fullsize") button is currently shown (hidden on single-pane windows).
     public var isZoomButtonVisible: Bool { !zoomButton.isHidden }
 
-    /// Whether the remote host Liquid Glass chip is currently visible.
-    public var isRemoteBadgeVisible: Bool { !remoteGlass.isHidden }
+    /// Whether the remote host chip is currently visible.
+    public var isRemoteBadgeVisible: Bool { !remoteChip.isHidden }
 
     /// Current text shown in the remote host chip.
     public var remoteBadgeTitle: String { remoteLabel.stringValue }
@@ -477,8 +478,9 @@ public final class PaneHeaderView: NSView {
 
     private func updateRemoteBadgeAppearance() {
         guard let host = currentRemoteHost else {
-            remoteGlass.isHidden = true
-            remoteGlass.toolTip = nil
+            remoteChip.isHidden = true
+            remoteChip.toolTip = nil
+            remoteDot.layer?.removeAnimation(forKey: "aimRemotePulse")
             return
         }
         let badge = remoteHostBadge(
@@ -486,31 +488,64 @@ public final class PaneHeaderView: NSView {
             linkStatus: currentLinkStatus,
             compact: isCompactRemoteBadge
         )
-        remoteGlass.isHidden = false
-        remoteLabel.stringValue = badge.title
-        remoteIcon.image = NSImage(
-            systemSymbolName: badge.symbol,
-            accessibilityDescription: badge.title
-        )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
-        remoteGlass.toolTip = badge.toolTip
+        remoteChip.isHidden = false
+        remoteChip.toolTip = badge.toolTip
 
+        let fg = activeTheme.foregroundNSColor
+        let neutralBg = fg.withAlphaComponent(activeTheme.isDark ? 0.065 : 0.055)
+        let neutralBorder = fg.withAlphaComponent(activeTheme.isDark ? 0.11 : 0.10)
+        remoteChip.layer?.backgroundColor = neutralBg.cgColor
+        remoteChip.layer?.borderColor = neutralBorder.cgColor
+
+        // Two-tone attributed typography: crisp host name + muted tabular suffix.
+        let baseFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        let primaryColor = fg.withAlphaComponent(badge.tone == .offline ? 0.50 : 0.84)
+        let secondaryColor = fg.withAlphaComponent(badge.tone == .offline ? 0.36 : 0.48)
+        let attributed = NSMutableAttributedString(
+            string: badge.title,
+            attributes: [.font: baseFont, .foregroundColor: primaryColor]
+        )
+        if let dotRange = badge.title.range(of: " · ") {
+            let nsRange = NSRange(dotRange.lowerBound..<badge.title.endIndex, in: badge.title)
+            attributed.addAttribute(.foregroundColor, value: secondaryColor, range: nsRange)
+        }
+        remoteLabel.attributedStringValue = attributed
+
+        remoteDot.layer?.removeAnimation(forKey: "aimRemotePulse")
         switch badge.tone {
         case .quic:
-            remoteIcon.contentTintColor = Self.remoteAccentColor
-            remoteLabel.textColor = activeTheme.foregroundNSColor.withAlphaComponent(0.84)
-            remoteGlass.tintColor = Self.remoteAccentColor.withAlphaComponent(0.16)
+            remoteDot.isHidden = true
+            remoteIcon.isHidden = false
+            remoteIcon.image = NSImage(
+                systemSymbolName: badge.symbol,
+                accessibilityDescription: badge.title
+            )?.withSymbolConfiguration(.init(pointSize: 9.0, weight: .semibold))
+            remoteIcon.contentTintColor = Self.remoteAccentColor.withAlphaComponent(0.90)
         case .sshMux:
-            remoteIcon.contentTintColor = NSColor.systemIndigo
-            remoteLabel.textColor = activeTheme.foregroundNSColor.withAlphaComponent(0.82)
-            remoteGlass.tintColor = NSColor.systemIndigo.withAlphaComponent(0.16)
+            remoteDot.isHidden = true
+            remoteIcon.isHidden = false
+            remoteIcon.image = NSImage(
+                systemSymbolName: badge.symbol,
+                accessibilityDescription: badge.title
+            )?.withSymbolConfiguration(.init(pointSize: 9.0, weight: .semibold))
+            remoteIcon.contentTintColor = NSColor.systemIndigo.withAlphaComponent(0.88)
         case .reconnecting:
-            remoteIcon.contentTintColor = .systemOrange
-            remoteLabel.textColor = .systemOrange
-            remoteGlass.tintColor = NSColor.systemOrange.withAlphaComponent(0.18)
+            remoteIcon.isHidden = true
+            remoteDot.isHidden = false
+            let amber = NSColor(srgbRed: 0.95, green: 0.68, blue: 0.24, alpha: 1.0)
+            remoteDot.layer?.backgroundColor = amber.cgColor
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = 1.0
+            pulse.toValue = 0.32
+            pulse.duration = 0.95
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            remoteDot.layer?.add(pulse, forKey: "aimRemotePulse")
         case .offline:
-            remoteIcon.contentTintColor = .secondaryLabelColor
-            remoteLabel.textColor = .secondaryLabelColor
-            remoteGlass.tintColor = NSColor.white.withAlphaComponent(0.06)
+            remoteIcon.isHidden = true
+            remoteDot.isHidden = false
+            remoteDot.layer?.backgroundColor = fg.withAlphaComponent(0.32).cgColor
         }
     }
 
@@ -557,40 +592,49 @@ public final class PaneHeaderView: NSView {
         directoryField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         directoryField.setContentCompressionResistancePriority(.init(200), for: .horizontal)
 
+        remoteDot.wantsLayer = true
+        remoteDot.layer?.cornerRadius = 2.75
+        remoteDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            remoteDot.widthAnchor.constraint(equalToConstant: 5.5),
+            remoteDot.heightAnchor.constraint(equalToConstant: 5.5),
+        ])
+        remoteDot.isHidden = true
+
         remoteIcon.setContentHuggingPriority(.required, for: .horizontal)
         remoteIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        remoteLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        remoteLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
         remoteLabel.lineBreakMode = .byClipping
         remoteLabel.setContentHuggingPriority(.required, for: .horizontal)
         remoteLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let remoteStack = NSStackView(views: [remoteIcon, remoteLabel])
+        let remoteStack = NSStackView(views: [remoteDot, remoteIcon, remoteLabel])
         remoteStack.orientation = .horizontal
         remoteStack.alignment = .centerY
-        remoteStack.spacing = 4
-        remoteStack.edgeInsets = NSEdgeInsets(top: 2, left: 7, bottom: 2, right: 7)
+        remoteStack.spacing = 5
+        remoteStack.edgeInsets = NSEdgeInsets(top: 2.5, left: 7.5, bottom: 2.5, right: 8)
         remoteStack.translatesAutoresizingMaskIntoConstraints = false
         remoteStack.setContentHuggingPriority(.required, for: .horizontal)
         remoteStack.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let remoteContainer = NSView()
-        remoteContainer.addSubview(remoteStack)
+        remoteChip.wantsLayer = true
+        remoteChip.layer?.cornerRadius = 9
+        remoteChip.layer?.cornerCurve = .continuous
+        remoteChip.layer?.borderWidth = 0.5
+        remoteChip.isHidden = true
+        remoteChip.translatesAutoresizingMaskIntoConstraints = false
+        remoteChip.setContentHuggingPriority(.required, for: .horizontal)
+        remoteChip.setContentCompressionResistancePriority(.required, for: .horizontal)
+        remoteChip.addSubview(remoteStack)
         NSLayoutConstraint.activate([
-            remoteStack.leadingAnchor.constraint(equalTo: remoteContainer.leadingAnchor),
-            remoteStack.trailingAnchor.constraint(equalTo: remoteContainer.trailingAnchor),
-            remoteStack.topAnchor.constraint(equalTo: remoteContainer.topAnchor),
-            remoteStack.bottomAnchor.constraint(equalTo: remoteContainer.bottomAnchor),
+            remoteStack.leadingAnchor.constraint(equalTo: remoteChip.leadingAnchor),
+            remoteStack.trailingAnchor.constraint(equalTo: remoteChip.trailingAnchor),
+            remoteStack.topAnchor.constraint(equalTo: remoteChip.topAnchor),
+            remoteStack.bottomAnchor.constraint(equalTo: remoteChip.bottomAnchor),
         ])
-
-        remoteGlass.cornerRadius = 6
-        remoteGlass.contentView = remoteContainer
-        remoteGlass.isHidden = true
-        remoteGlass.translatesAutoresizingMaskIntoConstraints = false
-        remoteGlass.setContentHuggingPriority(.required, for: .horizontal)
-        remoteGlass.setContentCompressionResistancePriority(.required, for: .horizontal)
         let remoteClick = NSClickGestureRecognizer(target: self, action: #selector(remoteBadgeClicked(_:)))
-        remoteGlass.addGestureRecognizer(remoteClick)
+        remoteChip.addGestureRecognizer(remoteClick)
 
         badgeIcon.setContentHuggingPriority(.required, for: .horizontal)
         badgeIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -659,7 +703,7 @@ public final class PaneHeaderView: NSView {
         exitedBadge.setContentHuggingPriority(.required, for: .horizontal)
         exitedBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let rightStack = NSStackView(views: [exitedBadge, remoteGlass, badgeGlass, controls])
+        let rightStack = NSStackView(views: [exitedBadge, remoteChip, badgeGlass, controls])
         rightStack.orientation = .horizontal
         rightStack.alignment = .centerY
         rightStack.spacing = 8
@@ -837,7 +881,7 @@ public final class PaneHeaderView: NSView {
         menu.addItem(copyItem)
 
         let anchor = NSPoint(x: 0, y: -4)
-        menu.popUp(positioning: nil, at: anchor, in: remoteGlass)
+        menu.popUp(positioning: nil, at: anchor, in: remoteChip)
     }
 
     @objc private func connectRemoteHostFromMenu() {
@@ -1265,12 +1309,11 @@ final class PaneCardView: NSView {
     }
 }
 
-/// Animated Liquid Glass shimmer + spinner overlay displayed inside an
-/// optimistic remote pane while the remote `aimd` spawns the PTY (~50–200 ms).
+/// Quiet centered hairline pill displayed inside an optimistic remote pane
+/// while the remote `aimd` spawns the PTY (~50–200 ms).
 @MainActor
 private final class PaneLoadingOverlayView: NSView {
-    private let shimmerLayer = CAGradientLayer()
-    private let pillGlass = NSGlassEffectView()
+    private let pillView = NSView()
     private let spinner = NSProgressIndicator()
     private let label = NSTextField(labelWithString: "")
     private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
@@ -1282,44 +1325,39 @@ private final class PaneLoadingOverlayView: NSView {
         isHidden = true
         alphaValue = 0
 
-        shimmerLayer.startPoint = CGPoint(x: 0.0, y: 0.25)
-        shimmerLayer.endPoint = CGPoint(x: 1.0, y: 0.75)
-        shimmerLayer.locations = [0.0, 0.5, 1.0]
-        layer?.addSublayer(shimmerLayer)
-
         spinner.style = .spinning
-        spinner.controlSize = .small
+        spinner.controlSize = .mini
         spinner.isDisplayedWhenStopped = false
         spinner.translatesAutoresizingMaskIntoConstraints = false
 
-        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.font = .systemFont(ofSize: 11.5, weight: .medium)
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
 
         let stack = NSStackView(views: [spinner, label])
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 13)
+        stack.spacing = 7
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 11, bottom: 6, right: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let pillContent = NSView()
-        pillContent.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: pillContent.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: pillContent.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: pillContent.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: pillContent.bottomAnchor),
-        ])
+        pillView.wantsLayer = true
+        pillView.layer?.cornerRadius = 14
+        pillView.layer?.cornerCurve = .continuous
+        pillView.layer?.borderWidth = 0.5
+        pillView.translatesAutoresizingMaskIntoConstraints = false
+        pillView.addSubview(stack)
+        addSubview(pillView)
 
-        pillGlass.cornerRadius = 11
-        pillGlass.contentView = pillContent
-        pillGlass.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(pillGlass)
         NSLayoutConstraint.activate([
-            pillGlass.centerXAnchor.constraint(equalTo: centerXAnchor),
-            pillGlass.centerYAnchor.constraint(equalTo: centerYAnchor),
-            pillGlass.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -24),
+            stack.leadingAnchor.constraint(equalTo: pillView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: pillView.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: pillView.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: pillView.bottomAnchor),
+
+            pillView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            pillView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pillView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -24),
         ])
 
         applyTheme(activeTheme)
@@ -1332,33 +1370,19 @@ private final class PaneLoadingOverlayView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        shimmerLayer.frame = bounds
-        CATransaction.commit()
-    }
-
     func applyTheme(_ theme: AppTheme) {
         activeTheme = theme
-        let accent = PaneHeaderView.remoteAccentColor
-        let baseAlpha: CGFloat = theme.isDark ? 0.04 : 0.03
-        let highlightAlpha: CGFloat = theme.isDark ? 0.14 : 0.10
-        shimmerLayer.colors = [
-            accent.withAlphaComponent(baseAlpha).cgColor,
-            accent.withAlphaComponent(highlightAlpha).cgColor,
-            accent.withAlphaComponent(baseAlpha).cgColor,
-        ]
-        pillGlass.tintColor = accent.withAlphaComponent(theme.isDark ? 0.16 : 0.12)
-        label.textColor = theme.foregroundNSColor.withAlphaComponent(0.86)
+        let fg = theme.foregroundNSColor
+        pillView.layer?.backgroundColor = fg.withAlphaComponent(theme.isDark ? 0.065 : 0.055).cgColor
+        pillView.layer?.borderColor = fg.withAlphaComponent(theme.isDark ? 0.11 : 0.10).cgColor
+        label.textColor = fg.withAlphaComponent(0.72)
     }
 
     func setPending(_ isPending: Bool, hostName: String?, animated: Bool) {
         if let hostName, !hostName.isEmpty {
-            label.stringValue = "Opening on \(hostName)…"
+            label.stringValue = "Connecting to \(hostName)…"
         } else {
-            label.stringValue = "Opening remote pane…"
+            label.stringValue = "Connecting…"
         }
         guard isPendingState != isPending else { return }
         isPendingState = isPending
@@ -1366,7 +1390,6 @@ private final class PaneLoadingOverlayView: NSView {
         if isPending {
             isHidden = false
             spinner.startAnimation(nil)
-            startShimmerAnimation()
             if animated {
                 alphaValue = 0
                 NSAnimationContext.runAnimationGroup { context in
@@ -1378,7 +1401,6 @@ private final class PaneLoadingOverlayView: NSView {
                 alphaValue = 1
             }
         } else {
-            stopShimmerAnimation()
             if animated {
                 NSAnimationContext.runAnimationGroup({ context in
                     context.duration = 0.14
@@ -1397,20 +1419,5 @@ private final class PaneLoadingOverlayView: NSView {
                 isHidden = true
             }
         }
-    }
-
-    private func startShimmerAnimation() {
-        shimmerLayer.removeAnimation(forKey: "aimRemoteShimmer")
-        let anim = CABasicAnimation(keyPath: "locations")
-        anim.fromValue = [-0.8, -0.4, 0.0]
-        anim.toValue = [1.0, 1.4, 1.8]
-        anim.duration = 1.15
-        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        anim.repeatCount = .infinity
-        shimmerLayer.add(anim, forKey: "aimRemoteShimmer")
-    }
-
-    private func stopShimmerAnimation() {
-        shimmerLayer.removeAnimation(forKey: "aimRemoteShimmer")
     }
 }
