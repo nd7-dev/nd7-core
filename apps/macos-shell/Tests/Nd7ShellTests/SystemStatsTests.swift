@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 
@@ -163,5 +164,48 @@ struct SystemStatsTests {
         #expect(narrow.segmentPipes == [0])
         #expect(narrow.paddingSpaces == 0)
         #expect(narrow.valueText.count == 6)
+    }
+
+    @Test func nativeSamplersDoNotLeakMachHostSendRights() {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+
+        var refsBefore: mach_port_urefs_t = 0
+        let krBefore = mach_port_get_refs(mach_task_self_, host, MACH_PORT_RIGHT_SEND, &refsBefore)
+        #expect(krBefore == KERN_SUCCESS)
+
+        for _ in 0..<50 {
+            _ = NativeSystemStatsSampler.readCPUTicks()
+            _ = NativeSystemStatsSampler.readMemory()
+        }
+
+        var refsAfter: mach_port_urefs_t = 0
+        let krAfter = mach_port_get_refs(mach_task_self_, host, MACH_PORT_RIGHT_SEND, &refsAfter)
+        #expect(krAfter == KERN_SUCCESS)
+        // Must not accumulate 150+ leaked send rights; allow small unrelated OS jitter.
+        #expect(refsAfter <= refsBefore + 5)
+    }
+
+    @Test func monitorDeallocatesWhilePollingWithoutRetainCycle() async throws {
+        weak var weakMonitor: SystemStatsMonitor?
+        do {
+            let monitor = SystemStatsMonitor()
+            weakMonitor = monitor
+            monitor.update(
+                config: AimConfig.Stats(cpu: false, ram: true, heat: false, disk: false, intervalSeconds: 5.0)
+            )
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline, monitor.snapshot.ram == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(monitor.snapshot.ram != nil)
+            // Let the pollTask advance into Task.sleep before dropping the sole strong reference.
+            await Task.yield()
+        }
+        // Yield briefly to ensure any transient main-actor hop completes.
+        for _ in 0..<5 where weakMonitor != nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(weakMonitor == nil)
     }
 }

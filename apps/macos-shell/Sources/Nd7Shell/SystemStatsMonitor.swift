@@ -330,12 +330,15 @@ public enum SystemStatsFormatting {
 /// Low-overhead native macOS system probes. Safe to call off the main actor.
 public enum NativeSystemStatsSampler {
     public static func readCPUTicks() -> CPUTickSample? {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+
         var numCPUs: natural_t = 0
         var cpuInfo: processor_info_array_t?
         var numCpuInfo: mach_msg_type_number_t = 0
 
         let kr = host_processor_info(
-            mach_host_self(),
+            host,
             PROCESSOR_CPU_LOAD_INFO,
             &numCPUs,
             &cpuInfo,
@@ -362,19 +365,22 @@ public enum NativeSystemStatsSampler {
     }
 
     public static func readMemory() -> MemoryReading? {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(
             MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride
         )
         let kr = withUnsafeMutablePointer(to: &stats) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+                host_statistics64(host, HOST_VM_INFO64, intPtr, &count)
             }
         }
         guard kr == KERN_SUCCESS else { return nil }
 
         var rawPageSize: vm_size_t = 0
-        let pageSize: UInt64 = host_page_size(mach_host_self(), &rawPageSize) == KERN_SUCCESS
+        let pageSize: UInt64 = host_page_size(host, &rawPageSize) == KERN_SUCCESS
             ? UInt64(rawPageSize)
             : UInt64(max(4096, Int(getpagesize())))
         let internalBytes = UInt64(stats.internal_page_count) &* pageSize
@@ -584,26 +590,50 @@ public final class SystemStatsMonitor {
         isRunning = true
         let activeConfig = config
         pollTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.sampleOnce(for: activeConfig, generation: generation)
+            if let strongSelf = self {
+                await strongSelf.sampleOnce(for: activeConfig, generation: generation)
+            } else {
+                return
+            }
 
             // If CPU had no baseline yet, take one fast follow-up sample so
             // the initial CPU bar reflects real load within ~250 ms instead
             // of waiting a full polling interval.
-            if activeConfig.cpu, self.snapshot.cpu == nil, !Task.isCancelled, self.pollGeneration == generation {
+            let needsInitialCPUBaseline: Bool = {
+                guard let self, activeConfig.cpu, self.snapshot.cpu == nil,
+                      !Task.isCancelled, self.pollGeneration == generation
+                else { return false }
+                return true
+            }()
+            if needsInitialCPUBaseline {
                 try? await Task.sleep(for: .milliseconds(250))
-                if !Task.isCancelled, self.pollGeneration == generation, self.shouldPoll {
-                    await self.sampleOnce(for: activeConfig, generation: generation)
+                if !Task.isCancelled, let strongSelf = self,
+                   strongSelf.pollGeneration == generation, strongSelf.shouldPoll
+                {
+                    await strongSelf.sampleOnce(for: activeConfig, generation: generation)
                 }
             }
 
-            let intervalNs = UInt64((AimConfig.Stats.clampInterval(activeConfig.intervalSeconds) * 1_000_000_000).rounded())
-            while !Task.isCancelled && self.pollGeneration == generation && self.shouldPoll {
-                try? await Task.sleep(nanoseconds: max(500_000_000, intervalNs))
-                guard !Task.isCancelled && self.pollGeneration == generation && self.shouldPoll else { break }
-                await self.sampleOnce(for: activeConfig, generation: generation)
+            let intervalNs = max(
+                500_000_000,
+                UInt64((AimConfig.Stats.clampInterval(activeConfig.intervalSeconds) * 1_000_000_000).rounded())
+            )
+            while !Task.isCancelled {
+                let keepPolling: Bool = {
+                    guard let self, self.pollGeneration == generation, self.shouldPoll else {
+                        return false
+                    }
+                    return true
+                }()
+                guard keepPolling else { break }
+
+                try? await Task.sleep(nanoseconds: intervalNs)
+                guard !Task.isCancelled, let strongSelf = self,
+                      strongSelf.pollGeneration == generation, strongSelf.shouldPoll
+                else { break }
+                await strongSelf.sampleOnce(for: activeConfig, generation: generation)
             }
-            if self.pollGeneration == generation {
+            if let self, self.pollGeneration == generation {
                 self.isRunning = false
             }
         }
