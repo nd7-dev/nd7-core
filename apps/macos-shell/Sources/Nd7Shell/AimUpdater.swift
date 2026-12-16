@@ -17,6 +17,7 @@ public final class AimUpdater {
     /// Whether Sparkle checks for updates automatically in the background.
     public var automaticallyChecksForUpdates: Bool {
         get {
+            _ = autoCheckRevision
             if let updater = controller?.updater {
                 return updater.automaticallyChecksForUpdates
             }
@@ -32,7 +33,8 @@ public final class AimUpdater {
     /// Whether Sparkle downloads updates automatically in the background.
     public var automaticallyDownloadsUpdates: Bool {
         get {
-            controller?.updater.automaticallyDownloadsUpdates ?? false
+            _ = autoCheckRevision
+            return controller?.updater.automaticallyDownloadsUpdates ?? false
         }
         set {
             controller?.updater.automaticallyDownloadsUpdates = newValue

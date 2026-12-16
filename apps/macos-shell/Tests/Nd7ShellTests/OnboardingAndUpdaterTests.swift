@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import Testing
 
 import Nd7CoreModel
@@ -132,6 +133,38 @@ struct OnboardingAndUpdaterTests {
         let updater = AimUpdater(bundle: .main, environment: ["AIM_DISABLE_UPDATES": "1"])
         #expect(!updater.isAvailable)
         #expect(!updater.canCheckForUpdates)
+    }
+
+    @Test("AimUpdater computed update toggles register @Observable dependencies")
+    func aimUpdaterComputedTogglesTriggerObservation() {
+        let key = "SUEnableAutomaticChecks"
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+
+        let updater = AimUpdater(bundle: .main, environment: ["AIM_DISABLE_UPDATES": "1"])
+        let checksChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = updater.automaticallyChecksForUpdates
+        } onChange: {
+            checksChanged.withLock { $0 = true }
+        }
+        updater.automaticallyChecksForUpdates = !updater.automaticallyChecksForUpdates
+        #expect(checksChanged.withLock { $0 })
+
+        let downloadsChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = updater.automaticallyDownloadsUpdates
+        } onChange: {
+            downloadsChanged.withLock { $0 = true }
+        }
+        updater.automaticallyDownloadsUpdates = true
+        #expect(downloadsChanged.withLock { $0 })
     }
 
     @Test("MainMenu exposes Check for Updates and Welcome & Setup items")
