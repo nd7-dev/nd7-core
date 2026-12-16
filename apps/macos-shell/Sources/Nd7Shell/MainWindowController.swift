@@ -1059,7 +1059,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         )
         let shortVersion =
             Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "0.1.0-canary.10"
+            ?? "0.1.0-canary.11"
         var options: [NSApplication.AboutPanelOptionKey: Any] = [
             .applicationName: AimBrand.productName,
             .applicationVersion: shortVersion,
