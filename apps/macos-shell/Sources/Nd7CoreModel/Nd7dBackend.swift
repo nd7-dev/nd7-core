@@ -1287,25 +1287,71 @@ public final class Nd7dBackend: Nd7Backend {
     }
 
     public func moveSession(_ session: SessionID, toIndex index: Int) {
-        guard let srcIdx = sessions.firstIndex(where: { $0.id == session }) else { return }
-        let maxIdx = max(0, sessions.count - 1)
-        let dstIdx = min(max(0, index), maxIdx)
-        guard srcIdx != dstIdx else { return }
+        guard !Self.isPendingID(session.rawValue),
+              let srcIdx = sessions.firstIndex(where: { $0.id == session })
+        else { return }
+        let targetHost = sessions[srcIdx].host
+        let hostPositions = sessions.indices.filter { sessions[$0].host == targetHost }
+        guard hostPositions.count > 1,
+              let srcHostIdx = hostPositions.firstIndex(of: srcIdx)
+        else { return }
 
-        // Optimistic main-actor update for immediate drag-and-drop response.
-        let moved = sessions.remove(at: srcIdx)
-        sessions.insert(moved, at: dstIdx)
+        let clampedGlobalDst = min(max(0, index), max(0, sessions.count - 1))
+        var simulated = sessions
+        let moving = simulated.remove(at: srcIdx)
+        simulated.insert(moving, at: clampedGlobalDst)
+        let reorderedHostSessions = simulated.filter { $0.host == targetHost }
+        guard let hostDstIdx = reorderedHostSessions.firstIndex(where: { $0.id == session }),
+              hostDstIdx != srcHostIdx
+        else { return }
+
+        // Optimistic main-actor update partitioned within the session's own host.
+        for (slot, reorderedSession) in zip(hostPositions, reorderedHostSessions) {
+            sessions[slot] = reorderedSession
+        }
 
         struct Params: Encodable {
             let session: String
             let index: Int
         }
+        if let targetHost {
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let res: Nd7dSessionListResult = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "session.reorder",
+                        params: Params(session: session.rawValue, index: hostDstIdx),
+                        host: targetHost
+                    )
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self, !self.disconnected else { return }
+                            self.applySessionOrder(
+                                res.sessions.map { SessionID(rawValue: $0.id) },
+                                forHost: targetHost
+                            )
+                        }
+                    }
+                } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
+                    // Older remote aimd without `session.reorder`: keep the optimistic order.
+                } catch {
+                    fputs("aim: session.reorder failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.refreshAllSessionsAsync(host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let res: Nd7dSessionListResult = try controlClient.call(
                 "session.reorder",
-                params: Params(session: session.rawValue, index: dstIdx)
+                params: Params(session: session.rawValue, index: hostDstIdx)
             )
-            applySessionOrder(res.sessions.map { SessionID(rawValue: $0.id) })
+            applySessionOrder(res.sessions.map { SessionID(rawValue: $0.id) }, forHost: nil)
         } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
             // Older nd7d without `session.reorder`: keep the local optimistic order.
         } catch {
@@ -2389,21 +2435,26 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
-    private func applySessionOrder(_ orderedIDs: [SessionID]) {
+    private func applySessionOrder(_ orderedIDs: [SessionID], forHost targetHost: String? = nil) {
         guard !orderedIDs.isEmpty else { return }
-        var byID: [SessionID: Session] = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+        let hostPositions = sessions.indices.filter { sessions[$0].host == targetHost }
+        guard !hostPositions.isEmpty else { return }
+        let hostSessions = hostPositions.map { sessions[$0] }
+        var byID: [SessionID: Session] = Dictionary(uniqueKeysWithValues: hostSessions.map { ($0.id, $0) })
         var reordered: [Session] = []
-        reordered.reserveCapacity(sessions.count)
+        reordered.reserveCapacity(hostSessions.count)
         for sid in orderedIDs {
             if let session = byID.removeValue(forKey: sid) {
                 reordered.append(session)
             }
         }
-        // Preserve any sessions not yet in the list in their relative order.
-        for session in sessions where byID[session.id] != nil {
+        // Preserve any host sessions not yet in the list in their relative order.
+        for session in hostSessions where byID[session.id] != nil {
             reordered.append(session)
         }
-        sessions = reordered
+        for (slot, session) in zip(hostPositions, reordered) {
+            sessions[slot] = session
+        }
     }
 
     private func upsertSessionView(_ view: Nd7dSessionView, host: String? = nil) {
