@@ -326,4 +326,94 @@ struct SidebarTests {
         #expect(controller.liftedCenterY > 224)
         controller.resetImmediately()
     }
+
+    @MainActor
+    @Test func authoritativeSessionRestoresFullWindowsFromFilteredCopy() {
+        let exitedBlock = Block(label: "old", workingDirectory: "/tmp", activity: .exited(code: 0))
+        let exitedWin = Nd7CoreModel.Window(
+            label: "match-exited",
+            layout: .leaf(exitedBlock.id),
+            blocks: [exitedBlock.id: exitedBlock],
+            focusedBlock: exitedBlock.id
+        )
+        let busyBlock = Block(label: "server", workingDirectory: "/tmp", activity: .busy)
+        let busyWin = Nd7CoreModel.Window(
+            label: "hidden-server",
+            layout: .leaf(busyBlock.id),
+            blocks: [busyBlock.id: busyBlock],
+            focusedBlock: busyBlock.id
+        )
+        let fullSession = Session(label: "Work", windows: [exitedWin, busyWin])
+
+        let filtered = SidebarView.filterSessions([fullSession], query: "match-exited")
+        #expect(filtered.count == 1)
+        #expect(filtered[0].windows.count == 1)
+        // Truncated copy alone would falsely skip close confirmation!
+        #expect(!MainWindowController.sessionNeedsCloseConfirmation(filtered[0]))
+
+        let resolved = SidebarView.authoritativeSession(for: filtered[0], in: [fullSession])
+        #expect(resolved.windows.count == 2)
+        #expect(MainWindowController.sessionNeedsCloseConfirmation(resolved))
+    }
+
+    @MainActor
+    @Test func localHostFoldStateRequiresRemoteHostsAndEmptyFilter() {
+        #expect(!SidebarView.isLocalHostFolded(hasAnyRemoteHosts: false, activeFilter: "", persistedLocalFolded: true))
+        #expect(!SidebarView.isLocalHostFolded(hasAnyRemoteHosts: true, activeFilter: "abc", persistedLocalFolded: true))
+        #expect(!SidebarView.isLocalHostFolded(hasAnyRemoteHosts: true, activeFilter: "", persistedLocalFolded: false))
+        #expect(SidebarView.isLocalHostFolded(hasAnyRemoteHosts: true, activeFilter: "", persistedLocalFolded: true))
+    }
+
+    @MainActor
+    @Test func filterSessionsMatchesRemoteHostSSHTarget() {
+        let b = Block(label: "zsh", workingDirectory: "/srv/app")
+        let win = Nd7CoreModel.Window(label: "api", layout: .leaf(b.id), blocks: [b.id: b], focusedBlock: b.id)
+        let remoteSession = Session(label: "Main", windows: [win], host: "prod")
+
+        // Without extraHostTokens, filtering by sshTarget IP would return empty.
+        #expect(SidebarView.filterSessions([remoteSession], query: "10.0.1.42").isEmpty)
+        // With host.sshTarget passed, active sessions stay visible instead of showing RemoteHostEmptyRow.
+        let matched = SidebarView.filterSessions([remoteSession], query: "10.0.1.42", extraHostTokens: "deploy@10.0.1.42")
+        #expect(matched.map(\.id) == [remoteSession.id])
+        #expect(matched[0].windows.map(\.id) == [win.id])
+    }
+
+    @MainActor
+    @Test func renamingWindowFromInboxUnfoldsHostAndSessionAndClearsFilter() {
+        let suite = "aim.sidebar.inbox.rename.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-sidebar-\(UUID().uuidString)/config.toml")
+        let settings = AppSettings(defaults: defaults, configURL: missing)
+
+        let b = Block(label: "zsh", workingDirectory: "/srv")
+        let win = Nd7CoreModel.Window(label: "worker", layout: .leaf(b.id), blocks: [b.id: b], focusedBlock: b.id)
+        let remoteSession = Session(label: "Jobs", windows: [win], host: "gpu-1")
+
+        settings.setHostFolded("gpu-1", folded: true)
+        settings.setSessionFolded(remoteSession.id, folded: true)
+
+        let uiState = SidebarUIState()
+        uiState.mode = .activity
+        uiState.isFilterVisible = true
+        uiState.filterText = "Jobs worker"
+
+        let editing = RailEditingState()
+
+        SidebarView.beginRenamingWindowFromInbox(
+            windowID: win.id,
+            sessions: [remoteSession],
+            settings: settings,
+            uiState: uiState,
+            editing: editing
+        )
+
+        #expect(!settings.isHostFolded("gpu-1"))
+        #expect(!settings.isSessionFolded(remoteSession.id))
+        #expect(!uiState.isFilterVisible)
+        #expect(uiState.filterText.isEmpty)
+        #expect(uiState.mode == .sessions)
+        #expect(editing.target == .window(win.id))
+        #expect(editing.draft == "worker")
+    }
 }

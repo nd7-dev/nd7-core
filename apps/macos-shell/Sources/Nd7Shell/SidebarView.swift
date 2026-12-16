@@ -516,10 +516,19 @@ struct SidebarView: View {
         }
     }
 
-    private func filterSessions(_ sessions: [Session], query: String) -> [Session] {
+    static func filterSessions(
+        _ sessions: [Session],
+        query: String,
+        extraHostTokens: String = ""
+    ) -> [Session] {
         guard !query.isEmpty else { return sessions }
         return sessions.compactMap { session in
-            let hostToken = session.host.map { "@\($0) \($0)" } ?? "this mac local"
+            let hostToken: String
+            if let host = session.host {
+                hostToken = extraHostTokens.isEmpty ? "@\(host) \(host)" : "@\(host) \(host) \(extraHostTokens)"
+            } else {
+                hostToken = "this mac local"
+            }
             if fuzzyScore(query: query, candidate: "\(session.label) \(hostToken)") != nil {
                 return session
             }
@@ -533,6 +542,42 @@ struct SidebarView: View {
             var copy = session
             copy.windows = matchingWindows
             return copy
+        }
+    }
+
+    static func authoritativeSession(for session: Session, in allSessions: [Session]) -> Session {
+        allSessions.first(where: { $0.id == session.id }) ?? session
+    }
+
+    static func isLocalHostFolded(
+        hasAnyRemoteHosts: Bool,
+        activeFilter: String,
+        persistedLocalFolded: Bool
+    ) -> Bool {
+        hasAnyRemoteHosts && activeFilter.isEmpty && persistedLocalFolded
+    }
+
+    @MainActor
+    static func beginRenamingWindowFromInbox(
+        windowID: WindowID,
+        sessions: [Session],
+        settings: AppSettings,
+        uiState: SidebarUIState,
+        editing: RailEditingState
+    ) {
+        for session in sessions {
+            if let window = session.windows.first(where: { $0.id == windowID }) {
+                settings.setHostFolded(session.host ?? "__local__", folded: false)
+                settings.setSessionFolded(session.id, folded: false)
+                if uiState.isFilterVisible
+                    && !uiState.filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    uiState.closeFilter()
+                }
+                uiState.mode = .sessions
+                editing.beginRenaming(window: window)
+                return
+            }
         }
     }
 
@@ -627,14 +672,24 @@ struct SidebarView: View {
             .padding(.top, 1)
             .padding(.bottom, 4)
 
-            let inboxSections = buildActivityInboxSections(
+            let unfilteredInboxSections = buildActivityInboxSections(
                 sessions: backend.sessions,
                 pendingPermissions: backend.pendingPermissions,
                 unreadWindowIDs: uiState.unreadWindowIDs,
                 mutedWindowIDs: uiState.mutedWindowIDs,
                 workingSince: uiState.workingSince,
-                filter: uiState.isFilterVisible ? uiState.filterText : ""
+                filter: ""
             )
+            let inboxSections = activeFilter.isEmpty
+                ? unfilteredInboxSections
+                : buildActivityInboxSections(
+                    sessions: backend.sessions,
+                    pendingPermissions: backend.pendingPermissions,
+                    unreadWindowIDs: uiState.unreadWindowIDs,
+                    mutedWindowIDs: uiState.mutedWindowIDs,
+                    workingSince: uiState.workingSince,
+                    filter: activeFilter
+                )
 
             // Compact Sessions | Inbox mode toggle + inline filter button.
             HStack(spacing: 4) {
@@ -649,7 +704,7 @@ struct SidebarView: View {
                     }
                     SidebarModePill(
                         title: "Inbox",
-                        badgeCount: inboxSections.needsYou.count,
+                        badgeCount: unfilteredInboxSections.needsYou.count,
                         isSelected: uiState.mode == .activity,
                         theme: theme
                     ) {
@@ -699,10 +754,13 @@ struct SidebarView: View {
                     idleExpanded: $idleSectionExpanded,
                     onSelect: select,
                     onRename: { windowID in
-                        if let window = backend.sessions.flatMap(\.windows).first(where: { $0.id == windowID }) {
-                            uiState.mode = .sessions
-                            editing.beginRenaming(window: window)
-                        }
+                        Self.beginRenamingWindowFromInbox(
+                            windowID: windowID,
+                            sessions: backend.sessions,
+                            settings: settings,
+                            uiState: uiState,
+                            editing: editing
+                        )
                     },
                     onToggleMute: toggleMuteWindow,
                     onMarkUnread: markWindowUnread,
@@ -713,9 +771,13 @@ struct SidebarView: View {
             // Session list directly on the back layer (transparent canvas),
             // wrapped in a named coordinate space for 120 fps Liquid Glass
             // direct-manipulation drag-and-drop with live spring reflow.
-            let filteredLocalSessions = filterSessions(localSessions, query: activeFilter)
-            let localFolded = activeFilter.isEmpty && settings.isHostFolded("__local__")
+            let filteredLocalSessions = Self.filterSessions(localSessions, query: activeFilter)
             let hasAnyRemoteHosts = !prominentRemoteHosts.isEmpty || !availableRemoteHosts.isEmpty
+            let localFolded = Self.isLocalHostFolded(
+                hasAnyRemoteHosts: hasAnyRemoteHosts,
+                activeFilter: activeFilter,
+                persistedLocalFolded: settings.isHostFolded("__local__")
+            )
             let flatRows = localFolded
                 ? []
                 : dragController.buildFlatRows(
@@ -726,7 +788,11 @@ struct SidebarView: View {
                 ? prominentRemoteHosts
                 : prominentRemoteHosts.filter { host in
                     let hostMatches = fuzzyScore(query: activeFilter, candidate: "@\(host.name) \(host.name) \(host.sshTarget)") != nil
-                    let sessionsMatch = !filterSessions(remoteSessionsByHost[host.name] ?? [], query: activeFilter).isEmpty
+                    let sessionsMatch = !Self.filterSessions(
+                        remoteSessionsByHost[host.name] ?? [],
+                        query: activeFilter,
+                        extraHostTokens: host.sshTarget
+                    ).isEmpty
                     return hostMatches || sessionsMatch
                 }
             let visibleAvailableHosts: [RemoteHostInfo] = activeFilter.isEmpty
@@ -816,7 +882,7 @@ struct SidebarView: View {
                         ForEach(flatRows) { row in
                             switch row {
                             case let .sessionHeader(session):
-                                let folded = settings.isSessionFolded(session.id)
+                                let folded = activeFilter.isEmpty && settings.isSessionFolded(session.id)
                                 let sessionPendingCount = backend.pendingPermissions.filter {
                                     $0.sessionID == session.id
                                 }.count
@@ -867,7 +933,9 @@ struct SidebarView: View {
                                         renameSession(session.id, newLabel)
                                     },
                                     onFinishEditing: onFinishEditing,
-                                    onDestroy: { destroySession(session) }
+                                    onDestroy: {
+                                        destroySession(Self.authoritativeSession(for: session, in: backend.sessions))
+                                    }
                                 )
                                 .opacity(isDragged ? 0.001 : (isEmptiedDraft ? 0.42 : 1.0))
                                 .overlay {
@@ -1030,9 +1098,10 @@ struct SidebarView: View {
                         // 1.5 pt tinted vertical rail along its sessions and windows).
                         ForEach(visibleProminentHosts) { host in
                             let hostFolded = activeFilter.isEmpty && settings.isHostFolded(host.name)
-                            let hostSessions = filterSessions(
+                            let hostSessions = Self.filterSessions(
                                 remoteSessionsByHost[host.name] ?? [],
-                                query: activeFilter
+                                query: activeFilter,
+                                extraHostTokens: host.sshTarget
                             )
 
                             RemoteHostHeaderRow(
@@ -1106,7 +1175,9 @@ struct SidebarView: View {
                                                     renameSession(session.id, newLabel)
                                                 },
                                                 onFinishEditing: onFinishEditing,
-                                                onDestroy: { destroySession(session) }
+                                                onDestroy: {
+                                                    destroySession(Self.authoritativeSession(for: session, in: backend.sessions))
+                                                }
                                             )
                                             .transition(rowTransition)
 
