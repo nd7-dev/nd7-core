@@ -6,7 +6,10 @@ use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -309,11 +312,22 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
 
     let owner_conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_OWNER_CONNS));
     let block_conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_BLOCK_CONNS));
+    let fg_poll_in_flight = Arc::new(AtomicBool::new(false));
 
     loop {
         tokio::select! {
             _ = proc_poll.tick() => {
-                state.poll_foreground_processes();
+                if fg_poll_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let st = Arc::clone(&state);
+                    let flag = Arc::clone(&fg_poll_in_flight);
+                    tokio::task::spawn_blocking(move || {
+                        st.poll_foreground_processes();
+                        flag.store(false, Ordering::Release);
+                    });
+                }
             }
             res = listeners.owner_listener.accept() => {
                 match res {
@@ -392,7 +406,8 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
     }
     state.remote_hub.shutdown().await;
     let _ = state.quic_server.revoke_all();
-    state.shutdown_all_blocks();
+    let shutdown_state = Arc::clone(&state);
+    let _ = tokio::task::spawn_blocking(move || shutdown_state.shutdown_all_blocks()).await;
     let audit = Arc::clone(&state.audit);
     let _ = tokio::task::spawn_blocking(move || audit.flush(Duration::from_secs(1))).await;
     listeners.unlink_sockets();
@@ -943,7 +958,16 @@ where
 
     let upload_id = generate_upload_id();
     let staging_dir = default_staging_dir();
-    let mut part = match StagedPartGuard::create(&staging_dir, &upload_id, &params.filename) {
+    let staging_dir_create = staging_dir.clone();
+    let upload_id_create = upload_id.clone();
+    let filename_create = params.filename.clone();
+    let create_res = tokio::task::spawn_blocking(move || {
+        StagedPartGuard::create(&staging_dir_create, &upload_id_create, &filename_create)
+    })
+    .await
+    .map_err(|e| io::Error::other(format!("upload staging task failed: {e}")))
+    .and_then(|r| r);
+    let mut part = match create_res {
         Ok(guard) => guard,
         Err(e) => {
             let err = RpcError::new(
@@ -1024,13 +1048,32 @@ where
                     return Ok(());
                 }
                 hasher.update(&chunk_buf);
-                if let Err(e) = part.write_all(&chunk_buf) {
-                    let err = RpcError::new(
-                        ErrorCode::Internal,
-                        format!("failed writing staged upload chunk: {e}"),
-                    );
-                    let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
-                    return Ok(());
+                let data = chunk_buf.clone();
+                let write_res = tokio::task::spawn_blocking(move || {
+                    let res = part.write_all(&data);
+                    (part, res)
+                })
+                .await;
+                match write_res {
+                    Ok((returned_part, Ok(()))) => part = returned_part,
+                    Ok((_, Err(e))) => {
+                        let err = RpcError::new(
+                            ErrorCode::Internal,
+                            format!("failed writing staged upload chunk: {e}"),
+                        );
+                        let _ =
+                            write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let err = RpcError::new(
+                            ErrorCode::Internal,
+                            format!("upload write task failed: {e}"),
+                        );
+                        let _ =
+                            write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                        return Ok(());
+                    }
                 }
                 received = next_total;
             }
@@ -1060,13 +1103,31 @@ where
                     return Ok(());
                 }
                 hasher.update(&raw);
-                if let Err(e) = part.write_all(&raw) {
-                    let err = RpcError::new(
-                        ErrorCode::Internal,
-                        format!("failed writing staged upload chunk: {e}"),
-                    );
-                    let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
-                    return Ok(());
+                let write_res = tokio::task::spawn_blocking(move || {
+                    let res = part.write_all(&raw);
+                    (part, res)
+                })
+                .await;
+                match write_res {
+                    Ok((returned_part, Ok(()))) => part = returned_part,
+                    Ok((_, Err(e))) => {
+                        let err = RpcError::new(
+                            ErrorCode::Internal,
+                            format!("failed writing staged upload chunk: {e}"),
+                        );
+                        let _ =
+                            write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let err = RpcError::new(
+                            ErrorCode::Internal,
+                            format!("upload write task failed: {e}"),
+                        );
+                        let _ =
+                            write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                        return Ok(());
+                    }
                 }
                 received = next_total;
             }
@@ -1123,7 +1184,11 @@ where
         return Ok(());
     }
 
-    let final_path = match part.commit() {
+    let commit_res = tokio::task::spawn_blocking(move || part.commit())
+        .await
+        .map_err(|e| io::Error::other(format!("upload commit task failed: {e}")))
+        .and_then(|r| r);
+    let final_path = match commit_res {
         Ok(p) => p,
         Err(e) => {
             let err = RpcError::new(
@@ -1513,7 +1578,7 @@ where
         match frame_type {
             FRAME_INPUT => {
                 if state.can_input_block(principal, block_id) {
-                    let _ = rt_in.write_raw(&in_buf);
+                    let _ = rt_in.write_raw_async(in_buf.clone()).await;
                 }
             }
             FRAME_RESIZE => {
@@ -1639,9 +1704,17 @@ async fn dispatch_rpc(
         "session.view" => parse_params::<SessionViewParams>(req.params)
             .and_then(|p| state.session_view(principal, p.session))
             .and_then(to_val),
-        "session.destroy" => parse_params::<SessionDestroyParams>(req.params)
-            .and_then(|p| state.session_destroy(principal, p.session))
-            .and_then(|destroyed| to_val(SessionDestroyResult { destroyed })),
+        "session.destroy" => match parse_params::<SessionDestroyParams>(req.params) {
+            Ok(p) => {
+                let st = Arc::clone(state);
+                tokio::task::spawn_blocking(move || st.session_destroy(principal, p.session))
+                    .await
+                    .map_err(|e| RpcError::new(ErrorCode::Internal, format!("task failed: {e}")))
+                    .and_then(|r| r)
+                    .and_then(|destroyed| to_val(SessionDestroyResult { destroyed }))
+            }
+            Err(e) => Err(e),
+        },
         "session.set_label" => parse_params::<SessionSetLabelParams>(req.params)
             .and_then(|p| state.session_set_label(principal, p))
             .and_then(to_val),
@@ -1654,9 +1727,19 @@ async fn dispatch_rpc(
         "session.new_split" => parse_params::<SessionNewSplitParams>(req.params)
             .and_then(|p| state.session_new_split(principal, p))
             .and_then(to_val),
-        "session.close_window" => parse_params::<SessionCloseWindowParams>(req.params)
-            .and_then(|p| state.session_close_window(principal, p.session, p.window))
-            .and_then(to_val),
+        "session.close_window" => match parse_params::<SessionCloseWindowParams>(req.params) {
+            Ok(p) => {
+                let st = Arc::clone(state);
+                tokio::task::spawn_blocking(move || {
+                    st.session_close_window(principal, p.session, p.window)
+                })
+                .await
+                .map_err(|e| RpcError::new(ErrorCode::Internal, format!("task failed: {e}")))
+                .and_then(|r| r)
+                .and_then(to_val)
+            }
+            Err(e) => Err(e),
+        },
         "session.focus_block" => parse_params::<SessionFocusBlockParams>(req.params)
             .and_then(|p| state.session_focus_block(principal, p.block))
             .and_then(to_val),
@@ -1680,12 +1763,21 @@ async fn dispatch_rpc(
         "window.move" => parse_params::<WindowMoveParams>(req.params)
             .and_then(|p| state.window_move(principal, p))
             .and_then(to_val),
-        "block.close" => parse_params::<BlockCloseParams>(req.params)
-            .and_then(|p| state.block_close(principal, p.block))
-            .and_then(to_val),
-        "block.input" => parse_params::<BlockInputParams>(req.params)
-            .and_then(|p| state.block_input(principal, p))
-            .and_then(to_val),
+        "block.close" => match parse_params::<BlockCloseParams>(req.params) {
+            Ok(p) => {
+                let st = Arc::clone(state);
+                tokio::task::spawn_blocking(move || st.block_close(principal, p.block))
+                    .await
+                    .map_err(|e| RpcError::new(ErrorCode::Internal, format!("task failed: {e}")))
+                    .and_then(|r| r)
+                    .and_then(to_val)
+            }
+            Err(e) => Err(e),
+        },
+        "block.input" => match parse_params::<BlockInputParams>(req.params) {
+            Ok(p) => state.block_input_async(principal, p).await.and_then(to_val),
+            Err(e) => Err(e),
+        },
         "block.capture" => parse_params::<BlockCaptureParams>(req.params)
             .and_then(|p| state.block_capture(principal, p))
             .and_then(to_val),
@@ -1698,9 +1790,17 @@ async fn dispatch_rpc(
         "block.set_label" => parse_params::<BlockSetLabelParams>(req.params)
             .and_then(|p| state.block_set_label(principal, p))
             .and_then(to_val),
-        "block.respawn" => parse_params::<BlockRespawnParams>(req.params)
-            .and_then(|p| state.block_respawn(principal, p))
-            .and_then(to_val),
+        "block.respawn" => match parse_params::<BlockRespawnParams>(req.params) {
+            Ok(p) => {
+                let st = Arc::clone(state);
+                tokio::task::spawn_blocking(move || st.block_respawn(principal, p))
+                    .await
+                    .map_err(|e| RpcError::new(ErrorCode::Internal, format!("task failed: {e}")))
+                    .and_then(|r| r)
+                    .and_then(to_val)
+            }
+            Err(e) => Err(e),
+        },
         "block.report_status" => parse_params::<BlockReportStatusParams>(req.params)
             .and_then(|p| state.block_report_status(principal, p))
             .and_then(to_val),

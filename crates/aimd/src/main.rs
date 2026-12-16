@@ -244,8 +244,15 @@ fn ensure_local_daemon_running(
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            if cmd.spawn().is_ok() {
-                started = true;
+            if let Ok(mut child) = cmd.spawn() {
+                // `systemd-run --user` exits immediately non-zero when no user
+                // D-Bus session is active (e.g. non-interactive SSH); detect
+                // immediate failure so we fall back to direct `setsid` spawn.
+                thread::sleep(Duration::from_millis(120));
+                match child.try_wait() {
+                    Ok(Some(status)) if !status.success() => {}
+                    _ => started = true,
+                }
             }
         }
     }

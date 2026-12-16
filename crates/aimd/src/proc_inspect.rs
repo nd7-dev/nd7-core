@@ -26,6 +26,31 @@ impl ForegroundSnapshot {
     }
 }
 
+/// Per-tick reusable process inspection context.
+///
+/// On Linux this captures a single `/proc` scan per polling tick so polling
+/// `N` blocks performs `O(1)` `/proc` directory scans instead of `O(N)`.
+/// On macOS this is zero-sized.
+pub struct ProcPollContext {
+    #[cfg(target_os = "linux")]
+    table: linux::ProcTable,
+}
+
+impl ProcPollContext {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            table: linux::ProcTable::scan(),
+        }
+    }
+}
+
+impl Default for ProcPollContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Inspects the live foreground process group of `master_fd` and walks its
 /// ancestors up to (but excluding) `root_pid`.
 pub fn inspect_foreground(
@@ -38,11 +63,33 @@ pub fn inspect_foreground(
     }
     #[cfg(target_os = "linux")]
     {
-        linux::inspect_foreground_linux(master_fd, root_pid)
+        linux::inspect_foreground_linux(master_fd, root_pid, None)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (master_fd, root_pid);
+        (None, Vec::new())
+    }
+}
+
+/// Inspects the live foreground process group using a shared per-tick [`ProcPollContext`].
+pub fn inspect_foreground_with_ctx(
+    master_fd: RawFd,
+    root_pid: u32,
+    ctx: &ProcPollContext,
+) -> (Option<ProcessInfo>, Vec<ProcessInfo>) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ctx;
+        macos::inspect_foreground_macos(master_fd, root_pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::inspect_foreground_linux(master_fd, root_pid, Some(&ctx.table))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (master_fd, root_pid, ctx);
         (None, Vec::new())
     }
 }
@@ -71,8 +118,9 @@ fn is_interpreter_name(name: &str) -> bool {
 }
 
 /// Safely extracts `(argv0, optional_script)` from a NUL-separated `KERN_PROCARGS2`
-/// argument slice without ever exposing arbitrary flags or secret arguments.
-fn extract_safe_argv0_and_script(
+/// or `/proc/<pid>/cmdline` argument slice without ever exposing arbitrary flags
+/// or secret arguments.
+pub fn extract_safe_argv0_and_script(
     exec_name: &str,
     args: &[&str],
 ) -> (Option<String>, Option<String>) {
@@ -90,7 +138,7 @@ fn extract_safe_argv0_and_script(
     (argv0, script)
 }
 
-fn extract_interpreter_script(rest: &[&str]) -> Option<String> {
+pub fn extract_interpreter_script(rest: &[&str]) -> Option<String> {
     let mut skip_next = false;
     for arg in rest {
         if skip_next {
@@ -104,22 +152,25 @@ fn extract_interpreter_script(rest: &[&str]) -> Option<String> {
             continue;
         }
         if arg.starts_with('-') {
-            // Common interpreter flags that take an inline parameter value (e.g.
-            // `node -r mod`, `python -m pkg`, `node --require mod`). Skip their
-            // value so we don't mistake a flag value for a script path or leak it.
+            // Inline execution flags (`python -c`, `node -e/-p/--eval/--print`,
+            // `python -m`): there is no script file, and any subsequent
+            // positional args are script data that may contain secrets.
+            if matches!(*arg, "-c" | "-e" | "-p" | "-m" | "--eval" | "--print")
+                || arg.starts_with("--eval=")
+                || arg.starts_with("--print=")
+            {
+                return None;
+            }
+            // Common interpreter flags that take a parameter value before the
+            // actual script path (e.g. `node -r mod`, `node --require mod`).
+            // Skip their value so we don't mistake it for a script path.
             if matches!(
                 *arg,
-                "-r" | "-e"
-                    | "-p"
-                    | "-c"
-                    | "-m"
-                    | "-W"
+                "-r" | "-W"
                     | "-X"
                     | "--require"
                     | "--import"
                     | "--loader"
-                    | "--eval"
-                    | "--print"
                     | "--conditions"
                     | "--env-file"
             ) {
@@ -207,7 +258,7 @@ mod macos {
         if rc <= 0 {
             return Some(pgrp);
         }
-        let count = (rc as usize) / std::mem::size_of::<i32>();
+        let count = ((rc as usize) / std::mem::size_of::<i32>()).min(pids.len());
         let live: Vec<u32> = pids[..count]
             .iter()
             .copied()
@@ -268,7 +319,8 @@ mod macos {
         if rc <= 0 {
             return None;
         }
-        let slice = &buf[..rc as usize];
+        let len = (rc as usize).min(buf.len());
+        let slice = &buf[..len];
         String::from_utf8(slice.to_vec())
             .ok()
             .filter(|s| !s.is_empty())
@@ -289,8 +341,13 @@ mod macos {
         if rc != size {
             return None;
         }
-        let cstr =
-            unsafe { CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast::<libc::c_char>()) };
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                vnode.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&vnode.pvi_cdir.vip_path),
+            )
+        };
+        let cstr = CStr::from_bytes_until_nul(bytes).ok()?;
         cstr.to_str()
             .ok()
             .filter(|s| !s.is_empty())
@@ -365,8 +422,15 @@ mod macos {
     pub fn inspect_pid_with_ppid(pid: u32) -> Option<(ProcessInfo, u32)> {
         let bsd = bsd_info(pid)?;
         let path = proc_path(pid);
-        let comm = unsafe { CStr::from_ptr(bsd.pbi_comm.as_ptr()) }
-            .to_str()
+        let comm_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                bsd.pbi_comm.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&bsd.pbi_comm),
+            )
+        };
+        let comm = CStr::from_bytes_until_nul(comm_bytes)
+            .ok()
+            .and_then(|c| c.to_str().ok())
             .unwrap_or("")
             .to_owned();
         let name = path
@@ -409,11 +473,65 @@ mod macos {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::fs;
+    use std::{
+        collections::HashMap,
+        fs::{self, File},
+        io::Read,
+    };
+
+    const MAX_PROC_CMDLINE_BYTES: u64 = 64 * 1024;
+
+    /// Single-tick snapshot of Linux `/proc` process-group membership (`pgrp -> [(pid, ppid)]`).
+    pub struct ProcTable {
+        by_pgrp: HashMap<u32, Vec<(u32, u32)>>,
+    }
+
+    impl ProcTable {
+        pub fn scan() -> Self {
+            let mut by_pgrp: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+            let Ok(entries) = fs::read_dir("/proc") else {
+                return Self { by_pgrp };
+            };
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let Ok(pid) = name.parse::<u32>() else {
+                    continue;
+                };
+                let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
+                let Some((ppid, pgrp)) = parse_linux_stat_ppid_pgrp(&stat) else {
+                    continue;
+                };
+                by_pgrp.entry(pgrp).or_default().push((pid, ppid));
+            }
+            Self { by_pgrp }
+        }
+
+        fn pick_foreground_pid(&self, target_pgrp: u32) -> Option<u32> {
+            let members = self.by_pgrp.get(&target_pgrp)?;
+            if members.is_empty() {
+                return Some(target_pgrp);
+            }
+            if members.len() == 1 {
+                return Some(members[0].0);
+            }
+            let parents: Vec<u32> = members.iter().map(|&(_, ppid)| ppid).collect();
+            members
+                .iter()
+                .map(|&(pid, _)| pid)
+                .filter(|pid| !parents.contains(pid))
+                .max()
+                .or(Some(target_pgrp))
+        }
+    }
 
     pub fn inspect_foreground_linux(
         master_fd: RawFd,
         root_pid: u32,
+        table: Option<&ProcTable>,
     ) -> (Option<ProcessInfo>, Vec<ProcessInfo>) {
         if master_fd < 0 || root_pid == 0 {
             return (None, Vec::new());
@@ -421,7 +539,11 @@ mod linux {
 
         let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
         let fg_pid = if pgrp > 0 {
-            pick_foreground_pid(pgrp as u32).unwrap_or(pgrp as u32)
+            match table {
+                Some(t) => t.pick_foreground_pid(pgrp as u32),
+                None => pick_foreground_pid(pgrp as u32),
+            }
+            .unwrap_or(pgrp as u32)
         } else {
             root_pid
         };
@@ -450,38 +572,7 @@ mod linux {
     }
 
     fn pick_foreground_pid(target_pgrp: u32) -> Option<u32> {
-        let entries = fs::read_dir("/proc").ok()?;
-        let mut members: Vec<(u32, u32)> = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Ok(pid) = name.parse::<u32>() else {
-                continue;
-            };
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let Some((ppid, pgrp)) = parse_linux_stat_ppid_pgrp(&stat) else {
-                continue;
-            };
-            if pgrp == target_pgrp {
-                members.push((pid, ppid));
-            }
-        }
-        if members.is_empty() {
-            return Some(target_pgrp);
-        }
-        if members.len() == 1 {
-            return Some(members[0].0);
-        }
-        let parents: Vec<u32> = members.iter().map(|&(_, ppid)| ppid).collect();
-        members
-            .iter()
-            .map(|&(pid, _)| pid)
-            .filter(|pid| !parents.contains(pid))
-            .max()
-            .or(Some(target_pgrp))
+        ProcTable::scan().pick_foreground_pid(target_pgrp)
     }
 
     pub fn inspect_pid_with_ppid(pid: u32) -> Option<(ProcessInfo, u32)> {
@@ -528,10 +619,11 @@ mod linux {
     }
 
     fn read_safe_cmdline(pid: u32, exec_name: &str) -> (Option<String>, Option<String>) {
-        let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        let Ok(file) = File::open(format!("/proc/{pid}/cmdline")) else {
             return (None, None);
         };
-        if bytes.is_empty() {
+        let mut bytes = Vec::new();
+        if file.take(MAX_PROC_CMDLINE_BYTES).read_to_end(&mut bytes).is_err() || bytes.is_empty() {
             return (None, None);
         }
         let args: Vec<&str> = bytes
@@ -563,6 +655,29 @@ mod tests {
         );
         assert_eq!(argv0.as_deref(), Some("node"));
         assert_eq!(script.as_deref(), Some("/opt/homebrew/bin/claude"));
+
+        // Inline execution flags (-c/-e/-p/-m/--eval/--print) must return None
+        // immediately so trailing positional args (potentially secrets) are never leaked.
+        for flag in [
+            "-c",
+            "-e",
+            "-p",
+            "-m",
+            "--eval",
+            "--print",
+            "--eval=console.log(1)",
+            "--print=1+1",
+        ] {
+            let (argv0, script) = extract_safe_argv0_and_script(
+                "python3",
+                &["python3", flag, "code", "SECRET_TOKEN_LEAK"],
+            );
+            assert_eq!(argv0.as_deref(), Some("python3"));
+            assert_eq!(
+                script, None,
+                "inline flag {flag} must never leak trailing positional args"
+            );
+        }
 
         // Non-interpreters never expose script/arguments beyond argv0.
         let (argv0_curl, script_curl) = extract_safe_argv0_and_script(

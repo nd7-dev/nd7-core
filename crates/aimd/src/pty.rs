@@ -17,6 +17,7 @@ use std::{
         atomic::{AtomicI32, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -36,7 +37,9 @@ use nd7term::{
 use tokio::sync::{broadcast, watch};
 
 use crate::peer::{ProcessIdentity, process_identity};
-use crate::proc_inspect::{ForegroundSnapshot, inspect_foreground};
+use crate::proc_inspect::{
+    ForegroundSnapshot, ProcPollContext, inspect_foreground, inspect_foreground_with_ctx,
+};
 
 /// Default server-side scrollback cap in lines (per F1 specification).
 pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
@@ -63,6 +66,12 @@ pub fn clamp_terminal_dims(cols: u16, rows: u16) -> (u16, u16) {
 const PTY_READ_BUF_BYTES: usize = 64 * 1024;
 /// Broadcast channel capacity (number of batched chunks per attached subscriber).
 const OUTPUT_CHANNEL_CAP: usize = 2048;
+/// Bounded deadline for foreground PTY input writes (`write_raw`).
+const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tight deadline for unsolicited terminal query answerback writes from `pty_reader_loop`.
+const PTY_REPLY_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+/// Maximum answerback bytes buffered per PTY read flush (prevents query-flood deadlock).
+const MAX_PTY_REPLY_BYTES: usize = 4096;
 
 /// Default Aim Dark terminal colors so OSC 10/11/12 queries from TUIs
 /// (Claude Code, Neovim, Codex, bat, delta) answer immediately with real RGB
@@ -236,6 +245,8 @@ pub struct BlockRuntime {
     exit_rx: watch::Receiver<ExitState>,
     /// Resolved argv actually launched (for `BlockView`).
     pub argv: Vec<String>,
+    /// Original user-supplied argv before agent flag injection (used by `block.respawn`).
+    pub raw_argv: Vec<String>,
     pub cwd: PathBuf,
     pub sandboxed: bool,
     policy_hash: String,
@@ -252,10 +263,19 @@ impl BlockRuntime {
         let (cols, rows) = clamp_terminal_dims(spec.cols, spec.rows);
 
         let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
+        let master_raw = master_fd.as_raw_fd();
+        set_nonblocking(master_raw)?;
+        // Pre-allocate all daemon-side CLOEXEC FDs and self-pipe BEFORE spawning
+        // the child process so FD-exhaustion errors cannot leak a spawned child.
+        let master_read_fd = dup_cloexec(master_raw)?;
+        let reply_fd = dup_cloexec(master_raw)?;
+        let (notify_r, notify_w) = open_pipe_cloexec()?;
+
         let stdin_fd = dup_inheritable(slave_fd.as_raw_fd())?;
         let stdout_fd = dup_inheritable(slave_fd.as_raw_fd())?;
         let stderr_fd = dup_inheritable(slave_fd.as_raw_fd())?;
 
+        let raw_argv = spec.argv.clone();
         let (program, args, display_argv) = resolve_spawn_argv(&spec)?;
 
         let (mut cmd, effective_sandboxed, policy_hash) = build_command(&program, &spec)?;
@@ -331,7 +351,7 @@ impl BlockRuntime {
             });
         }
 
-        let mut child = cmd.spawn()?;
+        let child = cmd.spawn()?;
         let pid = child.id();
         let process_id = process_identity(pid);
 
@@ -339,11 +359,6 @@ impl BlockRuntime {
         // all child processes close it.
         drop(slave_fd);
 
-        let master_raw = master_fd.as_raw_fd();
-        set_nonblocking(master_raw)?;
-
-        // Duplicate master for independent writing without blocking the reader thread.
-        let master_read_fd = dup_cloexec(master_raw)?;
         let master_write_file = File::from(master_fd);
 
         let mut term = new_daemon_terminal(cols, rows);
@@ -369,15 +384,19 @@ impl BlockRuntime {
             exit_code: None,
         });
 
-        // Self-pipe so the child waiter wakes the PTY reader thread cleanly on exit.
-        let (notify_r, notify_w) = open_pipe_cloexec()?;
         let exit_code_slot = Arc::new(AtomicI32::new(i32::MIN));
 
-        // Thread 1: wait for root child process exit.
+        // Thread 1: wait for root child process exit. Keep `child` in an
+        // `Arc<Mutex<Option<_>>>` so if thread creation fails we can kill+reap it.
+        let child_slot = Arc::new(Mutex::new(Some(child)));
+        let child_for_waiter = Arc::clone(&child_slot);
         let exit_slot_waiter = Arc::clone(&exit_code_slot);
-        thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name(format!("aimd-wait-{pid}"))
             .spawn(move || {
+                let Some(mut child) = child_for_waiter.lock().expect("child slot").take() else {
+                    return;
+                };
                 let code = match child.wait() {
                     Ok(status) => status
                         .code()
@@ -388,15 +407,27 @@ impl BlockRuntime {
                 let byte = [1u8];
                 let _ = unsafe { libc::write(notify_w.as_raw_fd(), byte.as_ptr().cast(), 1) };
                 drop(notify_w);
-            })?;
+            })
+        {
+            if let Some(mut c) = child_slot.lock().expect("child slot").take() {
+                let pgid = pid as libc::pid_t;
+                if pgid > 1 {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Err(e);
+        }
 
         // Thread 2: batched PTY reader -> nd7term -> zero-copy Bytes broadcast.
         let term_reader = Arc::clone(&terminal);
         let title_reader = Arc::clone(&title);
         let output_tx_reader = output_tx.clone();
-        let reply_fd = dup_cloexec(master_raw)?;
         let block_id = spec.block_id;
-        thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name(format!("aimd-pty-{pid}"))
             .spawn(move || {
                 pty_reader_loop(
@@ -412,7 +443,18 @@ impl BlockRuntime {
                     on_exit,
                     on_status,
                 );
-            })?;
+            })
+        {
+            // Thread 1 is alive and will reap the process group once killed.
+            let pgid = pid as libc::pid_t;
+            if pgid > 1 {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                    libc::kill(pgid, libc::SIGKILL);
+                }
+            }
+            return Err(e);
+        }
 
         let (initial_fg, initial_anc) = inspect_foreground(master_raw, pid);
         let initial_snapshot = ForegroundSnapshot {
@@ -432,6 +474,7 @@ impl BlockRuntime {
             output_tx,
             exit_rx,
             argv: display_argv,
+            raw_argv,
             cwd: spec.cwd,
             sandboxed: effective_sandboxed,
             policy_hash,
@@ -476,10 +519,17 @@ impl BlockRuntime {
     /// Re-inspects the PTY's foreground process group and returns `Some(snapshot)`
     /// only when the foreground process, cwd, or ancestor chain changed.
     pub fn refresh_foreground(&self) -> Option<ForegroundSnapshot> {
+        let ctx = ProcPollContext::new();
+        self.refresh_foreground_with_ctx(&ctx)
+    }
+
+    /// Re-inspects the PTY's foreground process group using a shared per-tick
+    /// [`ProcPollContext`] (single `/proc` scan per tick on Linux).
+    pub fn refresh_foreground_with_ctx(&self, ctx: &ProcPollContext) -> Option<ForegroundSnapshot> {
         let (fg, anc) = if self.exit_state().exited {
             (None, Vec::new())
         } else {
-            inspect_foreground(self.master_fd, self.pid)
+            inspect_foreground_with_ctx(self.master_fd, self.pid, ctx)
         };
         let mut guard = self.foreground.lock().ok()?;
         let candidate = ForegroundSnapshot {
@@ -501,14 +551,49 @@ impl BlockRuntime {
         (state.terminal.cols(), state.terminal.rows())
     }
 
-    /// Writes raw bytes directly to the master PTY.
+    /// Writes raw bytes directly to the master PTY with a bounded deadline.
     pub fn write_raw(&self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
         }
         let mut file = self.master_write.lock().expect("pty write lock poisoned");
-        write_all_nonblocking(&mut file, bytes)?;
+        write_all_nonblocking(&mut file, bytes, PTY_WRITE_TIMEOUT)?;
         Ok(bytes.len())
+    }
+
+    /// Non-blocking fast path for interactive PTY writes that offloads any
+    /// contended or backpressured writes onto `spawn_blocking` so Tokio worker
+    /// threads never stall on a wedged child PTY.
+    pub async fn write_raw_async(self: &Arc<Self>, bytes: Vec<u8>) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let total = bytes.len();
+        let mut written = 0usize;
+        if let Ok(mut file) = self.master_write.try_lock() {
+            match file.write(&bytes) {
+                Ok(n) if n == total => return Ok(total),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short write to PTY",
+                    ));
+                }
+                Ok(n) => written = n,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let rt = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let mut file = rt.master_write.lock().expect("pty write lock poisoned");
+            write_all_nonblocking(&mut file, &bytes[written..], PTY_WRITE_TIMEOUT)?;
+            Ok(total)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("pty write task failed: {e}")))?
     }
 
     /// Encodes a paste payload honoring the terminal's bracketed-paste mode.
@@ -807,7 +892,11 @@ fn pty_reader_loop(
                         }
                     }
                     TermEvent::WritePty(bytes) => {
-                        pty_replies.extend_from_slice(&bytes);
+                        let remaining = MAX_PTY_REPLY_BYTES.saturating_sub(pty_replies.len());
+                        if remaining > 0 {
+                            let take = bytes.len().min(remaining);
+                            pty_replies.extend_from_slice(&bytes[..take]);
+                        }
                     }
                     TermEvent::ProgramStatus(report) => {
                         saw_program_status = true;
@@ -840,7 +929,9 @@ fn pty_reader_loop(
             let _ = output_tx.send((seq, chunk));
         }
         if !pty_replies.is_empty() {
-            let _ = write_all_nonblocking(reply_file, &pty_replies);
+            // Bounded non-blocking answerback so a child flooding VT queries
+            // without draining stdin can never hang `pty_reader_loop`.
+            let _ = write_all_nonblocking(reply_file, &pty_replies, PTY_REPLY_WRITE_TIMEOUT);
         }
         for (attention_state, agent) in status_updates {
             on_status(block_id, attention_state, agent);
@@ -879,7 +970,7 @@ fn pty_reader_loop(
 
         if !child_exited && (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
             let mut drain = [0u8; 8];
-            let _ = unsafe { libc::read(notify_r.as_raw_fd(), drain.as_mut_ptr().cast(), 8) };
+            let _ = read_retry_eintr(notify_r.as_raw_fd(), &mut drain);
             child_exited = true;
         }
 
@@ -938,10 +1029,11 @@ fn pty_reader_loop(
         }
     }
 
-    // If the PTY hit EOF before the waiter thread finished, wait briefly for the exit code.
+    // If the PTY hit EOF before the waiter thread finished, wait for the exit code
+    // while retrying `EINTR` so signals never fire a premature `block.exited`.
     if !signaled {
         let mut drain = [0u8; 8];
-        let _ = unsafe { libc::read(notify_r.as_raw_fd(), drain.as_mut_ptr().cast(), 8) };
+        let _ = read_retry_eintr(notify_r.as_raw_fd(), &mut drain);
         let raw = exit_code_slot.load(Ordering::Acquire);
         let code = (raw != i32::MIN).then_some(raw);
         let _ = exit_tx.send(ExitState {
@@ -1091,7 +1183,18 @@ fn dup_inheritable(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
 }
 
-fn write_all_nonblocking(file: &mut File, mut data: &[u8]) -> io::Result<()> {
+fn read_retry_eintr(fd: RawFd, buf: &mut [u8]) -> isize {
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return n;
+    }
+}
+
+fn write_all_nonblocking(file: &mut File, mut data: &[u8], timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
     while !data.is_empty() {
         match file.write(data) {
             Ok(0) => {
@@ -1102,18 +1205,43 @@ fn write_all_nonblocking(file: &mut File, mut data: &[u8]) -> io::Result<()> {
             }
             Ok(n) => data = &data[n..],
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "PTY write timed out",
+                    ));
+                };
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "PTY write timed out",
+                    ));
+                }
+                let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as c_int;
                 let mut pfd = libc::pollfd {
                     fd: file.as_raw_fd(),
                     events: libc::POLLOUT,
                     revents: 0,
                 };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
                 if rc < 0 {
                     let pe = io::Error::last_os_error();
                     if pe.kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
                     return Err(pe);
+                }
+                if rc == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "PTY write timed out waiting for readiness",
+                    ));
+                }
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "PTY closed during write",
+                    ));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

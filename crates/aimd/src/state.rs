@@ -1053,8 +1053,9 @@ impl ServerState {
             out
         };
 
+        let ctx = crate::proc_inspect::ProcPollContext::new();
         for (session_id, window_id, block_id, runtime) in live {
-            if let Some(snap) = runtime.refresh_foreground() {
+            if let Some(snap) = runtime.refresh_foreground_with_ctx(&ctx) {
                 self.emit_event(
                     "block.process_changed",
                     json!({
@@ -2572,28 +2573,30 @@ impl ServerState {
         params: BlockInputParams,
     ) -> Result<BlockInputResult, RpcError> {
         let rt = self.block_runtime_with_cap(principal, params.block, Capability::Input)?;
-        let mut buf = Vec::new();
-        for part in &params.parts {
-            match part {
-                InputPart::Paste { text } => {
-                    buf.extend_from_slice(&rt.encode_paste(text));
-                }
-                InputPart::Key { key } => {
-                    let encoded = rt
-                        .encode_key(key)
-                        .map_err(|msg| RpcError::new(ErrorCode::InvalidParams, msg))?;
-                    buf.extend_from_slice(&encoded);
-                }
-                InputPart::Raw { bytes_b64 } => {
-                    let raw = BASE64.decode(bytes_b64).map_err(|e| {
-                        RpcError::new(ErrorCode::InvalidParams, format!("invalid base64: {e}"))
-                    })?;
-                    buf.extend_from_slice(&raw);
-                }
-            }
-        }
+        let buf = encode_input_parts(&rt, &params.parts)?;
         let written = rt
             .write_raw(&buf)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("PTY write failed: {e}")))?;
+
+        // Audit API-injected input verbatim (never interactive binary data-plane keystrokes).
+        self.audit
+            .record_input(principal, params.block, &params.parts);
+
+        Ok(BlockInputResult {
+            bytes_written: written,
+        })
+    }
+
+    pub async fn block_input_async(
+        &self,
+        principal: Principal,
+        params: BlockInputParams,
+    ) -> Result<BlockInputResult, RpcError> {
+        let rt = self.block_runtime_with_cap(principal, params.block, Capability::Input)?;
+        let buf = encode_input_parts(&rt, &params.parts)?;
+        let written = rt
+            .write_raw_async(buf)
+            .await
             .map_err(|e| RpcError::new(ErrorCode::Internal, format!("PTY write failed: {e}")))?;
 
         // Audit API-injected input verbatim (never interactive binary data-plane keystrokes).
@@ -2709,7 +2712,7 @@ impl ServerState {
                             _ => None,
                         };
                         info = Some((
-                            b.runtime.argv.clone(),
+                            b.runtime.raw_argv.clone(),
                             b.runtime.cwd.to_string_lossy().into_owned(),
                             c,
                             r,
@@ -2736,7 +2739,8 @@ impl ServerState {
             None if params.no_sandbox => true,
             None => !prev_sandboxed && principal == Principal::Owner,
         };
-        let argv = params.argv.or(Some(prev_argv));
+        let prev_argv_opt = (!prev_argv.is_empty()).then_some(prev_argv);
+        let argv = params.argv.or(prev_argv_opt);
         let cwd = params.cwd.or(Some(prev_cwd));
 
         let effective_policy = match principal {
@@ -3090,6 +3094,30 @@ impl ServerState {
             .collect();
         Ok(GrantListResult { grants })
     }
+}
+
+fn encode_input_parts(rt: &BlockRuntime, parts: &[InputPart]) -> Result<Vec<u8>, RpcError> {
+    let mut buf = Vec::new();
+    for part in parts {
+        match part {
+            InputPart::Paste { text } => {
+                buf.extend_from_slice(&rt.encode_paste(text));
+            }
+            InputPart::Key { key } => {
+                let encoded = rt
+                    .encode_key(key)
+                    .map_err(|msg| RpcError::new(ErrorCode::InvalidParams, msg))?;
+                buf.extend_from_slice(&encoded);
+            }
+            InputPart::Raw { bytes_b64 } => {
+                let raw = BASE64.decode(bytes_b64).map_err(|e| {
+                    RpcError::new(ErrorCode::InvalidParams, format!("invalid base64: {e}"))
+                })?;
+                buf.extend_from_slice(&raw);
+            }
+        }
+    }
+    Ok(buf)
 }
 
 fn layout_contains_split(node: &LayoutNode, target: SplitId) -> bool {
