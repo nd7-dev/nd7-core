@@ -14,6 +14,8 @@ struct Nd7RenderSurfaceTests {
         var titles: [String] = []
         var bells = 0
         var clicks = 0
+        var scrollOffsets: [Int] = []
+        var openedLinks: [(target: String, isFilePath: Bool)] = []
 
         func surface(_ surface: any TerminalSurface, didProduceInput data: Data) {
             input.append(data)
@@ -34,6 +36,12 @@ struct Nd7RenderSurfaceTests {
         func surface(_ surface: any TerminalSurface, didRequestClipboardWrite text: String) {}
         func surfaceDidRequestClipboardRead(_ surface: any TerminalSurface) -> String? { nil }
         func surface(_ surface: any TerminalSurface, didClickLink url: URL) {}
+        func surface(_ surface: any TerminalSurface, didChangeScrollOffset linesAboveBottom: Int) {
+            scrollOffsets.append(linesAboveBottom)
+        }
+        func surface(_ surface: any TerminalSurface, didRequestOpenLink target: String, isFilePath: Bool) {
+            openedLinks.append((target, isFilePath))
+        }
     }
 
     private func surfaceAndRecorder() -> (Nd7RenderSurface, Recorder) {
@@ -556,5 +564,273 @@ struct Nd7RenderSurfaceTests {
 
         #expect(framesRendered(of: surface) == initialFrames)
         #expect(recorder.grids.isEmpty)
+    }
+
+    @Test func typingPastingAndMacOSEditingNotifyScrollOffsetWhenSnappingToBottom() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        let window = NSWindow(
+            contentRect: surface.frame,
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = surface
+        #expect(window.makeFirstResponder(surface))
+
+        let lines = (0..<60).map { "scroll line \($0)\r\n" }.joined()
+        surface.feed(Data(lines.utf8))
+        surface.renderForced()
+
+        func scrollUp() throws {
+            let cg = try #require(
+                CGEvent(
+                    scrollWheelEvent2Source: nil,
+                    units: .line,
+                    wheelCount: 1,
+                    wheel1: 15,
+                    wheel2: 0,
+                    wheel3: 0
+                )
+            )
+            let event = try #require(NSEvent(cgEvent: cg))
+            surface.scrollWheel(with: event)
+            #expect(surface.scrollLinesAboveBottom > 0)
+            #expect(recorder.scrollOffsets.last == surface.scrollLinesAboveBottom)
+        }
+
+        // 1. Regular key snap notifies scroll offset = 0.
+        try scrollUp()
+        let keyA = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "a",
+                charactersIgnoringModifiers: "a",
+                isARepeat: false,
+                keyCode: 0
+            )
+        )
+        surface.keyDown(with: keyA)
+        #expect(surface.scrollLinesAboveBottom == 0)
+        #expect(recorder.scrollOffsets.last == 0)
+
+        // 2. Paste snap notifies scroll offset = 0.
+        try scrollUp()
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        pb.setString("pasted", forType: .string)
+        surface.pasteboard = pb
+        surface.paste(nil)
+        #expect(surface.scrollLinesAboveBottom == 0)
+        #expect(recorder.scrollOffsets.last == 0)
+
+        // 3. macOSEditingBytes via keyDown (Cmd+Left) snaps before sending.
+        try scrollUp()
+        let cmdLeft = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\u{F702}",
+                charactersIgnoringModifiers: "\u{F702}",
+                isARepeat: false,
+                keyCode: 123
+            )
+        )
+        surface.keyDown(with: cmdLeft)
+        #expect(surface.scrollLinesAboveBottom == 0)
+        #expect(recorder.scrollOffsets.last == 0)
+        #expect(recorder.input.last == 0x01)
+
+        // 4. macOSEditingBytes via performKeyEquivalent (Cmd+Right) snaps before sending.
+        try scrollUp()
+        let cmdRight = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\u{F703}",
+                charactersIgnoringModifiers: "\u{F703}",
+                isARepeat: false,
+                keyCode: 124
+            )
+        )
+        #expect(surface.performKeyEquivalent(with: cmdRight))
+        #expect(surface.scrollLinesAboveBottom == 0)
+        #expect(recorder.scrollOffsets.last == 0)
+        #expect(recorder.input.last == 0x05)
+    }
+
+    @Test func cmdClickLinkSuppressesMouseUpAndMouseCaptureGatesCopyOnSelect() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        surface.pasteboard = pb
+
+        let window = NSWindow(
+            contentRect: surface.frame,
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = surface
+
+        let appearance = TerminalAppearance(
+            font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            foreground: .white,
+            background: .black,
+            cursorColor: .green,
+            selectionColor: .gray,
+            copyOnSelect: true
+        )
+        surface.applyAppearance(appearance)
+        surface.feed(Data("https://example.com\r\n".utf8))
+        surface.renderForced()
+
+        // Enable SGR mouse reporting to observe whether orphan releases leak to PTY.
+        surface.feed(Data("\u{1B}[?1000h\u{1B}[?1006h".utf8))
+        surface.renderForced()
+        recorder.input.removeAll()
+
+        let linkPoint = NSPoint(x: 24, y: surface.bounds.height - 10)
+        let cmdDown = try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: linkPoint,
+                modifierFlags: [.command],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            )
+        )
+        let cmdUp = try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: linkPoint,
+                modifierFlags: [.command],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: 1,
+                pressure: 0
+            )
+        )
+        surface.mouseDown(with: cmdDown)
+        surface.mouseUp(with: cmdUp)
+
+        #expect(recorder.openedLinks.count == 1)
+        #expect(recorder.openedLinks.first?.target == "https://example.com")
+        // Neither Press nor orphan Release should reach the mouse-reporting app.
+        #expect(recorder.input.isEmpty)
+        #expect(pb.string(forType: .string) == nil)
+
+        // Create a local selection while mouse capture is off, then re-enable mouse
+        // capture: regular mouseUp must NOT trigger copyOnSelect, while Shift+mouseUp must.
+        surface.feed(Data("\u{1B}[?1000l\u{1B}[?1006l".utf8))
+        surface.selectAll(nil)
+        #expect(surface.hasActiveSelection)
+        surface.feed(Data("\u{1B}[?1000h\u{1B}[?1006h".utf8))
+
+        pb.clearContents()
+        let plainUp = try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: linkPoint,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 3,
+                clickCount: 1,
+                pressure: 0
+            )
+        )
+        surface.mouseUp(with: plainUp)
+        #expect(pb.string(forType: .string) == nil)
+
+        let shiftUp = try #require(
+            NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: linkPoint,
+                modifierFlags: [.shift],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 4,
+                clickCount: 1,
+                pressure: 0
+            )
+        )
+        surface.mouseUp(with: shiftUp)
+        #expect(pb.string(forType: .string)?.contains("https://example.com") == true)
+    }
+
+    @Test func otherMouseOnlyHandlesMiddleButtonAndReportsClick() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        surface.feed(Data("\u{1B}[?1000h\u{1B}[?1006h".utf8))
+        recorder.input.removeAll()
+
+        let midDownCG = try #require(
+            CGEvent(
+                mouseEventSource: nil,
+                mouseType: .otherMouseDown,
+                mouseCursorPosition: CGPoint(x: 20, y: 20),
+                mouseButton: .center
+            )
+        )
+        let midUpCG = try #require(
+            CGEvent(
+                mouseEventSource: nil,
+                mouseType: .otherMouseUp,
+                mouseCursorPosition: CGPoint(x: 20, y: 20),
+                mouseButton: .center
+            )
+        )
+        surface.otherMouseDown(with: try #require(NSEvent(cgEvent: midDownCG)))
+        surface.otherMouseUp(with: try #require(NSEvent(cgEvent: midUpCG)))
+
+        #expect(recorder.clicks == 1)
+        let middleSeq = String(decoding: recorder.input, as: UTF8.self)
+        #expect(middleSeq.contains("\u{1B}[<1;"))
+
+        // Side button (buttonNumber == 3) must not focus or impersonate middle click.
+        recorder.input.removeAll()
+        let sideButton = try #require(CGMouseButton(rawValue: 3))
+        let sideDownCG = try #require(
+            CGEvent(
+                mouseEventSource: nil,
+                mouseType: .otherMouseDown,
+                mouseCursorPosition: CGPoint(x: 20, y: 20),
+                mouseButton: sideButton
+            )
+        )
+        let sideUpCG = try #require(
+            CGEvent(
+                mouseEventSource: nil,
+                mouseType: .otherMouseUp,
+                mouseCursorPosition: CGPoint(x: 20, y: 20),
+                mouseButton: sideButton
+            )
+        )
+        surface.otherMouseDown(with: try #require(NSEvent(cgEvent: sideDownCG)))
+        surface.otherMouseUp(with: try #require(NSEvent(cgEvent: sideUpCG)))
+
+        #expect(recorder.clicks == 1)
+        #expect(recorder.input.isEmpty)
     }
 }

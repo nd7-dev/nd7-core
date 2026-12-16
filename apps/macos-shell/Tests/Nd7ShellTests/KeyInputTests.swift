@@ -562,4 +562,33 @@ struct KeyInputTests {
         surface.keyDown(with: down)
         #expect(recorder.text == "\u{1B}OB")
     }
+
+    @Test func unshiftedCodepointStripsShiftForKittyKeyboardProtocol() throws {
+        // Real CGEvent-backed Shift+A has charactersIgnoringModifiers == "A"
+        // (because AppKit still applies Shift there), so unshiftedCodepoint
+        // must query characters(byApplyingModifiers: []) and yield 'a' (97).
+        let cg = try #require(
+            CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: true)
+        )
+        cg.flags = .maskShift
+        let shiftedA = try #require(NSEvent(cgEvent: cg))
+        #expect(KeyMapping.unshiftedCodepoint(from: shiftedA) == UInt32(UnicodeScalar("a").value))
+
+        // Synthetic NSEvent fallback without CGEvent layout still resolves.
+        let synthetic = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "z",
+                charactersIgnoringModifiers: "z",
+                isARepeat: false,
+                keyCode: UInt16(kVK_ANSI_Z)
+            )
+        )
+        #expect(KeyMapping.unshiftedCodepoint(from: synthetic) == UInt32(UnicodeScalar("z").value))
+    }
 }

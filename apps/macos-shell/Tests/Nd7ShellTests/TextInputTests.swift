@@ -182,4 +182,38 @@ struct TextInputTests {
         #expect(recorder.input.isEmpty)
         #expect(surface.hasMarkedText())
     }
+
+    /// While an IME composition is active, Ctrl shortcuts (Ctrl+N/P/J/K/H/G)
+    /// must flow through `interpretKeyEvents` instead of bypassing the IME.
+    @Test func doesNotBypassIMEForControlShortcutsMidComposition() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        surface.setMarkedText(
+            "かん",
+            selectedRange: NSRange(location: 2, length: 0),
+            replacementRange: noRange
+        )
+
+        let ctrlN = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.control],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "\u{0E}",
+                charactersIgnoringModifiers: "n",
+                isARepeat: false,
+                keyCode: 45 // kVK_ANSI_N
+            )
+        )
+        surface.keyDown(with: ctrlN)
+        #expect(recorder.input.isEmpty)
+        #expect(surface.hasMarkedText())
+
+        // Once composition finishes, Ctrl+N encodes normally to 0x0E.
+        surface.unmarkText()
+        surface.keyDown(with: ctrlN)
+        #expect(recorder.input == Data([0x0E]))
+    }
 }

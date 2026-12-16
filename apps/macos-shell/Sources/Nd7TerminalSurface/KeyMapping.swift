@@ -226,7 +226,9 @@ enum KeyMapping {
     }
 
     static func unshiftedCodepoint(from event: NSEvent) -> UInt32 {
-        guard let chars = event.charactersIgnoringModifiers,
+        let unshifted = event.characters(byApplyingModifiers: [])
+        let chars = (unshifted?.isEmpty == false ? unshifted : nil) ?? event.charactersIgnoringModifiers
+        guard let chars,
               let first = chars.unicodeScalars.first,
               !isFunctionKeyScalar(first),
               first.value >= 0x20,
