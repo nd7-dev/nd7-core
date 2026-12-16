@@ -11,6 +11,16 @@
 #include <stdlib.h>
 
 /**
+ * Built-in smooth cursor animation style passed via `nd7_surface_set_cursor_animation`.
+ */
+typedef enum Nd7CursorAnimStyle {
+  Nd7CursorAnimStyle_Off = 0,
+  Nd7CursorAnimStyle_Glide = 1,
+  Nd7CursorAnimStyle_Smear = 2,
+  Nd7CursorAnimStyle_Comet = 3,
+} Nd7CursorAnimStyle;
+
+/**
  * Key event action matching `nd7term::input::key::KeyAction`.
  */
 typedef enum Nd7KeyAction {
@@ -161,6 +171,25 @@ typedef struct Nd7CursorRect {
    */
   float height_px;
 } Nd7CursorRect;
+
+/**
+ * Configuration for smooth GPU cursor animations.
+ */
+typedef struct Nd7CursorAnimConfig {
+  enum Nd7CursorAnimStyle style;
+  /**
+   * Nominal settle duration in milliseconds (`20.0..=300.0`).
+   */
+  float duration_ms;
+  /**
+   * Directional trailing stretch factor (`0.0..=1.0`, used by `Smear` and `Comet`).
+   */
+  float trail_length;
+  /**
+   * Whether 1-cell typing moves animate smoothly (false = jumps only).
+   */
+  bool animate_typing;
+} Nd7CursorAnimConfig;
 
 /**
  * Key event delivered from the native window to `nd7_surface_key`.
@@ -425,6 +454,25 @@ struct Nd7CellSize nd7_surface_set_font_family(struct Nd7Surface *surface, const
  * `surface` must be valid.
  */
 void nd7_surface_set_ligatures(struct Nd7Surface *surface, bool enabled);
+
+/**
+ * Configure smooth GPU cursor movement animations (`NULL` resets to disabled).
+ *
+ * # Safety
+ * `surface` must be valid (or `NULL`, which is a no-op); if `config` is non-null
+ * it must point to a valid `Nd7CursorAnimConfig`.
+ */
+void nd7_surface_set_cursor_animation(struct Nd7Surface *surface,
+                                      const struct Nd7CursorAnimConfig *config);
+
+/**
+ * Returns `true` while a smooth cursor animation is still in flight and the
+ * host display link should keep ticking frames until it settles.
+ *
+ * # Safety
+ * `surface` must be valid (or `NULL`, which returns `false`).
+ */
+bool nd7_surface_is_cursor_animating(const struct Nd7Surface *surface);
 
 /**
  * Deliver a keyboard event; encoded VT bytes are forwarded via `callbacks.write_pty`.

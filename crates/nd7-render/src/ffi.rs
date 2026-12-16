@@ -12,6 +12,7 @@ use nd7term::input::key::{Key, KeyAction, KeyEvent, OptionAsAlt};
 use nd7term::input::mouse::{MouseAction, MouseButton, MouseEvent, MousePosition};
 
 use crate::context::RenderContext;
+use crate::cursor_anim::{CursorAnimConfig, CursorAnimStyle};
 use crate::scene::HoverUnderline;
 use crate::surface::{
     CellGridSize, FrameStats, LinkKind, SearchStatus, Surface, SurfaceConfig, SurfaceHost,
@@ -120,6 +121,29 @@ pub struct Nd7CursorRect {
     pub width_px: f32,
     /// Cell height in physical pixels.
     pub height_px: f32,
+}
+
+/// Built-in smooth cursor animation style passed via `nd7_surface_set_cursor_animation`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nd7CursorAnimStyle {
+    Off = 0,
+    Glide = 1,
+    Smear = 2,
+    Comet = 3,
+}
+
+/// Configuration for smooth GPU cursor animations.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Nd7CursorAnimConfig {
+    pub style: Nd7CursorAnimStyle,
+    /// Nominal settle duration in milliseconds (`20.0..=300.0`).
+    pub duration_ms: f32,
+    /// Directional trailing stretch factor (`0.0..=1.0`, used by `Smear` and `Comet`).
+    pub trail_length: f32,
+    /// Whether 1-cell typing moves animate smoothly (false = jumps only).
+    pub animate_typing: bool,
 }
 
 /// Key event action matching `nd7term::input::key::KeyAction`.
@@ -746,6 +770,57 @@ pub unsafe extern "C" fn nd7_surface_set_ligatures(surface: *mut Nd7Surface, ena
     s.inner.set_ligatures(enabled);
 }
 
+/// Configure smooth GPU cursor movement animations (`NULL` resets to disabled).
+///
+/// # Safety
+/// `surface` must be valid (or `NULL`, which is a no-op); if `config` is non-null
+/// it must point to a valid `Nd7CursorAnimConfig`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_set_cursor_animation(
+    surface: *mut Nd7Surface,
+    config: *const Nd7CursorAnimConfig,
+) {
+    if surface.is_null() {
+        return;
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &mut *surface };
+    let parsed = if config.is_null() {
+        CursorAnimConfig::default()
+    } else {
+        // SAFETY: Caller guarantees non-null `config` points to a valid `Nd7CursorAnimConfig`.
+        let c = unsafe { &*config };
+        let style = match c.style {
+            Nd7CursorAnimStyle::Off => CursorAnimStyle::Off,
+            Nd7CursorAnimStyle::Glide => CursorAnimStyle::Glide,
+            Nd7CursorAnimStyle::Smear => CursorAnimStyle::Smear,
+            Nd7CursorAnimStyle::Comet => CursorAnimStyle::Comet,
+        };
+        CursorAnimConfig {
+            style,
+            duration_ms: c.duration_ms,
+            trail_length: c.trail_length,
+            animate_typing: c.animate_typing,
+        }
+    };
+    s.inner.set_cursor_animation(parsed);
+}
+
+/// Returns `true` while a smooth cursor animation is still in flight and the
+/// host display link should keep ticking frames until it settles.
+///
+/// # Safety
+/// `surface` must be valid (or `NULL`, which returns `false`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_is_cursor_animating(surface: *const Nd7Surface) -> bool {
+    if surface.is_null() {
+        return false;
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &*surface };
+    s.inner.is_cursor_animating()
+}
+
 /// Deliver a keyboard event; encoded VT bytes are forwarded via `callbacks.write_pty`.
 ///
 /// # Safety
@@ -1325,6 +1400,50 @@ mod tests {
 
             nd7_surface_free(s1);
             nd7_surface_free(s2);
+        }
+    }
+
+    #[test]
+    fn c_abi_cursor_animation_config_and_state() {
+        let cfg = Nd7SurfaceConfig {
+            width_px: 480,
+            height_px: 160,
+            scale_factor: 2.0,
+            font_size_pt: 13.0,
+            font_family: ptr::null(),
+            scrollback_bytes: 0,
+            option_as_alt: 0,
+        };
+        unsafe {
+            assert!(!nd7_surface_is_cursor_animating(ptr::null()));
+            nd7_surface_set_cursor_animation(ptr::null_mut(), ptr::null());
+
+            let surf = nd7_surface_new_headless(&cfg, ptr::null());
+            assert!(!surf.is_null());
+
+            let anim_cfg = Nd7CursorAnimConfig {
+                style: Nd7CursorAnimStyle::Glide,
+                duration_ms: 90.0,
+                trail_length: 0.5,
+                animate_typing: true,
+            };
+            nd7_surface_set_cursor_animation(surf, &anim_cfg);
+
+            let line = b"hello world testing";
+            assert!(nd7_surface_feed(surf, line.as_ptr(), line.len()));
+            assert!(nd7_surface_render_force(surf));
+            assert!(!nd7_surface_is_cursor_animating(surf));
+
+            let jump = b"\x1b[1;3H";
+            assert!(nd7_surface_feed(surf, jump.as_ptr(), jump.len()));
+            assert!(nd7_surface_render(surf));
+            assert!(nd7_surface_is_cursor_animating(surf));
+
+            // Passing NULL disables animation and snaps immediately.
+            nd7_surface_set_cursor_animation(surf, ptr::null());
+            assert!(!nd7_surface_is_cursor_animating(surf));
+
+            nd7_surface_free(surf);
         }
     }
 }
