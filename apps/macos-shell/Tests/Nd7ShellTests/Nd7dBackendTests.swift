@@ -455,6 +455,41 @@ struct Nd7dWireTests {
         #expect(errno == EBADF)
     }
 
+    @Test func sharedFDConcurrentCloseAndReleaseClosesDescriptorExactlyOnce() throws {
+        for _ in 0..<50 {
+            var fds: [Int32] = [-1, -1]
+            #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+            defer { Darwin.close(fds[1]) }
+
+            let shared = Nd7dSharedFD(fd: fds[0])
+            let acquired = try #require(shared.acquire())
+            #expect(acquired == fds[0])
+
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                shared.release()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                shared.close()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                shared.close()
+                group.leave()
+            }
+            #expect(group.wait(timeout: .now() + 2) == .success)
+            #expect(shared.isClosed)
+            #expect(!shared.hasOpenDescriptor)
+            #expect(shared.acquire() == nil)
+            var byte: UInt8 = 0
+            #expect(Darwin.read(fds[1], &byte, 1) == 0)
+        }
+    }
+
     @Test func deferredStreamStartPreventsPreInstallDisconnectRaceAndTracksHasEnded() throws {
         let sockPath = "/tmp/nd7-r3b1-\(String(UUID().uuidString.prefix(8)).lowercased()).sock"
         unlink(sockPath)

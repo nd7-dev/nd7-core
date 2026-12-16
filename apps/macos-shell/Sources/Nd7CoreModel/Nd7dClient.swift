@@ -65,22 +65,15 @@ public final class Nd7dControlClient: @unchecked Sendable {
     /// immediately via `shutdown(SHUT_RDWR)` and defers `Darwin.close(fd)` until
     /// the in-flight I/O finishes.
     public func close() {
-        let (fdToShutdown, fdToClose): (Int32, Int32) = fdLock.withLock {
+        let fdToShutdown: Int32 = fdLock.withLock {
             closed = true
-            guard fd >= 0 else { return (-1, -1) }
-            let handle = fd
-            if activeIOUsers > 0 {
-                return (handle, -1)
-            }
-            fd = -1
-            return (handle, handle)
+            guard fd >= 0 else { return -1 }
+            activeIOUsers += 1
+            return fd
         }
-        if fdToShutdown >= 0 {
-            Darwin.shutdown(fdToShutdown, SHUT_RDWR)
-        }
-        if fdToClose >= 0 {
-            Darwin.close(fdToClose)
-        }
+        guard fdToShutdown >= 0 else { return }
+        Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        endIOUser()
     }
 
     /// Simulates an unexpected transport drop (closing the underlying fd without
@@ -217,6 +210,10 @@ internal final class Nd7dSharedFD: @unchecked Sendable {
         lock.withLock { closed }
     }
 
+    var hasOpenDescriptor: Bool {
+        lock.withLock { fd >= 0 }
+    }
+
     func acquire() -> Int32? {
         lock.withLock {
             guard !closed, fd >= 0 else { return nil }
@@ -241,22 +238,15 @@ internal final class Nd7dSharedFD: @unchecked Sendable {
     }
 
     func close() {
-        let (fdToShutdown, fdToClose): (Int32, Int32) = lock.withLock {
+        let fdToShutdown: Int32 = lock.withLock {
             closed = true
-            guard fd >= 0 else { return (-1, -1) }
-            let handle = fd
-            if activeUsers > 0 {
-                return (handle, -1)
-            }
-            fd = -1
-            return (handle, handle)
+            guard fd >= 0 else { return -1 }
+            activeUsers += 1
+            return fd
         }
-        if fdToShutdown >= 0 {
-            Darwin.shutdown(fdToShutdown, SHUT_RDWR)
-        }
-        if fdToClose >= 0 {
-            Darwin.close(fdToClose)
-        }
+        guard fdToShutdown >= 0 else { return }
+        Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        release()
     }
 }
 
