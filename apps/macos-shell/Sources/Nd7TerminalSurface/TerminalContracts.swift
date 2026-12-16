@@ -16,6 +16,16 @@ public enum TerminalCursorStyle: String, CaseIterable, Codable, Sendable {
     }
 }
 
+/// Smooth GPU cursor movement animation mode.
+public enum TerminalCursorAnimation: String, CaseIterable, Codable, Equatable, Sendable {
+    case off
+    case glide
+    case smear
+    case comet
+
+    public var isEnabled: Bool { self != .off }
+}
+
 /// How a terminal surface should look. The shell supplies it; the engine
 /// decides how to honour it.
 public struct TerminalAppearance {
@@ -47,6 +57,18 @@ public struct TerminalAppearance {
     /// Whether the cursor blinks.
     public var cursorBlink: Bool
 
+    /// Smooth GPU cursor movement animation style (`off`, `glide`, `smear`, `comet`).
+    public var cursorAnimation: TerminalCursorAnimation
+
+    /// Smooth cursor settle duration in milliseconds (`20...300`).
+    public var cursorAnimationDurationMs: Double
+
+    /// Directional trailing stretch factor (`0.0...1.0`, used by `smear` and `comet`).
+    public var cursorTrailLength: Double
+
+    /// Whether 1-cell typing moves animate smoothly (`false` = multi-cell jumps only).
+    public var cursorAnimateTyping: Bool
+
     /// Whether completing a mouse selection copies text automatically.
     public var copyOnSelect: Bool
 
@@ -73,6 +95,10 @@ public struct TerminalAppearance {
         palette: [NSColor] = [],
         cursorStyle: TerminalCursorStyle = .block,
         cursorBlink: Bool = false,
+        cursorAnimation: TerminalCursorAnimation = .off,
+        cursorAnimationDurationMs: Double = 100.0,
+        cursorTrailLength: Double = 0.55,
+        cursorAnimateTyping: Bool = true,
         copyOnSelect: Bool = false,
         optionAsAlt: Int32 = 2,
         macosEditingShortcuts: Bool = true,
@@ -88,6 +114,14 @@ public struct TerminalAppearance {
         self.palette = palette
         self.cursorStyle = cursorStyle
         self.cursorBlink = cursorBlink
+        self.cursorAnimation = cursorAnimation
+        self.cursorAnimationDurationMs = cursorAnimationDurationMs.isFinite
+            ? min(300.0, max(20.0, cursorAnimationDurationMs))
+            : 100.0
+        self.cursorTrailLength = cursorTrailLength.isFinite
+            ? min(1.0, max(0.0, cursorTrailLength))
+            : 0.55
+        self.cursorAnimateTyping = cursorAnimateTyping
         self.copyOnSelect = copyOnSelect
         self.optionAsAlt = optionAsAlt
         self.macosEditingShortcuts = macosEditingShortcuts

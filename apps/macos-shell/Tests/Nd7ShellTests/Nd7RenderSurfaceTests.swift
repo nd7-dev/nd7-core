@@ -451,4 +451,34 @@ struct Nd7RenderSurfaceTests {
         #expect(!copied.contains("STALE_CORRUPTED_LINE_TAIL"))
         #expect(!copied.contains("SECOND_STALE_LINE"))
     }
+
+    @Test func smoothCursorAnimationStartsOnJumpAndStopsWhenDisabled() {
+        let (surface, _) = surfaceAndRecorder()
+        let smooth = TerminalAppearance(
+            font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            foreground: .white,
+            background: .black,
+            cursorColor: .green,
+            selectionColor: .selectedTextBackgroundColor,
+            cursorAnimation: .smear,
+            cursorAnimationDurationMs: 120,
+            cursorTrailLength: 0.6,
+            cursorAnimateTyping: true
+        )
+        surface.applyAppearance(smooth)
+
+        // Initial text snaps to settled cursor position.
+        surface.feed(Data("echo hello world".utf8))
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            // Word jump triggers smooth cursor animation.
+            surface.feed(Data("\u{1B}[1;6H\u{1B}[K".utf8))
+            #expect(surface.isCursorAnimating)
+        }
+
+        // Switching to `.off` immediately snaps and stops animation.
+        var disabled = smooth
+        disabled.cursorAnimation = .off
+        surface.applyAppearance(disabled)
+        #expect(!surface.isCursorAnimating)
+    }
 }

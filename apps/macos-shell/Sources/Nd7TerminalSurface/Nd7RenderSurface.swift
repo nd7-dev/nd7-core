@@ -238,6 +238,21 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Whether macOS line/word editing shortcuts translate to Emacs sequences.
     private var macosEditingShortcuts: Bool
 
+    /// Live smooth cursor animation settings (bypassed when macOS Reduce Motion is active).
+    private var cursorAnimation: TerminalCursorAnimation = .off
+    private var cursorAnimationDurationMs: Double = 100.0
+    private var cursorTrailLength: Double = 0.55
+    private var cursorAnimateTyping: Bool = true
+
+    /// Observer for macOS Accessibility "Reduce Motion" toggles.
+    nonisolated(unsafe) private var accessibilityObserver: NSObjectProtocol?
+
+    /// Whether a smooth cursor animation is currently in flight.
+    public var isCursorAnimating: Bool {
+        guard let surface else { return false }
+        return nd7_surface_is_cursor_animating(surface)
+    }
+
     /// Live background opacity (`0.0` = transparent .. `1.0` = opaque).
     public private(set) var backgroundOpacity: Double
 
@@ -311,6 +326,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         configureDropHighlight()
         registerForDraggedTypes(TerminalPasteResolver.draggedTypes)
         createSurface()
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyCursorAnimationToNativeSurface(renderImmediately: true)
+            }
+        }
     }
 
     public static func clampOpacity(_ value: Double) -> Double {
@@ -336,6 +360,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     deinit {
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+        }
         if let surface {
             nd7_surface_free(surface)
         }
@@ -625,6 +652,11 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         copyOnSelect = appearance.copyOnSelect
         optionAsAlt = appearance.optionAsAlt
         macosEditingShortcuts = appearance.macosEditingShortcuts
+        cursorAnimation = appearance.cursorAnimation
+        cursorAnimationDurationMs = appearance.cursorAnimationDurationMs
+        cursorTrailLength = appearance.cursorTrailLength
+        cursorAnimateTyping = appearance.cursorAnimateTyping
+        applyCursorAnimationToNativeSurface(renderImmediately: false)
         nd7_surface_set_ligatures(surface, appearance.ligatures)
         setBackgroundOpacity(appearance.backgroundOpacity, renderImmediately: false)
         overlayForeground = appearance.foreground
@@ -653,6 +685,34 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             _ = nd7_surface_feed(surface, base, UInt(sequence.count))
         }
         _ = nd7_surface_render_force(surface)
+    }
+
+    /// Applies the current cursor animation configuration to `nd7-render`,
+    /// automatically disabling motion when macOS Reduce Motion is active.
+    private func applyCursorAnimationToNativeSurface(renderImmediately: Bool) {
+        guard let surface else { return }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let style: Nd7CursorAnimStyle
+        if reduceMotion {
+            style = Nd7CursorAnimStyle_Off
+        } else {
+            switch cursorAnimation {
+            case .off: style = Nd7CursorAnimStyle_Off
+            case .glide: style = Nd7CursorAnimStyle_Glide
+            case .smear: style = Nd7CursorAnimStyle_Smear
+            case .comet: style = Nd7CursorAnimStyle_Comet
+            }
+        }
+        var cfg = Nd7CursorAnimConfig(
+            style: style,
+            duration_ms: Float(cursorAnimationDurationMs),
+            trail_length: Float(cursorTrailLength),
+            animate_typing: cursorAnimateTyping
+        )
+        nd7_surface_set_cursor_animation(surface, &cfg)
+        if renderImmediately {
+            scheduleRender()
+        }
     }
 
     /// Updates the premultiplied terminal background opacity live (`0.0..=1.0`),
@@ -1188,17 +1248,22 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         }
 
         needsRender = true
-        if renderLink == nil {
-            let link = displayLink(target: self, selector: #selector(renderLinkFired))
-            link.add(to: .main, forMode: .common)
-            renderLink = link
-        }
+        startRenderLinkIfNeeded()
     }
 
-    /// A tick with nothing to draw ends the burst. The link holds the view, so
-    /// it lives only while output is arriving.
+    private func startRenderLinkIfNeeded() {
+        guard window != nil, renderLink == nil else { return }
+        let link = displayLink(target: self, selector: #selector(renderLinkFired))
+        link.add(to: .main, forMode: .common)
+        renderLink = link
+    }
+
+    /// A tick with nothing to draw and no in-flight cursor animation ends the
+    /// burst. The link holds the view, so it lives only while output is arriving
+    /// or the cursor is smoothly settling.
     @objc private func renderLinkFired() {
-        guard needsRender else {
+        let animating = surface.map { nd7_surface_is_cursor_animating($0) } ?? false
+        guard needsRender || animating else {
             renderLink?.invalidate()
             renderLink = nil
             return
@@ -1210,13 +1275,16 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     private func renderFrame() {
         guard let surface else { return }
         lastRenderStart = DispatchTime.now().uptimeNanoseconds
-        guard nd7_surface_render(surface) else { return }
-        if let onFramePresented {
+        let rendered = nd7_surface_render(surface)
+        if rendered, let onFramePresented {
             onFramePresented(
                 lastFedChunk,
                 SurfaceFrameStats(nd7_surface_stats(surface)),
                 metalLayer.framesAcquired
             )
+        }
+        if nd7_surface_is_cursor_animating(surface) {
+            startRenderLinkIfNeeded()
         }
     }
 
