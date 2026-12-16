@@ -275,6 +275,19 @@ public protocol Nd7Backend: AnyObject {
     /// `WindowID`, returns and consumes the replacement so the UI keeps the
     /// newly opened remote window selected seamlessly.
     func consumeReplacedWindowID(for windowID: WindowID) -> WindowID?
+
+    /// Returns the remote host alias owning `block`, or `nil` when `block` runs on `This Mac`.
+    func hostName(forBlock block: BlockID) -> String?
+
+    /// Streams one or more local files / clipboard images to the remote host owning
+    /// `block`, then pastes their shell-escaped remote paths (unsubmitted, with trailing space)
+    /// into `block` via `block.input` (`InputPart::Paste`).
+    func uploadFiles(
+        _ items: [RemoteUploadItem],
+        toBlock block: BlockID,
+        onProgress: (@MainActor (RemoteUploadProgress) -> Void)?,
+        completion: @escaping @MainActor (Result<[String], Error>) -> Void
+    )
 }
 
 public extension Nd7Backend {
@@ -346,6 +359,17 @@ public extension Nd7Backend {
     }
     func removeRemoteHost(_ name: String) {}
     func consumeReplacedWindowID(for windowID: WindowID) -> WindowID? { nil }
+
+    func hostName(forBlock block: BlockID) -> String? { nil }
+
+    func uploadFiles(
+        _ items: [RemoteUploadItem],
+        toBlock block: BlockID,
+        onProgress: (@MainActor (RemoteUploadProgress) -> Void)?,
+        completion: @escaping @MainActor (Result<[String], Error>) -> Void
+    ) {
+        completion(.failure(Nd7dFileUploadError.noRemoteHost))
+    }
 
     @discardableResult
     func createSession(

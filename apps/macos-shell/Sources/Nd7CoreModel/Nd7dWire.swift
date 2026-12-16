@@ -46,6 +46,12 @@ public enum Nd7dDataFrameType: UInt8, Equatable, Sendable {
     case vtSnapshot = 0x04
     /// Local hub → client: JSON link status emitted during transparent stream splicing.
     case linkStatus = 0x08
+    /// Client → server: raw file upload chunk (`file.upload`).
+    case fileChunk = 0x09
+    /// Client → server: zstd-compressed file upload chunk (`file.upload`).
+    case fileChunkZstd = 0x0A
+    /// Client → server: zero-length end-of-file marker committing `file.upload`.
+    case fileEnd = 0x0B
 }
 
 /// Payload for a `0x03` (`resize`) binary data-plane frame.
@@ -1012,4 +1018,65 @@ public struct Nd7dHostListResult: Decodable, Equatable, Sendable {
 public struct Nd7dHostRemoveResult: Decodable, Equatable, Sendable {
     public let removed: Bool
     public let name: String
+}
+
+// MARK: - Streaming File Upload & Paste Input Wire DTOs
+
+public struct Nd7dFileUploadParams: Encodable, Equatable, Sendable {
+    public let filename: String
+    public let size: UInt64
+    public let sha256: String
+    public let block: String?
+
+    public init(filename: String, size: UInt64, sha256: String, block: String? = nil) {
+        self.filename = filename
+        self.size = size
+        self.sha256 = sha256
+        self.block = block
+    }
+}
+
+public struct Nd7dFileUploadReadyResult: Decodable, Equatable, Sendable {
+    public let uploadId: String
+    public let maxChunkBytes: Int
+    public let acceptsZstd: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case uploadId = "upload_id"
+        case maxChunkBytes = "max_chunk_bytes"
+        case acceptsZstd = "accepts_zstd"
+    }
+}
+
+public struct Nd7dFileUploadCompleteResult: Decodable, Equatable, Sendable {
+    public let path: String
+    public let bytes: UInt64
+    public let sha256: String
+}
+
+public struct Nd7dPasteInputPart: Encodable, Equatable, Sendable {
+    public let type = "paste"
+    public let text: String
+
+    public init(text: String) {
+        self.text = text
+    }
+}
+
+public struct Nd7dBlockInputPasteParams: Encodable, Equatable, Sendable {
+    public let block: String
+    public let parts: [Nd7dPasteInputPart]
+
+    public init(block: String, text: String) {
+        self.block = block
+        self.parts = [Nd7dPasteInputPart(text: text)]
+    }
+}
+
+public struct Nd7dBlockInputResult: Decodable, Equatable, Sendable {
+    public let bytesWritten: Int
+
+    enum CodingKeys: String, CodingKey {
+        case bytesWritten = "bytes_written"
+    }
 }

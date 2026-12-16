@@ -2304,6 +2304,145 @@ public final class Nd7dBackend: Nd7Backend {
         return sessions[p.session].host
     }
 
+    public func hostName(forBlock block: BlockID) -> String? {
+        hostForBlock(block)
+    }
+
+    public func uploadFiles(
+        _ items: [RemoteUploadItem],
+        toBlock block: BlockID,
+        onProgress: (@MainActor (RemoteUploadProgress) -> Void)?,
+        completion: @escaping @MainActor (Result<[String], Error>) -> Void
+    ) {
+        guard !items.isEmpty else {
+            completion(.success([]))
+            return
+        }
+        guard let targetHost = hostForBlock(block) else {
+            // Clean up any temporary local snapshots before returning.
+            for item in items {
+                if case let .fileURL(url, deleteAfterUpload) = item.source, deleteAfterUpload {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+            completion(.failure(Nd7dFileUploadError.noRemoteHost))
+            return
+        }
+
+        let sockPath = socketPath
+        let totalFiles = items.count
+        let uploadQueue = remoteRpcQueue
+
+        uploadQueue.async { [weak self] in
+            // Upload up to 3 files concurrently while preserving original drop order.
+            final class SharedUploadState: @unchecked Sendable {
+                let lock = NSLock()
+                var paths: [String?]
+                var firstError: Error?
+                init(count: Int) {
+                    self.paths = Array(repeating: nil, count: count)
+                }
+            }
+
+            let state = SharedUploadState(count: totalFiles)
+            let sem = DispatchSemaphore(value: 3)
+            let group = DispatchGroup()
+
+            for (idx, item) in items.enumerated() {
+                group.enter()
+                sem.wait()
+                uploadQueue.async {
+                    defer {
+                        sem.signal()
+                        group.leave()
+                    }
+                    let alreadyFailed = state.lock.withLock { state.firstError != nil }
+                    if alreadyFailed {
+                        if case let .fileURL(url, deleteAfterUpload) = item.source, deleteAfterUpload {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                        return
+                    }
+                    do {
+                        let res = try Nd7dFileUploader.upload(
+                            socketPath: sockPath,
+                            host: targetHost,
+                            item: item,
+                            blockID: block,
+                            onProgress: { sent, total in
+                                guard let onProgress else { return }
+                                let snap = RemoteUploadProgress(
+                                    fileIndex: idx,
+                                    totalFiles: totalFiles,
+                                    filename: item.filename,
+                                    bytesSent: sent,
+                                    totalBytes: total
+                                )
+                                DispatchQueue.main.async {
+                                    MainActor.assumeIsolated {
+                                        onProgress(snap)
+                                    }
+                                }
+                            }
+                        )
+                        state.lock.withLock {
+                            state.paths[idx] = res.path
+                        }
+                    } catch {
+                        state.lock.withLock {
+                            if state.firstError == nil {
+                                state.firstError = error
+                            }
+                        }
+                    }
+                }
+            }
+
+            group.wait()
+
+            let (resolvedPaths, failure) = state.lock.withLock {
+                (state.paths.compactMap { $0 }, state.firstError)
+            }
+
+            if let failure {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        completion(.failure(failure))
+                    }
+                }
+                return
+            }
+
+            // Inject the shell-escaped remote paths into the pinned target block via
+            // `block.input` (`InputPart::Paste`), respecting server-side bracketed paste
+            // even if the user switched tabs while the upload was in flight.
+            let formatted = resolvedPaths
+                .map(Nd7dFileUploader.shellEscapePOSIXPath)
+                .joined(separator: " ") + " "
+
+            do {
+                let _: Nd7dBlockInputResult = try Self.callEphemeral(
+                    socketPath: sockPath,
+                    method: "block.input",
+                    params: Nd7dBlockInputPasteParams(block: block.rawValue, text: formatted),
+                    host: targetHost
+                )
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        _ = self
+                        completion(.success(resolvedPaths))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        completion(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
     private func currentBlock(_ block: BlockID) -> Block? {
         guard let place = place(ofBlock: block) else { return nil }
         return sessions[place.session].windows[place.window].blocks[block]

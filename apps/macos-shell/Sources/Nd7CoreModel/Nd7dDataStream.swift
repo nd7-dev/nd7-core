@@ -165,7 +165,7 @@ public final class Nd7dDataStream: @unchecked Sendable {
                         ) {
                             self.onLinkStatus?(status)
                         }
-                    case .input, .resize:
+                    case .input, .resize, .fileChunk, .fileChunkZstd, .fileEnd:
                         break
                     }
                 } catch {
