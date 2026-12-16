@@ -543,6 +543,35 @@ pub struct DataAttachResult {
     pub delta_resumed: bool,
 }
 
+// --- File staging / streaming upload (owner-only) ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FileUploadParams {
+    /// Original filename (sanitized server-side; extension preserved for agent MIME detection).
+    pub filename: String,
+    /// Exact uncompressed byte length of the file to be streamed.
+    pub size: u64,
+    /// Lowercase 64-char hex SHA-256 of the uncompressed file bytes.
+    pub sha256: String,
+    /// Optional target block ID (recorded in audit logs for attribution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<BlockId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FileUploadReadyResult {
+    pub upload_id: String,
+    pub max_chunk_bytes: usize,
+    pub accepts_zstd: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FileUploadCompleteResult {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
 // --- Remote hosts & Edge Hub (Aim Roam, owner-only) ---
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -960,6 +989,10 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
             "remote.revoke_all",
             "Immediately close all active remote QUIC connections and revoke all in-memory resume credentials (owner only).",
         ),
+        doc::<FileUploadParams, FileUploadCompleteResult>(
+            "file.upload",
+            "Stream a local file over binary frames (0x09/0x0A/0x0B) into the host's private staging directory with SHA-256 verification (owner only).",
+        ),
     ]
 }
 
@@ -998,6 +1031,7 @@ mod tests {
             docs.iter()
                 .any(|m| m.name == "permission.issue_delegate_token")
         );
+        assert!(docs.iter().any(|m| m.name == "file.upload"));
     }
 
     #[test]

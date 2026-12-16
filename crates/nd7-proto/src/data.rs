@@ -1,5 +1,6 @@
-//! Binary data-plane framing (`0x01`..`0x08`), designed for batching,
-//! negotiated zstd compression, viewport flood resync, and minimal copies.
+//! Binary data-plane framing (`0x01`..`0x0B`), designed for batching,
+//! negotiated zstd compression, viewport flood resync, streaming file uploads,
+//! and minimal copies.
 
 use std::io::{self, Read, Write};
 
@@ -29,6 +30,59 @@ pub const FRAME_PTY_OUTPUT_ZSTD: u8 = 0x06;
 pub const FRAME_VT_VIEWPORT_ZSTD: u8 = 0x07;
 /// Local hub → client: JSON-encoded link status update during transparent stream splicing.
 pub const FRAME_LINK_STATUS: u8 = 0x08;
+/// Client → server: raw file upload chunk (max [`MAX_FILE_CHUNK_BYTES`]).
+pub const FRAME_FILE_CHUNK: u8 = 0x09;
+/// Client → server: zstd-compressed file upload chunk (uncompressed max [`MAX_FILE_CHUNK_BYTES`]).
+pub const FRAME_FILE_CHUNK_ZSTD: u8 = 0x0A;
+/// Client → server: zero-length end-of-file marker committing a `file.upload` stream.
+pub const FRAME_FILE_END: u8 = 0x0B;
+
+/// Maximum uncompressed chunk size for `file.upload` binary frames (256 KiB).
+pub const MAX_FILE_CHUNK_BYTES: usize = 256 * 1024;
+/// Default maximum single-file upload size enforced by `file.upload` (100 MiB).
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Returns `true` when `filename` is likely compressible (skipping zstd for
+/// already-compressed media, image, PDF, and archive formats).
+pub fn should_compress_upload_filename(filename: &str) -> bool {
+    let Some((_, ext)) = filename.rsplit_once('.') else {
+        return true;
+    };
+    !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "heic"
+            | "heif"
+            | "gif"
+            | "avif"
+            | "mp4"
+            | "mov"
+            | "m4v"
+            | "mkv"
+            | "webm"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "7z"
+            | "rar"
+            | "dmg"
+            | "mp3"
+            | "aac"
+            | "m4a"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "woff"
+            | "woff2"
+    )
+}
 
 /// Payload for a [`FRAME_LINK_STATUS`] (`0x08`) frame emitted by local `aimd`'s stream splicer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

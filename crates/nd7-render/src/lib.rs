@@ -6,6 +6,7 @@
 pub mod atlas;
 mod builtin;
 pub mod context;
+pub mod cursor_anim;
 pub mod ffi;
 pub mod font;
 pub mod gpu;
