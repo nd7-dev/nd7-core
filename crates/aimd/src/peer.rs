@@ -110,12 +110,18 @@ pub fn is_descendant_of_verified(peer_pid: u32, ancestor: ProcessIdentity) -> bo
     let Some(anc_start) = ancestor.start else {
         return false;
     };
-    let Some((_, peer_start)) = process_info(peer_pid) else {
-        return false;
-    };
-    // A genuine descendant cannot have started strictly before its ancestor.
-    if peer_start < anc_start {
-        return false;
+    // On Linux `/proc/<pid>/stat` starttime is monotonic ticks since boot, so a
+    // descendant cannot precede its ancestor. On macOS `pbi_start_tvsec` is wall-clock
+    // time and can move backward across NTP steps, so we rely on the exact
+    // `cur_start == anc_start` match when the ancestry walk reaches `ancestor.pid`.
+    #[cfg(target_os = "linux")]
+    {
+        let Some((_, peer_start)) = process_info(peer_pid) else {
+            return false;
+        };
+        if peer_start < anc_start {
+            return false;
+        }
     }
 
     let mut cur = peer_pid;

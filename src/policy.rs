@@ -413,6 +413,12 @@ impl BlockCommandPolicy {
                 sbpl_string(&self.run_dir)
             ));
         }
+        out.push_str(&format!(
+            "(deny {WRITE_OPS} (subpath {ssh}) (subpath {aws}) (subpath {gnupg}))\n",
+            ssh = sbpl_string(&self.home.join(".ssh")),
+            aws = sbpl_string(&self.home.join(".aws")),
+            gnupg = sbpl_string(&self.home.join(".gnupg")),
+        ));
         out.push_str(&base.deny_agent_config());
         out
     }
@@ -547,7 +553,7 @@ pub fn immutable_floor_denial(
     ];
     for (dir, reason) in protected_dirs {
         let dir = canonical_or_join(dir);
-        if canonical_target.starts_with(&dir) {
+        if canonical_target.starts_with(&dir) || dir.starts_with(canonical_target) {
             return Some(reason);
         }
     }
@@ -591,7 +597,10 @@ pub fn immutable_floor_denial(
         ),
     ];
     for (file, reason) in protected_files {
-        if canonical_target == file || canonical_target.starts_with(file) {
+        if canonical_target == file
+            || canonical_target.starts_with(file)
+            || file.starts_with(canonical_target)
+        {
             return Some(reason);
         }
     }
@@ -603,7 +612,10 @@ pub fn immutable_floor_denial(
             &crate::agent_config::expand_tilde(&PathBuf::from(raw_dir), &home)
                 .join("settings.json"),
         );
-        if canonical_target == custom_settings || canonical_target.starts_with(&custom_settings) {
+        if canonical_target == custom_settings
+            || canonical_target.starts_with(&custom_settings)
+            || custom_settings.starts_with(canonical_target)
+        {
             return Some("$CLAUDE_CONFIG_DIR/settings.json is protected by the immutable floor");
         }
     }
@@ -861,6 +873,13 @@ mod tests {
         std::os::unix::fs::symlink(home.join(".claude/settings.json"), &symlink).unwrap();
 
         for denied in [
+            "~",
+            "~/.claude",
+            "~/.codex",
+            "~/.gemini",
+            "~/.config",
+            "~/.local",
+            "~/.local/state",
             "~/.ssh",
             "~/.ssh/authorized_keys",
             "~/.aws",
@@ -889,6 +908,28 @@ mod tests {
                 canon.display()
             );
         }
+
+        // Ancestor of home (e.g. `root`) must also be denied!
+        assert!(immutable_floor_denial(&root, &home, &state, &run_dir).is_some());
+
+        // BlockCommandPolicy must explicitly deny writes to ~/.ssh, ~/.aws, and ~/.gnupg.
+        let bcp = BlockCommandPolicy {
+            project: root.join("workspace"),
+            home: home.clone(),
+            state: state.clone(),
+            tmp: PathBuf::from("/private/tmp"),
+            run_dir: run_dir.clone(),
+            owner_sock: run_dir.join("owner.sock"),
+            block_sock: run_dir.join("aimd.sock"),
+            grants: Vec::new(),
+        };
+        let rendered = bcp.render();
+        assert!(rendered.contains(&format!(
+            "(deny {WRITE_OPS} (subpath {}) (subpath {}) (subpath {}))",
+            sbpl_string(&home.join(".ssh")),
+            sbpl_string(&home.join(".aws")),
+            sbpl_string(&home.join(".gnupg")),
+        )));
 
         // Symlink resolving to ~/.claude/settings.json is also denied.
         let canon_link =
