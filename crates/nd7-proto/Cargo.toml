@@ -1,6 +1,6 @@
 [package]
 name = "nd7-proto"
-version = "0.1.0-canary.7"
+version = "0.1.0-canary.8"
 edition = "2024"
 license = "MIT"
 description = "Wire protocol types, JSON schemas, and blocking Unix socket client for aimd"
