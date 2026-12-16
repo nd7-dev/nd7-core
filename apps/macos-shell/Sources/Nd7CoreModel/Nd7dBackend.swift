@@ -18,6 +18,7 @@ public final class Nd7dBackend: Nd7Backend {
     public private(set) var auditEntries: [AuditEntry] = []
     public private(set) var pendingPermissions: [PermissionRequest] = []
     public private(set) var remoteHosts: [RemoteHostInfo] = []
+    public private(set) var hiddenSSHHosts: [String] = []
     public private(set) var blockLinkStatus: [BlockID: RemoteHostLinkStatus] = [:]
 
     /// Live `[sandbox]` configuration synced from `AppSettings` / `config.toml`.
@@ -35,6 +36,7 @@ public final class Nd7dBackend: Nd7Backend {
 
     public let runDir: URL
     public let socketPath: String
+    public let hostsConfigURL: URL
     public private(set) var serverVersion: Nd7dServerVersionResult
 
     @ObservationIgnored private let controlClient: Nd7dControlClient
@@ -133,10 +135,12 @@ public final class Nd7dBackend: Nd7Backend {
         runDir: URL = Nd7dLocator.resolveRunDir(),
         shellPath: String? = nil,
         autostart: Bool = true,
-        timeoutSeconds: Double = 5.0
+        timeoutSeconds: Double = 5.0,
+        hostsConfigURL: URL = AimHostsConfig.defaultURL()
     ) throws {
         self.runDir = runDir
         self.socketPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+        self.hostsConfigURL = hostsConfigURL
         self.shellPath = shellPath
 
         if autostart {
@@ -2049,7 +2053,9 @@ public final class Nd7dBackend: Nd7Backend {
     public func refreshRemoteHosts() {
         guard !disconnected else { return }
         let sockPath = socketPath
+        let configURL = hostsConfigURL
         remoteRpcQueue.async { [weak self] in
+            let ignored = AimHostsConfig.loadIgnoredSSHHosts(from: configURL)
             do {
                 let res: Nd7dHostListResult = try Self.callEphemeral(
                     socketPath: sockPath,
@@ -2061,6 +2067,9 @@ public final class Nd7dBackend: Nd7Backend {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self, !self.disconnected else { return }
+                        if self.hiddenSSHHosts != ignored {
+                            self.hiddenSSHHosts = ignored
+                        }
                         if self.remoteHosts != mapped {
                             self.remoteHosts = mapped
                         }
@@ -2069,6 +2078,14 @@ public final class Nd7dBackend: Nd7Backend {
                 }
             } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
                 // Older aimd without Aim Roam remote host RPCs: stay silently local-only.
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.disconnected else { return }
+                        if self.hiddenSSHHosts != ignored {
+                            self.hiddenSSHHosts = ignored
+                        }
+                    }
+                }
             } catch {
                 // Transient local socket error; next poll recovers.
             }
@@ -2364,27 +2381,93 @@ public final class Nd7dBackend: Nd7Backend {
         name: String,
         sshTarget: String,
         autoconnect: Bool = false,
+        quicHost: String? = nil,
+        quicPort: UInt16? = nil,
+        tags: [String] = [],
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        performAddRemoteHost(
+            name: name,
+            sshTarget: sshTarget,
+            autoconnect: autoconnect,
+            quicHost: quicHost,
+            quicPort: quicPort,
+            tags: tags,
+            refreshOnSuccess: true,
+            completion: completion
+        )
+    }
+
+    public func updateRemoteHost(
+        originalName: String,
+        name: String,
+        sshTarget: String,
+        autoconnect: Bool = false,
+        quicHost: String? = nil,
+        quicPort: UInt16? = nil,
+        tags: [String] = [],
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
     ) {
         guard !disconnected else { return }
-        struct Params: Encodable {
-            let name: String
-            let ssh_target: String
-            let autoconnect: Bool
+        let trimmedOriginal = originalName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNew = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRename = !trimmedOriginal.isEmpty && trimmedOriginal != trimmedNew
+        performAddRemoteHost(
+            name: trimmedNew,
+            sshTarget: sshTarget,
+            autoconnect: autoconnect,
+            quicHost: quicHost,
+            quicPort: quicPort,
+            tags: tags,
+            refreshOnSuccess: !isRename
+        ) { [weak self] result in
+            switch result {
+            case let .success(updated):
+                if let self, isRename {
+                    self.removeRemoteHost(trimmedOriginal)
+                }
+                completion?(.success(updated))
+            case let .failure(error):
+                completion?(.failure(error))
+            }
         }
+    }
+
+    private func performAddRemoteHost(
+        name: String,
+        sshTarget: String,
+        autoconnect: Bool,
+        quicHost: String?,
+        quicPort: UInt16?,
+        tags: [String],
+        refreshOnSuccess: Bool,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
+    ) {
+        guard !disconnected else { return }
+        let params = Nd7dHostAddParams(
+            name: name,
+            sshTarget: sshTarget,
+            autoconnect: autoconnect,
+            quicHost: quicHost,
+            quicPort: quicPort,
+            tags: tags
+        )
         let client = controlClient
         refreshQueue.async { [weak self] in
             do {
                 let view: Nd7dHostStatusView = try client.call(
                     "host.add",
-                    params: Params(name: name, ssh_target: sshTarget, autoconnect: autoconnect)
+                    params: params
                 )
                 let model = view.toModel()
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self, !self.disconnected else { return }
                         self.upsertRemoteHost(model)
-                        self.refreshRemoteHosts()
+                        self.hiddenSSHHosts.removeAll { $0 == model.name }
+                        if refreshOnSuccess {
+                            self.refreshRemoteHosts()
+                        }
                         completion?(.success(model))
                     }
                 }
@@ -2408,6 +2491,42 @@ public final class Nd7dBackend: Nd7Backend {
             let _: Nd7dHostRemoveResult? = try? client.call(
                 "host.remove", params: Params(name: name)
             )
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.refreshRemoteHosts()
+                }
+            }
+        }
+    }
+
+    public func restoreHiddenSSHHost(_ name: String) {
+        guard !disconnected else { return }
+        hiddenSSHHosts.removeAll { $0 == name }
+        let configURL = hostsConfigURL
+        remoteRpcQueue.async { [weak self] in
+            do {
+                try AimHostsConfig.unhideSSHHost(name, at: configURL)
+            } catch {
+                fputs("aim: failed to unhide SSH host '\(name)': \(error.localizedDescription)\n", stderr)
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.refreshRemoteHosts()
+                }
+            }
+        }
+    }
+
+    public func restoreAllHiddenSSHHosts() {
+        guard !disconnected else { return }
+        hiddenSSHHosts.removeAll()
+        let configURL = hostsConfigURL
+        remoteRpcQueue.async { [weak self] in
+            do {
+                try AimHostsConfig.unhideAllSSHHosts(at: configURL)
+            } catch {
+                fputs("aim: failed to unhide SSH hosts: \(error.localizedDescription)\n", stderr)
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self?.refreshRemoteHosts()

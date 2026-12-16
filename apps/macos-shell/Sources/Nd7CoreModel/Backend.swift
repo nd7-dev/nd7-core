@@ -230,6 +230,9 @@ public protocol Nd7Backend: AnyObject {
     /// Known remote hosts (configured, active, and discovered from `~/.ssh/config`).
     var remoteHosts: [RemoteHostInfo] { get }
 
+    /// `~/.ssh/config` aliases currently hidden via `ignored_ssh_hosts` in `hosts.toml`.
+    var hiddenSSHHosts: [String] { get }
+
     /// Live per-block link status updates (`0x08 FRAME_LINK_STATUS`) for remote panes.
     var blockLinkStatus: [BlockID: RemoteHostLinkStatus] { get }
 
@@ -251,16 +254,39 @@ public protocol Nd7Backend: AnyObject {
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
     )
 
-    /// Persists a named remote host entry in `~/.config/aim/hosts.toml`.
+    /// Persists (or updates) a named remote host entry in `~/.config/aim/hosts.toml`.
     func addRemoteHost(
         name: String,
         sshTarget: String,
         autoconnect: Bool,
+        quicHost: String?,
+        quicPort: UInt16?,
+        tags: [String],
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
     )
 
-    /// Disconnects and removes a persisted remote host from `hosts.toml`.
+    /// Updates an existing remote host entry (saving via `host.add` and removing
+    /// `originalName` after `host.add` succeeds when renaming aliases).
+    func updateRemoteHost(
+        originalName: String,
+        name: String,
+        sshTarget: String,
+        autoconnect: Bool,
+        quicHost: String?,
+        quicPort: UInt16?,
+        tags: [String],
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
+    )
+
+    /// Disconnects and removes a persisted remote host from `hosts.toml`
+    /// (or hides an `~/.ssh/config`-discovered alias via `ignored_ssh_hosts`).
     func removeRemoteHost(_ name: String)
+
+    /// Unhides a single previously hidden `~/.ssh/config` alias and refreshes remote hosts.
+    func restoreHiddenSSHHost(_ name: String)
+
+    /// Unhides all previously hidden `~/.ssh/config` aliases and refreshes remote hosts.
+    func restoreAllHiddenSSHHosts()
 
     /// Creates a new session on a specific host (`nil` = `This Mac`).
     @discardableResult
@@ -334,6 +360,7 @@ public extension Nd7Backend {
     func swapBlocks(_ a: BlockID, _ b: BlockID, in window: WindowID) {}
 
     var remoteHosts: [RemoteHostInfo] { [] }
+    var hiddenSSHHosts: [String] { [] }
     var blockLinkStatus: [BlockID: RemoteHostLinkStatus] { [:] }
     func refreshRemoteHosts() {}
     func connectRemoteHost(
@@ -353,11 +380,28 @@ public extension Nd7Backend {
         name: String,
         sshTarget: String,
         autoconnect: Bool = false,
+        quicHost: String? = nil,
+        quicPort: UInt16? = nil,
+        tags: [String] = [],
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        completion?(.failure(Nd7dWireError.invalidData("remote hosts unavailable on local backend")))
+    }
+    func updateRemoteHost(
+        originalName: String,
+        name: String,
+        sshTarget: String,
+        autoconnect: Bool = false,
+        quicHost: String? = nil,
+        quicPort: UInt16? = nil,
+        tags: [String] = [],
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
     ) {
         completion?(.failure(Nd7dWireError.invalidData("remote hosts unavailable on local backend")))
     }
     func removeRemoteHost(_ name: String) {}
+    func restoreHiddenSSHHost(_ name: String) {}
+    func restoreAllHiddenSSHHosts() {}
     func consumeReplacedWindowID(for windowID: WindowID) -> WindowID? { nil }
 
     func hostName(forBlock block: BlockID) -> String? { nil }

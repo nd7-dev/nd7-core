@@ -1055,6 +1055,63 @@ public struct Nd7dHostRemoveResult: Decodable, Equatable, Sendable {
     public let name: String
 }
 
+/// Wire parameters for `host.add` RPC (`HostAddParams` in `nd7-proto`).
+public struct Nd7dHostAddParams: Encodable, Equatable, Sendable {
+    public let name: String
+    public let sshTarget: String
+    public let autoconnect: Bool
+    public let quicHost: String?
+    public let quicPort: UInt16?
+    public let tags: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case sshTarget = "ssh_target"
+        case autoconnect
+        case quicHost = "quic_host"
+        case quicPort = "quic_port"
+        case tags
+    }
+
+    public init(
+        name: String,
+        sshTarget: String,
+        autoconnect: Bool = false,
+        quicHost: String? = nil,
+        quicPort: UInt16? = nil,
+        tags: [String] = []
+    ) {
+        self.name = name
+        self.sshTarget = sshTarget
+        self.autoconnect = autoconnect
+        let trimmedQuicHost = quicHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.quicHost = (trimmedQuicHost?.isEmpty == false) ? trimmedQuicHost : nil
+        self.quicPort = quicPort
+        var seen: Set<String> = []
+        self.tags = tags.compactMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return nil }
+            return trimmed
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(name, forKey: .name)
+        try container.encode(sshTarget, forKey: .sshTarget)
+        try container.encode(autoconnect, forKey: .autoconnect)
+        if let quicHost {
+            try container.encode(quicHost, forKey: .quicHost)
+        }
+        if let quicPort {
+            try container.encode(quicPort, forKey: .quicPort)
+        }
+        if !tags.isEmpty {
+            try container.encode(tags, forKey: .tags)
+        }
+    }
+}
+
 // MARK: - Streaming File Upload & Paste Input Wire DTOs
 
 public struct Nd7dFileUploadParams: Encodable, Equatable, Sendable {
