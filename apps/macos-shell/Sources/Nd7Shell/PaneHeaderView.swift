@@ -240,7 +240,16 @@ public final class PaneHeaderView: NSView {
 
     /// Enabled by `PaneLayoutView` when the window contains multiple visible
     /// split panes so dragging a pane header swaps it with a sibling pane.
-    public var isDraggable: Bool = false
+    public var isDraggable: Bool = false {
+        didSet {
+            if !isDraggable {
+                cancelActiveDragIfNeeded()
+            }
+        }
+    }
+
+    /// Whether a header drag-to-swap gesture is currently active.
+    public var isDraggingActive: Bool { isDraggingPane }
 
     public var currentTitle: String { titleField.stringValue }
     public var programKind: ProgramKind { currentProgram }
@@ -294,6 +303,7 @@ public final class PaneHeaderView: NSView {
     private var showFocusBar = false
     private var dragOriginInWindow: NSPoint?
     private var isDraggingPane = false
+    private var didPushDragCursor = false
     private static let dragActivationDistance: CGFloat = 6
 
     public override init(frame frameRect: NSRect) {
@@ -386,11 +396,32 @@ public final class PaneHeaderView: NSView {
         )?.withSymbolConfiguration(.init(pointSize: 11, weight: .regular))
     }
 
+    private func isInteractiveChipHit(at locationInWindow: NSPoint) -> Bool {
+        let localPoint = convert(locationInWindow, from: nil)
+        if !remoteChip.isHidden {
+            let chipFrame = convert(remoteChip.bounds, from: remoteChip)
+            if chipFrame.contains(localPoint) {
+                return true
+            }
+        }
+        if !badgeGlass.isHidden {
+            let badgeFrame = convert(badgeGlass.bounds, from: badgeGlass)
+            if badgeFrame.contains(localPoint) {
+                return true
+            }
+        }
+        return false
+    }
+
     public override func mouseDown(with event: NSEvent) {
-        onClick?()
-        if event.clickCount == 2 {
+        if isInteractiveChipHit(at: event.locationInWindow) {
             dragOriginInWindow = nil
             isDraggingPane = false
+            return
+        }
+        onClick?()
+        if event.clickCount == 2 {
+            cancelActiveDragIfNeeded()
             window?.performZoom(nil)
             return
         }
@@ -410,7 +441,10 @@ public final class PaneHeaderView: NSView {
             let dist = hypot(loc.x - origin.x, loc.y - origin.y)
             guard dist >= Self.dragActivationDistance else { return }
             isDraggingPane = true
-            NSCursor.closedHand.push()
+            if !didPushDragCursor {
+                NSCursor.closedHand.push()
+                didPushDragCursor = true
+            }
             onDragBegin?()
         }
         onDragMove?(loc)
@@ -418,7 +452,10 @@ public final class PaneHeaderView: NSView {
 
     public override func mouseUp(with event: NSEvent) {
         if isDraggingPane {
-            NSCursor.pop()
+            if didPushDragCursor {
+                NSCursor.pop()
+                didPushDragCursor = false
+            }
             isDraggingPane = false
             dragOriginInWindow = nil
             onDragEnd?(event.locationInWindow)
@@ -428,14 +465,41 @@ public final class PaneHeaderView: NSView {
         super.mouseUp(with: event)
     }
 
+    public override func rightMouseDown(with event: NSEvent) {
+        cancelActiveDragIfNeeded()
+        super.rightMouseDown(with: event)
+    }
+
+    public override func cancelOperation(_ sender: Any?) {
+        cancelActiveDragIfNeeded()
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            cancelActiveDragIfNeeded()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    public override func viewWillMove(toSuperview newSuperview: NSView?) {
+        if newSuperview == nil {
+            cancelActiveDragIfNeeded()
+        }
+        super.viewWillMove(toSuperview: newSuperview)
+    }
+
     public func cancelActiveDragIfNeeded() {
-        guard isDraggingPane || dragOriginInWindow != nil else { return }
-        if isDraggingPane {
+        guard isDraggingPane || dragOriginInWindow != nil || didPushDragCursor else { return }
+        let wasDragging = isDraggingPane
+        isDraggingPane = false
+        dragOriginInWindow = nil
+        if didPushDragCursor {
             NSCursor.pop()
-            isDraggingPane = false
+            didPushDragCursor = false
+        }
+        if wasDragging {
             onDragCancel?()
         }
-        dragOriginInWindow = nil
     }
 
     func setEmphasized(_ emphasized: Bool, showFocusBar: Bool = false) {

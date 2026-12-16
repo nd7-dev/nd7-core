@@ -87,6 +87,11 @@ public final class PaneLayoutView: NSView {
     /// Number of departing pane cards currently finishing a crossfade behind live panes.
     public var activeDepartingCardCount: Int { departingCards.count }
 
+    /// Whether a split-pane header drag-to-swap is currently in progress.
+    public var isPaneDragActive: Bool {
+        draggingBlock != nil || swapOverlayView != nil || dragGhostPill != nil
+    }
+
     /// Internal breathing room inside each pane around the terminal canvas.
     private var contentPadding: CGFloat = 8
     /// Live terminal background opacity (`0.0..=1.0`).
@@ -178,7 +183,15 @@ public final class PaneLayoutView: NSView {
                 ? 0.18 * animationStyle.durationMultiplier
                 : 0.16 * animationStyle.durationMultiplier)
 
+        if isWindowSwitch {
+            cancelPaneDrag()
+        }
+
         for (block, card) in cards where panes[block] == nil {
+            card.header.cancelActiveDragIfNeeded()
+            if draggingBlock == block {
+                cancelPaneDrag()
+            }
             if !card.findBar.isHidden || !card.findBar.currentQuery.isEmpty {
                 card.findBar.isHidden = true
                 self.panes[block]?.clearSearch()
@@ -390,11 +403,21 @@ public final class PaneLayoutView: NSView {
     /// DECSET 1004 focus reporting (`CSI I` / `CSI O`) accurately reflects when
     /// the user switches to another app (e.g., Chrome) and back.
     public func setWindowFocused(_ focused: Bool) {
+        if !focused {
+            cancelPaneDrag()
+        }
         guard isWindowFocused != focused else { return }
         isWindowFocused = focused
         for (id, pane) in panes {
             pane.setSurfaceFocus(focused && id == focusedBlock)
         }
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            cancelPaneDrag()
+        }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     /// Gives one pane the focus and takes it from the rest.
@@ -963,20 +986,26 @@ public final class PaneLayoutView: NSView {
         }
     }
 
-    private func cancelPaneDrag() {
-        if let block = draggingBlock, let card = cards[block] {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.16
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                card.animator().alphaValue = 1.0
-            }
-        }
+    public func cancelPaneDrag() {
+        let activeBlock = draggingBlock
         draggingBlock = nil
         hoveredSwapTarget = nil
         swapOverlayView?.removeFromSuperview()
         swapOverlayView = nil
         dragGhostPill?.removeFromSuperview()
         dragGhostPill = nil
+
+        if let block = activeBlock, let card = cards[block] {
+            card.header.cancelActiveDragIfNeeded()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                card.animator().alphaValue = 1.0
+            }
+        }
+        for card in cards.values {
+            card.header.cancelActiveDragIfNeeded()
+        }
     }
 }
 
