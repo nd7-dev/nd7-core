@@ -344,6 +344,8 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
     state.remote_hub.shutdown().await;
     let _ = state.quic_server.revoke_all();
     state.shutdown_all_blocks();
+    let audit = Arc::clone(&state.audit);
+    let _ = tokio::task::spawn_blocking(move || audit.flush(Duration::from_secs(1))).await;
     listeners.unlink_sockets();
     Ok(())
 }
