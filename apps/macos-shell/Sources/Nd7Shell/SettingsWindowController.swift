@@ -1590,6 +1590,8 @@ private struct SandboxSettingsPane: View {
     @State private var newWorkspaceSandboxed = true
     @State private var expandedLauncherID: String?
     @State private var envDrafts: [String: String] = [:]
+    @State private var idDrafts: [String: String] = [:]
+    @FocusState private var focusedLauncherIDField: String?
 
     private static let agentRows: [(key: String, title: String, icon: ProgramKind)] = [
         ("antigravity", "Antigravity (agy)", .antigravity),
@@ -1841,6 +1843,8 @@ private struct SandboxSettingsPane: View {
                 Button("Reset Built-ins") {
                     settings.launchers = AimConfig.PaneLauncher.builtInDefaults
                     expandedLauncherID = nil
+                    envDrafts.removeAll()
+                    idDrafts.removeAll()
                 }
             }
         }
@@ -1871,6 +1875,7 @@ private struct SandboxSettingsPane: View {
                                 .truncationMode(.middle)
                             Spacer()
                             Button {
+                                guard paths.wrappedValue.indices.contains(idx) else { return }
                                 paths.wrappedValue.remove(at: idx)
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -1944,10 +1949,15 @@ private struct SandboxSettingsPane: View {
                 }
                 Button(isExpanded ? "Done" : "Edit") {
                     if isExpanded {
+                        commitLauncherIDDraft(for: launcher.id, revertIfInvalid: true)
                         envDrafts.removeValue(forKey: launcher.id)
                         expandedLauncherID = nil
                     } else {
+                        if let previous = expandedLauncherID, previous != launcher.id {
+                            commitLauncherIDDraft(for: previous, revertIfInvalid: true)
+                        }
                         envDrafts[launcher.id] = formatEnv(launcher.env)
+                        idDrafts[launcher.id] = launcher.id
                         expandedLauncherID = launcher.id
                     }
                 }
@@ -1956,6 +1966,9 @@ private struct SandboxSettingsPane: View {
                     if expandedLauncherID == launcher.id {
                         expandedLauncherID = nil
                     }
+                    envDrafts.removeValue(forKey: launcher.id)
+                    idDrafts.removeValue(forKey: launcher.id)
+                    guard settings.launchers.indices.contains(index) else { return }
                     settings.launchers.remove(at: index)
                 } label: {
                     Image(systemName: "trash")
@@ -1972,7 +1985,7 @@ private struct SandboxSettingsPane: View {
                             Text("Name")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.secondary)
-                            TextField("Claude Personal", text: launcherBinding(index, \.name))
+                            TextField("Claude Personal", text: launcherBinding(index, \.name, fallback: launcher.name))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 12))
                         }
@@ -1980,23 +1993,32 @@ private struct SandboxSettingsPane: View {
                             Text("Config ID")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.secondary)
+                            let draftValue = idDrafts[launcher.id] ?? launcher.id
+                            let validation = LauncherIDValidator.validate(
+                                draftValue,
+                                currentID: launcher.id,
+                                existingIDs: settings.launchers.map(\.id)
+                            )
                             TextField("claudep", text: Binding(
-                                get: { settings.launchers[safe: index]?.id ?? launcher.id },
-                                set: { raw in
-                                    let sanitized = sanitizeLauncherID(raw)
-                                    guard !sanitized.isEmpty, settings.launchers.indices.contains(index) else { return }
-                                    let duplicate = settings.launchers.enumerated().contains { $0.offset != index && $0.element.id == sanitized }
-                                    guard !duplicate else { return }
-                                    let oldID = settings.launchers[index].id
-                                    settings.launchers[index].id = sanitized
-                                    if let draft = envDrafts.removeValue(forKey: oldID) {
-                                        envDrafts[sanitized] = draft
-                                    }
-                                    expandedLauncherID = sanitized
-                                }
+                                get: { idDrafts[launcher.id] ?? launcher.id },
+                                set: { idDrafts[launcher.id] = $0 }
                             ))
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
+                            .focused($focusedLauncherIDField, equals: launcher.id)
+                            .onSubmit {
+                                commitLauncherIDDraft(for: launcher.id, revertIfInvalid: false)
+                            }
+                            .onChange(of: focusedLauncherIDField) { oldValue, newValue in
+                                if let previous = oldValue, previous == launcher.id, newValue != previous {
+                                    commitLauncherIDDraft(for: previous, revertIfInvalid: false)
+                                }
+                            }
+                            if let errorMessage = validation.errorMessage {
+                                Text(errorMessage)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.red)
+                            }
                         }
                     }
 
@@ -2005,7 +2027,7 @@ private struct SandboxSettingsPane: View {
                             Text("Command")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.secondary)
-                            TextField("claude", text: launcherBinding(index, \.command))
+                            TextField("claude", text: launcherBinding(index, \.command, fallback: launcher.command))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 12, design: .monospaced))
                         }
@@ -2035,7 +2057,7 @@ private struct SandboxSettingsPane: View {
                             Text("Icon")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.secondary)
-                            Picker("Icon", selection: launcherBinding(index, \.icon)) {
+                            Picker("Icon", selection: launcherBinding(index, \.icon, fallback: launcher.icon)) {
                                 ForEach(Self.launcherIconChoices, id: \.kind) { choice in
                                     Text(choice.label).tag(choice.kind)
                                 }
@@ -2044,7 +2066,7 @@ private struct SandboxSettingsPane: View {
                             .frame(width: 135)
                         }
                         Spacer()
-                        Toggle("Start Sandboxed", isOn: launcherBinding(index, \.sandboxed))
+                        Toggle("Start Sandboxed", isOn: launcherBinding(index, \.sandboxed, fallback: launcher.sandboxed))
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .font(.system(size: 12))
@@ -2074,15 +2096,45 @@ private struct SandboxSettingsPane: View {
 
     private func launcherBinding<T>(
         _ index: Int,
-        _ keyPath: WritableKeyPath<AimConfig.PaneLauncher, T>
+        _ keyPath: WritableKeyPath<AimConfig.PaneLauncher, T>,
+        fallback: T
     ) -> Binding<T> {
         Binding(
-            get: { settings.launchers[index][keyPath: keyPath] },
+            get: { settings.launchers[safe: index]?[keyPath: keyPath] ?? fallback },
             set: { newValue in
                 guard settings.launchers.indices.contains(index) else { return }
                 settings.launchers[index][keyPath: keyPath] = newValue
             }
         )
+    }
+
+    private func commitLauncherIDDraft(for currentID: String, revertIfInvalid: Bool) {
+        guard let raw = idDrafts[currentID] else { return }
+        guard let index = settings.launchers.firstIndex(where: { $0.id == currentID }) else {
+            idDrafts.removeValue(forKey: currentID)
+            return
+        }
+        switch LauncherIDValidator.validate(
+            raw,
+            currentID: currentID,
+            existingIDs: settings.launchers.map(\.id)
+        ) {
+        case let .valid(sanitized):
+            idDrafts.removeValue(forKey: currentID)
+            if sanitized != currentID {
+                settings.launchers[index].id = sanitized
+                if let draft = envDrafts.removeValue(forKey: currentID) {
+                    envDrafts[sanitized] = draft
+                }
+                if expandedLauncherID == currentID {
+                    expandedLauncherID = sanitized
+                }
+            }
+        case .empty, .duplicate:
+            if revertIfInvalid {
+                idDrafts.removeValue(forKey: currentID)
+            }
+        }
     }
 
     private func formatEnv(_ env: [String: String]) -> String {
@@ -2116,17 +2168,42 @@ private struct SandboxSettingsPane: View {
         )
     }
 
-    private func sanitizeLauncherID(_ raw: String) -> String {
-        let lower = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(lower.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
-    }
-
     private func nextUniqueLauncherID(base: String) -> String {
         let existing = Set(settings.launchers.map(\.id))
         if !existing.contains(base) { return base }
         var n = 2
         while existing.contains("\(base)_\(n)") { n += 1 }
         return "\(base)_\(n)"
+    }
+}
+
+enum LauncherIDValidator {
+    enum Result: Equatable {
+        case valid(String)
+        case empty
+        case duplicate(String)
+
+        var errorMessage: String? {
+            switch self {
+            case .valid: nil
+            case .empty: "Config ID cannot be empty"
+            case let .duplicate(id): "Config ID \"\(id)\" is already in use"
+            }
+        }
+    }
+
+    static func sanitize(_ raw: String) -> String {
+        let lower = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(lower.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
+    }
+
+    static func validate(_ raw: String, currentID: String, existingIDs: [String]) -> Result {
+        let sanitized = sanitize(raw)
+        guard !sanitized.isEmpty else { return .empty }
+        if sanitized != currentID && existingIDs.contains(sanitized) {
+            return .duplicate(sanitized)
+        }
+        return .valid(sanitized)
     }
 }
 

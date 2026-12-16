@@ -3,7 +3,7 @@ import Foundation
 import Testing
 
 import Nd7CoreModel
-import Nd7Shell
+@testable import Nd7Shell
 import Nd7TerminalSurface
 
 @MainActor
@@ -325,5 +325,18 @@ struct SettingsAndThemeTests {
         #expect(reloaded.sessionRestoreScrollback)
         #expect(reloaded.sessionRestoreAgents)
         #expect(reloaded.sessionCheckpointIntervalSeconds == 30)
+    }
+
+    @Test func launcherIDValidatorHandlesPrefixTypingAndDuplicates() {
+        let existing = ["claude", "codex", "agent1"]
+        // Typing "claude" while editing "agent1" flags duplicate without mutating the model,
+        // and continuing to "claudep" validates cleanly.
+        #expect(LauncherIDValidator.validate("", currentID: "agent1", existingIDs: existing) == .empty)
+        #expect(LauncherIDValidator.validate("   !!!", currentID: "agent1", existingIDs: existing) == .empty)
+        #expect(LauncherIDValidator.validate("claude", currentID: "agent1", existingIDs: existing) == .duplicate("claude"))
+        #expect(LauncherIDValidator.validate("claudep", currentID: "agent1", existingIDs: existing) == .valid("claudep"))
+        #expect(LauncherIDValidator.validate("Claude-P_2", currentID: "agent1", existingIDs: existing) == .valid("claude-p_2"))
+        // Keeping the row's own current ID is always valid.
+        #expect(LauncherIDValidator.validate("claude", currentID: "claude", existingIDs: existing) == .valid("claude"))
     }
 }
