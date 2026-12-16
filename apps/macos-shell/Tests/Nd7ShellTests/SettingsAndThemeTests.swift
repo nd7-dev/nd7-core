@@ -339,4 +339,11 @@ struct SettingsAndThemeTests {
         // Keeping the row's own current ID is always valid.
         #expect(LauncherIDValidator.validate("claude", currentID: "claude", existingIDs: existing) == .valid("claude"))
     }
+
+    @Test func terminalPreviewFontResolvesFontFamilyNames() {
+        let resolved = TerminalSettingsPane.resolvePreviewNSFont(family: "Menlo", size: 14)
+        #expect(resolved != nil)
+        #expect(resolved?.familyName == "Menlo")
+        #expect(resolved?.pointSize == 14)
+    }
 }

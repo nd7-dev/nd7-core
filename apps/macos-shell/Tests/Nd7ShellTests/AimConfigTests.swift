@@ -645,4 +645,28 @@ struct AimConfigTests {
         #expect(bad.config.session.restore == true)
         #expect(bad.config.session.checkpointIntervalSeconds == 30)
     }
+
+    @Test func allLauncherIconKindsRoundTripThroughTOML() {
+        var config = AimConfig()
+        config.launchers = ProgramKind.allCases.enumerated().map { idx, kind in
+            AimConfig.PaneLauncher(
+                id: "launcher_\(idx)_\(kind.rawValue)",
+                name: "Launcher \(kind.rawValue)",
+                command: "echo",
+                args: [],
+                icon: kind,
+                sandboxed: false,
+                env: [:]
+            )
+        }
+        let written = AimConfig.updatingTOML(AimConfig.defaultTemplate, with: config)
+        let reparsed = AimConfig.parse(written)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(reparsed.config.launchers.count == ProgramKind.allCases.count)
+        let decodedByID = Dictionary(uniqueKeysWithValues: reparsed.config.launchers.map { ($0.id, $0) })
+        for original in config.launchers {
+            #expect(decodedByID[original.id]?.icon == original.icon)
+        }
+    }
 }

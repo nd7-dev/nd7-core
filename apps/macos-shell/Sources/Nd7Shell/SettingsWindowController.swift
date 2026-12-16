@@ -718,7 +718,7 @@ private struct ThemePreviewCard: View {
     }
 }
 
-private struct TerminalSettingsPane: View {
+struct TerminalSettingsPane: View {
     @Bindable var settings: AppSettings
     private let families = AppSettings.availableMonospaceFamilies()
 
@@ -911,9 +911,14 @@ private struct TerminalSettingsPane: View {
         }
     }
 
+    static func resolvePreviewNSFont(family: String, size: CGFloat) -> NSFont? {
+        NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: size)
+            ?? NSFont(name: family, size: size)
+    }
+
     private var previewFont: Font {
         let size = CGFloat(min(settings.fontSize, 22))
-        if let custom = NSFont(name: settings.fontFamily, size: size) {
+        if let custom = Self.resolvePreviewNSFont(family: settings.fontFamily, size: size) {
             return Font(custom)
         }
         return .system(size: size, design: .monospaced)

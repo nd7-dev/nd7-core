@@ -2078,22 +2078,23 @@ extension AimConfig {
         case "bash": return .bash
         case "zsh": return .zsh
         case "fish": return .fish
+        case "neovim", "nvim": return .neovim
+        case "vim": return .vim
+        case "git": return .git
+        case "ssh": return .ssh
+        case "docker": return .docker
+        case "rust", "cargo", "rustc": return .rust
+        case "python", "python3": return .python
+        case "node", "nodejs": return .node
+        case "go", "golang": return .go
+        case "monitor": return .monitor
+        case "pager": return .pager
         default: return .shell
         }
     }
 
     private static func launcherIconString(_ kind: ProgramKind) -> String {
-        switch kind {
-        case .antigravity: "antigravity"
-        case .claude: "claude"
-        case .codex: "codex"
-        case .opencode: "opencode"
-        case .gemini: "gemini"
-        case .bash: "bash"
-        case .zsh: "zsh"
-        case .fish: "fish"
-        default: "shell"
-        }
+        kind.rawValue
     }
 
     private static func formatTOMLStringArray(_ values: [String]) -> String {
