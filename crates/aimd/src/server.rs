@@ -1058,6 +1058,17 @@ where
         }
     };
 
+    // Always trigger a non-blocking quota/TTL sweep post-commit (even if the
+    // client disconnects before reading the final completion response).
+    let dir_for_sweep = staging_dir;
+    tokio::task::spawn_blocking(move || {
+        let _ = sweep_staging_dir(
+            &dir_for_sweep,
+            DEFAULT_STAGING_TTL,
+            DEFAULT_STAGING_QUOTA_BYTES,
+        );
+    });
+
     let path_str = final_path.to_string_lossy().into_owned();
     let audit_meta = serde_json::json!({
         "filename": params.filename,
@@ -1080,16 +1091,6 @@ where
         &Response::ok(req.id, serde_json::to_value(complete).expect("serializes")),
     )
     .await?;
-
-    // Opportunistically enforce quota in the background after large uploads.
-    let dir_for_sweep = staging_dir;
-    tokio::task::spawn_blocking(move || {
-        let _ = sweep_staging_dir(
-            &dir_for_sweep,
-            DEFAULT_STAGING_TTL,
-            DEFAULT_STAGING_QUOTA_BYTES,
-        );
-    });
     Ok(())
 }
 

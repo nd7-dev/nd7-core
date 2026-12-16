@@ -2,19 +2,30 @@
 //! clipboard image paste, and `aim upload`).
 //!
 //! Security invariants:
-//! - Staging root defaults to `/tmp/aim-paste-<uid>` (mode `0700`, verified via
-//!   `symlink_metadata` to be a real directory owned by `geteuid()`).
+//! - Staging root defaults to `/tmp/aim-paste-<uid>` and is pinned via
+//!   `open(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, verified via
+//!   `fstat(dirfd)` to be a real directory owned by `geteuid()`, and locked to
+//!   mode `0700` via `fchmod(dirfd, 0o700)`.
+//! - All child operations (`openat`, `fstatat(..., AT_SYMLINK_NOFOLLOW)`,
+//!   `renameat`, `unlinkat`) execute strictly relative to the pinned `dirfd`,
+//!   eliminating parent-directory symlink TOCTOU races.
 //! - Temporary `.part` files are created with `O_CREAT | O_EXCL | O_NOFOLLOW`
 //!   at mode `0600` and automatically unlinked on drop unless committed.
 //! - Filenames are stripped of path components and shell-unsafe characters while
 //!   preserving extensions so coding agents (`agy`, Claude Code, Codex) still
 //!   recognize image/PDF/document MIME types.
-//! - Periodic TTL (24h) + LRU quota (512 MiB) eviction prevents unbounded disk use.
+//! - Periodic TTL (24h) + LRU quota (512 MiB) eviction prevents unbounded disk
+//!   use without evicting unexpired in-flight `.part` uploads.
 
 use std::{
-    env, fs,
+    env,
+    ffi::{CStr, CString},
+    fs,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    },
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -43,54 +54,91 @@ pub fn default_staging_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/aim-paste-{}", current_uid()))
 }
 
+fn path_to_cstring(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {} contains interior NUL byte", path.display()),
+        )
+    })
+}
+
+fn open_dir_nofollow(c_dir: &CStr, dir: &Path) -> io::Result<OwnedFd> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::open(c_dir.as_ptr(), flags) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "staging path {} is not a real directory (refusing symlink/non-dir)",
+                    dir.display()
+                ),
+            ));
+        }
+        return Err(err);
+    }
+    // SAFETY: `fd` was just returned >= 0 by `libc::open`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Opens and pins `dir` via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+/// creating it if `create_if_missing` is true, verifying `S_ISDIR` and
+/// `st_uid == current_uid()` via `fstat(dirfd)`, and enforcing `0o700` via
+/// `fchmod(dirfd, 0o700)`.
+fn open_verified_staging_dir(dir: &Path, create_if_missing: bool) -> io::Result<OwnedFd> {
+    let c_dir = path_to_cstring(dir)?;
+    let dirfd = match open_dir_nofollow(&c_dir, dir) {
+        Ok(fd) => fd,
+        Err(e) if create_if_missing && e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+            }
+            open_dir_nofollow(&c_dir, dir)?
+        }
+        Err(e) => return Err(e),
+    };
+
+    let expected_uid = current_uid();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dirfd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("staging path {} is not a directory", dir.display()),
+        ));
+    }
+    if st.st_uid != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "staging directory {} is owned by uid {} (expected {})",
+                dir.display(),
+                st.st_uid,
+                expected_uid
+            ),
+        ));
+    }
+    if (st.st_mode & 0o777) != 0o700
+        && unsafe { libc::fchmod(dirfd.as_raw_fd(), 0o700 as libc::mode_t) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(dirfd)
+}
+
 /// Ensures `dir` exists as a real (non-symlink) directory owned by `current_uid()`
 /// with owner-only `0700` permissions. Refuses symlinks or foreign-owned directories.
 pub fn ensure_private_staging_dir(dir: &Path) -> io::Result<()> {
-    let expected_uid = current_uid();
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "staging path {} is not a real directory (refusing symlink/non-dir)",
-                        dir.display()
-                    ),
-                ));
-            }
-            if meta.uid() != expected_uid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "staging directory {} is owned by uid {} (expected {})",
-                        dir.display(),
-                        meta.uid(),
-                        expected_uid
-                    ),
-                ));
-            }
-            if (meta.mode() & 0o077) != 0 {
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder.create(dir)?;
-            // Re-verify after creation in case of a TOCTOU race in shared `/tmp`.
-            let meta = fs::symlink_metadata(dir)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != expected_uid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("staging directory {} failed ownership check", dir.display()),
-                ));
-            }
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    open_verified_staging_dir(dir, true).map(|_| ())
 }
 
 /// Sanitizes an untrusted filename into a safe single path component while
@@ -180,43 +228,81 @@ pub fn generate_upload_id() -> String {
     out
 }
 
+/// Validates an upload ID: 1..=64 ASCII hexadecimal characters.
+pub fn is_valid_upload_id(upload_id: &str) -> bool {
+    !upload_id.is_empty()
+        && upload_id.len() <= 64
+        && upload_id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// RAII staging handle for an in-flight upload.
 ///
-/// Writes to a `0600` `.part` file created with `O_CREAT | O_EXCL | O_NOFOLLOW`
-/// and atomically renames it into `final_path` on [`commit`]. Dropping without
-/// committing deletes the `.part` file automatically.
+/// Pins the verified staging directory FD at creation and performs all child
+/// file operations (`openat`, `renameat`, `unlinkat`) strictly relative to that
+/// pinned `dirfd`. Writes to a `0600` `.part` file created with
+/// `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` and atomically renames it into
+/// `final_path` on [`commit`]. Dropping without committing deletes the `.part`
+/// file automatically.
 pub struct StagedPartGuard {
+    dirfd: OwnedFd,
     file: Option<fs::File>,
-    part_path: PathBuf,
+    part_name: CString,
+    final_name: CString,
     final_path: PathBuf,
     committed: bool,
 }
 
 impl StagedPartGuard {
     pub fn create(dir: &Path, upload_id: &str, raw_filename: &str) -> io::Result<Self> {
-        ensure_private_staging_dir(dir)?;
+        if !is_valid_upload_id(upload_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "upload_id must be 1..=64 ASCII hex characters",
+            ));
+        }
+
+        let dirfd = open_verified_staging_dir(dir, true)?;
         let sanitized = sanitize_filename(raw_filename);
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let short_id = &upload_id[..upload_id.len().min(8)];
-        let final_name = format!("{ts}-{short_id}-{sanitized}");
-        let part_name = format!(".{upload_id}.part");
+        let final_name_str = format!("{ts}-{short_id}-{sanitized}");
+        let part_name_str = format!(".{upload_id}.part");
 
-        let part_path = dir.join(part_name);
-        let final_path = dir.join(final_name);
+        let part_name = CString::new(part_name_str.as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid staging part filename")
+        })?;
+        let final_name = CString::new(final_name_str.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid staging final filename",
+            )
+        })?;
 
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&part_path)?;
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = unsafe {
+            libc::openat(
+                dirfd.as_raw_fd(),
+                part_name.as_ptr(),
+                flags,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just returned >= 0 by `libc::openat`.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+
+        let final_path = dir.join(&final_name_str);
 
         Ok(Self {
+            dirfd,
             file: Some(file),
-            part_path,
+            part_name,
+            final_name,
             final_path,
             committed: false,
         })
@@ -234,8 +320,44 @@ impl StagedPartGuard {
         if let Some(file) = self.file.take() {
             file.sync_data()?;
         }
-        fs::rename(&self.part_path, &self.final_path)?;
+        let rc = unsafe {
+            libc::renameat(
+                self.dirfd.as_raw_fd(),
+                self.part_name.as_ptr(),
+                self.dirfd.as_raw_fd(),
+                self.final_name.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
         self.committed = true;
+        Ok(self.final_path.clone())
+    }
+
+    /// Commits the staged file atomically via `renameat` on the pinned `dirfd`,
+    /// then enforces TTL and LRU byte quota on the same pinned `dirfd`.
+    pub fn commit_and_sweep(
+        mut self,
+        max_age: Duration,
+        max_total_bytes: u64,
+    ) -> io::Result<PathBuf> {
+        if let Some(file) = self.file.take() {
+            file.sync_data()?;
+        }
+        let rc = unsafe {
+            libc::renameat(
+                self.dirfd.as_raw_fd(),
+                self.part_name.as_ptr(),
+                self.dirfd.as_raw_fd(),
+                self.final_name.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.committed = true;
+        let _ = sweep_staging_dirfd(self.dirfd.as_raw_fd(), max_age, max_total_bytes);
         Ok(self.final_path.clone())
     }
 }
@@ -244,46 +366,75 @@ impl Drop for StagedPartGuard {
     fn drop(&mut self) {
         if !self.committed {
             self.file.take();
-            let _ = fs::remove_file(&self.part_path);
+            unsafe {
+                libc::unlinkat(self.dirfd.as_raw_fd(), self.part_name.as_ptr(), 0);
+            }
         }
     }
 }
 
-/// Sweeps expired files (`> max_age`) and enforces an LRU byte quota
-/// (`max_total_bytes`) inside `dir`. Returns the number of removed files.
-pub fn sweep_staging_dir(dir: &Path, max_age: Duration, max_total_bytes: u64) -> io::Result<usize> {
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_uid() {
-        return Ok(0);
+struct DirStream(*mut libc::DIR);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
     }
+}
+
+fn sweep_staging_dirfd(dirfd: RawFd, max_age: Duration, max_total_bytes: u64) -> io::Result<usize> {
+    let dup_fd = unsafe { libc::fcntl(dirfd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    }
+    let dir_stream = DirStream(dirp);
 
     let now = SystemTime::now();
     let mut removed = 0usize;
-    let mut kept: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+    // Only committed (non-`.part`) regular files are eligible for LRU quota eviction,
+    // so active in-flight `.part` uploads are never deleted mid-stream.
+    let mut evictable: Vec<(CString, SystemTime, u64)> = Vec::new();
     let mut total_bytes: u64 = 0;
 
-    for entry in fs::read_dir(dir)? {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let path = entry.path();
-        let Ok(fmeta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !fmeta.file_type().is_file() {
+    loop {
+        let entry = unsafe { libc::readdir(dir_stream.0) };
+        if entry.is_null() {
+            break;
+        }
+        let name_cstr = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let name_bytes = name_cstr.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
             continue;
         }
-        let mtime = fmeta.modified().unwrap_or(UNIX_EPOCH);
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dirfd, name_cstr.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+            != 0
+        {
+            continue;
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            continue;
+        }
+
+        let mtime = UNIX_EPOCH
+            + Duration::new(
+                st.st_mtime.max(0) as u64,
+                st.st_mtime_nsec.clamp(0, 999_999_999) as u32,
+            );
         let age = now.duration_since(mtime).unwrap_or_default();
-        let is_part = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".part"));
+        let is_part = name_bytes.ends_with(b".part");
 
         let expired = if is_part {
             age > DEFAULT_PART_TTL.min(max_age)
@@ -291,24 +442,27 @@ pub fn sweep_staging_dir(dir: &Path, max_age: Duration, max_total_bytes: u64) ->
             age > max_age
         };
         if expired {
-            if fs::remove_file(&path).is_ok() {
+            if unsafe { libc::unlinkat(dirfd, name_cstr.as_ptr(), 0) } == 0 {
                 removed += 1;
             }
             continue;
         }
-        let len = fmeta.len();
+
+        let len = st.st_size.max(0) as u64;
         total_bytes = total_bytes.saturating_add(len);
-        kept.push((path, mtime, len));
+        if !is_part {
+            evictable.push((name_cstr.to_owned(), mtime, len));
+        }
     }
 
     if total_bytes > max_total_bytes {
-        // Evict oldest files first (LRU by mtime).
-        kept.sort_by_key(|(_, mtime, _)| *mtime);
-        for (path, _, len) in kept {
+        // Evict oldest committed files first (LRU by mtime), leaving unexpired `.part` files intact.
+        evictable.sort_by_key(|(_, mtime, _)| *mtime);
+        for (name, _, len) in evictable {
             if total_bytes <= max_total_bytes {
                 break;
             }
-            if fs::remove_file(&path).is_ok() {
+            if unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) } == 0 {
                 total_bytes = total_bytes.saturating_sub(len);
                 removed += 1;
             }
@@ -318,9 +472,24 @@ pub fn sweep_staging_dir(dir: &Path, max_age: Duration, max_total_bytes: u64) ->
     Ok(removed)
 }
 
+/// Sweeps expired files (`> max_age`) and enforces an LRU byte quota
+/// (`max_total_bytes`) inside `dir` via a pinned `dirfd`. Returns the number
+/// of removed files.
+pub fn sweep_staging_dir(dir: &Path, max_age: Duration, max_total_bytes: u64) -> io::Result<usize> {
+    let dirfd = match open_verified_staging_dir(dir, false) {
+        Ok(fd) => fd,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {
+            return Ok(0);
+        }
+        Err(e) => return Err(e),
+    };
+    sweep_staging_dirfd(dirfd.as_raw_fd(), max_age, max_total_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = PathBuf::from(format!(
@@ -377,12 +546,12 @@ mod tests {
         let dir = scratch("guard");
 
         // Dropped without commit -> `.part` is removed.
-        let part_path = {
+        let part_path = dir.join(".deadbeef00001111.part");
+        {
             let mut g = StagedPartGuard::create(&dir, "deadbeef00001111", "shot.png").unwrap();
             g.write_all(b"partial").unwrap();
-            assert!(g.part_path.exists());
-            g.part_path.clone()
-        };
+            assert!(part_path.exists());
+        }
         assert!(!part_path.exists());
 
         // Committed -> final path exists at mode 0600, `.part` gone.
@@ -426,6 +595,94 @@ mod tests {
         assert!(!p1.exists());
         assert!(!p2.exists());
         assert!(p3.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_id_validation_rejects_traversal_non_hex_and_utf8() {
+        let dir = scratch("bad-id");
+        for bad in [
+            "",
+            "../escape",
+            "a/b",
+            "deadbeef\0",
+            "zzzz1234",
+            "🦀🦀🦀🦀",
+            &"a".repeat(65),
+        ] {
+            let err = StagedPartGuard::create(&dir, bad, "shot.png")
+                .err()
+                .expect("expected InvalidInput");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "id={bad:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_dirfd_defeats_parent_directory_symlink_swap_on_commit_and_drop() {
+        let dir = scratch("swap-dir");
+        let moved = scratch("swap-moved");
+        let victim = scratch("swap-victim");
+        fs::create_dir_all(&victim).unwrap();
+
+        // 1. Commit case: swap `dir` -> symlink to `victim` BEFORE `commit()`.
+        let mut g = StagedPartGuard::create(&dir, "0123456789abcdef", "payload.txt").unwrap();
+        g.write_all(b"secret").unwrap();
+        fs::rename(&dir, &moved).unwrap();
+        std::os::unix::fs::symlink(&victim, &dir).unwrap();
+        let committed_path = g.commit().unwrap();
+        // Victim directory MUST remain completely untouched!
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+        // The file landed in the original pinned inode (`moved`), not `victim`.
+        let file_name = committed_path.file_name().unwrap();
+        assert_eq!(fs::read(moved.join(file_name)).unwrap(), b"secret");
+
+        let _ = fs::remove_file(&dir);
+        let _ = fs::remove_dir_all(&moved);
+
+        // 2. Drop case: place a decoy `.part` file in `victim`, swap `dir` -> symlink
+        // to `victim` BEFORE Drop, verify Drop unlinks ONLY in the pinned dir!
+        let decoy = victim.join(".fedcba9876543210.part");
+        fs::write(&decoy, b"do-not-delete").unwrap();
+        {
+            let mut g2 = StagedPartGuard::create(&dir, "fedcba9876543210", "drop.txt").unwrap();
+            g2.write_all(b"partial").unwrap();
+            fs::rename(&dir, &moved).unwrap();
+            std::os::unix::fs::symlink(&victim, &dir).unwrap();
+        }
+        assert!(decoy.exists(), "Drop must NOT unlink files in symlink target");
+        assert!(!moved.join(".fedcba9876543210.part").exists());
+
+        let _ = fs::remove_file(&dir);
+        let _ = fs::remove_dir_all(&moved);
+        let _ = fs::remove_dir_all(&victim);
+    }
+
+    #[test]
+    fn sweep_excludes_unexpired_part_files_from_lru_quota_eviction() {
+        let dir = scratch("part-lru");
+        ensure_private_staging_dir(&dir).unwrap();
+
+        let active_part = dir.join(".0123456789abcdef.part");
+        let committed_old = dir.join("1-old.bin");
+        let committed_new = dir.join("2-new.bin");
+
+        // Write active `.part` FIRST (oldest mtime!) so naive LRU would evict it first.
+        fs::write(&active_part, vec![9u8; 200]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&committed_old, vec![1u8; 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&committed_new, vec![2u8; 100]).unwrap();
+
+        let removed = sweep_staging_dir(&dir, Duration::from_secs(3600), 250).unwrap();
+        assert_eq!(removed, 2, "only committed files should be evicted");
+        assert!(
+            active_part.exists(),
+            "unexpired in-flight .part upload must not be evicted by quota"
+        );
+        assert!(!committed_old.exists());
+        assert!(!committed_new.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
