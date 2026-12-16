@@ -10,19 +10,19 @@ public enum Nd7dLocator {
     /// Resolves the socket run directory containing `owner.sock` and `aimd.sock`.
     ///
     /// Precedence:
-    /// 1. `--socket-dir <path>` CLI argument
-    /// 2. `ND7_SOCKET_DIR` environment variable
-    /// 3. `ND7_RUN_DIR` environment variable (matching `aim` CLI / `aimd`)
-    /// 4. `<passwd-home>/.nd7/run`
+    /// 1. `--socket-dir <path>` / `--socket-dir=<path>` CLI argument
+    /// 2. `--run-dir <path>` / `--run-dir=<path>` CLI argument
+    /// 3. `ND7_SOCKET_DIR` environment variable
+    /// 4. `ND7_RUN_DIR` environment variable (matching `aim` CLI / `aimd`)
+    /// 5. `<passwd-home>/.nd7/run`
     public static func resolveRunDir(
         arguments: [String] = CommandLine.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        if let idx = arguments.firstIndex(of: "--socket-dir"), idx + 1 < arguments.count {
-            let value = arguments[idx + 1]
-            if !value.isEmpty {
-                return URL(fileURLWithPath: value, isDirectory: true)
-            }
+        if let cliDir = extractFlagValue("--socket-dir", from: arguments)
+            ?? extractFlagValue("--run-dir", from: arguments)
+        {
+            return URL(fileURLWithPath: cliDir, isDirectory: true)
         }
         if let envDir = environment["ND7_SOCKET_DIR"], !envDir.isEmpty {
             return URL(fileURLWithPath: envDir, isDirectory: true)
@@ -31,6 +31,43 @@ public enum Nd7dLocator {
             return URL(fileURLWithPath: envDir, isDirectory: true)
         }
         return defaultRunDir()
+    }
+
+    /// Returns `true` when `arg` is a GUI launch flag accepted directly by
+    /// `Aim.app/Contents/MacOS/Aim` (as opposed to an `aim` CLI subcommand).
+    public static func isKnownGUIFlag(_ arg: String) -> Bool {
+        arg == "--config"
+            || arg.hasPrefix("--config=")
+            || arg == "--socket-dir"
+            || arg.hasPrefix("--socket-dir=")
+            || arg == "--run-dir"
+            || arg.hasPrefix("--run-dir=")
+            || arg == "--local"
+            || arg == "--seed-demo"
+            || arg.hasPrefix("--bench")
+            || arg.hasPrefix("-psn_")
+            || arg.hasPrefix("-Apple")
+            || arg.hasPrefix("-NS")
+            || arg.hasPrefix("-com.apple.")
+    }
+
+    private static func extractFlagValue(_ flag: String, from arguments: [String]) -> String? {
+        let prefix = "\(flag)="
+        for (idx, arg) in arguments.enumerated() {
+            if arg == flag, idx + 1 < arguments.count {
+                let value = arguments[idx + 1]
+                if !value.isEmpty {
+                    return value
+                }
+            }
+            if arg.hasPrefix(prefix) {
+                let value = String(arg.dropFirst(prefix.count))
+                if !value.isEmpty {
+                    return value
+                }
+            }
+        }
+        return nil
     }
 
     /// Default run directory `<passwd-home>/.nd7/run`.

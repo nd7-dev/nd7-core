@@ -148,6 +148,24 @@ struct Nd7dWireTests {
         )
         #expect(fromArg.path == "/tmp/from-arg")
 
+        let fromSocketEquals = Nd7dLocator.resolveRunDir(
+            arguments: ["Aim", "--socket-dir=/tmp/from-socket-eq"],
+            environment: ["ND7_SOCKET_DIR": "/tmp/from-env", "ND7_RUN_DIR": "/tmp/from-run"]
+        )
+        #expect(fromSocketEquals.path == "/tmp/from-socket-eq")
+
+        let fromRunDirArg = Nd7dLocator.resolveRunDir(
+            arguments: ["Aim", "--run-dir", "/tmp/from-rundir"],
+            environment: ["ND7_SOCKET_DIR": "/tmp/from-env", "ND7_RUN_DIR": "/tmp/from-run"]
+        )
+        #expect(fromRunDirArg.path == "/tmp/from-rundir")
+
+        let fromRunDirEquals = Nd7dLocator.resolveRunDir(
+            arguments: ["Aim", "--run-dir=/tmp/from-rundir-eq"],
+            environment: ["ND7_SOCKET_DIR": "/tmp/from-env", "ND7_RUN_DIR": "/tmp/from-run"]
+        )
+        #expect(fromRunDirEquals.path == "/tmp/from-rundir-eq")
+
         let fromSocketEnv = Nd7dLocator.resolveRunDir(
             arguments: ["Aim"],
             environment: ["ND7_SOCKET_DIR": "/tmp/from-env", "ND7_RUN_DIR": "/tmp/from-run"]
@@ -159,6 +177,30 @@ struct Nd7dWireTests {
             environment: ["ND7_RUN_DIR": "/tmp/from-run"]
         )
         #expect(fromRunEnv.path == "/tmp/from-run")
+    }
+
+    @Test func recognizesKnownGUILaunchFlagsIncludingEqualsForms() {
+        for flag in [
+            "--config",
+            "--config=/tmp/aim.toml",
+            "--socket-dir",
+            "--socket-dir=/tmp/aim-run",
+            "--run-dir",
+            "--run-dir=/tmp/aim-run",
+            "--local",
+            "--seed-demo",
+            "--bench-startup",
+            "-psn_0_12345",
+            "-AppleLanguages",
+            "-NSConstraintBasedLayoutVisualizeMutuallyExclusiveConstraints",
+            "-com.apple.CoreData.SQLDebug",
+        ] {
+            #expect(Nd7dLocator.isKnownGUIFlag(flag), "Expected GUI flag to be accepted: \(flag)")
+        }
+
+        for cliArg in ["ls", "status", "--help", "-h", "window", "pane"] {
+            #expect(!Nd7dLocator.isKnownGUIFlag(cliArg), "Expected CLI arg to delegate: \(cliArg)")
+        }
     }
 
     @Test func buildsLaunchdPlistsWithInteractiveAndAbandonProcessGroup() throws {

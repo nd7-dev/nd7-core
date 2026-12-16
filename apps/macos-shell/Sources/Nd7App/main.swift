@@ -12,20 +12,9 @@ import Nd7TerminalSurface
 /// touching AppKit/WindowServer so it never spawns a nested GUI or freezes.
 private func delegateToAimCLIIfNeeded(arguments: [String]) {
     let args = Array(arguments.dropFirst())
-    let isKnownGUIFlag: (String) -> Bool = { arg in
-        arg == "--config"
-            || arg == "--run-dir"
-            || arg == "--local"
-            || arg == "--seed-demo"
-            || arg.hasPrefix("--bench")
-            || arg.hasPrefix("-psn_")
-            || arg.hasPrefix("-Apple")
-            || arg.hasPrefix("-NS")
-            || arg.hasPrefix("-com.apple.")
-    }
 
     let firstArg = args.first
-    let wantsCLI = firstArg != nil && !isKnownGUIFlag(firstArg!)
+    let wantsCLI = firstArg != nil && !Nd7dLocator.isKnownGUIFlag(firstArg!)
     let insideSandboxedBlock = ProcessInfo.processInfo.environment["ND7_BLOCK"] != nil
         && !args.contains("--local")
         && !args.contains(where: { $0.hasPrefix("--bench") })
