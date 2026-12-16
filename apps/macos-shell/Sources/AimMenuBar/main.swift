@@ -175,6 +175,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt = 0
     private var pollTimer: Timer?
+    private var appearanceObservation: NSKeyValueObservation?
     private var shuttingDown = false
 
     private static let backoffSeconds: [Double] = [0.5, 1.0, 2.0, 5.0]
@@ -190,6 +191,16 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         menu.delegate = self
         statusItem.menu = menu
+        if let button = statusItem.button {
+            appearanceObservation = button.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.shuttingDown else { return }
+                        self.updateStatusIcon()
+                    }
+                }
+            }
+        }
         updateStatusIcon()
         rebuildMenu()
 
@@ -213,6 +224,8 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         shuttingDown = true
         pollTimer?.invalidate()
         pollTimer = nil
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
         teardownEventStream()
     }
 
