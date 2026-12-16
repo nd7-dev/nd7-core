@@ -1505,6 +1505,7 @@ public final class Nd7dBackend: Nd7Backend {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self else { return }
+                            self.clearStaleLinkStatusIfConnected(for: block)
                             if isReattach, !data.starts(with: Data("\u{1B}c".utf8)) {
                                 var resetSnapshot = Self.resyncResetPrefix
                                 resetSnapshot.append(data)
@@ -1595,6 +1596,7 @@ public final class Nd7dBackend: Nd7Backend {
         dataStreams[block] = stream
         dataReconnectAttempts.removeValue(forKey: block)
         everAttachedBlocks.insert(block)
+        clearStaleLinkStatusIfConnected(for: block)
         if let grid = grids[block] {
             stream.sendResize(
                 columns: grid.columns,
@@ -1726,7 +1728,16 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
+    private func clearStaleLinkStatusIfConnected(for block: BlockID) {
+        if let existing = blockLinkStatus[block],
+           existing.state.lowercased() != "connected"
+        {
+            blockLinkStatus.removeValue(forKey: block)
+        }
+    }
+
     private func handleLiveOutput(_ data: Data, from block: BlockID) {
+        clearStaleLinkStatusIfConnected(for: block)
         emit(data, from: block)
         guard let current = currentBlock(block) else { return }
 
@@ -1924,6 +1935,19 @@ public final class Nd7dBackend: Nd7Backend {
         for name in connectedNames where remoteEventStreams[name] == nil {
             ensureRemoteEventStream(for: name)
             refreshAllSessionsAsync(host: name)
+        }
+
+        // Clear any stale per-block `reconnecting` chip once the host is connected
+        // and the block has an active data stream.
+        for (blockID, status) in Array(blockLinkStatus)
+            where status.state.lowercased() != "connected"
+        {
+            if let host = hostForBlock(blockID),
+               connectedNames.contains(host),
+               dataStreams[blockID] != nil
+            {
+                blockLinkStatus.removeValue(forKey: blockID)
+            }
         }
     }
 
