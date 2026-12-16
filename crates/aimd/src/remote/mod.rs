@@ -21,12 +21,16 @@ use std::{
 use ed25519_dalek::SigningKey;
 use nd7_proto::{
     control::{ErrorCode, MAX_CONTROL_FRAME_BYTES, Request, Response, RpcError, ServerMessage},
+    data::{
+        FRAME_FILE_CHUNK, FRAME_FILE_CHUNK_ZSTD, FRAME_FILE_END, MAX_FILE_CHUNK_BYTES,
+        encode_data_header,
+    },
     layout::{SessionSummary, SessionView},
     methods::{
-        EmptyParams, HostAddParams, HostConnectionState, HostDoctorCheck, HostDoctorResult,
-        HostListResult, HostRemoveParams, HostRemoveResult, HostSessionsEntry, HostSessionsParams,
-        HostSessionsResult, HostStatusView, HostTransportKind, ServerVersionResult,
-        SessionAttachParams, SessionListResult, SessionViewParams,
+        EmptyParams, HelpAllResult, HostAddParams, HostConnectionState, HostDoctorCheck,
+        HostDoctorResult, HostListResult, HostRemoveParams, HostRemoveResult, HostSessionsEntry,
+        HostSessionsParams, HostSessionsResult, HostStatusView, HostTransportKind,
+        ServerVersionResult, SessionAttachParams, SessionListResult, SessionViewParams,
     },
 };
 use rand_core::OsRng;
@@ -538,6 +542,7 @@ impl RemoteHub {
         let mut winning_transport = HostTransportKind::None;
         let mut measured_rtt = None;
 
+        let mut file_upload_supported: Option<bool> = None;
         match boot_res {
             Ok(ticket) => {
                 checks.push(HostDoctorCheck {
@@ -586,6 +591,10 @@ impl RemoteHub {
                         winning_transport = HostTransportKind::Quic;
                         measured_rtt = Some(rtt);
                         let addr = quic.remote_addr();
+                        if let Ok(stream) = quic.open_stream().await {
+                            file_upload_supported =
+                                Some(probe_file_upload_support(Box::pin(stream)).await);
+                        }
                         quic.close();
                         checks.push(HostDoctorCheck {
                             name: "quic_udp".into(),
@@ -628,6 +637,10 @@ impl RemoteHub {
                         .unwrap_or(start.elapsed().as_millis() as u32);
                     winning_transport = HostTransportKind::SshMux;
                     measured_rtt = Some(rtt);
+                    if let Ok(stream) = mux.open_stream().await {
+                        file_upload_supported =
+                            Some(probe_file_upload_support(Box::pin(stream)).await);
+                    }
                     mux.close().await;
                     checks.push(HostDoctorCheck {
                         name: "ssh_mux_fallback".into(),
@@ -645,6 +658,22 @@ impl RemoteHub {
                     });
                 }
             }
+        }
+
+        if let Some(supported) = file_upload_supported {
+            checks.push(HostDoctorCheck {
+                name: "file_upload".into(),
+                ok: supported,
+                detail: if supported {
+                    "remote aimd supports streaming file.upload (drag-and-drop & paste)".into()
+                } else {
+                    "remote aimd does not expose file.upload yet".into()
+                },
+                hint: (!supported).then(|| {
+                    "Upgrade `aimd` on the remote host to enable remote drag-and-drop uploads"
+                        .into()
+                }),
+            });
         }
 
         Ok(HostDoctorResult {
@@ -1218,6 +1247,168 @@ async fn read_raw_control_frame<R: AsyncReadExt + Unpin>(
     buf.resize(len, 0);
     r.read_exact(buf).await?;
     Ok(Some(buf.clone()))
+}
+
+/// Proxies a streaming `file.upload` stream (`0x09`/`0x0A`/`0x0B` frames +
+/// final JSON response) from a local `owner.sock` client to a remote `aimd`.
+pub async fn proxy_remote_file_upload<S>(
+    mut local_stream: S,
+    host: String,
+    mut req: Request,
+    hub: Arc<RemoteHub>,
+) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let orig_id = req.id;
+    req.host = None;
+    req.token = None;
+
+    // 1. Open remote stream and forward the initial `file.upload` JSON handshake,
+    //    retrying once transparently if a cached transport was stale.
+    let mut remote_stream: Option<BoxedStream> = None;
+    let mut ready_resp: Option<Response> = None;
+    for attempt in 0..2 {
+        let mut s = match hub.open_host_stream(&host).await {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+                return Ok(());
+            }
+        };
+        match send_and_recv_rpc(&mut s, &req).await {
+            Ok(mut resp) => {
+                resp.id = orig_id;
+                remote_stream = Some(s);
+                ready_resp = Some(resp);
+                break;
+            }
+            Err(e) if attempt == 0 => {
+                hub.mark_transport_broken(&host, &e.to_string()).await;
+                continue;
+            }
+            Err(e) => {
+                hub.mark_transport_broken(&host, &e.to_string()).await;
+                let err = RpcError::new(
+                    ErrorCode::Internal,
+                    format!("remote file.upload to `{host}` failed: {e}"),
+                );
+                let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+                return Ok(());
+            }
+        }
+    }
+
+    let (mut remote_stream, ready_resp) = match (remote_stream, ready_resp) {
+        (Some(s), Some(r)) => (s, r),
+        _ => {
+            let err = RpcError::new(ErrorCode::Internal, "remote file.upload retry exhausted");
+            let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+            return Ok(());
+        }
+    };
+
+    write_json_frame(&mut local_stream, &ready_resp).await?;
+    if ready_resp.error.is_some() {
+        return Ok(());
+    }
+
+    // 2. Relay binary chunk frames (`0x09`/`0x0A`) from local client -> remote stream
+    //    until `0x0B` (`FRAME_FILE_END`).
+    let max_wire_chunk = MAX_FILE_CHUNK_BYTES + 16 * 1024;
+    let mut chunk_buf = Vec::with_capacity(64 * 1024);
+    loop {
+        let mut header = [0u8; 4];
+        match local_stream.read_exact(&mut header).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                // Local client cancelled/disconnected; dropping `remote_stream` causes
+                // remote `aimd` to clean up its `.part` file automatically.
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+        let total_len = u32::from_be_bytes(header) as usize;
+        if total_len == 0 || total_len - 1 > max_wire_chunk {
+            let err = RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("invalid upload chunk frame length {total_len}"),
+            );
+            let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+            return Ok(());
+        }
+        let payload_len = total_len - 1;
+        let mut ft = [0u8; 1];
+        local_stream.read_exact(&mut ft).await?;
+        let frame_type = ft[0];
+        if !matches!(
+            frame_type,
+            FRAME_FILE_CHUNK | FRAME_FILE_CHUNK_ZSTD | FRAME_FILE_END
+        ) {
+            let err = RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("unexpected upload frame type 0x{frame_type:02x}"),
+            );
+            let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+            return Ok(());
+        }
+
+        chunk_buf.resize(payload_len, 0);
+        if payload_len > 0 {
+            local_stream.read_exact(&mut chunk_buf).await?;
+        }
+
+        let wire_hdr = encode_data_header(frame_type, payload_len)?;
+        if remote_stream.write_all(&wire_hdr).await.is_err()
+            || (!chunk_buf.is_empty() && remote_stream.write_all(&chunk_buf).await.is_err())
+        {
+            let err = RpcError::new(
+                ErrorCode::Internal,
+                format!("remote upload stream write failed on `{host}`"),
+            );
+            let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+            return Ok(());
+        }
+        if frame_type == FRAME_FILE_END {
+            remote_stream.flush().await?;
+            break;
+        }
+    }
+
+    // 3. Read final commit `Response` (`FileUploadCompleteResult`) from remote `aimd`.
+    match read_json_frame::<_, Response>(&mut remote_stream).await {
+        Ok(mut final_resp) => {
+            final_resp.id = orig_id;
+            write_json_frame(&mut local_stream, &final_resp).await
+        }
+        Err(e) => {
+            let err = RpcError::new(
+                ErrorCode::Internal,
+                format!("remote upload commit response failed on `{host}`: {e}"),
+            );
+            write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await
+        }
+    }
+}
+
+async fn probe_file_upload_support(mut stream: BoxedStream) -> bool {
+    let req = Request {
+        id: 1,
+        method: "help.all".to_owned(),
+        params: serde_json::json!({}),
+        token: None,
+        host: None,
+    };
+    let Ok(resp) = send_and_recv_rpc(&mut stream, &req).await else {
+        return false;
+    };
+    let Some(val) = resp.result else {
+        return false;
+    };
+    let Ok(help) = serde_json::from_value::<HelpAllResult>(val) else {
+        return false;
+    };
+    help.methods.iter().any(|m| m.name == "file.upload")
 }
 
 /// Ensures `path` exists; helper for tests creating isolated `RemoteHub`s.

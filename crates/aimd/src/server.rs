@@ -15,23 +15,25 @@ use nd7_proto::{
     PROTOCOL_VERSION,
     control::{ErrorCode, EventFrame, MAX_CONTROL_FRAME_BYTES, Request, Response, RpcError},
     data::{
+        DEFAULT_MAX_UPLOAD_BYTES, FRAME_FILE_CHUNK, FRAME_FILE_CHUNK_ZSTD, FRAME_FILE_END,
         FRAME_INPUT, FRAME_PTY_OUTPUT, FRAME_PTY_OUTPUT_ZSTD, FRAME_RESIZE, FRAME_VT_SNAPSHOT,
-        FRAME_VT_SNAPSHOT_ZSTD, FRAME_VT_VIEWPORT_ZSTD, MAX_DATA_FRAME_BYTES, ResizePayload,
-        ZSTD_OUTPUT_THRESHOLD_BYTES, compress_frame_payload, encode_data_header,
+        FRAME_VT_SNAPSHOT_ZSTD, FRAME_VT_VIEWPORT_ZSTD, MAX_DATA_FRAME_BYTES, MAX_FILE_CHUNK_BYTES,
+        ResizePayload, ZSTD_OUTPUT_THRESHOLD_BYTES, compress_frame_payload,
+        decompress_frame_payload, encode_data_header,
     },
     id::{BlockId, SessionId},
     methods::{
         BlockCaptureParams, BlockCloseParams, BlockInputParams, BlockReportStatusParams,
         BlockRespawnParams, BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability,
-        DataAttachParams, DataAttachResult, GrantListParams, GrantModifyParams, HelpAllResult,
-        HostAddParams, HostRemoveParams, HostSessionsParams, HostTargetParams,
-        RemoteIssueTicketParams, ServerStopResult, ServerVersionResult, ServerWhoamiResult,
-        SessionAttachParams, SessionAttachResult, SessionCloseWindowParams, SessionCreateParams,
-        SessionDestroyParams, SessionDestroyResult, SessionFocusBlockParams,
-        SessionFocusDirectionParams, SessionNewSplitParams, SessionNewWindowParams,
-        SessionReorderParams, SessionResizePaneParams, SessionSetLabelParams,
-        SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams, WindowMoveParams,
-        WindowSetLabelParams, all_method_docs,
+        DataAttachParams, DataAttachResult, FileUploadCompleteResult, FileUploadParams,
+        FileUploadReadyResult, GrantListParams, GrantModifyParams, HelpAllResult, HostAddParams,
+        HostRemoveParams, HostSessionsParams, HostTargetParams, RemoteIssueTicketParams,
+        ServerStopResult, ServerVersionResult, ServerWhoamiResult, SessionAttachParams,
+        SessionAttachResult, SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams,
+        SessionDestroyResult, SessionFocusBlockParams, SessionFocusDirectionParams,
+        SessionNewSplitParams, SessionNewWindowParams, SessionReorderParams,
+        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams,
+        SessionZoomBlockParams, WindowMoveParams, WindowSetLabelParams, all_method_docs,
     },
     permissions::{
         PermissionCancelParams, PermissionIssueDelegateTokenParams, PermissionListParams,
@@ -47,7 +49,13 @@ use tokio::{
     sync::{broadcast, mpsc},
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{
+    file_staging::{
+        DEFAULT_STAGING_QUOTA_BYTES, DEFAULT_STAGING_TTL, StagedPartGuard, default_staging_dir,
+        generate_upload_id, is_valid_sha256_hex, sweep_staging_dir,
+    },
     peer::{PeerCred, current_uid, is_descendant_of_verified, peer_cred},
     state::{Principal, ServerState},
 };
@@ -214,6 +222,19 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
         }
     });
 
+    // Background staging-dir sweep (startup + hourly) for `file.upload`.
+    let staging_sweep_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let dir = default_staging_dir();
+            let _ = tokio::task::spawn_blocking(move || {
+                sweep_staging_dir(&dir, DEFAULT_STAGING_TTL, DEFAULT_STAGING_QUOTA_BYTES)
+            })
+            .await;
+        }
+    });
+
     loop {
         tokio::select! {
             _ = proc_poll.tick() => {
@@ -256,6 +277,7 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
     }
 
     expiry_task.abort();
+    staging_sweep_task.abort();
     state.remote_hub.shutdown().await;
     let _ = state.quic_server.revoke_all();
     state.shutdown_all_blocks();
@@ -350,6 +372,39 @@ where
             .await;
         }
         return handle_data_plane(stream, first_req, principal, state).await;
+    }
+
+    // Streaming binary file upload upgrade on `file.upload` (owner-only).
+    if first_req.method == "file.upload" {
+        if principal != Principal::Owner {
+            let err = RpcError::new(
+                ErrorCode::PermissionDenied,
+                "file.upload is only permitted for owner principals",
+            );
+            state.audit.record_api_call(
+                Some(principal),
+                "file.upload",
+                &first_req.params,
+                err.code.as_str(),
+            );
+            let _ = write_control_response(&mut stream, &Response::err(first_req.id, err)).await;
+            return Ok(());
+        }
+        if let Some(host) = first_req
+            .host
+            .as_deref()
+            .filter(|h| !h.is_empty() && *h != "local")
+            .map(ToOwned::to_owned)
+        {
+            return crate::remote::proxy_remote_file_upload(
+                stream,
+                host,
+                first_req,
+                Arc::clone(&state.remote_hub),
+            )
+            .await;
+        }
+        return handle_file_upload(stream, first_req, principal, state).await;
     }
 
     // Control plane connection (supports interleaved requests + `session.attach` events).
@@ -681,6 +736,332 @@ fn authenticate(
             Ok(Principal::Block(block_id))
         }
     }
+}
+
+async fn handle_file_upload<S>(
+    mut stream: S,
+    req: Request,
+    principal: Principal,
+    state: Arc<ServerState>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let audit_params = req.params.clone();
+    let params = match parse_params::<FileUploadParams>(req.params) {
+        Ok(p) => p,
+        Err(err) => {
+            state.audit.record_api_call(
+                Some(principal),
+                "file.upload",
+                &audit_params,
+                err.code.as_str(),
+            );
+            let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+            return Ok(());
+        }
+    };
+
+    if params.size > DEFAULT_MAX_UPLOAD_BYTES {
+        let err = RpcError::new(
+            ErrorCode::LimitExceeded,
+            format!(
+                "file size {} bytes exceeds maximum allowed upload size ({} bytes)",
+                params.size, DEFAULT_MAX_UPLOAD_BYTES
+            ),
+        );
+        state.audit.record_api_call(
+            Some(principal),
+            "file.upload",
+            &audit_params,
+            err.code.as_str(),
+        );
+        let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+        return Ok(());
+    }
+
+    if !is_valid_sha256_hex(&params.sha256) {
+        let err = RpcError::new(
+            ErrorCode::InvalidParams,
+            "sha256 must be a 64-character lowercase hexadecimal digest",
+        );
+        state.audit.record_api_call(
+            Some(principal),
+            "file.upload",
+            &audit_params,
+            err.code.as_str(),
+        );
+        let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+        return Ok(());
+    }
+
+    let upload_id = generate_upload_id();
+    let staging_dir = default_staging_dir();
+    let mut part = match StagedPartGuard::create(&staging_dir, &upload_id, &params.filename) {
+        Ok(guard) => guard,
+        Err(e) => {
+            let err = RpcError::new(
+                ErrorCode::Internal,
+                format!("failed to create staged upload file: {e}"),
+            );
+            state.audit.record_api_call(
+                Some(principal),
+                "file.upload",
+                &audit_params,
+                err.code.as_str(),
+            );
+            let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+            return Ok(());
+        }
+    };
+
+    let ready = FileUploadReadyResult {
+        upload_id,
+        max_chunk_bytes: MAX_FILE_CHUNK_BYTES,
+        accepts_zstd: true,
+    };
+    write_control_response(
+        &mut stream,
+        &Response::ok(req.id, serde_json::to_value(ready).expect("serializes")),
+    )
+    .await?;
+
+    // Stream binary chunk frames (`0x09` raw / `0x0A` zstd) until `0x0B` end-of-file.
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+    let mut chunk_buf = Vec::with_capacity(64 * 1024);
+    let max_wire_chunk = MAX_FILE_CHUNK_BYTES + 16 * 1024;
+
+    loop {
+        let frame_type =
+            match read_upload_frame_async(&mut stream, &mut chunk_buf, max_wire_chunk).await {
+                Ok(Some(ft)) => ft,
+                Ok(None) => {
+                    // Client disconnected before committing; `part` drops and removes `.part`.
+                    return Ok(());
+                }
+                Err(e) => {
+                    let err = RpcError::new(
+                        ErrorCode::InvalidParams,
+                        format!("malformed upload chunk frame: {e}"),
+                    );
+                    state.audit.record_api_call(
+                        Some(principal),
+                        "file.upload",
+                        &audit_params,
+                        err.code.as_str(),
+                    );
+                    let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                    return Ok(());
+                }
+            };
+
+        match frame_type {
+            FRAME_FILE_END => break,
+            FRAME_FILE_CHUNK => {
+                let next_total = received.saturating_add(chunk_buf.len() as u64);
+                if next_total > params.size || next_total > DEFAULT_MAX_UPLOAD_BYTES {
+                    let err = RpcError::new(
+                        ErrorCode::LimitExceeded,
+                        format!(
+                            "streamed upload bytes ({next_total}) exceed declared size ({})",
+                            params.size
+                        ),
+                    );
+                    state.audit.record_api_call(
+                        Some(principal),
+                        "file.upload",
+                        &audit_params,
+                        err.code.as_str(),
+                    );
+                    let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                    return Ok(());
+                }
+                hasher.update(&chunk_buf);
+                if let Err(e) = part.write_all(&chunk_buf) {
+                    let err = RpcError::new(
+                        ErrorCode::Internal,
+                        format!("failed writing staged upload chunk: {e}"),
+                    );
+                    let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                    return Ok(());
+                }
+                received = next_total;
+            }
+            FRAME_FILE_CHUNK_ZSTD => {
+                let raw = match decompress_frame_payload(&chunk_buf, MAX_FILE_CHUNK_BYTES) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let err = RpcError::new(
+                            ErrorCode::InvalidParams,
+                            format!("failed decompressing zstd upload chunk: {e}"),
+                        );
+                        let _ =
+                            write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                        return Ok(());
+                    }
+                };
+                let next_total = received.saturating_add(raw.len() as u64);
+                if next_total > params.size || next_total > DEFAULT_MAX_UPLOAD_BYTES {
+                    let err = RpcError::new(
+                        ErrorCode::LimitExceeded,
+                        format!(
+                            "streamed upload bytes ({next_total}) exceed declared size ({})",
+                            params.size
+                        ),
+                    );
+                    let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                    return Ok(());
+                }
+                hasher.update(&raw);
+                if let Err(e) = part.write_all(&raw) {
+                    let err = RpcError::new(
+                        ErrorCode::Internal,
+                        format!("failed writing staged upload chunk: {e}"),
+                    );
+                    let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                    return Ok(());
+                }
+                received = next_total;
+            }
+            other => {
+                let err = RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!("unexpected binary frame type 0x{other:02x} during file.upload"),
+                );
+                let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+                return Ok(());
+            }
+        }
+    }
+
+    if received != params.size {
+        let err = RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "upload byte count mismatch: expected {}, received {}",
+                params.size, received
+            ),
+        );
+        state.audit.record_api_call(
+            Some(principal),
+            "file.upload",
+            &audit_params,
+            err.code.as_str(),
+        );
+        let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+        return Ok(());
+    }
+
+    let actual_digest = hasher.finalize();
+    let mut actual_hex = String::with_capacity(64);
+    for b in actual_digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut actual_hex, "{b:02x}");
+    }
+    if actual_hex != params.sha256 {
+        let err = RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "upload sha256 mismatch: expected {}, computed {}",
+                params.sha256, actual_hex
+            ),
+        );
+        state.audit.record_api_call(
+            Some(principal),
+            "file.upload",
+            &audit_params,
+            err.code.as_str(),
+        );
+        let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+        return Ok(());
+    }
+
+    let final_path = match part.commit() {
+        Ok(p) => p,
+        Err(e) => {
+            let err = RpcError::new(
+                ErrorCode::Internal,
+                format!("failed committing staged upload: {e}"),
+            );
+            state.audit.record_api_call(
+                Some(principal),
+                "file.upload",
+                &audit_params,
+                err.code.as_str(),
+            );
+            let _ = write_control_response(&mut stream, &Response::err(req.id, err)).await;
+            return Ok(());
+        }
+    };
+
+    let path_str = final_path.to_string_lossy().into_owned();
+    let audit_meta = serde_json::json!({
+        "filename": params.filename,
+        "size": received,
+        "sha256": actual_hex,
+        "block": params.block,
+        "path": path_str,
+    });
+    state
+        .audit
+        .record_api_call(Some(principal), "file.upload", &audit_meta, "ok");
+
+    let complete = FileUploadCompleteResult {
+        path: path_str,
+        bytes: received,
+        sha256: actual_hex,
+    };
+    write_control_response(
+        &mut stream,
+        &Response::ok(req.id, serde_json::to_value(complete).expect("serializes")),
+    )
+    .await?;
+
+    // Opportunistically enforce quota in the background after large uploads.
+    let dir_for_sweep = staging_dir;
+    tokio::task::spawn_blocking(move || {
+        let _ = sweep_staging_dir(
+            &dir_for_sweep,
+            DEFAULT_STAGING_TTL,
+            DEFAULT_STAGING_QUOTA_BYTES,
+        );
+    });
+    Ok(())
+}
+
+async fn read_upload_frame_async<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    max_payload: usize,
+) -> io::Result<Option<u8>> {
+    let mut header = [0u8; 4];
+    match r.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let total_len = u32::from_be_bytes(header) as usize;
+    if total_len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "upload frame length must be >= 1",
+        ));
+    }
+    let payload_len = total_len - 1;
+    if payload_len > max_payload {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("upload chunk length {payload_len} exceeds limit {max_payload}"),
+        ));
+    }
+    let mut ft = [0u8; 1];
+    r.read_exact(&mut ft).await?;
+    buf.resize(payload_len, 0);
+    if payload_len > 0 {
+        r.read_exact(buf).await?;
+    }
+    Ok(Some(ft[0]))
 }
 
 async fn handle_data_plane<S>(
