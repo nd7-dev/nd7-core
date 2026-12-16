@@ -276,4 +276,54 @@ struct SettingsAndThemeTests {
         #expect(reparsedReset.config.keybindings["next_window"] == nil)
         #expect(reparsedReset.config.keybindings["new_session"] == "cmd+shift+s")
     }
+
+    @Test func sessionRestoreSettingsPersistToConfigAndUserDefaults() throws {
+        let suiteName = "aim.test.sessionRestore.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-session-settings-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let configURL = tmpDir.appendingPathComponent("config.toml")
+
+        let settings = AppSettings(
+            defaults: defaults,
+            configURL: configURL,
+            watchConfig: false,
+            persistToConfigFile: true
+        )
+        #expect(settings.sessionRestore)
+        #expect(settings.sessionRestoreScrollback)
+        #expect(settings.sessionRestoreAgents)
+        #expect(settings.sessionCheckpointIntervalSeconds == 30)
+        #expect(filterSettingsSections(query: "session restore").contains(.general))
+        #expect(filterSettingsSections(query: "snapshot").contains(.general))
+
+        settings.sessionRestore = false
+        settings.sessionRestoreScrollback = false
+        settings.sessionRestoreAgents = false
+        settings.sessionCheckpointIntervalSeconds = 120
+        settings.lastActiveWindowID = "win:abc-123"
+        settings.persistConfigNow()
+
+        let reloaded = AppSettings(
+            defaults: defaults,
+            configURL: configURL,
+            watchConfig: false,
+            persistToConfigFile: true
+        )
+        #expect(!reloaded.sessionRestore)
+        #expect(!reloaded.sessionRestoreScrollback)
+        #expect(!reloaded.sessionRestoreAgents)
+        #expect(reloaded.sessionCheckpointIntervalSeconds == 120)
+        #expect(reloaded.lastActiveWindowID == "win:abc-123")
+
+        reloaded.resetToDefaults()
+        #expect(reloaded.sessionRestore)
+        #expect(reloaded.sessionRestoreScrollback)
+        #expect(reloaded.sessionRestoreAgents)
+        #expect(reloaded.sessionCheckpointIntervalSeconds == 30)
+    }
 }

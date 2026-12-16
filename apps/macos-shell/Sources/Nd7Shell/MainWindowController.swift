@@ -70,6 +70,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let collapsedToggleButton = NSButton()
     private let paneLayout = PaneLayoutView()
     private let toastHUD = ToastHUDView()
+    private let daemonUpdateBanner = DaemonUpdateBannerView()
     private let shown: ShownWindow
     private let railEditing = RailEditingState()
     private let statsMonitor = SystemStatsMonitor()
@@ -93,6 +94,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var workingSince: [BlockID: Date] = [:]
     private var contextMenuTargetBlock: BlockID?
     private var contextMenuLinkTarget: (target: String, isFilePath: Bool)?
+    private var dismissedDaemonUpdatePair: String?
+    private var isRestartingDaemon = false
 
     private static let minRailWidth: CGFloat = 180
     private static let maxRailWidth: CGFloat = 380
@@ -113,6 +116,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Whether the back-layer session rail is currently collapsed.
     public var isSidebarCollapsed: Bool { isRailCollapsed }
+
+    /// Whether the Chrome-style `aimd` update banner is currently visible.
+    public var isDaemonUpdateBannerVisible: Bool { !daemonUpdateBanner.isHidden }
 
     public init(
         backend: any Nd7Backend,
@@ -171,6 +177,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         host.center()
 
         wireNotifications()
+        settings.lastActiveWindowID = window.rawValue
         followSettings()
         follow()
     }
@@ -253,6 +260,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             settings.setSessionFolded(parent.id, folded: false)
         }
         shown.id = window
+        settings.lastActiveWindowID = window.rawValue
         notifications.markWindowViewed(window, in: backend.sessions)
         syncSidebarBadges()
         layOut()
@@ -525,6 +533,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         toastHUD.translatesAutoresizingMaskIntoConstraints = false
         rootView.addSubview(toastHUD)
 
+        daemonUpdateBanner.translatesAutoresizingMaskIntoConstraints = false
+        daemonUpdateBanner.isHidden = true
+        daemonUpdateBanner.onRestart = { [weak self] in
+            self?.restartDaemonPreserveSessionsAction(nil)
+        }
+        daemonUpdateBanner.onDismiss = { [weak self] in
+            self?.dismissDaemonUpdateBanner()
+        }
+        rootView.addSubview(daemonUpdateBanner)
+
         let railWidth = rail.view.widthAnchor.constraint(
             equalToConstant: isRailCollapsed ? 0 : self.railWidth
         )
@@ -587,6 +605,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             toastHUD.centerXAnchor.constraint(equalTo: rootView.centerXAnchor),
             toastHUD.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -22),
             toastHUD.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+
+            daemonUpdateBanner.centerXAnchor.constraint(equalTo: paneLayout.centerXAnchor),
+            daemonUpdateBanner.topAnchor.constraint(equalTo: paneLayout.topAnchor, constant: 12),
+            daemonUpdateBanner.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
         ])
 
         updateRailVisibility()
@@ -966,6 +988,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func openSettings(section: SettingsSection?) {
         settings.ensureConfigFileExists()
+        let restartHandler: (@MainActor () -> Void)? = (backend is Nd7dBackend)
+            ? { @MainActor [weak self] () -> Void in self?.restartDaemonPreserveSessionsAction(nil) }
+            : nil
+        let snapshotHandler: (@MainActor () -> Void)? = (backend is Nd7dBackend)
+            ? { @MainActor [weak self] () -> Void in self?.saveSessionSnapshotAction(nil) }
+            : nil
         let controller = settingsController ?? SettingsWindowController(
             settings: settings,
             updater: updater,
@@ -974,7 +1002,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             },
             onOpenOnboarding: { [weak self] in
                 self?.openOnboardingAction(nil)
-            }
+            },
+            onRestartDaemon: restartHandler,
+            onSaveSnapshot: snapshotHandler
         )
         settingsController = controller
         if let section {
@@ -2044,6 +2074,22 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 keywords: "about version info credits"
             ),
             QuickActionItem(
+                id: "daemon.restart_preserve",
+                title: "Restart Aim Daemon (Preserve Sessions)",
+                subtitle: "Restart or upgrade aimd and automatically restore layouts, scrollback, and agents",
+                category: .settings,
+                symbol: "arrow.triangle.2.circlepath",
+                keywords: "daemon aimd restart upgrade update restore persist sessions"
+            ),
+            QuickActionItem(
+                id: "daemon.save_snapshot",
+                title: "Save Session Snapshot Now",
+                subtitle: "Write current sessions, split layouts, directories, and scrollback to disk",
+                category: .settings,
+                symbol: "externaldrive.badge.checkmark",
+                keywords: "daemon aimd snapshot save backup persist sessions"
+            ),
+            QuickActionItem(
                 id: "settings.quit",
                 title: "Quit \(AimBrand.productName)",
                 category: .settings,
@@ -2293,6 +2339,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "settings.check_updates": checkForUpdatesAction(nil)
         case "settings.onboarding": openOnboardingAction(nil)
         case "settings.about": showAboutAction(nil)
+        case "daemon.restart_preserve": restartDaemonPreserveSessionsAction(nil)
+        case "daemon.save_snapshot": saveSessionSnapshotAction(nil)
         case "settings.quit": NSApp.terminate(nil)
 
         default:
@@ -2869,6 +2917,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             syncStatsMonitorPauseState()
             applyWindowBackdrop()
             toastHUD.applyTheme(theme)
+            daemonUpdateBanner.applyTheme(theme)
             collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)
             paneLayout.animationStyle = settings.animationStyle
             paneLayout.applyTheme(
@@ -2914,11 +2963,93 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func follow() {
         withObservationTracking {
             layOut()
+            updateDaemonUpdateBanner()
         } onChange: { [weak self] in
             // The change is still being made, so the model is read back on the
             // next turn of the main actor, once it is in.
             Task { @MainActor in self?.follow() }
         }
+    }
+
+    /// Gracefully restarts the background `aimd` daemon while preserving and
+    /// restoring all sessions, split layouts, directories, scrollback, and agents.
+    @objc public func restartDaemonPreserveSessionsAction(_ sender: Any?) {
+        guard let daemon = backend as? Nd7dBackend else {
+            showToast(symbol: "info.circle", message: "Daemon restart requires aimd (not --local)")
+            return
+        }
+        guard !isRestartingDaemon else { return }
+        isRestartingDaemon = true
+        daemonUpdateBanner.setBusy(true)
+        showToast(symbol: "arrow.triangle.2.circlepath", message: "Restarting aimd & restoring sessions…")
+        Task { @MainActor [weak self] in
+            defer {
+                self?.isRestartingDaemon = false
+                self?.daemonUpdateBanner.setBusy(false)
+                self?.updateDaemonUpdateBanner()
+            }
+            do {
+                let version = try await daemon.restartDaemon(discardSnapshot: false)
+                self?.dismissedDaemonUpdatePair = nil
+                self?.showToast(
+                    symbol: "checkmark.circle",
+                    message: "aimd v\(version.version) restarted — sessions restored"
+                )
+            } catch {
+                self?.showToast(
+                    symbol: "exclamationmark.triangle",
+                    message: "Failed to restart aimd: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    /// Writes an immediate session snapshot to disk via `server.snapshot`.
+    @objc public func saveSessionSnapshotAction(_ sender: Any?) {
+        guard let daemon = backend as? Nd7dBackend else {
+            showToast(symbol: "info.circle", message: "Session snapshots require aimd (not --local)")
+            return
+        }
+        do {
+            let snap = try daemon.saveSnapshotNow()
+            let sessWord = snap.sessions == 1 ? "session" : "sessions"
+            let paneWord = snap.blocks == 1 ? "pane" : "panes"
+            showToast(
+                symbol: "externaldrive.badge.checkmark",
+                message: "Saved \(snap.sessions) \(sessWord), \(snap.blocks) \(paneWord)"
+            )
+        } catch {
+            showToast(
+                symbol: "exclamationmark.triangle",
+                message: "Snapshot failed: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private func dismissDaemonUpdateBanner() {
+        if let daemon = backend as? Nd7dBackend,
+           let bundled = Nd7dLocator.bundledDaemonVersion()
+        {
+            dismissedDaemonUpdatePair = "\(daemon.serverVersion.version)->\(bundled)"
+        }
+        daemonUpdateBanner.isHidden = true
+    }
+
+    private func updateDaemonUpdateBanner() {
+        guard let daemon = backend as? Nd7dBackend,
+              let bundled = Nd7dLocator.bundledDaemonVersion()
+        else {
+            daemonUpdateBanner.isHidden = true
+            return
+        }
+        let running = daemon.serverVersion.version
+        let pairKey = "\(running)->\(bundled)"
+        guard running != bundled, dismissedDaemonUpdatePair != pairKey else {
+            daemonUpdateBanner.isHidden = true
+            return
+        }
+        daemonUpdateBanner.configure(runningVersion: running, bundledVersion: bundled)
+        daemonUpdateBanner.isHidden = false
     }
 
     /// Shows what the model now says about the window on screen. A window that
@@ -2949,6 +3080,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         // rail, and this method with it, for nothing.
         if shown.id != target.id {
             shown.id = target.id
+            settings.lastActiveWindowID = target.id.rawValue
         }
         let owningSession = backend.sessions.first { session in
             session.windows.contains { $0.id == target.id }
@@ -3278,5 +3410,119 @@ private final class RailResizeHandleView: NSView {
         guard let superview else { return }
         let point = superview.convert(event.locationInWindow, from: nil)
         onDrag?(point.x)
+    }
+}
+
+/// Compact floating Liquid Glass banner shown when the bundled `aimd` binary
+/// is newer than the currently running daemon, offering one-click restart & restore.
+@MainActor
+private final class DaemonUpdateBannerView: NSView {
+    var onRestart: (() -> Void)?
+    var onDismiss: (() -> Void)?
+
+    private let effectView = NSVisualEffectView()
+    private let iconView = NSImageView()
+    private let messageLabel = NSTextField(labelWithString: "")
+    private let restartButton = NSButton(title: "Restart & Restore", target: nil, action: nil)
+    private let dismissButton = NSButton(title: "", target: nil, action: nil)
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1
+
+        effectView.material = .hudWindow
+        effectView.blendingMode = .withinWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 11
+        effectView.layer?.cornerCurve = .continuous
+        effectView.layer?.masksToBounds = true
+        effectView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(effectView)
+
+        iconView.image = NSImage(
+            systemSymbolName: "arrow.triangle.2.circlepath.circle.fill",
+            accessibilityDescription: "Update available"
+        )
+        iconView.contentTintColor = .systemBlue
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        messageLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        messageLabel.lineBreakMode = .byTruncatingMiddle
+        messageLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        restartButton.bezelStyle = .rounded
+        restartButton.controlSize = .small
+        restartButton.target = self
+        restartButton.action = #selector(handleRestart)
+        restartButton.translatesAutoresizingMaskIntoConstraints = false
+
+        dismissButton.image = NSImage(
+            systemSymbolName: "xmark",
+            accessibilityDescription: "Dismiss"
+        )
+        dismissButton.isBordered = false
+        dismissButton.target = self
+        dismissButton.action = #selector(handleDismiss)
+        dismissButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [iconView, messageLabel, restartButton, dismissButton])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 8)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        effectView.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            effectView.topAnchor.constraint(equalTo: topAnchor),
+            effectView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            stack.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: effectView.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
+
+            iconView.widthAnchor.constraint(equalToConstant: 15),
+            iconView.heightAnchor.constraint(equalToConstant: 15),
+            dismissButton.widthAnchor.constraint(equalToConstant: 18),
+            dismissButton.heightAnchor.constraint(equalToConstant: 18),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("DaemonUpdateBannerView is created in code")
+    }
+
+    func configure(runningVersion: String, bundledVersion: String) {
+        messageLabel.stringValue = "aimd update available (v\(runningVersion) → v\(bundledVersion))"
+    }
+
+    func setBusy(_ busy: Bool) {
+        restartButton.isEnabled = !busy
+        restartButton.title = busy ? "Restarting…" : "Restart & Restore"
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        effectView.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        messageLabel.textColor = theme.foregroundNSColor.withAlphaComponent(0.92)
+        dismissButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.55)
+        layer?.borderColor = (theme.isDark ? NSColor.white : NSColor.black)
+            .withAlphaComponent(theme.isDark ? 0.14 : 0.12)
+            .cgColor
+    }
+
+    @objc private func handleRestart() {
+        onRestart?()
+    }
+
+    @objc private func handleDismiss() {
+        onDismiss?()
     }
 }

@@ -38,6 +38,11 @@ public final class AppSettings {
         static let showDiskStat = "aim.settings.stats.disk"
         static let statsIntervalSeconds = "aim.settings.stats.intervalSeconds"
         static let showMenuBarIcon = "aim.settings.menuBar.enabled"
+        static let sessionRestore = "aim.settings.session.restore"
+        static let sessionRestoreScrollback = "aim.settings.session.restoreScrollback"
+        static let sessionRestoreAgents = "aim.settings.session.restoreAgents"
+        static let sessionCheckpointIntervalSeconds = "aim.settings.session.checkpointIntervalSeconds"
+        static let lastActiveWindowID = "aim.state.lastActiveWindowID"
         static let foldedSessionIDs = "aim.settings.foldedSessionIDs"
         static let foldedHostNames = "aim.settings.foldedHostNames"
     }
@@ -246,6 +251,57 @@ public final class AppSettings {
         }
     }
     @ObservationIgnored public var onMenuBarChanged: ((Bool) -> Void)?
+    public var sessionRestore: Bool {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(sessionRestore, forKey: Keys.sessionRestore)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+    public var sessionRestoreScrollback: Bool {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(sessionRestoreScrollback, forKey: Keys.sessionRestoreScrollback)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+    public var sessionRestoreAgents: Bool {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(sessionRestoreAgents, forKey: Keys.sessionRestoreAgents)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+    public var sessionCheckpointIntervalSeconds: Int {
+        didSet {
+            let clamped = AimConfig.Session.clampCheckpointIntervalSeconds(
+                sessionCheckpointIntervalSeconds
+            )
+            if clamped != sessionCheckpointIntervalSeconds {
+                sessionCheckpointIntervalSeconds = clamped
+                return
+            }
+            if !isApplyingConfig {
+                defaults.set(
+                    sessionCheckpointIntervalSeconds,
+                    forKey: Keys.sessionCheckpointIntervalSeconds
+                )
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+    public var lastActiveWindowID: String? {
+        didSet {
+            if let lastActiveWindowID, !lastActiveWindowID.isEmpty {
+                defaults.set(lastActiveWindowID, forKey: Keys.lastActiveWindowID)
+            } else {
+                defaults.removeObject(forKey: Keys.lastActiveWindowID)
+            }
+        }
+    }
     public var sandboxConfig: AimConfig.Sandbox {
         didSet {
             if !isApplyingConfig {
@@ -539,10 +595,32 @@ public final class AppSettings {
         self.notificationsWhenFocused = loaded.config.notifications.whenFocused
         if loaded.fileExisted {
             self.showMenuBarIcon = loaded.config.menuBar.enabled
+            self.sessionRestore = loaded.config.session.restore
+            self.sessionRestoreScrollback = loaded.config.session.restoreScrollback
+            self.sessionRestoreAgents = loaded.config.session.restoreAgents
+            self.sessionCheckpointIntervalSeconds = AimConfig.Session.clampCheckpointIntervalSeconds(
+                loaded.config.session.checkpointIntervalSeconds
+            )
         } else {
             self.showMenuBarIcon = defaults.object(forKey: Keys.showMenuBarIcon) as? Bool
                 ?? loaded.config.menuBar.enabled
+            self.sessionRestore = defaults.object(forKey: Keys.sessionRestore) as? Bool
+                ?? loaded.config.session.restore
+            self.sessionRestoreScrollback = defaults.object(forKey: Keys.sessionRestoreScrollback) as? Bool
+                ?? loaded.config.session.restoreScrollback
+            self.sessionRestoreAgents = defaults.object(forKey: Keys.sessionRestoreAgents) as? Bool
+                ?? loaded.config.session.restoreAgents
+            if let storedInterval = defaults.object(forKey: Keys.sessionCheckpointIntervalSeconds) as? Int {
+                self.sessionCheckpointIntervalSeconds = AimConfig.Session.clampCheckpointIntervalSeconds(
+                    storedInterval
+                )
+            } else {
+                self.sessionCheckpointIntervalSeconds = AimConfig.Session.clampCheckpointIntervalSeconds(
+                    loaded.config.session.checkpointIntervalSeconds
+                )
+            }
         }
+        self.lastActiveWindowID = defaults.string(forKey: Keys.lastActiveWindowID)
         self.sandboxConfig = loaded.config.sandbox
         self.launchers = loaded.config.launchers
         self.keybindings = loaded.config.keybindings
@@ -682,6 +760,12 @@ public final class AppSettings {
             notificationsOnOsc = result.config.notifications.onOsc
             notificationsWhenFocused = result.config.notifications.whenFocused
             showMenuBarIcon = result.config.menuBar.enabled
+            sessionRestore = result.config.session.restore
+            sessionRestoreScrollback = result.config.session.restoreScrollback
+            sessionRestoreAgents = result.config.session.restoreAgents
+            sessionCheckpointIntervalSeconds = AimConfig.Session.clampCheckpointIntervalSeconds(
+                result.config.session.checkpointIntervalSeconds
+            )
             sandboxConfig = result.config.sandbox
             launchers = result.config.launchers
             keybindings = result.config.keybindings
@@ -750,6 +834,12 @@ public final class AppSettings {
         config.notifications.onOsc = notificationsOnOsc
         config.notifications.whenFocused = notificationsWhenFocused
         config.menuBar.enabled = showMenuBarIcon
+        config.session.restore = sessionRestore
+        config.session.restoreScrollback = sessionRestoreScrollback
+        config.session.restoreAgents = sessionRestoreAgents
+        config.session.checkpointIntervalSeconds = AimConfig.Session.clampCheckpointIntervalSeconds(
+            sessionCheckpointIntervalSeconds
+        )
         config.sandbox = sandboxConfig
         config.launchers = launchers
         config.keybindings = keybindings
@@ -884,6 +974,10 @@ public final class AppSettings {
         notificationsOnOsc = true
         notificationsWhenFocused = false
         showMenuBarIcon = true
+        sessionRestore = true
+        sessionRestoreScrollback = true
+        sessionRestoreAgents = true
+        sessionCheckpointIntervalSeconds = AimConfig.Session.defaultCheckpointIntervalSeconds
         sandboxConfig = AimConfig.Sandbox()
         launchers = AimConfig.PaneLauncher.builtInDefaults
         keybindings = AimConfig.Keybindings()

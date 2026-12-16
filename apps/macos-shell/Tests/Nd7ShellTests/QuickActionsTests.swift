@@ -218,6 +218,13 @@ struct QuickActionsTests {
         #expect(controller.runQuickAction(id: "windows.previous"))
         #expect(controller.window?.title == secondTitle || backend.sessions[0].windows.count == 2)
 
+        // Daemon session persistence actions are registered and dispatch cleanly
+        let items = controller.quickActionItems()
+        #expect(items.contains(where: { $0.id == "daemon.restart_preserve" }))
+        #expect(items.contains(where: { $0.id == "daemon.save_snapshot" }))
+        #expect(controller.runQuickAction(id: "daemon.restart_preserve"))
+        #expect(controller.runQuickAction(id: "daemon.save_snapshot"))
+
         // Unknown action returns false
         #expect(!controller.runQuickAction(id: "nonexistent.command"))
     }

@@ -118,7 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let backend = makeBackend(settings: settings)
-        let initialWindowID = resolveInitialWindow(in: backend)
+        let initialWindowID = resolveInitialWindow(in: backend, settings: settings)
 
         let scrollbackBytes = UInt(max(1024, settings.config.terminal.scrollbackLines) * 1024)
         let factory = Nd7RenderSurfaceFactory(
@@ -142,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updater: updater
         )
         self.controller = controller
+        controller.window?.setFrameAutosaveName("AimMainWindow")
         controller.showWindow(nil)
 
         if OnboardingState.shouldPresentOnLaunch(isLocalOrDemo: forceLocal) {
@@ -196,7 +197,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return local
     }
 
-    private func resolveInitialWindow(in backend: any Nd7Backend) -> WindowID {
+    private func resolveInitialWindow(
+        in backend: any Nd7Backend,
+        settings: AppSettings
+    ) -> WindowID {
+        if let savedRaw = settings.lastActiveWindowID,
+           !savedRaw.isEmpty,
+           let savedWin = backend.sessions
+               .flatMap(\.windows)
+               .first(where: { $0.id.rawValue == savedRaw })
+        {
+            return savedWin.id
+        }
         if let existing = backend.sessions.first?.windows.first {
             return existing.id
         }
