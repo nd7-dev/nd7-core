@@ -348,6 +348,10 @@ struct AimConfigTests {
         settings.animationStyle = .subtle
         settings.cursorStyle = .underline
         settings.cursorBlink = true
+        settings.cursorAnimation = .smear
+        settings.cursorAnimationDurationMs = 140
+        settings.cursorTrailLength = 0.75
+        settings.cursorAnimateTyping = false
         settings.copyOnSelect = true
         settings.optionAsAlt = .left
         settings.macosEditingShortcuts = false
@@ -384,6 +388,10 @@ struct AimConfigTests {
         #expect(reloaded.animationStyle == .subtle)
         #expect(reloaded.cursorStyle == .underline)
         #expect(reloaded.cursorBlink)
+        #expect(reloaded.cursorAnimation == .smear)
+        #expect(reloaded.cursorAnimationDurationMs == 140)
+        #expect(abs(reloaded.cursorTrailLength - 0.75) < 0.001)
+        #expect(!reloaded.cursorAnimateTyping)
         #expect(reloaded.copyOnSelect)
         #expect(reloaded.optionAsAlt == .left)
         #expect(!reloaded.macosEditingShortcuts)
@@ -413,6 +421,36 @@ struct AimConfigTests {
         #expect(!valid.config.stats.disk)
         #expect(abs(valid.config.stats.intervalSeconds - 1.5) < 0.001)
         #expect(valid.config.stats.anyEnabled)
+
+        // Cursor animation aliases, validation warnings, and defaults.
+        let cursorParsed = AimConfig.parse(
+            """
+            [terminal]
+            cursor_animation = "warp"
+            cursor_animation_duration_ms = 120
+            cursor_trail_length = 0.8
+            cursor_animate_typing = false
+            """
+        )
+        #expect(cursorParsed.succeeded)
+        #expect(cursorParsed.warnings.isEmpty)
+        #expect(cursorParsed.config.terminal.cursorAnimation == .smear)
+        #expect(cursorParsed.config.terminal.cursorAnimationDurationMs == 120)
+        #expect(abs(cursorParsed.config.terminal.cursorTrailLength - 0.8) < 0.001)
+        #expect(!cursorParsed.config.terminal.cursorAnimateTyping)
+
+        let cursorBad = AimConfig.parse(
+            """
+            [terminal]
+            cursor_animation = "laser"
+            cursor_animation_duration_ms = 5
+            cursor_trail_length = 2.5
+            cursor_animate_typing = "yes"
+            """
+        )
+        #expect(cursorBad.succeeded)
+        #expect(cursorBad.warnings.count == 4)
+        #expect(cursorBad.config.terminal.cursorAnimation == .glide)
 
         let allOff = AimConfig.parse(
             """

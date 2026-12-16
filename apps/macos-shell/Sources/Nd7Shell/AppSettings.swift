@@ -20,6 +20,10 @@ public final class AppSettings {
         static let fontSize = "aim.settings.fontSize"
         static let cursorStyle = "aim.settings.cursorStyle"
         static let cursorBlink = "aim.settings.cursorBlink"
+        static let cursorAnimation = "aim.settings.cursorAnimation"
+        static let cursorAnimationDurationMs = "aim.settings.cursorAnimationDurationMs"
+        static let cursorTrailLength = "aim.settings.cursorTrailLength"
+        static let cursorAnimateTyping = "aim.settings.cursorAnimateTyping"
         static let showBusyIndicators = "aim.settings.showBusyIndicators"
         static let showPaneHeaders = "aim.settings.showPaneHeaders"
         static let closeOnCleanExit = "aim.settings.closeOnCleanExit"
@@ -282,6 +286,52 @@ public final class AppSettings {
         }
     }
 
+    public var cursorAnimation: TerminalCursorAnimation {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(cursorAnimation.rawValue, forKey: Keys.cursorAnimation)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+
+    public var cursorAnimationDurationMs: Double {
+        didSet {
+            let clamped = Self.clampCursorAnimationDurationMs(cursorAnimationDurationMs)
+            if clamped != cursorAnimationDurationMs {
+                cursorAnimationDurationMs = clamped
+                return
+            }
+            if !isApplyingConfig {
+                defaults.set(cursorAnimationDurationMs, forKey: Keys.cursorAnimationDurationMs)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+
+    public var cursorTrailLength: Double {
+        didSet {
+            let clamped = Self.clampCursorTrailLength(cursorTrailLength)
+            if clamped != cursorTrailLength {
+                cursorTrailLength = clamped
+                return
+            }
+            if !isApplyingConfig {
+                defaults.set(cursorTrailLength, forKey: Keys.cursorTrailLength)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+
+    public var cursorAnimateTyping: Bool {
+        didSet {
+            if !isApplyingConfig {
+                defaults.set(cursorAnimateTyping, forKey: Keys.cursorAnimateTyping)
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+
     public var showBusyIndicators: Bool {
         didSet { defaults.set(showBusyIndicators, forKey: Keys.showBusyIndicators) }
     }
@@ -389,6 +439,14 @@ public final class AppSettings {
             self.fontSize = Self.clampFontSize(loaded.config.font.size)
             self.cursorStyle = Self.cursorStyle(from: loaded.config.terminal.cursorStyle)
             self.cursorBlink = loaded.config.terminal.cursorBlink
+            self.cursorAnimation = Self.cursorAnimation(from: loaded.config.terminal.cursorAnimation)
+            self.cursorAnimationDurationMs = Self.clampCursorAnimationDurationMs(
+                Double(loaded.config.terminal.cursorAnimationDurationMs)
+            )
+            self.cursorTrailLength = Self.clampCursorTrailLength(
+                loaded.config.terminal.cursorTrailLength
+            )
+            self.cursorAnimateTyping = loaded.config.terminal.cursorAnimateTyping
         } else {
             self.themeID = defaults.string(forKey: Keys.themeID) ?? ThemeCatalog.defaultThemeID
             self.colorOverrides = AimConfig.Colors(preset: ThemeCatalog.defaultThemeID)
@@ -405,6 +463,28 @@ public final class AppSettings {
             }
             self.cursorBlink = defaults.object(forKey: Keys.cursorBlink) as? Bool
                 ?? loaded.config.terminal.cursorBlink
+            if let rawAnim = defaults.string(forKey: Keys.cursorAnimation),
+               let parsedAnim = TerminalCursorAnimation(rawValue: rawAnim) {
+                self.cursorAnimation = parsedAnim
+            } else {
+                self.cursorAnimation = Self.cursorAnimation(from: loaded.config.terminal.cursorAnimation)
+            }
+            if let storedDuration = defaults.object(forKey: Keys.cursorAnimationDurationMs) as? Double {
+                self.cursorAnimationDurationMs = Self.clampCursorAnimationDurationMs(storedDuration)
+            } else {
+                self.cursorAnimationDurationMs = Self.clampCursorAnimationDurationMs(
+                    Double(loaded.config.terminal.cursorAnimationDurationMs)
+                )
+            }
+            if let storedTrail = defaults.object(forKey: Keys.cursorTrailLength) as? Double {
+                self.cursorTrailLength = Self.clampCursorTrailLength(storedTrail)
+            } else {
+                self.cursorTrailLength = Self.clampCursorTrailLength(
+                    loaded.config.terminal.cursorTrailLength
+                )
+            }
+            self.cursorAnimateTyping = defaults.object(forKey: Keys.cursorAnimateTyping) as? Bool
+                ?? loaded.config.terminal.cursorAnimateTyping
         }
 
         self.lineHeight = loaded.config.font.lineHeight
@@ -510,6 +590,10 @@ public final class AppSettings {
             fontFamily: fontFamily,
             cursorStyle: cursorStyle,
             cursorBlink: cursorBlink,
+            cursorAnimation: cursorAnimation,
+            cursorAnimationDurationMs: cursorAnimationDurationMs,
+            cursorTrailLength: cursorTrailLength,
+            cursorAnimateTyping: cursorAnimateTyping,
             copyOnSelect: copyOnSelect,
             optionAsAlt: optionAsAlt.renderCode,
             macosEditingShortcuts: macosEditingShortcuts,
@@ -570,6 +654,14 @@ public final class AppSettings {
             quitOnLastWindowClose = result.config.window.quitOnLastWindowClose
             cursorStyle = Self.cursorStyle(from: result.config.terminal.cursorStyle)
             cursorBlink = result.config.terminal.cursorBlink
+            cursorAnimation = Self.cursorAnimation(from: result.config.terminal.cursorAnimation)
+            cursorAnimationDurationMs = Self.clampCursorAnimationDurationMs(
+                Double(result.config.terminal.cursorAnimationDurationMs)
+            )
+            cursorTrailLength = Self.clampCursorTrailLength(
+                result.config.terminal.cursorTrailLength
+            )
+            cursorAnimateTyping = result.config.terminal.cursorAnimateTyping
             copyOnSelect = result.config.terminal.copyOnSelect
             optionAsAlt = result.config.terminal.optionAsAlt
             macosEditingShortcuts = result.config.terminal.macosEditingShortcuts
@@ -634,6 +726,10 @@ public final class AppSettings {
         config.window.quitOnLastWindowClose = quitOnLastWindowClose
         config.terminal.cursorStyle = Self.aimCursorStyle(from: cursorStyle)
         config.terminal.cursorBlink = cursorBlink
+        config.terminal.cursorAnimation = Self.aimCursorAnimation(from: cursorAnimation)
+        config.terminal.cursorAnimationDurationMs = Int(cursorAnimationDurationMs.rounded())
+        config.terminal.cursorTrailLength = Self.clampCursorTrailLength(cursorTrailLength)
+        config.terminal.cursorAnimateTyping = cursorAnimateTyping
         config.terminal.copyOnSelect = copyOnSelect
         config.terminal.optionAsAlt = optionAsAlt
         config.terminal.macosEditingShortcuts = macosEditingShortcuts
@@ -769,6 +865,10 @@ public final class AppSettings {
         quitOnLastWindowClose = true
         cursorStyle = .block
         cursorBlink = false
+        cursorAnimation = .glide
+        cursorAnimationDurationMs = Double(AimConfig.Terminal.defaultCursorAnimationDurationMs)
+        cursorTrailLength = AimConfig.Terminal.defaultCursorTrailLength
+        cursorAnimateTyping = true
         copyOnSelect = false
         optionAsAlt = .left
         macosEditingShortcuts = true
@@ -806,6 +906,10 @@ public final class AppSettings {
         defaults.set(animationStyle.rawValue, forKey: Keys.animationStyle)
         defaults.set(cursorStyle.rawValue, forKey: Keys.cursorStyle)
         defaults.set(cursorBlink, forKey: Keys.cursorBlink)
+        defaults.set(cursorAnimation.rawValue, forKey: Keys.cursorAnimation)
+        defaults.set(cursorAnimationDurationMs, forKey: Keys.cursorAnimationDurationMs)
+        defaults.set(cursorTrailLength, forKey: Keys.cursorTrailLength)
+        defaults.set(cursorAnimateTyping, forKey: Keys.cursorAnimateTyping)
         defaults.set(showCpuStat, forKey: Keys.showCpuStat)
         defaults.set(showRamStat, forKey: Keys.showRamStat)
         defaults.set(showHeatStat, forKey: Keys.showHeatStat)
@@ -842,6 +946,36 @@ public final class AppSettings {
         case .bar: .bar
         case .underline: .underline
         }
+    }
+
+    private static func cursorAnimation(from anim: AimCursorAnimation) -> TerminalCursorAnimation {
+        switch anim {
+        case .off: .off
+        case .glide: .glide
+        case .smear: .smear
+        case .comet: .comet
+        }
+    }
+
+    private static func aimCursorAnimation(from anim: TerminalCursorAnimation) -> AimCursorAnimation {
+        switch anim {
+        case .off: .off
+        case .glide: .glide
+        case .smear: .smear
+        case .comet: .comet
+        }
+    }
+
+    public static func clampCursorAnimationDurationMs(_ value: Double) -> Double {
+        guard value.isFinite else { return Double(AimConfig.Terminal.defaultCursorAnimationDurationMs) }
+        return min(
+            Double(AimConfig.Terminal.maxCursorAnimationDurationMs),
+            max(Double(AimConfig.Terminal.minCursorAnimationDurationMs), value.rounded())
+        )
+    }
+
+    public static func clampCursorTrailLength(_ value: Double) -> Double {
+        AimConfig.Terminal.clampCursorTrailLength(value)
     }
 
     public static func clampOpacity(_ value: Double) -> Double {

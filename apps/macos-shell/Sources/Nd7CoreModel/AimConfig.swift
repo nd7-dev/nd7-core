@@ -26,6 +26,25 @@ public enum AimCursorStyle: String, CaseIterable, Codable, Equatable, Sendable {
     case underline
 }
 
+/// Smooth GPU cursor movement animation configured in `[terminal] cursor_animation`.
+public enum AimCursorAnimation: String, CaseIterable, Codable, Equatable, Sendable {
+    case off
+    case glide
+    case smear
+    case comet
+
+    /// Parses canonical names plus familiar Ghostty/Rex/Kitty aliases.
+    public static func parse(_ raw: String) -> AimCursorAnimation? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "off", "none", "false": .off
+        case "glide", "smooth": .glide
+        case "smear", "warp": .smear
+        case "comet", "trail": .comet
+        default: nil
+        }
+    }
+}
+
 /// UI motion/animation preset configured in `[window] animation_style`.
 public enum AimAnimationStyle: String, CaseIterable, Codable, Equatable, Sendable {
     case snappy
@@ -128,10 +147,19 @@ public struct AimConfig: Equatable, Sendable {
     }
 
     public struct Terminal: Equatable, Sendable {
+        public static let minCursorAnimationDurationMs: Int = 20
+        public static let maxCursorAnimationDurationMs: Int = 300
+        public static let defaultCursorAnimationDurationMs: Int = 100
+        public static let defaultCursorTrailLength: Double = 0.55
+
         public var shell: String?
         public var scrollbackLines: Int
         public var cursorStyle: AimCursorStyle
         public var cursorBlink: Bool
+        public var cursorAnimation: AimCursorAnimation
+        public var cursorAnimationDurationMs: Int
+        public var cursorTrailLength: Double
+        public var cursorAnimateTyping: Bool
         public var copyOnSelect: Bool
         public var optionAsAlt: AimOptionAsAlt
         public var macosEditingShortcuts: Bool
@@ -141,6 +169,10 @@ public struct AimConfig: Equatable, Sendable {
             scrollbackLines: Int = 10_000,
             cursorStyle: AimCursorStyle = .block,
             cursorBlink: Bool = false,
+            cursorAnimation: AimCursorAnimation = .glide,
+            cursorAnimationDurationMs: Int = defaultCursorAnimationDurationMs,
+            cursorTrailLength: Double = defaultCursorTrailLength,
+            cursorAnimateTyping: Bool = true,
             copyOnSelect: Bool = false,
             optionAsAlt: AimOptionAsAlt = .left,
             macosEditingShortcuts: Bool = true
@@ -149,9 +181,22 @@ public struct AimConfig: Equatable, Sendable {
             self.scrollbackLines = scrollbackLines
             self.cursorStyle = cursorStyle
             self.cursorBlink = cursorBlink
+            self.cursorAnimation = cursorAnimation
+            self.cursorAnimationDurationMs = Self.clampCursorAnimationDurationMs(cursorAnimationDurationMs)
+            self.cursorTrailLength = Self.clampCursorTrailLength(cursorTrailLength)
+            self.cursorAnimateTyping = cursorAnimateTyping
             self.copyOnSelect = copyOnSelect
             self.optionAsAlt = optionAsAlt
             self.macosEditingShortcuts = macosEditingShortcuts
+        }
+
+        public static func clampCursorAnimationDurationMs(_ value: Int) -> Int {
+            min(maxCursorAnimationDurationMs, max(minCursorAnimationDurationMs, value))
+        }
+
+        public static func clampCursorTrailLength(_ value: Double) -> Double {
+            guard value.isFinite else { return defaultCursorTrailLength }
+            return min(1.0, max(0.0, value))
         }
     }
 
@@ -902,6 +947,29 @@ extension AimConfig {
             ),
             ("terminal", "cursor_style", formatTOMLString(config.terminal.cursorStyle.rawValue)),
             ("terminal", "cursor_blink", config.terminal.cursorBlink ? "true" : "false"),
+            (
+                "terminal",
+                "cursor_animation",
+                formatTOMLString(config.terminal.cursorAnimation.rawValue)
+            ),
+            (
+                "terminal",
+                "cursor_animation_duration_ms",
+                "\(Terminal.clampCursorAnimationDurationMs(config.terminal.cursorAnimationDurationMs))"
+            ),
+            (
+                "terminal",
+                "cursor_trail_length",
+                formatTOMLDouble(
+                    Terminal.clampCursorTrailLength(config.terminal.cursorTrailLength),
+                    places: 2
+                )
+            ),
+            (
+                "terminal",
+                "cursor_animate_typing",
+                config.terminal.cursorAnimateTyping ? "true" : "false"
+            ),
             ("terminal", "copy_on_select", config.terminal.copyOnSelect ? "true" : "false"),
             ("terminal", "option_as_alt", formatTOMLString(config.terminal.optionAsAlt.rawValue)),
             (
@@ -1269,6 +1337,14 @@ extension AimConfig {
     scrollback_lines = 10000
     cursor_style = "block"   # "block" | "bar" | "underline"
     cursor_blink = false
+    # Smooth GPU cursor movement ("off" | "glide" | "smear" | "comet"):
+    cursor_animation = "glide"
+    # Settle duration in milliseconds (20..300):
+    cursor_animation_duration_ms = 100
+    # Directional stretch factor for "smear" and "comet" (0.0..1.0):
+    cursor_trail_length = 0.55
+    # Smoothly animate 1-cell typing in addition to word jumps & Option+Backspace deletes:
+    cursor_animate_typing = true
     copy_on_select = false
     option_as_alt = "left"   # "left" (default) | "right" | "both" | "none"
     # Translate macOS line/word editing shortcuts (Cmd+Arrows/Delete, Opt+Arrows/Delete):
@@ -1583,6 +1659,43 @@ extension AimConfig {
                     terminal.cursorBlink = b
                 } else {
                     warnings.append("aim config: terminal.cursor_blink must be a boolean")
+                }
+            case "cursor_animation":
+                if let s = value.stringValue, let anim = AimCursorAnimation.parse(s) {
+                    terminal.cursorAnimation = anim
+                } else {
+                    warnings.append(
+                        "aim config: terminal.cursor_animation must be 'off', 'glide', 'smear', or 'comet'"
+                    )
+                }
+            case "cursor_animation_duration_ms":
+                if let n = value.intValue,
+                   n >= Terminal.minCursorAnimationDurationMs,
+                   n <= Terminal.maxCursorAnimationDurationMs
+                {
+                    terminal.cursorAnimationDurationMs = n
+                } else if let d = value.doubleValue,
+                          d.isFinite,
+                          d >= Double(Terminal.minCursorAnimationDurationMs),
+                          d <= Double(Terminal.maxCursorAnimationDurationMs)
+                {
+                    terminal.cursorAnimationDurationMs = Int(d.rounded())
+                } else {
+                    warnings.append(
+                        "aim config: terminal.cursor_animation_duration_ms must be between \(Terminal.minCursorAnimationDurationMs) and \(Terminal.maxCursorAnimationDurationMs)"
+                    )
+                }
+            case "cursor_trail_length":
+                if let d = value.doubleValue, d.isFinite, d >= 0.0, d <= 1.0 {
+                    terminal.cursorTrailLength = d
+                } else {
+                    warnings.append("aim config: terminal.cursor_trail_length must be between 0.0 and 1.0")
+                }
+            case "cursor_animate_typing":
+                if let b = value.boolValue {
+                    terminal.cursorAnimateTyping = b
+                } else {
+                    warnings.append("aim config: terminal.cursor_animate_typing must be a boolean")
                 }
             case "copy_on_select":
                 if let b = value.boolValue {
