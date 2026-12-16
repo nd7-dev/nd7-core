@@ -494,10 +494,13 @@ public indirect enum Nd7dLayoutNode: Decodable, Equatable, Sendable {
             return .leaf(BlockID(rawValue: block))
         case let .split(id, direction, ratio, first, second):
             let axis: SplitAxis = direction == "vertical" ? .vertical : .horizontal
+            let safeRatio = ratio.isFinite
+                ? min(max(ratio, SplitNode.ratioRange.lowerBound), SplitNode.ratioRange.upperBound)
+                : 0.5
             return .split(
                 id: SplitID(rawValue: id),
                 axis: axis,
-                ratio: ratio,
+                ratio: safeRatio,
                 first: first.toSplitNode(),
                 second: second.toSplitNode()
             )

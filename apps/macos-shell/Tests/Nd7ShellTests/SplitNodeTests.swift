@@ -99,6 +99,9 @@ struct SplitNodeTests {
         #expect(ratio(of: narrow.settingRatio(splitID, -2)) == 0.1)
         #expect(ratio(of: narrow.settingRatio(splitID, 0.42)) == 0.42)
         #expect(ratio(of: narrow.settingRatio(splitID, 3)) == 0.9)
+        #expect(ratio(of: narrow.settingRatio(splitID, .nan)) == 0.5)
+        #expect(ratio(of: narrow.settingRatio(splitID, .infinity)) == 0.5)
+        #expect(ratio(of: narrow.settingRatio(splitID, -.infinity)) == 0.5)
     }
 
     @Test func settingTheRatioOfAnUnknownSplitChangesNothing() {
@@ -122,6 +125,32 @@ struct SplitNodeTests {
         #expect(midLeaf == b)
         #expect(lastLeaf == a)
         #expect(tree.swapping(a, a) == tree)
+    }
+
+    @Test func swappingWithMissingLeafReturnsUnchangedTree() {
+        let missing = BlockID()
+        #expect(tree.swapping(a, missing) == tree)
+        #expect(tree.swapping(missing, b) == tree)
+    }
+
+    @Test func layoutNodeConversionClampsNonFiniteAndOutOfRangeRatios() {
+        let nanNode = Nd7dLayoutNode.split(
+            id: "s1", direction: "horizontal", ratio: .nan,
+            first: .leaf(block: "b1"), second: .leaf(block: "b2")
+        )
+        #expect(ratio(of: nanNode.toSplitNode()) == 0.5)
+
+        let overNode = Nd7dLayoutNode.split(
+            id: "s2", direction: "vertical", ratio: 1.8,
+            first: .leaf(block: "b1"), second: .leaf(block: "b2")
+        )
+        #expect(ratio(of: overNode.toSplitNode()) == 0.9)
+
+        let underNode = Nd7dLayoutNode.split(
+            id: "s3", direction: "horizontal", ratio: -0.5,
+            first: .leaf(block: "b1"), second: .leaf(block: "b2")
+        )
+        #expect(ratio(of: underNode.toSplitNode()) == 0.1)
     }
 
     private func ratio(of node: SplitNode) -> Double? {
@@ -262,5 +291,30 @@ struct SplitNodeGeometryTests {
         )
 
         #expect(evenRight.neighbor(of: a, direction: .right) == b)
+    }
+
+    @Test func framesClampNonFiniteAndOutOfBoundsRatios() {
+        let rect = CGRect(x: 0, y: 0, width: 100, height: 60)
+
+        let nanTree = SplitNode.split(
+            id: SplitID(), axis: .horizontal, ratio: .nan, first: .leaf(a), second: .leaf(b)
+        )
+        let nanFrames = nanTree.frames(in: rect)
+        #expect(nanFrames[a] == CGRect(x: 0, y: 0, width: 50, height: 60))
+        #expect(nanFrames[b] == CGRect(x: 50, y: 0, width: 50, height: 60))
+
+        let overTree = SplitNode.split(
+            id: SplitID(), axis: .vertical, ratio: 2.5, first: .leaf(a), second: .leaf(b)
+        )
+        let overFrames = overTree.frames(in: rect)
+        #expect(overFrames[a] == CGRect(x: 0, y: 0, width: 100, height: 60))
+        #expect(overFrames[b] == CGRect(x: 0, y: 60, width: 100, height: 0))
+
+        let negativeTree = SplitNode.split(
+            id: SplitID(), axis: .horizontal, ratio: -1.0, first: .leaf(a), second: .leaf(b)
+        )
+        let negFrames = negativeTree.frames(in: rect)
+        #expect(negFrames[a] == CGRect(x: 0, y: 0, width: 0, height: 60))
+        #expect(negFrames[b] == CGRect(x: 0, y: 0, width: 100, height: 60))
     }
 }

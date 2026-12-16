@@ -70,8 +70,9 @@ extension SplitNode {
     }
 
     /// Moves one divider. The share is clamped so neither pane disappears.
-    /// Returns the tree unchanged when no split holds that id.
+    /// Returns the tree unchanged when no split holds that id or `ratio` is non-finite.
     public func settingRatio(_ splitID: SplitID, _ ratio: Double) -> SplitNode {
+        guard ratio.isFinite else { return self }
         switch self {
         case .leaf:
             return self
@@ -90,9 +91,15 @@ extension SplitNode {
     }
 
     /// Swaps two blocks' leaf positions in the split tree, preserving axes and
-    /// split ratios. Returns the tree unchanged when `a == b` or neither leaf is present.
+    /// split ratios. Returns the tree unchanged when `a == b` or either leaf is missing.
     public func swapping(_ a: BlockID, _ b: BlockID) -> SplitNode {
         guard a != b else { return self }
+        let allLeaves = leaves
+        guard allLeaves.contains(a), allLeaves.contains(b) else { return self }
+        return swappingPresent(a, b)
+    }
+
+    private func swappingPresent(_ a: BlockID, _ b: BlockID) -> SplitNode {
         switch self {
         case let .leaf(blockID):
             if blockID == a { return .leaf(b) }
@@ -103,8 +110,8 @@ extension SplitNode {
                 id: id,
                 axis: axis,
                 ratio: ratio,
-                first: first.swapping(a, b),
-                second: second.swapping(a, b)
+                first: first.swappingPresent(a, b),
+                second: second.swappingPresent(a, b)
             )
         }
     }

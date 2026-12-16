@@ -75,9 +75,10 @@ extension SplitNode {
         case let .leaf(blockID):
             frames[blockID] = rect
         case let .split(_, axis, ratio, first, second):
+            let safeRatio = ratio.isFinite ? min(max(ratio, 0), 1) : 0.5
             switch axis {
             case .horizontal:
-                let width = rect.width * CGFloat(ratio)
+                let width = rect.width * CGFloat(safeRatio)
                 first.addFrames(
                     in: CGRect(x: rect.minX, y: rect.minY, width: width, height: rect.height),
                     to: &frames
@@ -92,7 +93,7 @@ extension SplitNode {
                     to: &frames
                 )
             case .vertical:
-                let height = rect.height * CGFloat(ratio)
+                let height = rect.height * CGFloat(safeRatio)
                 first.addFrames(
                     in: CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: height),
                     to: &frames
