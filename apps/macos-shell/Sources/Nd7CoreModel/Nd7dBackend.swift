@@ -538,9 +538,7 @@ public final class Nd7dBackend: Nd7Backend {
         let explicitLabel: String? = (label.isEmpty || label == "Shell") ? nil : label
         let cwd: String?
         if isRemote {
-            cwd = workingDirectory.hasPrefix(NSHomeDirectory()) || workingDirectory.isEmpty
-                ? nil
-                : workingDirectory
+            cwd = workingDirectory.isEmpty ? nil : workingDirectory
         } else {
             cwd = Self.validatedLocalCwd(workingDirectory)
         }
@@ -819,6 +817,7 @@ public final class Nd7dBackend: Nd7Backend {
             return
         }
         if let targetHost {
+            let owningSessionID = place(ofBlock: block).map { sessions[$0.session].id }
             removeOptimisticBlock(block)
             let sockPath = socketPath
             remoteRpcQueue.async { [weak self] in
@@ -833,7 +832,11 @@ public final class Nd7dBackend: Nd7Backend {
                         MainActor.assumeIsolated {
                             guard let self else { return }
                             if res.sessionDestroyed {
-                                self.removeSession(containingBlock: block)
+                                if let owningSessionID {
+                                    self.sessions.removeAll { $0.id == owningSessionID }
+                                } else {
+                                    self.removeSession(containingBlock: block)
+                                }
                             } else if let view = res.session {
                                 self.upsertSessionView(view, host: targetHost)
                             }
