@@ -28,7 +28,7 @@ public enum TerminalCursorAnimation: String, CaseIterable, Codable, Equatable, S
 
 /// How a terminal surface should look. The shell supplies it; the engine
 /// decides how to honour it.
-public struct TerminalAppearance {
+public struct TerminalAppearance: Equatable {
     /// The monospaced font to draw cells with.
     public var font: NSFont
 
@@ -290,6 +290,9 @@ public protocol TerminalSurface: AnyObject {
 
     /// Clears active search highlights.
     func clearSearch()
+
+    /// Tears down timers, display links, and observers when the pane closes.
+    func invalidate()
 }
 
 public extension TerminalSurface {
@@ -302,6 +305,7 @@ public extension TerminalSurface {
     @discardableResult
     func stepSearch(forward: Bool) -> (total: Int, current: Int) { (0, 0) }
     func clearSearch() {}
+    func invalidate() {}
 }
 
 /// Makes a terminal surface for a block. The app is built with one engine and

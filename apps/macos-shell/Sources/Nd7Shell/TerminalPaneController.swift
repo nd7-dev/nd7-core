@@ -118,6 +118,15 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     public func close() {
         subscription?.cancel()
         subscription = nil
+        surface.delegate = nil
+        surface.invalidate()
+        onClick = nil
+        onDesktopNotification = nil
+        onBell = nil
+        onScrollOffsetChanged = nil
+        onOpenLink = nil
+        onContextMenuRequest = nil
+        onToast = nil
     }
 
     // MARK: - TerminalSurfaceDelegate

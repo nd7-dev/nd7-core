@@ -157,6 +157,24 @@ public struct ScrollAccumulator: Sendable {
     }
 }
 
+/// Weak proxy breaking the `CADisplayLink` <-> `Nd7RenderSurface` retain cycle.
+@MainActor
+private final class DisplayLinkProxy: NSObject {
+    weak var target: Nd7RenderSurface?
+
+    init(target: Nd7RenderSurface) {
+        self.target = target
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let target else {
+            link.invalidate()
+            return
+        }
+        target.renderLinkFired()
+    }
+}
+
 /// A terminal drawn by `nd7-render` into a `CAMetalLayer`.
 ///
 /// The view owns the native surface and nothing else: output arrives through
@@ -205,7 +223,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     private var lastRenderStart: UInt64 = 0
 
     /// Paces renders while output is arriving. See `scheduleRender()`.
-    private var renderLink: CADisplayLink?
+    nonisolated(unsafe) private var renderLink: CADisplayLink?
 
     /// One refresh of the view's display in nanoseconds: the shortest gap
     /// between two renders.
@@ -258,6 +276,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     /// Live font family applied to the native surface (`nil` = default monospace).
     private var currentFontFamily: String?
+    /// Last appearance VT sequence fed to the native surface so unchanged reloads
+    /// skip redundant OSC/DECSCUSR parsing.
+    private var lastAppliedVTSequence: Data?
     private let initialScrollbackBytes: UInt
 
     /// Accumulates fractional trackpad pixel deltas across scroll events so
@@ -362,11 +383,24 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     deinit {
+        renderLink?.invalidate()
         if let accessibilityObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
         }
         if let surface {
             nd7_surface_free(surface)
+        }
+    }
+
+    public func invalidate() {
+        stopRenderLink()
+        clearHoverLinkIfNeeded()
+        delegate = nil
+        onFramePresented = nil
+        onFrameOnScreen = nil
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+            self.accessibilityObserver = nil
         }
     }
 
@@ -650,7 +684,6 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// overlay colors.
     public func applyAppearance(_ appearance: TerminalAppearance) {
         guard let surface else { return }
-        fontSize = appearance.font.pointSize
         copyOnSelect = appearance.copyOnSelect
         optionAsAlt = appearance.optionAsAlt
         macosEditingShortcuts = appearance.macosEditingShortcuts
@@ -679,14 +712,25 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             publish(updatedGrid)
         }
 
-        publish(nd7_surface_set_font_size(surface, Float(fontSize)))
+        let nextFontSize = appearance.font.pointSize
+        if nextFontSize != fontSize {
+            fontSize = nextFontSize
+            publish(nd7_surface_set_font_size(surface, Float(fontSize)))
+        }
 
         let sequence = appearance.vtSequence()
-        sequence.withUnsafeBytes { raw in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-            _ = nd7_surface_feed(surface, base, UInt(sequence.count))
+        if sequence != lastAppliedVTSequence {
+            lastAppliedVTSequence = sequence
+            sequence.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                _ = nd7_surface_feed(surface, base, UInt(sequence.count))
+            }
         }
-        _ = nd7_surface_render_force(surface)
+        if window != nil {
+            _ = nd7_surface_render_force(surface)
+        } else {
+            needsRender = true
+        }
     }
 
     /// Applies the current cursor animation configuration to `nd7-render`,
@@ -1267,15 +1311,13 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         resizeToBounds()
     }
 
-    /// The display link belongs to the window the view has left, and it holds
-    /// the view alive while it exists, so a closed pane frees its surface only
-    /// once the link is gone. A later chunk of output makes a new one for
-    /// whichever window the view has joined.
+    /// The display link belongs to the window the view has left. Stop it on
+    /// detach; a later chunk of output makes a new one for whichever window
+    /// the view joins.
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateRefreshInterval()
-        renderLink?.invalidate()
-        renderLink = nil
+        stopRenderLink()
         guard window != nil else { return }
         if bounds.width >= 1, bounds.height >= 1 {
             // Re-attaching a previously hidden window's CAMetalLayer can leave
@@ -1334,9 +1376,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Otherwise the display link draws the frame, at most one per refresh.
     private func scheduleRender() {
         // Off screen there is no refresh to pace against, and a display link
-        // needs the view in a window.
+        // needs the view in a window. Only render synchronously when a headless
+        // benchmark/test hook (`onFramePresented`) is attached; otherwise defer
+        // until the view enters a window so background panes never burn GPU time.
         guard window != nil else {
-            renderFrame()
+            if onFramePresented != nil {
+                renderFrame()
+            } else {
+                needsRender = true
+            }
             return
         }
 
@@ -1352,19 +1400,23 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     private func startRenderLinkIfNeeded() {
         guard window != nil, renderLink == nil else { return }
-        let link = displayLink(target: self, selector: #selector(renderLinkFired))
+        let proxy = DisplayLinkProxy(target: self)
+        let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
         link.add(to: .main, forMode: .common)
         renderLink = link
     }
 
+    private func stopRenderLink() {
+        renderLink?.invalidate()
+        renderLink = nil
+    }
+
     /// A tick with nothing to draw and no in-flight cursor animation ends the
-    /// burst. The link holds the view, so it lives only while output is arriving
-    /// or the cursor is smoothly settling.
-    @objc private func renderLinkFired() {
+    /// burst so idle panes do not wake up on vsync.
+    fileprivate func renderLinkFired() {
         let animating = surface.map { nd7_surface_is_cursor_animating($0) } ?? false
         guard needsRender || animating else {
-            renderLink?.invalidate()
-            renderLink = nil
+            stopRenderLink()
             return
         }
         needsRender = false

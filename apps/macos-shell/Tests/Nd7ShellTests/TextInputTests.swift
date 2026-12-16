@@ -77,10 +77,13 @@ struct TextInputTests {
         let (surface, _) = surfaceAndRecorder()
 
         surface.feed(Data("abc\r\nde".utf8))
+        surface.renderForced()
         let thirdColumn = anchor(of: surface)
         surface.feed(Data("f".utf8))
+        surface.renderForced()
         let fourthColumn = anchor(of: surface)
         surface.feed(Data("\r\ng".utf8))
+        surface.renderForced()
         let rowBelow = anchor(of: surface)
 
         let cellWidth = fourthColumn.origin.x - thirdColumn.origin.x
@@ -106,6 +109,7 @@ struct TextInputTests {
 
         let lines = (0..<60).map { "line \($0)\r\n" }.joined()
         surface.feed(Data(lines.utf8))
+        surface.renderForced()
         let atCursor = anchor(of: surface)
         #expect(atCursor.origin != .zero)
 

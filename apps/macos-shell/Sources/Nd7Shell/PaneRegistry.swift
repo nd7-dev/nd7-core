@@ -51,6 +51,7 @@ public final class PaneRegistry {
 
     /// Updates the appearance of every live pane and remembers it for future panes.
     public func applyAppearance(_ appearance: TerminalAppearance) {
+        guard self.appearance != appearance else { return }
         self.appearance = appearance
         for pane in panes.values {
             pane.applyAppearance(appearance)

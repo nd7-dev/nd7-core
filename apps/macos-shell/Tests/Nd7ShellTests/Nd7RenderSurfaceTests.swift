@@ -469,9 +469,11 @@ struct Nd7RenderSurfaceTests {
 
         // Initial text snaps to settled cursor position.
         surface.feed(Data("echo hello world".utf8))
+        surface.renderForced()
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             // Word jump triggers smooth cursor animation.
             surface.feed(Data("\u{1B}[1;6H\u{1B}[K".utf8))
+            surface.renderForced()
             #expect(surface.isCursorAnimating)
         }
 
@@ -479,6 +481,80 @@ struct Nd7RenderSurfaceTests {
         var disabled = smooth
         disabled.cursorAnimation = .off
         surface.applyAppearance(disabled)
+        surface.renderForced()
         #expect(!surface.isCursorAnimating)
+    }
+
+    @Test func offScreenFeedDefersRenderUnlessHeadlessHookIsAttached() {
+        let (surface, _) = surfaceAndRecorder()
+        let initialFrames = framesRendered(of: surface)
+
+        for i in 0..<5 {
+            surface.feed(Data("background chunk \(i)\r\n".utf8))
+        }
+        #expect(framesRendered(of: surface) == initialFrames)
+
+        var presented = 0
+        surface.onFramePresented = { _, _, _ in presented += 1 }
+        surface.feed(Data("headless hook\r\n".utf8))
+        #expect(presented == 1)
+        let framesAfterHook = framesRendered(of: surface)
+        #expect(framesAfterHook > initialFrames)
+
+        surface.onFramePresented = nil
+        surface.feed(Data("deferred again\r\n".utf8))
+        #expect(framesRendered(of: surface) == framesAfterHook)
+
+        let window = NSWindow(
+            contentRect: surface.frame,
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = surface
+        #expect(framesRendered(of: surface) > framesAfterHook)
+    }
+
+    @Test func displayLinkDoesNotRetainSurfaceOnCloseOrDeallocation() {
+        weak var weakSurface: Nd7RenderSurface?
+        autoreleasepool {
+            let surface = Nd7RenderSurface(frame: NSRect(x: 0, y: 0, width: 400, height: 240))
+            weakSurface = surface
+            let window = NSWindow(
+                contentRect: surface.frame,
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = surface
+            // Two rapid chunks start the display link.
+            surface.feed(Data("chunk 1\r\n".utf8))
+            surface.feed(Data("chunk 2\r\n".utf8))
+            // Closing without detaching the view first must still let surface deallocate
+            // because the display link targets a weak proxy rather than `self`.
+            window.contentView = nil
+            surface.invalidate()
+            window.close()
+        }
+        #expect(weakSurface == nil)
+    }
+
+    @Test func applyAppearanceOffScreenDefersRenderAndSkipsRedundantFontSizeUpdate() {
+        let (surface, recorder) = surfaceAndRecorder()
+        let initialFrames = framesRendered(of: surface)
+
+        let appearance = TerminalAppearance(
+            font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            foreground: .white,
+            background: .black,
+            cursorColor: .green,
+            selectionColor: .gray
+        )
+        surface.applyAppearance(appearance)
+        surface.applyAppearance(appearance)
+
+        #expect(framesRendered(of: surface) == initialFrames)
+        #expect(recorder.grids.isEmpty)
     }
 }
