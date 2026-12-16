@@ -95,10 +95,13 @@ public enum Nd7dFileUploader {
         " \t\n\r\"'\\$`!&*?()[]{};<>|#^".unicodeScalars
     )
 
-    /// Shell-escapes a remote POSIX path using backslashes so agents and shells
-    /// parse paths with spaces or metacharacters unambiguously.
+    /// Shell-escapes a remote POSIX path so agents and shells parse paths with
+    /// spaces, metacharacters, or control characters/newlines unambiguously.
     public static func shellEscapePOSIXPath(_ path: String) -> String {
         guard !path.isEmpty else { return "''" }
+        if path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
         var out = String()
         out.reserveCapacity(path.count + 8)
         for scalar in path.unicodeScalars {

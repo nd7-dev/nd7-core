@@ -131,7 +131,7 @@ public enum Nd7dWire {
     }
 
     public static func decodeControlFrame(from buffer: Data, offset: inout Int) throws -> Data {
-        guard offset + 4 <= buffer.count else {
+        guard offset >= 0, offset + 4 <= buffer.count else {
             throw Nd7dWireError.eof
         }
         let len = Int(readUInt32BE(buffer, at: offset))
@@ -143,8 +143,10 @@ public enum Nd7dWire {
         guard bodyEnd <= buffer.count else {
             throw Nd7dWireError.eof
         }
+        let start = buffer.index(buffer.startIndex, offsetBy: bodyStart)
+        let end = buffer.index(buffer.startIndex, offsetBy: bodyEnd)
         offset = bodyEnd
-        return Data(buffer[bodyStart..<bodyEnd])
+        return Data(buffer[start..<end])
     }
 
     // MARK: - Binary data framing (u32 BE (1 + payload.count) + u8 type + payload)
@@ -164,7 +166,7 @@ public enum Nd7dWire {
     public static func decodeDataFrame(
         from buffer: Data, offset: inout Int
     ) throws -> (type: Nd7dDataFrameType, payload: Data) {
-        guard offset + 4 <= buffer.count else {
+        guard offset >= 0, offset + 4 <= buffer.count else {
             throw Nd7dWireError.eof
         }
         let totalLen = Int(readUInt32BE(buffer, at: offset))
@@ -185,8 +187,10 @@ public enum Nd7dWire {
         guard let frameType = Nd7dDataFrameType(rawValue: rawType) else {
             throw Nd7dWireError.invalidData("unknown data frame type 0x\(String(rawType, radix: 16))")
         }
+        let start = buffer.index(buffer.startIndex, offsetBy: bodyStart)
+        let end = buffer.index(buffer.startIndex, offsetBy: bodyEnd)
         offset = bodyEnd
-        return (frameType, Data(buffer[bodyStart..<bodyEnd]))
+        return (frameType, Data(buffer[start..<end]))
     }
 
     // MARK: - POSIX Unix domain socket I/O

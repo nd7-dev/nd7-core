@@ -247,6 +247,14 @@ struct RemoteFileUploadTests {
         }
     }
 
+    @Test("shellEscapePOSIXPath quotes paths containing newlines or control characters safely")
+    func shellEscapePOSIXPathHandlesNewlinesAndQuotes() {
+        #expect(Nd7dFileUploader.shellEscapePOSIXPath("/tmp/hello world.txt") == "/tmp/hello\\ world.txt")
+        #expect(Nd7dFileUploader.shellEscapePOSIXPath("/tmp/line1\nline2") == "'/tmp/line1\nline2'")
+        #expect(Nd7dFileUploader.shellEscapePOSIXPath("/tmp/it's\nhere") == "'/tmp/it'\\''s\nhere'")
+        #expect(Nd7dFileUploader.shellEscapePOSIXPath("") == "''")
+    }
+
     private func bindMockUnixListener(path: String) throws -> Int32 {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Nd7dWireError.ioError(errno, "socket") }

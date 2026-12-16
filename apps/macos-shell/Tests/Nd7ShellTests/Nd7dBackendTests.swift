@@ -53,6 +53,27 @@ struct Nd7dWireTests {
         #expect(f5.payload.isEmpty)
     }
 
+    @Test func frameDecodersHandleDataSlicesWithNonZeroStartIndex() throws {
+        let controlPayload = Data(#"{"id":42,"result":{"ok":true}}"#.utf8)
+        let prefixedControl = Data([0xAA, 0xBB, 0xCC]) + (try Nd7dWire.encodeControlFrame(controlPayload))
+        let controlSlice = prefixedControl.dropFirst(3)
+        #expect(controlSlice.startIndex == 3)
+        var controlOffset = 0
+        let decodedControl = try Nd7dWire.decodeControlFrame(from: controlSlice, offset: &controlOffset)
+        #expect(decodedControl == controlPayload)
+        #expect(controlOffset == controlSlice.count)
+
+        let dataPayload = Data("hello slice".utf8)
+        let prefixedData = Data([0x01, 0x02, 0x03, 0x04, 0x05]) + (try Nd7dWire.encodeDataFrame(type: .ptyOutput, payload: dataPayload))
+        let dataSlice = prefixedData.dropFirst(5)
+        #expect(dataSlice.startIndex == 5)
+        var dataOffset = 0
+        let decodedData = try Nd7dWire.decodeDataFrame(from: dataSlice, offset: &dataOffset)
+        #expect(decodedData.type == .ptyOutput)
+        #expect(decodedData.payload == dataPayload)
+        #expect(dataOffset == dataSlice.count)
+    }
+
     @Test func resizePayloadEncodesAndDecodesFourAndEightBytes() throws {
         let basic = Nd7dResizePayload(cols: 132, rows: 43)
         let basicBytes = basic.encode()
