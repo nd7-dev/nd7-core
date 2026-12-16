@@ -280,4 +280,75 @@ struct PaneLayoutTests {
         #expect(layoutView.activeDepartingCardCount == 1)
         #expect(paneA.view.superview != nil)
     }
+
+    @Test func findBarFitsNarrowSplitsWithoutClippingButtons() throws {
+        _ = NSApplication.shared
+        let backend = LocalNd7Backend(shellPath: "/bin/sh")
+        _ = backend.createSession(label: "Narrow", workingDirectory: "/tmp", program: .shell)
+        let win = backend.sessions[0].windows[0]
+        let block = win.layout.leaves[0]
+        defer { backend.closeBlock(block) }
+
+        let factory = DummyPaneSurfaceFactory()
+        let pane = TerminalPaneController(backend: backend, block: block, factory: factory)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 250, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let layoutView = PaneLayoutView(frame: NSRect(x: 0, y: 0, width: 250, height: 300))
+        window.contentView = layoutView
+        layoutView.show(
+            layout: win.layout,
+            blocks: win.blocks,
+            panes: [block: pane],
+            isSandboxed: false,
+            zoomedBlock: nil
+        )
+        layoutView.openFind(for: block, initialQuery: "needle")
+        layoutView.layoutSubtreeIfNeeded()
+
+        #expect(layoutView.isFindVisible(for: block))
+        // All visible buttons inside the find bar must have full unclipped widths (20..24pt).
+        let allViews = sequence(first: [layoutView as NSView], next: { layer in
+            let next = layer.flatMap(\.subviews)
+            return next.isEmpty ? nil : next
+        }).flatMap { $0 }
+        let findBarButtons = allViews.compactMap { $0 as? NSButton }.filter {
+            $0.toolTip?.contains("Find") == true
+                || $0.toolTip?.contains("Match") == true
+        }
+        #expect(findBarButtons.count == 4)
+        for button in findBarButtons {
+            #expect(button.frame.width >= 19.5)
+            #expect(button.frame.maxX <= (button.superview?.bounds.maxX ?? 0) + 0.5)
+        }
+    }
+
+    @Test func approvalBannerPreservesMinimumHeightInCompactVerticalSplits() {
+        // Below 120pt available height, banner hides.
+        #expect(
+            PaneApprovalBannerDescriptor.resolvedBannerHeight(preferred: 108, availableBelowHeader: 120) == 0
+        )
+
+        // Compact split (140pt below header): 0.45 * 140 = 63pt would clip Allow/Deny,
+        // so minimumBannerHeight (82pt) keeps the action buttons visible.
+        let compact = PaneApprovalBannerDescriptor.resolvedBannerHeight(
+            preferred: 108,
+            availableBelowHeader: 140
+        )
+        #expect(compact == PaneApprovalBannerDescriptor.minimumBannerHeight)
+
+        // Tall split (400pt below header): fits full preferred height cleanly.
+        let tall = PaneApprovalBannerDescriptor.resolvedBannerHeight(
+            preferred: 108,
+            availableBelowHeader: 400
+        )
+        #expect(tall == 108)
+    }
 }

@@ -47,6 +47,22 @@ public struct PaneApprovalBannerDescriptor: Equatable, Sendable {
             self.requestedScopeLabel = "session"
         }
     }
+
+    /// Minimum height guaranteed for the inline approval banner whenever the
+    /// pane is tall enough to show it (`availableBelowHeader > 120`), ensuring
+    /// the Allow/Deny action row is never clipped in compact vertical splits.
+    public static let minimumBannerHeight: CGFloat = 82
+
+    /// Resolves the banner height for a pane given its preferred fitting height
+    /// and vertical space below the header.
+    public static func resolvedBannerHeight(
+        preferred: CGFloat,
+        availableBelowHeader: CGFloat
+    ) -> CGFloat {
+        guard availableBelowHeader > 120, preferred > 0 else { return 0 }
+        let cap = max(minimumBannerHeight, availableBelowHeader * 0.45)
+        return min(preferred, min(cap, availableBelowHeader))
+    }
 }
 
 /// Inline pane-mounted F6 approval banner with strict visual separation between
@@ -62,150 +78,12 @@ struct PaneApprovalBannerView: View {
     private static let denyRed = Color(red: 0.90, green: 0.32, blue: 0.28)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            // Row 1: Server-verified action, canonical target, and scope.
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.shield.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Self.amber)
-
-                Text("SERVER-VERIFIED")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(Self.amber)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Self.amber.opacity(0.16))
-                    )
-
-                Text(descriptor.actionTitle)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.95))
-                    .lineLimit(1)
-
-                Text(descriptor.verifiedTarget)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.88))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(theme.foregroundColor.opacity(0.08))
-                    )
-
-                Spacer(minLength: 4)
-
-                Text("requested: \(descriptor.requestedScopeLabel)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.58))
-                    .lineLimit(1)
-
-                if descriptor.queuedCount > 1 {
-                    Text("+\(descriptor.queuedCount - 1) more")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Self.amber)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            Capsule()
-                                .fill(Self.amber.opacity(0.16))
-                        )
-                }
-            }
-
-            // Row 2: Clearly demarcated untrusted agent reason box.
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("Agent reason (untrusted):")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.50))
-                    .fixedSize()
-
-                Text(
-                    descriptor.untrustedReason.isEmpty
-                        ? "No reason provided."
-                        : descriptor.untrustedReason
-                )
-                .font(.system(size: 11))
-                .foregroundStyle(theme.foregroundColor.opacity(0.76))
-                .lineLimit(2)
-                .truncationMode(.tail)
-
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(theme.foregroundColor.opacity(theme.isDark ? 0.05 : 0.04))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(
-                                theme.foregroundColor.opacity(0.10),
-                                style: StrokeStyle(lineWidth: 0.75, dash: [3, 2])
-                            )
-                    )
-            )
-
-            // Row 3: Action buttons.
-            HStack(spacing: 6) {
-                if descriptor.isOpenURL {
-                    BannerActionButton(
-                        title: "Open Once",
-                        symbol: "arrow.up.right.square",
-                        tint: Self.allowGreen,
-                        prominent: true,
-                        theme: theme
-                    ) {
-                        onResolve(descriptor.requestID, true, .once)
-                    }
-                } else {
-                    BannerActionButton(
-                        title: "Allow Once",
-                        symbol: "checkmark.shield",
-                        tint: Self.allowGreen,
-                        prominent: true,
-                        theme: theme
-                    ) {
-                        onResolve(descriptor.requestID, true, .once)
-                    }
-                    BannerActionButton(
-                        title: "Allow 15m",
-                        symbol: "clock",
-                        tint: Self.amber,
-                        prominent: false,
-                        theme: theme
-                    ) {
-                        onResolve(descriptor.requestID, true, .ttl(900))
-                    }
-                    BannerActionButton(
-                        title: "Allow Session",
-                        symbol: "infinity",
-                        tint: Self.amber,
-                        prominent: false,
-                        theme: theme
-                    ) {
-                        onResolve(descriptor.requestID, true, .session)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                BannerActionButton(
-                    title: "Deny",
-                    symbol: "xmark",
-                    tint: Self.denyRed,
-                    prominent: false,
-                    theme: theme
-                ) {
-                    onResolve(descriptor.requestID, false, nil)
-                }
-            }
+        ViewThatFits(in: .vertical) {
+            bannerContent(spacing: 7, verticalPadding: 9, reasonLineLimit: 2)
+            bannerContent(spacing: 5, verticalPadding: 6, reasonLineLimit: 1)
+            bannerContent(spacing: 5, verticalPadding: 5, reasonLineLimit: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(
             Rectangle()
                 .fill(Self.amber.opacity(theme.isDark ? 0.11 : 0.09))
@@ -215,6 +93,182 @@ struct PaneApprovalBannerView: View {
                 .fill(Self.amber.opacity(0.32))
                 .frame(height: 1)
         }
+    }
+
+    private func bannerContent(
+        spacing: CGFloat,
+        verticalPadding: CGFloat,
+        reasonLineLimit: Int
+    ) -> some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            headerRow
+            if reasonLineLimit > 0 {
+                reasonRow(lineLimit: reasonLineLimit)
+            }
+            actionRow
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, verticalPadding)
+    }
+
+    // Row 1: Server-verified action, canonical target, and scope.
+    private var headerRow: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Self.amber)
+
+            Text("SERVER-VERIFIED")
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundStyle(Self.amber)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: true)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Self.amber.opacity(0.16))
+                )
+
+            Text(descriptor.actionTitle)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(theme.foregroundColor.opacity(0.95))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(1)
+
+            Text(descriptor.verifiedTarget)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(theme.foregroundColor.opacity(0.88))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(theme.foregroundColor.opacity(0.08))
+                )
+
+            Spacer(minLength: 4)
+
+            Text("requested: \(descriptor.requestedScopeLabel)")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(theme.foregroundColor.opacity(0.58))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            if descriptor.queuedCount > 1 {
+                Text("+\(descriptor.queuedCount - 1) more")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Self.amber)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule()
+                            .fill(Self.amber.opacity(0.16))
+                    )
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // Row 2: Clearly demarcated untrusted agent reason box.
+    private func reasonRow(lineLimit: Int) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("Agent reason (untrusted):")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(theme.foregroundColor.opacity(0.50))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: true)
+
+            Text(
+                descriptor.untrustedReason.isEmpty
+                    ? "No reason provided."
+                    : descriptor.untrustedReason
+            )
+            .font(.system(size: 11))
+            .foregroundStyle(theme.foregroundColor.opacity(0.76))
+            .lineLimit(lineLimit)
+            .truncationMode(.tail)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, lineLimit > 1 ? 5 : 3)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(theme.foregroundColor.opacity(theme.isDark ? 0.05 : 0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(
+                            theme.foregroundColor.opacity(0.10),
+                            style: StrokeStyle(lineWidth: 0.75, dash: [3, 2])
+                        )
+                )
+        )
+    }
+
+    // Row 3: Action buttons (single-line, horizontally scrollable if pane is narrow, Deny pinned).
+    private var actionRow: some View {
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if descriptor.isOpenURL {
+                        BannerActionButton(
+                            title: "Open Once",
+                            symbol: "arrow.up.right.square",
+                            tint: Self.allowGreen,
+                            prominent: true,
+                            theme: theme
+                        ) {
+                            onResolve(descriptor.requestID, true, .once)
+                        }
+                    } else {
+                        BannerActionButton(
+                            title: "Allow Once",
+                            symbol: "checkmark.shield",
+                            tint: Self.allowGreen,
+                            prominent: true,
+                            theme: theme
+                        ) {
+                            onResolve(descriptor.requestID, true, .once)
+                        }
+                        BannerActionButton(
+                            title: "Allow 15m",
+                            symbol: "clock",
+                            tint: Self.amber,
+                            prominent: false,
+                            theme: theme
+                        ) {
+                            onResolve(descriptor.requestID, true, .ttl(900))
+                        }
+                        BannerActionButton(
+                            title: "Allow Session",
+                            symbol: "infinity",
+                            tint: Self.amber,
+                            prominent: false,
+                            theme: theme
+                        ) {
+                            onResolve(descriptor.requestID, true, .session)
+                        }
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+
+            BannerActionButton(
+                title: "Deny",
+                symbol: "xmark",
+                tint: Self.denyRed,
+                prominent: false,
+                theme: theme
+            ) {
+                onResolve(descriptor.requestID, false, nil)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -235,7 +289,9 @@ private struct BannerActionButton: View {
                     .font(.system(size: 10, weight: .semibold))
                 Text(title)
                     .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: true)
             .foregroundStyle(prominent ? Color.white : tint)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)

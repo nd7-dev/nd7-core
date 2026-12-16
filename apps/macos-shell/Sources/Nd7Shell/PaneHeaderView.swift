@@ -1282,9 +1282,9 @@ final class PaneCardView: NSView {
         let availableBelowHeader = max(0, bounds.height - headerHeight)
         let bannerHeight: CGFloat
         if approvalBanner.hasPendingRequest && availableBelowHeader > 120 {
-            bannerHeight = min(
-                approvalBanner.preferredHeight(forWidth: bounds.width),
-                availableBelowHeader * 0.45
+            bannerHeight = PaneApprovalBannerDescriptor.resolvedBannerHeight(
+                preferred: approvalBanner.preferredHeight(forWidth: bounds.width),
+                availableBelowHeader: availableBelowHeader
             )
             approvalBanner.frame = NSRect(
                 x: 0,
@@ -1322,10 +1322,12 @@ final class PaneCardView: NSView {
         let bannerHeight = approvalBanner.frame.height
         let topChromeHeight = headerHeight + bannerHeight
 
-        let findWidth = min(338, max(200, bounds.width - 20))
+        let horizontalMargin = min(10, bounds.width / 8)
+        let availableFindWidth = max(0, bounds.width - horizontalMargin * 2)
+        let findWidth = min(338, availableFindWidth)
         let findHeight: CGFloat = 32
         findBar.frame = NSRect(
-            x: max(10, bounds.width - findWidth - 10),
+            x: max(horizontalMargin, bounds.width - findWidth - horizontalMargin),
             y: max(10, bounds.height - topChromeHeight - findHeight - 8),
             width: findWidth,
             height: findHeight

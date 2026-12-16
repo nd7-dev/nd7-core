@@ -101,12 +101,17 @@ final class PaneFindBarView: NSView, NSTextFieldDelegate {
         searchField.isBordered = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
+        searchField.cell?.wraps = false
+        searchField.cell?.isScrollable = true
         searchField.delegate = self
         searchField.translatesAutoresizingMaskIntoConstraints = false
+        searchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        searchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         countLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         countLabel.alignment = .right
         countLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         caseButton.title = "Aa"
         caseButton.font = .systemFont(ofSize: 11, weight: .semibold)
@@ -118,6 +123,8 @@ final class PaneFindBarView: NSView, NSTextFieldDelegate {
         caseButton.target = self
         caseButton.action = #selector(toggleCasePressed)
         caseButton.translatesAutoresizingMaskIntoConstraints = false
+        caseButton.setContentHuggingPriority(.required, for: .horizontal)
+        caseButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         configureSymbolButton(prevButton, symbol: "chevron.up", tip: "Previous Match (⇧⌘G)", action: #selector(prevPressed))
         configureSymbolButton(nextButton, symbol: "chevron.down", tip: "Next Match (⌘G)", action: #selector(nextPressed))
@@ -132,11 +139,19 @@ final class PaneFindBarView: NSView, NSTextFieldDelegate {
         stack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 8)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
+        let preferredSearchWidth = searchField.widthAnchor.constraint(equalToConstant: 165)
+        preferredSearchWidth.priority = .init(500)
+        let minSearchWidth = searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 60)
+        minSearchWidth.priority = .defaultHigh
+        let minCountWidth = countLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 36)
+        minCountWidth.priority = .defaultHigh
+
         let container = NSView()
         container.addSubview(stack)
         NSLayoutConstraint.activate([
-            searchField.widthAnchor.constraint(equalToConstant: 165),
-            countLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            preferredSearchWidth,
+            minSearchWidth,
+            minCountWidth,
             caseButton.widthAnchor.constraint(equalToConstant: 24),
             caseButton.heightAnchor.constraint(equalToConstant: 20),
             stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
@@ -176,6 +191,8 @@ final class PaneFindBarView: NSView, NSTextFieldDelegate {
         button.target = self
         button.action = action
         button.translatesAutoresizingMaskIntoConstraints = false
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
         NSLayoutConstraint.activate([
             button.widthAnchor.constraint(equalToConstant: 20),
             button.heightAnchor.constraint(equalToConstant: 20),
