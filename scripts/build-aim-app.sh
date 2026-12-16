@@ -42,10 +42,10 @@ fi
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p aimd --bin aimd
     cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin aim --bin nd7 --bin nd7-exec
-    swift build "${SWIFT_BUILD_FLAGS[@]}" -c release --package-path "$PKG_DIR"
+    swift build ${SWIFT_BUILD_FLAGS[@]+"${SWIFT_BUILD_FLAGS[@]}"} -c release --package-path "$PKG_DIR"
 fi
 
-BIN_DIR="$(swift build "${SWIFT_BUILD_FLAGS[@]}" -c release --package-path "$PKG_DIR" --show-bin-path)"
+BIN_DIR="$(swift build ${SWIFT_BUILD_FLAGS[@]+"${SWIFT_BUILD_FLAGS[@]}"} -c release --package-path "$PKG_DIR" --show-bin-path)"
 EXECUTABLE="$BIN_DIR/Nd7App"
 MENUBAR_EXECUTABLE="$BIN_DIR/AimMenuBar"
 RESOURCE_BUNDLE="$BIN_DIR/nd7-macos-shell_Nd7Shell.bundle"
