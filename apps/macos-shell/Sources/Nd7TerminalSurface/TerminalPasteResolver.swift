@@ -204,6 +204,24 @@ public enum TerminalPasteResolver {
         return nil
     }
 
+    /// Formats already-staged file/image items into space-separated shell-escaped
+    /// local paths (saving `.imageData` PNGs into `imageDirectory` and reusing
+    /// existing `.fileURL` paths without re-copying ephemeral staging files).
+    public static func formatStagedItems(
+        _ items: [StagedDropItem],
+        imageDirectory: URL = defaultImageDirectory
+    ) -> String? {
+        let urls: [URL] = items.compactMap { item in
+            switch item.source {
+            case let .fileURL(url, _):
+                return url
+            case let .imageData(pngData):
+                return savePNGData(pngData, into: imageDirectory)
+            }
+        }
+        return formatFilePaths(urls)
+    }
+
     /// Resolves `pasteboard` into the exact UTF-8 string to hand to
     /// `nd7_surface_paste`.
     ///
@@ -279,7 +297,7 @@ public enum TerminalPasteResolver {
     }
 
     private static func hasImageData(in pasteboard: NSPasteboard) -> Bool {
-        if pasteboard.data(forType: .png) != nil || pasteboard.data(forType: .tiff) != nil {
+        if pasteboard.availableType(from: [.png, .tiff]) != nil {
             return true
         }
         return pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
@@ -356,6 +374,11 @@ public enum TerminalPasteResolver {
         guard let pngData = extractPNGData(from: pasteboard), !pngData.isEmpty else {
             return nil
         }
+        return savePNGData(pngData, into: directory)
+    }
+
+    private static func savePNGData(_ pngData: Data, into directory: URL) -> URL? {
+        guard !pngData.isEmpty else { return nil }
         let fm = FileManager.default
         do {
             try fm.createDirectory(

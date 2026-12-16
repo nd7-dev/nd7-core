@@ -67,6 +67,59 @@ struct RemoteFileUploadTests {
         }
     }
 
+    @Test("canAcceptDrop and fileDropCount inspect pasteboard types lazily without materializing image buffers")
+    @MainActor
+    func dragHoverChecksImageTypesWithoutMaterializingData() {
+        final class LazyPNGProvider: NSObject, NSPasteboardItemDataProvider {
+            var didMaterialize = false
+            func pasteboard(
+                _ pasteboard: NSPasteboard?,
+                item: NSPasteboardItem,
+                provideDataForType type: NSPasteboard.PasteboardType
+            ) {
+                didMaterialize = true
+                item.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: type)
+            }
+        }
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        let provider = LazyPNGProvider()
+        let item = NSPasteboardItem()
+        item.setDataProvider(provider, forTypes: [.png])
+        pb.clearContents()
+        pb.writeObjects([item])
+
+        #expect(TerminalPasteResolver.canAcceptDrop(from: pb))
+        #expect(TerminalPasteResolver.fileDropCount(from: pb) == 1)
+        #expect(!provider.didMaterialize)
+    }
+
+    @Test("formatStagedItems reuses staged file URLs and saves imageData into imageDirectory")
+    @MainActor
+    func formatStagedItemsReusesURLsAndWritesImageData() throws {
+        let dir = try makeTempDir("staged-format")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = URL(fileURLWithPath: "/tmp/aim space file.txt")
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let items: [StagedDropItem] = [
+            StagedDropItem(filename: "aim space file.txt", source: .fileURL(fileURL, isEphemeralCopy: true)),
+            StagedDropItem(filename: "clip.png", source: .imageData(pngBytes)),
+        ]
+
+        let formatted = try #require(
+            TerminalPasteResolver.formatStagedItems(items, imageDirectory: dir)
+        )
+        #expect(formatted.hasPrefix("/tmp/aim\\ space\\ file.txt \(dir.path)/paste-"))
+        #expect(formatted.hasSuffix(".png "))
+
+        let created = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        #expect(created.count == 1)
+        #expect(try Data(contentsOf: created[0]) == pngBytes)
+    }
+
     @Test("Nd7dFileUploader rejects directories and oversized files before connecting")
     func uploaderValidatesDirectoryAndSizeCap() throws {
         let dir = try makeTempDir("validate")

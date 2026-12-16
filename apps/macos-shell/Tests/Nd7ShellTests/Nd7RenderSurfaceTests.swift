@@ -16,6 +16,9 @@ struct Nd7RenderSurfaceTests {
         var clicks = 0
         var scrollOffsets: [Int] = []
         var openedLinks: [(target: String, isFilePath: Bool)] = []
+        var remoteHostLabel: String?
+        var acceptFileTransfer = false
+        var transferRequests: [[StagedDropItem]] = []
 
         func surface(_ surface: any TerminalSurface, didProduceInput data: Data) {
             input.append(data)
@@ -41,6 +44,13 @@ struct Nd7RenderSurfaceTests {
         }
         func surface(_ surface: any TerminalSurface, didRequestOpenLink target: String, isFilePath: Bool) {
             openedLinks.append((target, isFilePath))
+        }
+        func surfaceRemoteHostLabel(_ surface: any TerminalSurface) -> String? {
+            remoteHostLabel
+        }
+        func surface(_ surface: any TerminalSurface, didRequestFileTransfer items: [StagedDropItem]) -> Bool {
+            transferRequests.append(items)
+            return acceptFileTransfer
         }
     }
 
@@ -832,5 +842,61 @@ struct Nd7RenderSurfaceTests {
 
         #expect(recorder.clicks == 1)
         #expect(recorder.input.isEmpty)
+    }
+
+    @Test func declinedRemoteTransferReusesStagedEphemeralCopyWithoutLeakingDuplicates() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        recorder.remoteHostLabel = "jupiter"
+        recorder.acceptFileTransfer = false
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        surface.pasteboard = pb
+
+        let imgDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-r1b11-img-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: imgDir) }
+        surface.pastedImageDirectory = imgDir
+
+        let ephemeralDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TemporaryItems/NSIRD_screencaptureui_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: ephemeralDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: ephemeralDir) }
+
+        let ephemeralFile = ephemeralDir.appendingPathComponent("Shot.png")
+        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        try fakePNG.write(to: ephemeralFile)
+
+        pb.clearContents()
+        pb.writeObjects([ephemeralFile as NSURL])
+        surface.paste(nil)
+
+        #expect(recorder.transferRequests.count == 1)
+        let stagedFiles = try FileManager.default.contentsOfDirectory(
+            at: imgDir, includingPropertiesForKeys: nil
+        )
+        // Must have exactly one staged copy — fallback must NOT re-copy the ephemeral file.
+        #expect(stagedFiles.count == 1)
+        let pastedPath = String(decoding: recorder.input, as: UTF8.self)
+        #expect(pastedPath.hasSuffix(" "))
+        #expect(
+            URL(fileURLWithPath: String(pastedPath.dropLast())).resolvingSymlinksInPath()
+                == stagedFiles[0].resolvingSymlinksInPath()
+        )
+
+        // Also verify declined raw PNG clipboard image writes one file and pastes its path.
+        recorder.input.removeAll()
+        pb.clearContents()
+        pb.setData(fakePNG, forType: .png)
+        surface.paste(nil)
+
+        let filesAfterImage = try FileManager.default.contentsOfDirectory(
+            at: imgDir, includingPropertiesForKeys: nil
+        )
+        #expect(filesAfterImage.count == 2)
+        let pastedImg = String(decoding: recorder.input, as: UTF8.self)
+        #expect(pastedImg.hasPrefix(imgDir.path + "/paste-"))
+        #expect(pastedImg.hasSuffix(".png "))
     }
 }

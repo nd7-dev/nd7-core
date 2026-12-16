@@ -1175,9 +1175,10 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                 if delegate?.surface(self, didRequestFileTransfer: items) == true {
                     return
                 }
-                // Fallback if delegate declined remote transfer.
-                if let text = TerminalPasteResolver.resolvePasteText(
-                    from: pasteboard,
+                // Fallback if delegate declined remote transfer: reuse already-staged
+                // items without re-reading the pasteboard or leaking ephemeral copies.
+                if let text = TerminalPasteResolver.formatStagedItems(
+                    items,
                     imageDirectory: pastedImageDirectory
                 ) {
                     pasteResolvedText(text)
@@ -1241,7 +1242,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     private func setDropHighlighted(_ highlighted: Bool, pasteboard: NSPasteboard? = nil) {
         let remoteHost = highlighted ? delegate?.surfaceRemoteHostLabel(self) : nil
         let fileCount = pasteboard.map(TerminalPasteResolver.fileDropCount(from:)) ?? 0
-        let optionHeld = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        let optionHeld = NSEvent.modifierFlags.contains(.option)
         let showRemoteUpload = highlighted && remoteHost != nil && fileCount > 0 && !optionHeld
 
         CATransaction.begin()
@@ -1299,7 +1300,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         setDropHighlighted(false)
-        let optionHeld = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        let optionHeld = NSEvent.modifierFlags.contains(.option)
         if !optionHeld, delegate?.surfaceRemoteHostLabel(self) != nil {
             guard let payload = TerminalPasteResolver.resolvePastePayload(
                 from: sender.draggingPasteboard,
@@ -1315,6 +1316,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                 if delegate?.surface(self, didRequestFileTransfer: items) == true {
                     return true
                 }
+                if let text = TerminalPasteResolver.formatStagedItems(
+                    items,
+                    imageDirectory: pastedImageDirectory
+                ) {
+                    pasteResolvedText(text)
+                    return true
+                }
+                return false
             }
         }
 
