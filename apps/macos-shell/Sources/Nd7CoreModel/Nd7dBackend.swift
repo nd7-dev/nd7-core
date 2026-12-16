@@ -63,8 +63,8 @@ public final class Nd7dBackend: Nd7Backend {
     )
     @ObservationIgnored private var replacedWindowIDs: [WindowID: WindowID] = [:]
     @ObservationIgnored private var pendingSplits: [BlockID: (sessionID: SessionID, windowID: WindowID, anchorBlock: BlockID, axis: SplitAxis, block: Block)] = [:]
-    @ObservationIgnored private var pendingWindows: [WindowID: (sessionID: SessionID, window: Window)] = [:]
-    @ObservationIgnored private var pendingRemoteSessions: Set<SessionID> = []
+    @ObservationIgnored private var pendingWindows: [WindowID: (sessionID: SessionID, window: Window, existingWindowIDs: Set<WindowID>, explicitLabel: String?)] = [:]
+    @ObservationIgnored private var pendingRemoteSessions: [SessionID: (host: String, placeholderWindowID: WindowID, existingSessionIDs: Set<SessionID>)] = [:]
     @ObservationIgnored private var connectingDataStreams: Set<BlockID> = []
     @ObservationIgnored private var connectingRemoteEventStreams: Set<String> = []
     @ObservationIgnored private var pendingDataInput: [BlockID: Data] = [:]
@@ -421,7 +421,16 @@ public final class Nd7dBackend: Nd7Backend {
                 windows: [placeholderWindow],
                 host: host
             )
-            pendingRemoteSessions.insert(placeholderSessionID)
+            let existingSessionIDs = Set(
+                sessions
+                    .filter { $0.host == host && !Self.isPendingID($0.id.rawValue) }
+                    .map(\.id)
+            )
+            pendingRemoteSessions[placeholderSessionID] = (
+                host: host,
+                placeholderWindowID: placeholderWindowID,
+                existingSessionIDs: existingSessionIDs
+            )
             sessions.append(placeholderSession)
 
             let sockPath = socketPath
@@ -436,9 +445,11 @@ public final class Nd7dBackend: Nd7Backend {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self else { return }
-                            self.pendingRemoteSessions.remove(placeholderSessionID)
+                            let wasPending = self.pendingRemoteSessions.removeValue(
+                                forKey: placeholderSessionID
+                            ) != nil
                             self.sessions.removeAll { $0.id == placeholderSessionID }
-                            if let firstWin = res.session.windows.first {
+                            if wasPending, let firstWin = res.session.windows.first {
                                 self.replacedWindowIDs[placeholderWindowID] = WindowID(rawValue: firstWin.id)
                             }
                             self.upsertSessionView(res.session, host: host)
@@ -450,7 +461,7 @@ public final class Nd7dBackend: Nd7Backend {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self else { return }
-                            self.pendingRemoteSessions.remove(placeholderSessionID)
+                            self.pendingRemoteSessions.removeValue(forKey: placeholderSessionID)
                             self.sessions.removeAll { $0.id == placeholderSessionID }
                         }
                     }
@@ -540,7 +551,17 @@ public final class Nd7dBackend: Nd7Backend {
                 blocks: [placeholderBlkID: placeholderBlock],
                 focusedBlock: placeholderBlkID
             )
-            pendingWindows[placeholderWinID] = (sessionID: session, window: placeholderWindow)
+            let existingWindowIDs = Set(
+                sessions[sessionIdx].windows
+                    .map(\.id)
+                    .filter { !Self.isPendingID($0.rawValue) }
+            )
+            pendingWindows[placeholderWinID] = (
+                sessionID: session,
+                window: placeholderWindow,
+                existingWindowIDs: existingWindowIDs,
+                explicitLabel: explicitLabel
+            )
             sessions[sessionIdx].windows.append(placeholderWindow)
 
             let sockPath = socketPath
@@ -555,9 +576,10 @@ public final class Nd7dBackend: Nd7Backend {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self else { return }
-                            self.pendingWindows.removeValue(forKey: placeholderWinID)
                             let realWinID = WindowID(rawValue: res.windowId)
-                            self.replacedWindowIDs[placeholderWinID] = realWinID
+                            if self.pendingWindows.removeValue(forKey: placeholderWinID) != nil {
+                                self.replacedWindowIDs[placeholderWinID] = realWinID
+                            }
                             if let explicitLabel {
                                 self.windowLabels[realWinID] = explicitLabel
                             }
@@ -908,7 +930,7 @@ public final class Nd7dBackend: Nd7Backend {
             }
         }
         if Self.isPendingID(session.rawValue) {
-            pendingRemoteSessions.remove(session)
+            pendingRemoteSessions.removeValue(forKey: session)
             sessions.removeAll { $0.id == session }
             return
         }
@@ -2256,8 +2278,27 @@ public final class Nd7dBackend: Nd7Backend {
                         }
                     } else {
                         let others = self.sessions.filter { $0.host != host }
+                        var claimedSessionIDs: Set<SessionID> = []
+                        var stillPendingIDs: Set<SessionID> = []
+                        for (placeholderSessID, pending) in Array(self.pendingRemoteSessions)
+                            where pending.host == host
+                        {
+                            if let arrived = refreshed.first(where: {
+                                !Self.isPendingID($0.id.rawValue)
+                                    && !pending.existingSessionIDs.contains($0.id)
+                                    && !claimedSessionIDs.contains($0.id)
+                            }) {
+                                claimedSessionIDs.insert(arrived.id)
+                                self.pendingRemoteSessions.removeValue(forKey: placeholderSessID)
+                                if let firstWin = arrived.windows.first {
+                                    self.replacedWindowIDs[pending.placeholderWindowID] = firstWin.id
+                                }
+                            } else {
+                                stillPendingIDs.insert(placeholderSessID)
+                            }
+                        }
                         let pendingForHost = self.sessions.filter {
-                            $0.host == host && self.pendingRemoteSessions.contains($0.id)
+                            $0.host == host && stillPendingIDs.contains($0.id)
                         }
                         self.sessions = others + refreshed + pendingForHost
                     }
@@ -2311,8 +2352,25 @@ public final class Nd7dBackend: Nd7Backend {
                     }
                 }
             }
-            for (_, pendingWin) in pendingWindows where pendingWin.sessionID == sid {
-                if !mapped.windows.contains(where: { $0.id == pendingWin.window.id }) {
+            var claimedArrivedWindowIDs: Set<WindowID> = []
+            for (placeholderWinID, pendingWin) in Array(pendingWindows) where pendingWin.sessionID == sid {
+                // If the real remote window already arrived over the live event stream
+                // before `session.new_window`'s RPC reply returned, hand off to it
+                // immediately instead of re-appending the `Shell` placeholder alongside it.
+                if let arrivedIdx = mapped.windows.firstIndex(where: {
+                    !Self.isPendingID($0.id.rawValue)
+                        && !pendingWin.existingWindowIDs.contains($0.id)
+                        && !claimedArrivedWindowIDs.contains($0.id)
+                }) {
+                    let realWinID = mapped.windows[arrivedIdx].id
+                    claimedArrivedWindowIDs.insert(realWinID)
+                    pendingWindows.removeValue(forKey: placeholderWinID)
+                    replacedWindowIDs[placeholderWinID] = realWinID
+                    if let explicitLabel = pendingWin.explicitLabel {
+                        windowLabels[realWinID] = explicitLabel
+                        mapped.windows[arrivedIdx].label = explicitLabel
+                    }
+                } else if !mapped.windows.contains(where: { $0.id == pendingWin.window.id }) {
                     mapped.windows.append(pendingWin.window)
                 }
             }
@@ -2331,6 +2389,22 @@ public final class Nd7dBackend: Nd7Backend {
                 from: view
             )
             mapped.host = host
+            // If this newly arrived remote session fulfills an in-flight
+            // optimistic placeholder session, swap it in place cleanly.
+            if let host,
+               let match = pendingRemoteSessions.first(where: {
+                   $0.value.host == host && !$0.value.existingSessionIDs.contains(sid)
+               })
+            {
+                pendingRemoteSessions.removeValue(forKey: match.key)
+                if let firstWin = mapped.windows.first {
+                    replacedWindowIDs[match.value.placeholderWindowID] = firstWin.id
+                }
+                if let placeholderIdx = sessions.firstIndex(where: { $0.id == match.key }) {
+                    sessions[placeholderIdx] = mapped
+                    return
+                }
+            }
             sessions.append(mapped)
         }
     }
