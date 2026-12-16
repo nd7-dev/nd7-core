@@ -28,12 +28,13 @@ use nd7_proto::{
         DataAttachParams, DataAttachResult, FileUploadCompleteResult, FileUploadParams,
         FileUploadReadyResult, GrantListParams, GrantModifyParams, HelpAllResult, HostAddParams,
         HostRemoveParams, HostSessionsParams, HostTargetParams, RemoteIssueTicketParams,
-        ServerStopResult, ServerVersionResult, ServerWhoamiResult, SessionAttachParams,
-        SessionAttachResult, SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams,
-        SessionDestroyResult, SessionFocusBlockParams, SessionFocusDirectionParams,
-        SessionNewSplitParams, SessionNewWindowParams, SessionReorderParams,
-        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams,
-        SessionZoomBlockParams, WindowMoveParams, WindowSetLabelParams, all_method_docs,
+        ServerSnapshotResult, ServerStopParams, ServerStopResult, ServerVersionResult,
+        ServerWhoamiResult, SessionAttachParams, SessionAttachResult, SessionCloseWindowParams,
+        SessionCreateParams, SessionDestroyParams, SessionDestroyResult, SessionFocusBlockParams,
+        SessionFocusDirectionParams, SessionNewSplitParams, SessionNewWindowParams,
+        SessionReorderParams, SessionResizePaneParams, SessionSetLabelParams,
+        SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams, WindowMoveParams,
+        WindowSetLabelParams, all_method_docs,
     },
     permissions::{
         PermissionCancelParams, PermissionIssueDelegateTokenParams, PermissionListParams,
@@ -208,8 +209,57 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
     let mut proc_poll = tokio::time::interval(std::time::Duration::from_millis(400));
     proc_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Restore persisted sessions BEFORE accepting clients so the very first
+    // `session.list` sees the restored workspace.
+    if state.restore_policy().restore {
+        let restored = state.restore_from_snapshot();
+        if restored.sessions > 0 {
+            eprintln!(
+                "aimd: restored {} session(s), {} window(s), {} block(s) ({} resumed agent(s))",
+                restored.sessions, restored.windows, restored.blocks, restored.resumed_agents
+            );
+        }
+    }
+
     // Start Aim Roam Edge Hub background tasks (wake/IP watcher, autoconnect, idle reaper).
     state.remote_hub.start_background_tasks();
+
+    // Background session checkpointer: debounced 2s structural saves + periodic
+    // dirty-VT scrollback flushes so unexpected crashes/SIGKILL recover cleanly.
+    let checkpoint_state = Arc::clone(&state);
+    let checkpoint_task = tokio::spawn(async move {
+        let policy = checkpoint_state.restore_policy();
+        if !policy.save_enabled {
+            return;
+        }
+        let vt_interval = Duration::from_secs(policy.checkpoint_interval_secs.max(5));
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_saved_gen = checkpoint_state.snapshot_dirty_gen();
+        let mut last_vt_flush = Instant::now();
+        loop {
+            tick.tick().await;
+            let cur_gen = checkpoint_state.snapshot_dirty_gen();
+            let struct_dirty = cur_gen != last_saved_gen;
+            let vt_due = last_vt_flush.elapsed() >= vt_interval && checkpoint_state.has_dirty_vt();
+            if !struct_dirty && !vt_due {
+                continue;
+            }
+            let st = Arc::clone(&checkpoint_state);
+            let include_vt = vt_due;
+            match tokio::task::spawn_blocking(move || st.save_snapshot_now(include_vt, false)).await
+            {
+                Ok(Ok(_)) => {
+                    last_saved_gen = cur_gen;
+                    if include_vt {
+                        last_vt_flush = Instant::now();
+                    }
+                }
+                Ok(Err(e)) => eprintln!("aimd: background snapshot failed: {e}"),
+                Err(_) => break,
+            }
+        }
+    });
 
     // Background F6 expiry task: times out pending requests past deadline,
     // revokes expired TTL grants, and unlinks expired unused `once` grants.
@@ -278,6 +328,19 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
 
     expiry_task.abort();
     staging_sweep_task.abort();
+    checkpoint_task.abort();
+    if state.should_discard_snapshot_on_stop() {
+        if let Err(e) = state.discard_snapshot() {
+            eprintln!("aimd: failed to discard session snapshot: {e}");
+        }
+    } else if state.restore_policy().save_enabled {
+        let st = Arc::clone(&state);
+        if let Ok(Err(e)) =
+            tokio::task::spawn_blocking(move || st.save_snapshot_now(true, true)).await
+        {
+            eprintln!("aimd: failed to save final session snapshot: {e}");
+        }
+    }
     state.remote_hub.shutdown().await;
     let _ = state.quic_server.revoke_all();
     state.shutdown_all_blocks();
@@ -1406,7 +1469,40 @@ async fn dispatch_rpc(
                     "server.stop is only permitted on owner.sock",
                 ))
             } else {
+                let params: ServerStopParams = if req.params.is_null() {
+                    ServerStopParams::default()
+                } else {
+                    serde_json::from_value(req.params).unwrap_or_default()
+                };
+                state.set_discard_snapshot_on_stop(params.discard);
                 to_val(ServerStopResult { stopped: true })
+            }
+        }
+        "server.snapshot" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "server.snapshot is only permitted on owner.sock",
+                ))
+            } else {
+                let st = Arc::clone(state);
+                match tokio::task::spawn_blocking(move || st.save_snapshot_now(true, false)).await {
+                    Ok(Ok(stats)) => to_val(ServerSnapshotResult {
+                        path: stats.path.to_string_lossy().into_owned(),
+                        sessions: stats.sessions,
+                        windows: stats.windows,
+                        blocks: stats.blocks,
+                        vt_bytes: stats.vt_bytes,
+                    }),
+                    Ok(Err(e)) => Err(RpcError::new(
+                        ErrorCode::Internal,
+                        format!("failed to save snapshot: {e}"),
+                    )),
+                    Err(e) => Err(RpcError::new(
+                        ErrorCode::Internal,
+                        format!("snapshot task failed: {e}"),
+                    )),
+                }
             }
         }
         "help.all" => to_val(HelpAllResult {

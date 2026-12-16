@@ -3,10 +3,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -22,11 +23,12 @@ use nd7_proto::{
         BlockCaptureParams, BlockCaptureResult, BlockCloseResult, BlockInputParams,
         BlockInputResult, BlockReportStatusParams, BlockRespawnParams, BlockSetLabelParams,
         Capability, GrantEntry, GrantListParams, GrantListResult, GrantModifyParams,
-        GrantRemoveResult, InputPart, PrincipalInfo, SessionCloseWindowResult, SessionCreateParams,
-        SessionCreateResult, SessionListResult, SessionNewSplitParams, SessionNewSplitResult,
-        SessionNewWindowParams, SessionNewWindowResult, SessionReorderParams,
-        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams,
-        SessionZoomBlockParams, WindowMoveParams, WindowMoveResult, WindowSetLabelParams,
+        GrantRemoveResult, InputPart, PrincipalInfo, SandboxPolicySpec, SessionCloseWindowResult,
+        SessionCreateParams, SessionCreateResult, SessionListResult, SessionNewSplitParams,
+        SessionNewSplitResult, SessionNewWindowParams, SessionNewWindowResult,
+        SessionReorderParams, SessionResizePaneParams, SessionSetLabelParams,
+        SessionSwapBlocksParams, SessionZoomBlockParams, WindowMoveParams, WindowMoveResult,
+        WindowSetLabelParams,
     },
 };
 use rand_core::{OsRng, RngCore};
@@ -42,6 +44,11 @@ use crate::{
     },
     pty::{BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, SpawnSpec},
     remote::{RemoteHub, quic::QuicServerManager},
+    snapshot::{
+        PersistedBlock, PersistedSession, PersistedState, PersistedWindow, RestorePolicy,
+        SNAPSHOT_SCHEMA_VERSION, SaveStats, SnapshotStore, build_agent_resume_argv,
+        filter_safe_env,
+    },
     tree,
 };
 
@@ -79,6 +86,10 @@ struct BlockEntry {
     /// 256-bit cryptographically random hex token; kept in memory only, never serialized.
     token: String,
     runtime: Arc<BlockRuntime>,
+    /// Original owner-supplied sandbox policy overrides (persisted for session restore).
+    sandbox_policy: Option<SandboxPolicySpec>,
+    /// Allowlisted non-secret launcher env vars (e.g. `CLAUDE_CONFIG_DIR`) for restore.
+    safe_env: BTreeMap<String, String>,
     attention_state: AgentAttentionState,
     agent_name: Option<String>,
     agent_session_id: Option<String>,
@@ -232,10 +243,24 @@ pub struct ServerState {
     pub audit: Arc<AuditLog>,
     pub remote_hub: Arc<RemoteHub>,
     pub quic_server: Arc<QuicServerManager>,
+    snapshot_store: SnapshotStore,
+    restore_policy: Mutex<RestorePolicy>,
+    snapshot_dirty_gen: AtomicU64,
+    discard_snapshot_on_stop: AtomicBool,
+    saved_vt_seqs: Mutex<HashMap<BlockId, u64>>,
     pub(crate) inner: Mutex<InnerState>,
     next_seq: AtomicU64,
     event_tx: broadcast::Sender<EventFrame>,
     shutdown_tx: watch::Sender<bool>,
+}
+
+/// Summary returned by [`ServerState::restore_from_snapshot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoreSummary {
+    pub sessions: usize,
+    pub windows: usize,
+    pub blocks: usize,
+    pub resumed_agents: usize,
 }
 
 #[derive(Default)]
@@ -400,6 +425,7 @@ struct SpawnOpts {
     sandbox_policy: Option<nd7_proto::methods::SandboxPolicySpec>,
     env: BTreeMap<String, String>,
     token: String,
+    initial_vt: Option<Vec<u8>>,
 }
 
 fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
@@ -469,6 +495,7 @@ impl ServerState {
         let (shutdown_tx, _) = watch::channel(false);
         let remote_hub = RemoteHub::new(home.clone());
         let quic_server = Arc::new(QuicServerManager::new());
+        let snapshot_store = SnapshotStore::for_run_dir(&state_dir, &run_dir);
         Arc::new(Self {
             home,
             run_dir,
@@ -480,11 +507,355 @@ impl ServerState {
             audit,
             remote_hub,
             quic_server,
+            snapshot_store,
+            restore_policy: Mutex::new(RestorePolicy::default()),
+            snapshot_dirty_gen: AtomicU64::new(0),
+            discard_snapshot_on_stop: AtomicBool::new(false),
+            saved_vt_seqs: Mutex::new(HashMap::new()),
             inner: Mutex::new(InnerState::default()),
             next_seq: AtomicU64::new(1),
             event_tx,
             shutdown_tx,
         })
+    }
+
+    pub fn restore_policy(&self) -> RestorePolicy {
+        *self.restore_policy.lock().expect("restore_policy poisoned")
+    }
+
+    pub fn set_restore_policy(&self, policy: RestorePolicy) {
+        *self.restore_policy.lock().expect("restore_policy poisoned") = policy;
+    }
+
+    pub fn snapshot_dirty_gen(&self) -> u64 {
+        self.snapshot_dirty_gen.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_snapshot_dirty(&self) {
+        self.snapshot_dirty_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_discard_snapshot_on_stop(&self, discard: bool) {
+        self.discard_snapshot_on_stop
+            .store(discard, Ordering::Relaxed);
+    }
+
+    pub fn should_discard_snapshot_on_stop(&self) -> bool {
+        self.discard_snapshot_on_stop.load(Ordering::Relaxed)
+    }
+
+    pub fn discard_snapshot(&self) -> io::Result<()> {
+        self.saved_vt_seqs
+            .lock()
+            .expect("saved_vt_seqs poisoned")
+            .clear();
+        self.snapshot_store.discard()
+    }
+
+    /// Captures and atomically writes the current multiplexer state (and, when
+    /// `include_vt` is true and enabled by policy, any dirty block VT scrollbacks).
+    pub fn save_snapshot_now(
+        &self,
+        include_vt: bool,
+        clean_shutdown: bool,
+    ) -> io::Result<SaveStats> {
+        let policy = self.restore_policy();
+        let want_vt = include_vt && policy.restore_scrollback;
+
+        // Collect runtime Arcs & metadata under the state lock without doing disk I/O.
+        let mut sessions_out = Vec::new();
+        let mut block_runtimes: Vec<(BlockId, Arc<BlockRuntime>)> = Vec::new();
+        {
+            let inner = self.inner.lock().expect("state lock poisoned");
+            for s in &inner.sessions {
+                let mut windows_out = Vec::with_capacity(s.windows.len());
+                for w in &s.windows {
+                    let ordered = tree::leaf_ids(&w.layout);
+                    let mut blocks_out = Vec::with_capacity(ordered.len());
+                    for bid in ordered {
+                        let Some(b) = w.blocks.get(&bid) else {
+                            continue;
+                        };
+                        let (cols, rows) = b.runtime.dims();
+                        let fg = b.runtime.foreground_snapshot();
+                        let cwd = fg
+                            .foreground
+                            .as_ref()
+                            .and_then(|p| p.cwd.clone())
+                            .filter(|c| !c.is_empty())
+                            .unwrap_or_else(|| b.runtime.cwd.to_string_lossy().into_owned());
+                        block_runtimes.push((b.id, Arc::clone(&b.runtime)));
+                        blocks_out.push(PersistedBlock {
+                            id: b.id,
+                            label: b.label.clone(),
+                            title: b.runtime.title(),
+                            cwd,
+                            cols,
+                            rows,
+                            sandboxed: b.runtime.sandboxed,
+                            sandbox_policy: b.sandbox_policy.clone(),
+                            safe_env: b.safe_env.clone(),
+                            agent_name: b.agent_name.clone(),
+                            agent_session_id: b.agent_session_id.clone(),
+                            has_vt: policy.restore_scrollback,
+                        });
+                    }
+                    windows_out.push(PersistedWindow {
+                        id: w.id,
+                        label: w.label.clone(),
+                        layout: w.layout.clone(),
+                        focused_block: w.focused_block,
+                        zoomed_block: w.zoomed_block,
+                        blocks: blocks_out,
+                    });
+                }
+                sessions_out.push(PersistedSession {
+                    id: s.id,
+                    label: s.label.clone(),
+                    active_window: s.active_window,
+                    windows: windows_out,
+                });
+            }
+        }
+
+        // Export VT only for blocks whose output_seq advanced (or whose .vt.zst does not exist yet).
+        let mut vt_updates: Vec<(BlockId, Vec<u8>)> = Vec::new();
+        let mut new_seqs: Vec<(BlockId, u64)> = Vec::new();
+        if want_vt {
+            let prev_seqs = self
+                .saved_vt_seqs
+                .lock()
+                .expect("saved_vt_seqs poisoned")
+                .clone();
+            for (bid, rt) in &block_runtimes {
+                let cur_seq = rt.output_seq();
+                let already_saved = prev_seqs.get(bid).copied() == Some(cur_seq)
+                    && self.snapshot_store.vt_path(*bid).exists();
+                if !already_saved {
+                    let (raw_vt, seq) = rt.export_primary_vt_for_snapshot();
+                    vt_updates.push((*bid, raw_vt));
+                    new_seqs.push((*bid, seq));
+                }
+            }
+        }
+
+        let persisted = PersistedState {
+            version: SNAPSHOT_SCHEMA_VERSION,
+            saved_at_ms: now_ms(),
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            clean_shutdown,
+            sessions: sessions_out,
+        };
+
+        let stats = self.snapshot_store.save(&persisted, &vt_updates)?;
+
+        // Update tracked saved VT sequence watermarks & prune closed blocks.
+        if want_vt {
+            let live_ids: BTreeSet<BlockId> = block_runtimes.iter().map(|(id, _)| *id).collect();
+            let mut guard = self.saved_vt_seqs.lock().expect("saved_vt_seqs poisoned");
+            guard.retain(|id, _| live_ids.contains(id));
+            for (bid, seq) in new_seqs {
+                guard.insert(bid, seq);
+            }
+        }
+
+        Ok(stats)
+    }
+
+    /// Returns `true` if any live block has produced PTY output since its last VT checkpoint.
+    pub fn has_dirty_vt(&self) -> bool {
+        if !self.restore_policy().restore_scrollback {
+            return false;
+        }
+        let prev_seqs = self
+            .saved_vt_seqs
+            .lock()
+            .expect("saved_vt_seqs poisoned")
+            .clone();
+        let inner = self.inner.lock().expect("state lock poisoned");
+        for s in &inner.sessions {
+            for w in &s.windows {
+                for b in w.blocks.values() {
+                    let cur = b.runtime.output_seq();
+                    if cur > 0 && prev_seqs.get(&b.id).copied() != Some(cur) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Restores sessions, windows, split layouts, working directories, scrollback
+    /// history, Seatbelt sandboxes, and supported coding agents from the persisted
+    /// snapshot for this `(state_dir, run_dir)` instance.
+    pub fn restore_from_snapshot(self: &Arc<Self>) -> RestoreSummary {
+        let policy = self.restore_policy();
+        if !policy.restore {
+            return RestoreSummary::default();
+        }
+        let Some(persisted) = self.snapshot_store.load() else {
+            return RestoreSummary::default();
+        };
+
+        let path_env = std::env::var("PATH").ok();
+        let mut summary = RestoreSummary::default();
+        let mut restored_sessions: Vec<SessionEntry> = Vec::new();
+        let mut restored_tokens: HashMap<String, (BlockId, ProcessIdentity)> = HashMap::new();
+        let mut restored_creators: HashMap<BlockId, Option<BlockId>> = HashMap::new();
+
+        for ps in persisted.sessions.into_iter().take(MAX_SESSIONS) {
+            let mut restored_windows: Vec<WindowEntry> = Vec::new();
+            for pw in ps.windows.into_iter().take(MAX_WINDOWS_PER_SESSION) {
+                let mut valid_layout = Some(pw.layout);
+                let mut blocks: HashMap<BlockId, BlockEntry> = HashMap::new();
+
+                for pb in pw.blocks.into_iter().take(MAX_BLOCKS_PER_WINDOW) {
+                    let cwd_path = PathBuf::from(&pb.cwd);
+                    let resolved_cwd = if cwd_path.is_dir() {
+                        pb.cwd.clone()
+                    } else {
+                        self.home.to_string_lossy().into_owned()
+                    };
+
+                    let initial_vt = if policy.restore_scrollback && pb.has_vt {
+                        self.snapshot_store.load_vt(pb.id)
+                    } else {
+                        None
+                    };
+
+                    let resume_argv = if policy.restore_agents {
+                        pb.agent_name.as_deref().and_then(|agent| {
+                            pb.agent_session_id.as_deref().and_then(|asid| {
+                                build_agent_resume_argv(agent, asid, path_env.as_deref())
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let resumed_agent = resume_argv.is_some();
+
+                    let token = generate_token();
+                    let safe_env = filter_safe_env(&pb.safe_env);
+                    let spawn_res = self.spawn_block_runtime(SpawnOpts {
+                        block_id: pb.id,
+                        creator: None,
+                        argv: resume_argv,
+                        cwd: Some(resolved_cwd),
+                        cols: Some(pb.cols.max(1)),
+                        rows: Some(pb.rows.max(1)),
+                        no_sandbox: !pb.sandboxed,
+                        sandbox_policy: pb.sandbox_policy.clone(),
+                        env: safe_env.clone(),
+                        token: token.clone(),
+                        initial_vt,
+                    });
+
+                    match spawn_res {
+                        Ok(runtime) => {
+                            let proc_id = runtime.process_identity();
+                            restored_tokens.insert(token.clone(), (pb.id, proc_id));
+                            restored_creators.insert(pb.id, None);
+                            blocks.insert(
+                                pb.id,
+                                BlockEntry {
+                                    id: pb.id,
+                                    label: pb.label,
+                                    creator: None,
+                                    token,
+                                    runtime,
+                                    sandbox_policy: pb.sandbox_policy,
+                                    safe_env,
+                                    attention_state: AgentAttentionState::Unknown,
+                                    agent_name: if resumed_agent { pb.agent_name } else { None },
+                                    agent_session_id: if resumed_agent {
+                                        pb.agent_session_id
+                                    } else {
+                                        None
+                                    },
+                                    state_change_seq: 0,
+                                    completion_seq: 0,
+                                },
+                            );
+                            summary.blocks += 1;
+                            if resumed_agent {
+                                summary.resumed_agents += 1;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("aimd: failed to restore block {}: {}", pb.id, e.message);
+                            if let Some(cur) = valid_layout.take() {
+                                let (pruned, _, _) = tree::remove_block(cur, pb.id);
+                                valid_layout = pruned;
+                            }
+                        }
+                    }
+                }
+
+                // Prune any layout leaves whose blocks weren't restored.
+                if let Some(cur) = valid_layout.take() {
+                    let leaves = tree::leaf_ids(&cur);
+                    let mut acc = Some(cur);
+                    for leaf in leaves {
+                        if !blocks.contains_key(&leaf)
+                            && let Some(node) = acc.take()
+                        {
+                            let (next, _, _) = tree::remove_block(node, leaf);
+                            acc = next;
+                        }
+                    }
+                    valid_layout = acc;
+                }
+                let Some(final_layout) = valid_layout else {
+                    continue;
+                };
+                if blocks.is_empty() {
+                    continue;
+                }
+
+                let focused_block = if blocks.contains_key(&pw.focused_block) {
+                    pw.focused_block
+                } else {
+                    tree::first_leaf(&final_layout)
+                };
+                let zoomed_block = pw.zoomed_block.filter(|z| blocks.contains_key(z));
+                restored_windows.push(WindowEntry {
+                    id: pw.id,
+                    label: pw.label,
+                    layout: final_layout,
+                    focused_block,
+                    zoomed_block,
+                    blocks,
+                });
+                summary.windows += 1;
+            }
+
+            if restored_windows.is_empty() {
+                continue;
+            }
+            let active_window = if restored_windows.iter().any(|w| w.id == ps.active_window) {
+                ps.active_window
+            } else {
+                restored_windows[0].id
+            };
+            restored_sessions.push(SessionEntry {
+                id: ps.id,
+                label: ps.label,
+                revision: 1,
+                active_window,
+                windows: restored_windows,
+            });
+            summary.sessions += 1;
+        }
+
+        if !restored_sessions.is_empty() {
+            let mut inner = self.inner.lock().expect("state lock poisoned");
+            inner.sessions = restored_sessions;
+            inner.tokens.extend(restored_tokens);
+            inner.creators.extend(restored_creators);
+        }
+
+        summary
     }
 
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
@@ -540,6 +911,9 @@ impl ServerState {
     }
 
     pub fn emit_event(&self, event: &str, payload: serde_json::Value) {
+        if !matches!(event, "permission.requested" | "permission.resolved") {
+            self.mark_snapshot_dirty();
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let frame = EventFrame {
             seq,
@@ -638,7 +1012,7 @@ impl ServerState {
             token: opts.token,
             nd7_bin: self.nd7_bin.clone(),
             nd7_exec_bin: self.nd7_exec_bin.clone(),
-            initial_vt: None,
+            initial_vt: opts.initial_vt,
         };
 
         let weak = Arc::downgrade(self);
@@ -751,6 +1125,8 @@ impl ServerState {
             }
         };
 
+        let saved_policy = params.sandbox_policy.clone();
+        let safe_env = filter_safe_env(&params.env);
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id,
             creator,
@@ -762,6 +1138,7 @@ impl ServerState {
             sandbox_policy: params.sandbox_policy,
             env: params.env,
             token: token.clone(),
+            initial_vt: None,
         })?;
         let proc_id = runtime.process_identity();
 
@@ -771,6 +1148,8 @@ impl ServerState {
             creator,
             token: token.clone(),
             runtime,
+            sandbox_policy: saved_policy,
+            safe_env,
             attention_state: AgentAttentionState::Unknown,
             agent_name: None,
             agent_session_id: None,
@@ -1082,6 +1461,8 @@ impl ServerState {
             }
         };
 
+        let saved_policy = params.sandbox_policy.clone();
+        let safe_env = filter_safe_env(&params.env);
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id,
             creator,
@@ -1093,6 +1474,7 @@ impl ServerState {
             sandbox_policy: params.sandbox_policy,
             env: params.env,
             token: token.clone(),
+            initial_vt: None,
         })?;
         let proc_id = runtime.process_identity();
 
@@ -1121,6 +1503,8 @@ impl ServerState {
                     creator,
                     token: token.clone(),
                     runtime,
+                    sandbox_policy: saved_policy,
+                    safe_env,
                     attention_state: AgentAttentionState::Unknown,
                     agent_name: None,
                     agent_session_id: None,
@@ -1230,6 +1614,8 @@ impl ServerState {
         };
         let cwd = params.cwd.or(Some(default_cwd));
 
+        let saved_policy = params.sandbox_policy.clone();
+        let safe_env = filter_safe_env(&params.env);
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id: new_block_id,
             creator,
@@ -1241,6 +1627,7 @@ impl ServerState {
             sandbox_policy: params.sandbox_policy,
             env: params.env,
             token: token.clone(),
+            initial_vt: None,
         })?;
         let proc_id = runtime.process_identity();
 
@@ -1294,6 +1681,8 @@ impl ServerState {
                     creator,
                     token: token.clone(),
                     runtime,
+                    sandbox_policy: saved_policy,
+                    safe_env,
                     attention_state: AgentAttentionState::Unknown,
                     agent_name: None,
                     agent_session_id: None,
@@ -2098,6 +2487,8 @@ impl ServerState {
         let argv = params.argv.or(Some(prev_argv));
         let cwd = params.cwd.or(Some(prev_cwd));
 
+        let saved_policy = params.sandbox_policy.clone();
+        let safe_env = filter_safe_env(&params.env);
         let new_rt = self.spawn_block_runtime(SpawnOpts {
             block_id: params.block,
             creator,
@@ -2109,6 +2500,7 @@ impl ServerState {
             sandbox_policy: params.sandbox_policy,
             env: params.env,
             token: token.clone(),
+            initial_vt: None,
         })?;
         let new_proc_id = new_rt.process_identity();
 
@@ -2136,6 +2528,8 @@ impl ServerState {
                 .get_mut(&params.block)
                 .expect("block present");
             let old = std::mem::replace(&mut block.runtime, new_rt);
+            block.sandbox_policy = saved_policy;
+            block.safe_env = safe_env;
             block.attention_state = AgentAttentionState::Unknown;
             block.agent_name = None;
             block.agent_session_id = None;

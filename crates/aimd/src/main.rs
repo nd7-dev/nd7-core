@@ -14,6 +14,7 @@ use aimd::{
     audit::AuditLog,
     remote::{bootstrap::AIM_BOOTSTRAP_PREFIX, ssh_mux::run_remote_stdio_bridge},
     server::{SocketListeners, run_server},
+    snapshot::RestorePolicy,
     state::ServerState,
 };
 use nd7_core::{agent_config, session, session_log};
@@ -22,7 +23,7 @@ use nd7_proto::{
     methods::{RemoteIssueTicketParams, RemoteIssueTicketResult},
 };
 
-const USAGE: &str = "usage: aimd [remote-accept [--quic-port <port>] | remote-stdio] [--run-dir <dir>] [--state-dir <dir>] [--version] [--help]";
+const USAGE: &str = "usage: aimd [remote-accept [--quic-port <port>] | remote-stdio] [--run-dir <dir>] [--state-dir <dir>] [--no-restore] [--no-restore-agents] [--no-save] [--version] [--help]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -48,6 +49,9 @@ fn main() -> ExitCode {
     let mut run_dir_override: Option<PathBuf> = None;
     let mut state_dir_override: Option<PathBuf> = None;
     let mut quic_port_override: Option<u16> = None;
+    let mut no_restore = false;
+    let mut no_restore_agents = false;
+    let mut no_save = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -72,6 +76,9 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--no-restore" => no_restore = true,
+            "--no-restore-agents" => no_restore_agents = true,
+            "--no-save" => no_save = true,
             "-V" | "--version" => {
                 println!("aimd {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
@@ -170,6 +177,17 @@ fn main() -> ExitCode {
             }
         };
 
+        let mut policy = RestorePolicy::load_from_config(&home);
+        if no_restore {
+            policy.restore = false;
+        }
+        if no_restore_agents {
+            policy.restore_agents = false;
+        }
+        if no_save {
+            policy.save_enabled = false;
+        }
+
         let state = ServerState::new(
             home,
             listeners.run_dir.clone(),
@@ -180,6 +198,7 @@ fn main() -> ExitCode {
             nd7_exec_bin,
             audit,
         );
+        state.set_restore_policy(policy);
 
         match run_server(listeners, state).await {
             Ok(()) => ExitCode::SUCCESS,
