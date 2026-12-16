@@ -218,10 +218,12 @@ struct QuickActionsTests {
         #expect(controller.runQuickAction(id: "windows.previous"))
         #expect(controller.window?.title == secondTitle || backend.sessions[0].windows.count == 2)
 
-        // Daemon session persistence actions are registered and dispatch cleanly
+        // Daemon session persistence and Remote Hosts settings actions are registered
         let items = controller.quickActionItems()
         #expect(items.contains(where: { $0.id == "daemon.restart_preserve" }))
         #expect(items.contains(where: { $0.id == "daemon.save_snapshot" }))
+        #expect(items.contains(where: { $0.id == "settings.remote_hosts" && $0.title == "Open Settings: Remote Hosts" }))
+        #expect(filterQuickActions(items, query: "hosts.toml").first?.id == "settings.remote_hosts")
         #expect(controller.runQuickAction(id: "daemon.restart_preserve"))
         #expect(controller.runQuickAction(id: "daemon.save_snapshot"))
 

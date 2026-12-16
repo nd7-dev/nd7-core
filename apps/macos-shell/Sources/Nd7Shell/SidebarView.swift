@@ -559,7 +559,7 @@ struct SidebarView: View {
         hasAnyRemoteHosts && activeFilter.isEmpty && persistedLocalFolded
     }
 
-    static func remoteHostsDisclosureTitle(availableCount: Int, hiddenCount: Int) -> String? {
+    nonisolated static func remoteHostsDisclosureTitle(availableCount: Int, hiddenCount: Int) -> String? {
         if availableCount > 0 {
             return availableCount == 1 ? "1 Remote Host" : "\(availableCount) Remote Hosts"
         }
@@ -569,7 +569,7 @@ struct SidebarView: View {
         return nil
     }
 
-    static func hiddenHostsButtonLabel(count: Int) -> String {
+    nonisolated static func hiddenHostsButtonLabel(count: Int) -> String {
         count == 1 ? "1 Hidden Host…" : "\(count) Hidden Hosts…"
     }
 

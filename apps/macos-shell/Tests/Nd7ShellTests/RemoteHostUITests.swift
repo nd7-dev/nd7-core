@@ -325,4 +325,129 @@ struct RemoteHostUITests {
         #expect(ConnectRemoteHostSheet.actionLabel(for: .disconnected) == "Connect")
         #expect(ConnectRemoteHostSheet.actionLabel(for: .unknown) == "Connect")
     }
+
+    @Test func remoteHostFormDraftValidatesNormalizesAndRejectsInvalidInput() throws {
+        // Pre-populating from an existing RemoteHostInfo carries every field cleanly.
+        let existing = RemoteHostInfo(
+            name: "gpu-eu",
+            sshTarget: "ubuntu@gpu-eu.internal",
+            state: .disconnected,
+            autoconnect: true,
+            adHoc: false,
+            tags: ["gpu", "prod"],
+            quicPort: 4433,
+            quicHost: "100.64.0.10"
+        )
+        let prefilled = RemoteHostFormDraft(host: existing)
+        #expect(prefilled.alias == "gpu-eu")
+        #expect(prefilled.sshTarget == "ubuntu@gpu-eu.internal")
+        #expect(prefilled.autoconnect)
+        #expect(prefilled.quicHost == "100.64.0.10")
+        #expect(prefilled.quicPortText == "4433")
+        #expect(prefilled.tagsText == "gpu, prod")
+        #expect(prefilled.hasAdvancedValues)
+
+        let validExisting = try prefilled.validated().get()
+        #expect(validExisting == ValidatedRemoteHostInput(
+            name: "gpu-eu",
+            sshTarget: "ubuntu@gpu-eu.internal",
+            autoconnect: true,
+            quicHost: "100.64.0.10",
+            quicPort: 4433,
+            tags: ["gpu", "prod"]
+        ))
+
+        // Empty SSH target defaults to validated alias; tags trim & deduplicate preserving order.
+        let minimal = RemoteHostFormDraft(
+            alias: "  prod-1  ",
+            sshTarget: "   ",
+            autoconnect: false,
+            quicHost: "  100.64.1.5 ",
+            quicPortText: " 65535 ",
+            tagsText: " gpu, prod, , gpu , ml "
+        )
+        let validMinimal = try minimal.validated().get()
+        #expect(validMinimal.name == "prod-1")
+        #expect(validMinimal.sshTarget == "prod-1")
+        #expect(validMinimal.quicHost == "100.64.1.5")
+        #expect(validMinimal.quicPort == 65535)
+        #expect(validMinimal.tags == ["gpu", "prod", "ml"])
+
+        // Boundary port 1 succeeds and empty advanced fields normalize to nil / [].
+        let portOne = try RemoteHostFormDraft(alias: "box", quicPortText: "1").validated().get()
+        #expect(portOne.quicPort == 1)
+        #expect(portOne.quicHost == nil)
+        #expect(portOne.tags.isEmpty)
+
+        // Alias rejections match AimHostsConfig rules.
+        for badAlias in ["", "   ", "local", "all", "-bad", "has space", "user@host"] {
+            let result = RemoteHostFormDraft(alias: badAlias).validated()
+            if case .success = result {
+                Issue.record("Expected invalid alias '\(badAlias)' to fail validation")
+            }
+        }
+
+        // SSH target rejections block option injection & shell metacharacters.
+        for badTarget in ["-oProxyCommand=id", "host;rm -rf /", "host $(id)"] {
+            let result = RemoteHostFormDraft(alias: "valid", sshTarget: badTarget).validated()
+            if case .success = result {
+                Issue.record("Expected invalid sshTarget '\(badTarget)' to fail validation")
+            }
+        }
+
+        // QUIC port rejections block 0, >65535, negative, and non-numeric values.
+        for badPort in ["0", "65536", "-1", "abc", "4433.5"] {
+            let result = RemoteHostFormDraft(alias: "valid", quicPortText: badPort).validated()
+            if case .success = result {
+                Issue.record("Expected invalid quicPort '\(badPort)' to fail validation")
+            }
+        }
+    }
+
+    @Test func settingsHostsSortingMetadataAndHostsFileCreation() throws {
+        let zConnected = RemoteHostInfo(name: "z-connected", sshTarget: "z", state: .connected, transport: .quic, rttMs: 12, adHoc: true)
+        let aConnected = RemoteHostInfo(name: "a-connected", sshTarget: "a", state: .connecting, adHoc: false)
+        let bSaved = RemoteHostInfo(name: "b-saved", sshTarget: "b", state: .disconnected, adHoc: false, tags: ["gpu"], quicPort: 4433, quicHost: "100.64.0.2")
+        let aSaved = RemoteHostInfo(name: "a-saved", sshTarget: "a", state: .authFailed, adHoc: false)
+        let zDiscovered = RemoteHostInfo(name: "z-ssh", sshTarget: "z-ssh", state: .disconnected, adHoc: true)
+        let aDiscovered = RemoteHostInfo(name: "a-ssh", sshTarget: "a-ssh", state: .disconnected, adHoc: true)
+
+        let sorted = RemoteHostsSettingsPane.sortedHosts([
+            zDiscovered, bSaved, zConnected, aDiscovered, aSaved, aConnected,
+        ])
+        #expect(sorted.map(\.name) == [
+            "a-connected", "z-connected", "a-saved", "b-saved", "a-ssh", "z-ssh",
+        ])
+
+        #expect(RemoteHostsSettingsPane.metadataSummary(for: bSaved) == "QUIC 100.64.0.2:4433 · #gpu")
+        #expect(RemoteHostsSettingsPane.metadataSummary(for: aSaved) == nil)
+        #expect(RemoteHostsSettingsPane.summaryText(connected: 0, saved: 0, discovered: 0) == "No remote hosts configured")
+        #expect(RemoteHostsSettingsPane.summaryText(connected: 1, saved: 2, discovered: 3) == "1 connected · 2 saved · 3 from ~/.ssh/config")
+
+        // ensureHostsFileExists creates missing file with 0600 permissions without clobbering existing data.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-hosts-ensure-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let hostsURL = tmpDir.appendingPathComponent("aim/hosts.toml")
+
+        try RemoteHostsSettingsPane.ensureHostsFileExists(at: hostsURL)
+        #expect(FileManager.default.fileExists(atPath: hostsURL.path))
+        let attrs = try FileManager.default.attributesOfItem(atPath: hostsURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        try "[hosts.keep]\nssh_target = \"keep\"\n".write(to: hostsURL, atomically: true, encoding: .utf8)
+        try RemoteHostsSettingsPane.ensureHostsFileExists(at: hostsURL)
+        #expect(try String(contentsOf: hostsURL, encoding: .utf8).contains("[hosts.keep]"))
+    }
+
+    @Test func sidebarRemoteHostsDisclosureRemainsReachableWhenAllDiscoveredHostsHidden() {
+        #expect(SidebarView.remoteHostsDisclosureTitle(availableCount: 0, hiddenCount: 0) == nil)
+        #expect(SidebarView.remoteHostsDisclosureTitle(availableCount: 1, hiddenCount: 0) == "1 Remote Host")
+        #expect(SidebarView.remoteHostsDisclosureTitle(availableCount: 3, hiddenCount: 1) == "3 Remote Hosts")
+        #expect(SidebarView.remoteHostsDisclosureTitle(availableCount: 0, hiddenCount: 2) == "Remote Hosts")
+
+        #expect(SidebarView.hiddenHostsButtonLabel(count: 1) == "1 Hidden Host…")
+        #expect(SidebarView.hiddenHostsButtonLabel(count: 4) == "4 Hidden Hosts…")
+    }
 }

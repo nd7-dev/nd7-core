@@ -198,6 +198,29 @@ struct SettingsAndThemeTests {
         #expect(filterSettingsSections(query: "smear") == [.terminal])
         #expect(filterSettingsSections(query: "palette") == [.themes])
         #expect(filterSettingsSections(query: "shortcuts") == [.shortcuts])
+        #expect(filterSettingsSections(query: "remote hosts") == [.remoteHosts])
+        #expect(filterSettingsSections(query: "tailscale") == [.remoteHosts])
+        #expect(filterSettingsSections(query: "hosts.toml") == [.remoteHosts])
+        #expect(filterSettingsSections(query: "roam") == [.remoteHosts])
+        #expect(SettingsSection.remoteHosts.title == "Remote Hosts")
+        #expect(SettingsSection.remoteHosts.symbol == "network")
+    }
+
+    @Test func settingsWindowControllerAcceptsBackendAndSelectsRemoteHostsSection() {
+        let defaults = freshDefaults()
+        let settings = AppSettings(defaults: defaults, configURL: missingConfigURL(), watchConfig: false)
+        let backend = LocalNd7Backend(shellPath: "/bin/sh")
+
+        // Works with both explicit backend and default nil backend.
+        let withBackend = SettingsWindowController(settings: settings, backend: backend)
+        withBackend.selectSection(.remoteHosts)
+        #expect(withBackend.window != nil)
+        withBackend.close()
+
+        let withoutBackend = SettingsWindowController(settings: settings)
+        withoutBackend.selectSection(.remoteHosts)
+        #expect(withoutBackend.window != nil)
+        withoutBackend.close()
     }
 
     @Test func configuresAllShortcutsUnbindsWithNoneAndRoundTripsTOML() throws {
