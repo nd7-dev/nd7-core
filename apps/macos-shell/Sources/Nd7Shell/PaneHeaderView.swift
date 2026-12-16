@@ -113,6 +113,40 @@ public struct RemoteHostBadgeContent: Equatable, Sendable {
     }
 }
 
+/// Resolves the effective connection state of a remote host, factoring in any
+/// per-block live link status update (`offline`, `disconnected`, `auth_failed`,
+/// `reconnecting`, `connecting`, `connected`).
+public func effectiveRemoteHostState(
+    host: RemoteHostInfo,
+    linkStatus: RemoteHostLinkStatus? = nil
+) -> RemoteHostConnectionState {
+    if let raw = linkStatus?.state.lowercased() {
+        switch raw {
+        case "connected": return .connected
+        case "connecting": return .connecting
+        case "reconnecting": return .reconnecting
+        case "auth_failed", "authfailed": return .authFailed
+        case "offline", "disconnected": return .disconnected
+        default: break
+        }
+    }
+    return host.state
+}
+
+/// Returns whether clicking the remote host chip should offer "Connect Host"
+/// (true when disconnected, auth failed, unknown, or link status is offline).
+public func remoteHostNeedsConnectAction(
+    host: RemoteHostInfo,
+    linkStatus: RemoteHostLinkStatus? = nil
+) -> Bool {
+    switch effectiveRemoteHostState(host: host, linkStatus: linkStatus) {
+    case .disconnected, .authFailed, .unknown:
+        return true
+    case .connected, .connecting, .reconnecting:
+        return false
+    }
+}
+
 /// Formats the pane header's remote host chip (`⚡ gpu-1 · 57ms`, `⇄ build-1 · 148ms`,
 /// `↻ gpu-1 · reconnecting…`, or compact `⚡ gpu-1` on narrow splits).
 public func remoteHostBadge(
@@ -120,18 +154,7 @@ public func remoteHostBadge(
     linkStatus: RemoteHostLinkStatus? = nil,
     compact: Bool = false
 ) -> RemoteHostBadgeContent {
-    let effectiveState: RemoteHostConnectionState = {
-        if let raw = linkStatus?.state.lowercased() {
-            switch raw {
-            case "connected": return .connected
-            case "connecting": return .connecting
-            case "reconnecting": return .reconnecting
-            case "offline", "disconnected": return .disconnected
-            default: break
-            }
-        }
-        return host.state
-    }()
+    let effectiveState = effectiveRemoteHostState(host: host, linkStatus: linkStatus)
 
     let effectiveTransport: RemoteHostTransportKind = {
         if let raw = linkStatus?.transport?.lowercased() {
@@ -328,6 +351,9 @@ public final class PaneHeaderView: NSView {
     /// Current text shown in the remote host chip.
     public var remoteBadgeTitle: String { remoteLabel.stringValue }
 
+    /// Current foreground text color of the sandbox badge label.
+    public var sandboxBadgeTextColor: NSColor? { badgeLabel.textColor }
+
     /// Updates the header from the block model and window state.
     public func configure(
         block: Block,
@@ -367,18 +393,12 @@ public final class PaneHeaderView: NSView {
                 systemSymbolName: badge.symbol,
                 accessibilityDescription: badge.title
             )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
-
+            updateSandboxBadgeAppearance()
             if sandbox.isEffectivelySandboxed {
-                badgeIcon.contentTintColor = .systemGreen
-                badgeLabel.textColor = activeTheme.foregroundNSColor.withAlphaComponent(0.78)
-                badgeGlass.tintColor = NSColor.systemGreen.withAlphaComponent(0.14)
                 badgeGlass.toolTip = sandbox.sandboxed
                     ? "Pane is running inside the ND7 Seatbelt sandbox. Click to change."
                     : "Foreground process is running inside a macOS Seatbelt sandbox. Click to change."
             } else {
-                badgeIcon.contentTintColor = .secondaryLabelColor
-                badgeLabel.textColor = .secondaryLabelColor
-                badgeGlass.tintColor = NSColor.white.withAlphaComponent(0.06)
                 badgeGlass.toolTip = "Pane is running unsandboxed. Click to respawn sandboxed or open settings."
             }
         } else {
@@ -514,14 +534,28 @@ public final class PaneHeaderView: NSView {
         rightPaddingConstraint?.constant = -max(6, inset - 2)
     }
 
-    func applyTheme(_ theme: AppTheme) {
+    public func applyTheme(_ theme: AppTheme) {
         activeTheme = theme
         layer?.backgroundColor = theme.headerTintColor.cgColor
         hairline.layer?.backgroundColor = theme.headerDividerColor.cgColor
         updateFocusBarColor()
         updateProgramIcon()
         updateRemoteBadgeAppearance()
+        updateSandboxBadgeAppearance()
         updateForegroundColors()
+    }
+
+    private func updateSandboxBadgeAppearance() {
+        guard !badgeGlass.isHidden else { return }
+        if currentSandbox.isEffectivelySandboxed {
+            badgeIcon.contentTintColor = .systemGreen
+            badgeLabel.textColor = activeTheme.foregroundNSColor.withAlphaComponent(0.78)
+            badgeGlass.tintColor = NSColor.systemGreen.withAlphaComponent(0.14)
+        } else {
+            badgeIcon.contentTintColor = activeTheme.foregroundNSColor.withAlphaComponent(0.55)
+            badgeLabel.textColor = activeTheme.foregroundNSColor.withAlphaComponent(0.55)
+            badgeGlass.tintColor = activeTheme.foregroundNSColor.withAlphaComponent(0.06)
+        }
     }
 
     public override func layout() {
@@ -909,7 +943,7 @@ public final class PaneHeaderView: NSView {
         menu.addItem(statusDetail)
         menu.addItem(.separator())
 
-        if host.state == .disconnected {
+        if remoteHostNeedsConnectAction(host: host, linkStatus: currentLinkStatus) {
             let connectItem = NSMenuItem(
                 title: "Connect Host",
                 action: #selector(connectRemoteHostFromMenu),

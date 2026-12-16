@@ -209,4 +209,53 @@ struct PaneHeaderTests {
         #expect(!dragStarted)
         #expect(!header.isDraggingActive)
     }
+
+    @MainActor
+    @Test func applyThemeUpdatesSandboxBadgeTextColorAcrossDarkAndLightThemes() throws {
+        let darkTheme = try #require(ThemeCatalog.all.first { $0.isDark })
+        let lightTheme = try #require(ThemeCatalog.all.first { !$0.isDark })
+
+        let header = PaneHeaderView()
+        let block = Block(id: BlockID(), label: "zsh", workingDirectory: "/tmp", program: .shell)
+        header.applyTheme(darkTheme)
+        header.configure(block: block, isSandboxed: true, isZoomed: false, badgeMode: .sandboxedOnly)
+
+        let darkColor = try #require(header.sandboxBadgeTextColor?.usingColorSpace(.sRGB))
+
+        header.applyTheme(lightTheme)
+        let lightColor = try #require(header.sandboxBadgeTextColor?.usingColorSpace(.sRGB))
+
+        // Switching from dark to light theme must update the sandbox badge text color
+        // to stay legible on the light header.
+        let expectedLight = try #require(lightTheme.foregroundNSColor.withAlphaComponent(0.78).usingColorSpace(.sRGB))
+        #expect(abs(lightColor.redComponent - expectedLight.redComponent) < 0.01)
+        #expect(abs(lightColor.greenComponent - expectedLight.greenComponent) < 0.01)
+        #expect(abs(lightColor.blueComponent - expectedLight.blueComponent) < 0.01)
+        #expect(abs(darkColor.redComponent - lightColor.redComponent) > 0.2)
+    }
+
+    @Test func offersConnectActionForDisconnectedAuthFailedUnknownAndOfflineLinkStatus() {
+        let disconnected = RemoteHostInfo(name: "h1", sshTarget: "u@h1", state: .disconnected)
+        let authFailed = RemoteHostInfo(name: "h2", sshTarget: "u@h2", state: .authFailed)
+        let unknown = RemoteHostInfo(name: "h3", sshTarget: "u@h3", state: .unknown)
+        let connected = RemoteHostInfo(name: "h4", sshTarget: "u@h4", state: .connected)
+        let reconnecting = RemoteHostInfo(name: "h5", sshTarget: "u@h5", state: .reconnecting)
+
+        #expect(remoteHostNeedsConnectAction(host: disconnected))
+        #expect(remoteHostNeedsConnectAction(host: authFailed))
+        #expect(remoteHostNeedsConnectAction(host: unknown))
+        #expect(!remoteHostNeedsConnectAction(host: connected))
+        #expect(!remoteHostNeedsConnectAction(host: reconnecting))
+
+        // Even when host.state is .connected, an offline/disconnected linkStatus must offer Connect.
+        let offlineLink = RemoteHostLinkStatus(state: "offline", transport: nil, rttMs: nil)
+        let disconnectedLink = RemoteHostLinkStatus(state: "disconnected", transport: nil, rttMs: nil)
+        let authFailedLink = RemoteHostLinkStatus(state: "auth_failed", transport: nil, rttMs: nil)
+        let connectedLink = RemoteHostLinkStatus(state: "connected", transport: "quic", rttMs: 12)
+
+        #expect(remoteHostNeedsConnectAction(host: connected, linkStatus: offlineLink))
+        #expect(remoteHostNeedsConnectAction(host: connected, linkStatus: disconnectedLink))
+        #expect(remoteHostNeedsConnectAction(host: connected, linkStatus: authFailedLink))
+        #expect(!remoteHostNeedsConnectAction(host: disconnected, linkStatus: connectedLink))
+    }
 }
