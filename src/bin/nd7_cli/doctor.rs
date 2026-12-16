@@ -11,7 +11,10 @@ use std::{
     process::ExitCode,
 };
 
-use nd7_core::{agent_config::Agent, session};
+use nd7_core::{
+    agent_config::{self, Agent},
+    session,
+};
 use nd7_proto::{
     client::ControlClient,
     methods::{EmptyParams, ServerVersionResult},
@@ -45,6 +48,7 @@ pub struct AgentCheck {
     pub binary_path: Option<String>,
     pub hooks_wired: bool,
     pub mcp_wired: bool,
+    pub skill_wired: bool,
     pub status: Status,
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,7 +180,7 @@ pub fn run_doctor(env_cfg: &DoctorEnv) -> DoctorReport {
     for a in &agents {
         if a.installed {
             detected_agents += 1;
-            if a.hooks_wired && a.mcp_wired {
+            if a.hooks_wired && a.mcp_wired && a.skill_wired {
                 connected_agents += 1;
             }
         }
@@ -509,6 +513,7 @@ fn check_agent(agent: Agent, env_cfg: &DoctorEnv) -> AgentCheck {
             binary_path: None,
             hooks_wired: false,
             mcp_wired: false,
+            skill_wired: false,
             status: Status::Info,
             detail: "not detected on this machine".into(),
             fix: None,
@@ -529,27 +534,49 @@ fn check_agent(agent: Agent, env_cfg: &DoctorEnv) -> AgentCheck {
     };
     let mcp_wired = detect_mcp_wired(agent, &mcp_text);
 
-    let (status, detail, fix) = match (hooks_wired, mcp_wired) {
-        (true, true) => (
+    let skill_file = agent.skill_path_for(&env_cfg.home, false);
+    let skill_wired = agent_config::inspect_aim_skill(&skill_file).is_installed_managed();
+
+    let mut wired = Vec::new();
+    let mut missing = Vec::new();
+    if hooks_wired {
+        wired.push("hooks");
+    } else {
+        missing.push("hooks");
+    }
+    if mcp_wired {
+        wired.push("nd7 MCP");
+    } else {
+        missing.push("nd7 MCP");
+    }
+    if skill_wired {
+        wired.push("Aim skill");
+    } else {
+        missing.push("Aim skill");
+    }
+
+    let (status, detail, fix) = if missing.is_empty() {
+        (
             Status::Pass,
-            "detected · hooks + nd7 MCP wired".into(),
+            "detected · hooks + nd7 MCP + Aim skill wired".into(),
             None,
-        ),
-        (true, false) => (
+        )
+    } else if wired.is_empty() {
+        (
             Status::Warn,
-            "detected · hooks wired, nd7 MCP missing".into(),
+            "detected · hooks, nd7 MCP, and Aim skill not wired".into(),
             Some(format!("nd7 init {} --no-alias", agent.name())),
-        ),
-        (false, true) => (
+        )
+    } else {
+        (
             Status::Warn,
-            "detected · nd7 MCP wired, hooks missing".into(),
+            format!(
+                "detected · {} wired, {} missing",
+                wired.join(" + "),
+                missing.join(" + ")
+            ),
             Some(format!("nd7 init {} --no-alias", agent.name())),
-        ),
-        (false, false) => (
-            Status::Warn,
-            "detected · hooks and nd7 MCP not wired".into(),
-            Some(format!("nd7 init {} --no-alias", agent.name())),
-        ),
+        )
     };
 
     AgentCheck {
@@ -559,6 +586,7 @@ fn check_agent(agent: Agent, env_cfg: &DoctorEnv) -> AgentCheck {
         binary_path: bin.map(|p| p.display().to_string()),
         hooks_wired,
         mcp_wired,
+        skill_wired,
         status,
         detail,
         fix,
@@ -673,7 +701,7 @@ fn print_human_report(report: &DoctorReport) {
     let unwired_agents: Vec<&str> = report
         .agents
         .iter()
-        .filter(|a| a.installed && (!a.hooks_wired || !a.mcp_wired))
+        .filter(|a| a.installed && (!a.hooks_wired || !a.mcp_wired || !a.skill_wired))
         .map(|a| a.agent.as_str())
         .collect();
 
@@ -736,7 +764,7 @@ mod tests {
         make_exec(&bin_dir.join("claude"));
         make_exec(&bin_dir.join("codex"));
 
-        // Wire claude hooks + MCP cleanly.
+        // Wire claude hooks + MCP + Aim skill cleanly.
         let claude_cfg = root.join(".claude/settings.json");
         fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
         fs::write(
@@ -744,6 +772,8 @@ mod tests {
             r#"{"hooks":{"PreToolUse":[{"command":"nd7 hook-prefix"}]},"mcpServers":{"nd7":{"command":"nd7","args":["mcp"]}}}"#,
         )
         .unwrap();
+        let claude_skill = Agent::Claude.skill_path_for(&root, false);
+        agent_config::install_aim_skill(&claude_skill, false).unwrap();
 
         // Leave codex unwired.
         fs::create_dir_all(root.join(".codex")).unwrap();
@@ -758,7 +788,7 @@ mod tests {
             path_env: bin_dir.display().to_string(),
             app_bundle: root.join("Aim.app"),
             config_path: cfg,
-            cli_version: "0.1.0-canary.6".into(),
+            cli_version: "0.1.0-canary.7".into(),
             probe_daemon: false,
         };
 
@@ -767,11 +797,11 @@ mod tests {
         assert_eq!(report.summary.connected_agents, 1);
 
         let claude = report.agents.iter().find(|a| a.agent == "claude").unwrap();
-        assert!(claude.installed && claude.hooks_wired && claude.mcp_wired);
+        assert!(claude.installed && claude.hooks_wired && claude.mcp_wired && claude.skill_wired);
         assert_eq!(claude.status, Status::Pass);
 
         let codex = report.agents.iter().find(|a| a.agent == "codex").unwrap();
-        assert!(codex.installed && !codex.hooks_wired && !codex.mcp_wired);
+        assert!(codex.installed && !codex.hooks_wired && !codex.mcp_wired && !codex.skill_wired);
         assert_eq!(codex.status, Status::Warn);
         assert!(codex.fix.as_deref().unwrap().contains("nd7 init codex"));
 
@@ -798,7 +828,7 @@ mod tests {
             path_env: String::new(),
             app_bundle: root.join("Aim.app"),
             config_path: cfg,
-            cli_version: "0.1.0-canary.6".into(),
+            cli_version: "0.1.0-canary.7".into(),
             probe_daemon: false,
         };
 

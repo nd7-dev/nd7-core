@@ -5,6 +5,7 @@
 pub mod doctor;
 pub mod mcp;
 pub mod remote_cli;
+pub mod skill;
 pub mod target;
 
 use std::{
@@ -21,8 +22,8 @@ use std::{
 use nd7_core::session;
 use nd7_proto::{
     client::{ClientError, ControlClient},
-    id::{BlockId, PermissionRequestId, SessionId},
-    layout::{AgentAttentionState, SplitSide},
+    id::{BlockId, PermissionRequestId, SessionId, SplitId},
+    layout::{AgentAttentionState, FocusDirection, LayoutNode, SessionView, SplitSide},
     methods::{
         BlockCaptureParams, BlockCaptureResult, BlockCloseParams, BlockCloseResult,
         BlockInputParams, BlockInputResult, BlockReportStatusParams, BlockRespawnParams,
@@ -31,9 +32,10 @@ use nd7_proto::{
         GrantRemoveResult, HelpAllResult, InputPart, ServerStopResult, ServerVersionResult,
         SessionAttachParams, SessionAttachResult, SessionCloseWindowParams,
         SessionCloseWindowResult, SessionCreateParams, SessionCreateResult, SessionDestroyParams,
-        SessionDestroyResult, SessionListResult, SessionNewSplitParams, SessionNewSplitResult,
-        SessionNewWindowParams, SessionNewWindowResult, SessionSetLabelParams,
-        WindowSetLabelParams,
+        SessionDestroyResult, SessionFocusBlockParams, SessionFocusDirectionParams,
+        SessionListResult, SessionNewSplitParams, SessionNewSplitResult, SessionNewWindowParams,
+        SessionNewWindowResult, SessionResizePaneParams, SessionSetLabelParams,
+        SessionSwapBlocksParams, SessionZoomBlockParams, WindowSetLabelParams,
     },
     permissions::{
         PermissionChannel, PermissionDecision, PermissionListFilter, PermissionListParams,
@@ -2455,6 +2457,523 @@ fn cmd_block_label(mut args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+fn parse_focus_direction(s: &str) -> Option<FocusDirection> {
+    match s.to_ascii_lowercase().as_str() {
+        "left" => Some(FocusDirection::Left),
+        "right" => Some(FocusDirection::Right),
+        "up" => Some(FocusDirection::Up),
+        "down" => Some(FocusDirection::Down),
+        _ => None,
+    }
+}
+
+/// Finds the immediate enclosing split node containing `target` in a window layout tree.
+fn find_parent_split(node: &LayoutNode, target: BlockId) -> Option<SplitId> {
+    match node {
+        LayoutNode::Leaf { .. } => None,
+        LayoutNode::Split {
+            id, first, second, ..
+        } => {
+            if matches!(first.as_ref(), LayoutNode::Leaf { block } if *block == target)
+                || matches!(second.as_ref(), LayoutNode::Leaf { block } if *block == target)
+            {
+                return Some(*id);
+            }
+            find_parent_split(first, target).or_else(|| find_parent_split(second, target))
+        }
+    }
+}
+
+/// `aim focus [-s S] [-w W] [-b B] [--json] <TARGET|left|right|up|down>`
+pub fn cmd_focus(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg: Option<String> = None;
+    let mut window_arg: Option<String> = None;
+    let mut block_arg: Option<String> = None;
+    let mut target_arg: Option<String> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: aim focus [-s SESSION] [-w WINDOW] [--json] <TARGET|left|right|up|down>\n\n\
+                     Focus a block by target (ID, label, index, suffix) or direction."
+                );
+                return ExitCode::SUCCESS;
+            }
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("focus", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("focus", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("focus", "-b requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error("focus", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if target_arg.is_none() => target_arg = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "focus",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("focus", &e, json_mode),
+    };
+
+    if let Some(dir) = target_arg.as_deref().and_then(parse_focus_direction) {
+        let tgt = match resolve_target(
+            &mut client,
+            session_arg.as_deref(),
+            window_arg.as_deref(),
+            block_arg.as_deref(),
+        ) {
+            Ok(t) => t,
+            Err(e) => return emit_target_error("focus", &e, json_mode),
+        };
+        let params = SessionFocusDirectionParams {
+            session: tgt.session.id,
+            window: Some(tgt.window.id),
+            direction: dir,
+        };
+        return match client.call::<_, SessionView>("session.focus_direction", &params) {
+            Ok(view) => {
+                if json_mode {
+                    print_json(&view)
+                } else {
+                    if let Some(w) = view.windows.iter().find(|w| w.id == tgt.window.id) {
+                        println!("{}", w.focused_block);
+                    }
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => emit_client_error("focus", &e, json_mode),
+        };
+    }
+
+    let resolved_block_query = target_arg.or(block_arg);
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        resolved_block_query.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("focus", &e, json_mode),
+    };
+
+    match client.call::<_, SessionView>(
+        "session.focus_block",
+        &SessionFocusBlockParams {
+            block: tgt.block.id,
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                println!("{}", tgt.block.id);
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("focus", &e, json_mode),
+    }
+}
+
+/// `aim zoom [-s S] [-w W] [-b B] [--on|--off] [--json] [BLOCK]`
+pub fn cmd_zoom(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg: Option<String> = None;
+    let mut window_arg: Option<String> = None;
+    let mut block_arg: Option<String> = None;
+    let mut zoomed: Option<bool> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: aim zoom [-s SESSION] [-w WINDOW] [-b BLOCK] [--on|--off] [--json] [BLOCK]\n\n\
+                     Toggle, enable (--on), or disable (--off) zoom on a pane."
+                );
+                return ExitCode::SUCCESS;
+            }
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("zoom", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("zoom", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("zoom", "-b requires a target", 2, json_mode),
+            },
+            "--on" => {
+                if zoomed == Some(false) {
+                    return emit_error("zoom", "cannot pass both --on and --off", 2, json_mode);
+                }
+                zoomed = Some(true);
+            }
+            "--off" => {
+                if zoomed == Some(true) {
+                    return emit_error("zoom", "cannot pass both --on and --off", 2, json_mode);
+                }
+                zoomed = Some(false);
+            }
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error("zoom", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if block_arg.is_none() => block_arg = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "zoom",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("zoom", &e, json_mode),
+    };
+    let tgt = match resolve_target(
+        &mut client,
+        session_arg.as_deref(),
+        window_arg.as_deref(),
+        block_arg.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => return emit_target_error("zoom", &e, json_mode),
+    };
+
+    match client.call::<_, SessionView>(
+        "session.zoom_block",
+        &SessionZoomBlockParams {
+            block: tgt.block.id,
+            zoomed,
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                let zoomed_now = view
+                    .windows
+                    .iter()
+                    .find(|w| w.id == tgt.window.id)
+                    .and_then(|w| w.zoomed_block);
+                match zoomed_now {
+                    Some(bid) => println!("zoomed {bid}"),
+                    None => println!("unzoomed"),
+                }
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("zoom", &e, json_mode),
+    }
+}
+
+/// `aim resize [-s S] [-w W] [-b B] [--split SPLIT] [--ratio R | --delta D] [--json] [BLOCK|SPLIT]`
+pub fn cmd_resize(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg: Option<String> = None;
+    let mut window_arg: Option<String> = None;
+    let mut block_arg: Option<String> = None;
+    let mut split_arg: Option<String> = None;
+    let mut ratio: Option<f64> = None;
+    let mut delta: Option<f64> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: aim resize [-s SESSION] [-w WINDOW] [-b BLOCK] [--split SPLIT_ID] (--ratio R | --delta D) [--json] [BLOCK|SPLIT]\n\n\
+                     Resize a pane's enclosing split (ratio in 0.1..0.9 or relative delta)."
+                );
+                return ExitCode::SUCCESS;
+            }
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("resize", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("resize", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("resize", "-b requires a target", 2, json_mode),
+            },
+            "--split" => match args.next() {
+                Some(sp) => split_arg = Some(sp),
+                None => return emit_error("resize", "--split requires a split ID", 2, json_mode),
+            },
+            "--ratio" => match args.next().and_then(|v| v.parse::<f64>().ok()) {
+                Some(r) => ratio = Some(r),
+                None => {
+                    return emit_error(
+                        "resize",
+                        "--ratio requires a floating-point number (e.g. 0.6)",
+                        2,
+                        json_mode,
+                    );
+                }
+            },
+            "--delta" => match args.next().and_then(|v| v.parse::<f64>().ok()) {
+                Some(d) => delta = Some(d),
+                None => {
+                    return emit_error(
+                        "resize",
+                        "--delta requires a floating-point number (e.g. 0.1 or -0.1)",
+                        2,
+                        json_mode,
+                    );
+                }
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with("--ratio=") => match s["--ratio=".len()..].parse::<f64>() {
+                Ok(r) => ratio = Some(r),
+                Err(_) => {
+                    return emit_error(
+                        "resize",
+                        "--ratio requires a floating-point number (e.g. 0.6)",
+                        2,
+                        json_mode,
+                    );
+                }
+            },
+            s if s.starts_with("--delta=") => match s["--delta=".len()..].parse::<f64>() {
+                Ok(d) => delta = Some(d),
+                Err(_) => {
+                    return emit_error(
+                        "resize",
+                        "--delta requires a floating-point number (e.g. 0.1 or -0.1)",
+                        2,
+                        json_mode,
+                    );
+                }
+            },
+            s if s.starts_with('-') => {
+                return emit_error("resize", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos if split_arg.is_none() && pos.parse::<SplitId>().is_ok() => {
+                split_arg = Some(pos.to_owned());
+            }
+            pos if block_arg.is_none() => block_arg = Some(pos.to_owned()),
+            other => {
+                return emit_error(
+                    "resize",
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    match (ratio, delta) {
+        (None, None) => {
+            return emit_error(
+                "resize",
+                "specify either --ratio <0.1..0.9> or --delta <FLOAT>",
+                2,
+                json_mode,
+            );
+        }
+        (Some(_), Some(_)) => {
+            return emit_error(
+                "resize",
+                "cannot specify both --ratio and --delta",
+                2,
+                json_mode,
+            );
+        }
+        _ => {}
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("resize", &e, json_mode),
+    };
+
+    let split_id = if let Some(sp) = split_arg {
+        match sp.parse::<SplitId>() {
+            Ok(id) => id,
+            Err(e) => {
+                return emit_error(
+                    "resize",
+                    &format!("invalid split ID `{sp}`: {e}"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    } else {
+        let tgt = match resolve_target(
+            &mut client,
+            session_arg.as_deref(),
+            window_arg.as_deref(),
+            block_arg.as_deref(),
+        ) {
+            Ok(t) => t,
+            Err(e) => return emit_target_error("resize", &e, json_mode),
+        };
+        match find_parent_split(&tgt.window.layout, tgt.block.id) {
+            Some(id) => id,
+            None => {
+                return emit_error(
+                    "resize",
+                    &format!("block {} is not inside a split", tgt.block.id),
+                    1,
+                    json_mode,
+                );
+            }
+        }
+    };
+
+    match client.call::<_, SessionView>(
+        "session.resize_pane",
+        &SessionResizePaneParams {
+            split: split_id,
+            ratio,
+            delta,
+        },
+    ) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                println!("{split_id}");
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("resize", &e, json_mode),
+    }
+}
+
+/// `aim swap [-s S] [-w W] [--json] <BLOCK_A> [BLOCK_B]`
+pub fn cmd_swap(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut session_arg: Option<String> = None;
+    let mut window_arg: Option<String> = None;
+    let mut pos_args: Vec<String> = Vec::new();
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: aim swap [-s SESSION] [-w WINDOW] [--json] <BLOCK_A> [BLOCK_B]\n\n\
+                     Swap two panes in the same window. With one argument, swaps the current pane with <BLOCK_A>."
+                );
+                return ExitCode::SUCCESS;
+            }
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("swap", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("swap", "-w requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                return emit_error("swap", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos => pos_args.push(pos.to_owned()),
+        }
+    }
+
+    if pos_args.is_empty() || pos_args.len() > 2 {
+        return emit_error(
+            "swap",
+            "usage: aim swap [-s SESSION] [-w WINDOW] [--json] <BLOCK_A> [BLOCK_B]",
+            2,
+            json_mode,
+        );
+    }
+
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("swap", &e, json_mode),
+    };
+
+    let (a, b) = if pos_args.len() == 1 {
+        let first = match resolve_target(
+            &mut client,
+            session_arg.as_deref(),
+            window_arg.as_deref(),
+            None,
+        ) {
+            Ok(t) => t,
+            Err(e) => return emit_target_error("swap", &e, json_mode),
+        };
+        let sid_str = first.session.id.to_string();
+        let wid_str = first.window.id.to_string();
+        let second = match resolve_target(
+            &mut client,
+            Some(&sid_str),
+            Some(&wid_str),
+            Some(&pos_args[0]),
+        ) {
+            Ok(t) => t,
+            Err(e) => return emit_target_error("swap", &e, json_mode),
+        };
+        (first.block.id, second.block.id)
+    } else {
+        let first = match resolve_target(
+            &mut client,
+            session_arg.as_deref(),
+            window_arg.as_deref(),
+            Some(&pos_args[0]),
+        ) {
+            Ok(t) => t,
+            Err(e) => return emit_target_error("swap", &e, json_mode),
+        };
+        let sid_str = first.session.id.to_string();
+        let wid_str = first.window.id.to_string();
+        let second = match resolve_target(
+            &mut client,
+            Some(&sid_str),
+            Some(&wid_str),
+            Some(&pos_args[1]),
+        ) {
+            Ok(t) => t,
+            Err(e) => return emit_target_error("swap", &e, json_mode),
+        };
+        (first.block.id, second.block.id)
+    };
+
+    match client.call::<_, SessionView>("session.swap_blocks", &SessionSwapBlocksParams { a, b }) {
+        Ok(view) => {
+            if json_mode {
+                print_json(&view)
+            } else {
+                println!("swapped {a} <-> {b}");
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => emit_client_error("swap", &e, json_mode),
+    }
+}
+
 /// `nd7 grant add|remove|list ...` (owner only).
 pub fn cmd_grant(mut args: impl Iterator<Item = String>) -> ExitCode {
     match args.next().as_deref() {
@@ -3870,5 +4389,37 @@ mod tests {
             None
         );
         assert_eq!(attention_hint_for_hook("Stop", &claude_subagent), None);
+    }
+
+    #[test]
+    fn find_parent_split_locates_immediate_enclosing_split() {
+        use nd7_proto::layout::SplitDirection;
+
+        let b1 = BlockId::new_v7();
+        let b2 = BlockId::new_v7();
+        let b3 = BlockId::new_v7();
+        let outer = SplitId::new_v7();
+        let inner = SplitId::new_v7();
+
+        let single = LayoutNode::Leaf { block: b1 };
+        assert_eq!(find_parent_split(&single, b1), None);
+
+        let nested = LayoutNode::Split {
+            id: outer,
+            direction: SplitDirection::Horizontal,
+            ratio: 0.5,
+            first: Box::new(LayoutNode::Leaf { block: b1 }),
+            second: Box::new(LayoutNode::Split {
+                id: inner,
+                direction: SplitDirection::Vertical,
+                ratio: 0.5,
+                first: Box::new(LayoutNode::Leaf { block: b2 }),
+                second: Box::new(LayoutNode::Leaf { block: b3 }),
+            }),
+        };
+        assert_eq!(find_parent_split(&nested, b1), Some(outer));
+        assert_eq!(find_parent_split(&nested, b2), Some(inner));
+        assert_eq!(find_parent_split(&nested, b3), Some(inner));
+        assert_eq!(find_parent_split(&nested, BlockId::new_v7()), None);
     }
 }

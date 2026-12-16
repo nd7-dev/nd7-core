@@ -283,7 +283,7 @@ private struct GeneralSettingsPane: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Guided Welcome & Agent Setup")
                             .font(.system(size: 13, weight: .medium))
-                        Text("Re-run agent auto-detection, 1-click CLI & MCP wiring, and appearance setup.")
+                        Text("Re-run agent auto-detection, 1-click CLI, MCP & Aim skill wiring, and appearance setup.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }

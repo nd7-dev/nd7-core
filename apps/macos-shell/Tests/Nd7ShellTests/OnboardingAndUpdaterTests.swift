@@ -31,7 +31,7 @@ struct OnboardingAndUpdaterTests {
         try makeExecutable(at: binDir.appendingPathComponent("claude"))
         try makeExecutable(at: binDir.appendingPathComponent("codex"))
 
-        // Wire claude hooks + MCP.
+        // Wire claude hooks + MCP + Aim skill.
         let claudeSettings = root.appendingPathComponent(".claude/settings.json")
         try FileManager.default.createDirectory(
             at: claudeSettings.deletingLastPathComponent(),
@@ -39,6 +39,13 @@ struct OnboardingAndUpdaterTests {
         )
         try #"{"hooks":{"PreToolUse":[{"command":"nd7 hook-prefix"}]},"mcpServers":{"nd7":{"command":"nd7","args":["mcp"]}}}"#
             .write(to: claudeSettings, atomically: true, encoding: .utf8)
+        let claudeSkill = root.appendingPathComponent(".claude/skills/aim/SKILL.md")
+        try FileManager.default.createDirectory(
+            at: claudeSkill.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try "<!-- aim-managed-skill:v1 -->\n# Aim\n"
+            .write(to: claudeSkill, atomically: true, encoding: .utf8)
 
         // Leave codex unwired.
         try FileManager.default.createDirectory(
@@ -55,12 +62,14 @@ struct OnboardingAndUpdaterTests {
         #expect(claude.isDetected)
         #expect(claude.hooksWired)
         #expect(claude.mcpWired)
+        #expect(claude.skillWired)
         #expect(claude.isConnected)
 
         let codex = try #require(scanned.first { $0.id == "codex" })
         #expect(codex.isDetected)
         #expect(!codex.hooksWired)
         #expect(!codex.mcpWired)
+        #expect(!codex.skillWired)
         #expect(!codex.isConnected)
 
         let gemini = try #require(scanned.first { $0.id == "gemini" })

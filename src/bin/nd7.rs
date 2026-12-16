@@ -42,12 +42,12 @@ commands:
                              the floor profile applied; for claude and codex, the Bash hook
                              and the system-prompt note are added too. --profile <file>
                              applies that raw profile instead, with no session
-  init [AGENTS...]           write nd7's hooks and MCP config into agent configurations, once,
-                             and shell aliases that start them under nd7 run. Agents: claude,
-                             codex, agy (antigravity), opencode, gemini. No agent named: all
-                             detected on this machine. --global (default) writes under ~;
-                             --project writes project-local configs; --config-dir <DIR>
-                             targets an alternate profile (e.g. ~/.claude-p, or honors
+  init [AGENTS...]           write nd7's hooks, MCP config, and Aim skill into agent configs,
+                             once, and shell aliases that start them under nd7 run. Agents:
+                             claude, codex, agy (antigravity), opencode, gemini. No agent
+                             named: all detected on this machine. --global (default) writes
+                             under ~; --project writes project-local configs; --config-dir
+                             <DIR> targets an alternate profile (e.g. ~/.claude-p, or honors
                              CLAUDE_CONFIG_DIR); --no-alias leaves shell rc alone
   hook-prefix                the PreToolUse hook nd7 run installs: reads the payload on
                              stdin, replies with the Bash command routed through nd7-exec
@@ -696,6 +696,29 @@ fn init_agents(mut args: impl Iterator<Item = String>) -> Result<()> {
             );
         } else {
             println!("{agent}: hooks & MCP {status} in {}", path.display());
+        }
+        let skill_path =
+            agent.skill_path_with_config_dir(&home, &root, project, config_dir.as_deref());
+        match agent_config::install_aim_skill(&skill_path, false)? {
+            agent_config::SkillInstallOutcome::Installed => {
+                println!("{agent}: Aim skill installed in {}", skill_path.display());
+            }
+            agent_config::SkillInstallOutcome::Updated => {
+                println!("{agent}: Aim skill updated in {}", skill_path.display());
+            }
+            agent_config::SkillInstallOutcome::AlreadyCurrent => {
+                println!(
+                    "{agent}: Aim skill already installed in {}",
+                    skill_path.display()
+                );
+            }
+            agent_config::SkillInstallOutcome::SkippedForeign => {
+                println!(
+                    "{agent}: skipped foreign Aim skill at {} (run `aim skill setup {} --force` to overwrite)",
+                    skill_path.display(),
+                    agent.name()
+                );
+            }
         }
         if agent == Agent::Codex {
             println!(

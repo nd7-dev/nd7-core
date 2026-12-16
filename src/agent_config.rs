@@ -106,6 +106,18 @@ impl Agent {
         }
     }
 
+    /// Parses a CLI agent name (`claude`, `codex`, `agy`/`antigravity`, `opencode`, `gemini`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "claude" => Some(Agent::Claude),
+            "codex" => Some(Agent::Codex),
+            "agy" | "antigravity" => Some(Agent::Antigravity),
+            "opencode" => Some(Agent::OpenCode),
+            "gemini" => Some(Agent::Gemini),
+            _ => None,
+        }
+    }
+
     /// Directory (or file) whose existence indicates this agent has been
     /// configured on this machine for auto-detection in `nd7 init`.
     pub fn detect_path(self, home: &Path) -> PathBuf {
@@ -116,6 +128,38 @@ impl Agent {
             Agent::OpenCode => home.join(".config/opencode"),
             Agent::Gemini => home.join(".gemini/settings.json"),
         }
+    }
+
+    /// Path to the Aim agent skill file (`SKILL.md`) under `root` for either
+    /// global (`project == false`) or project-local (`project == true`) install.
+    pub fn skill_path_for(self, root: &Path, project: bool) -> PathBuf {
+        match (self, project) {
+            (Agent::Claude, _) => root.join(".claude/skills/aim/SKILL.md"),
+            (Agent::Codex | Agent::OpenCode, _) => root.join(".agents/skills/aim/SKILL.md"),
+            (Agent::Antigravity, false) => root.join(".gemini/skills/aim/SKILL.md"),
+            (Agent::Antigravity, true) => root.join(".agents/skills/aim/SKILL.md"),
+            (Agent::Gemini, _) => root.join(".gemini/skills/aim/SKILL.md"),
+        }
+    }
+
+    /// Resolves the Aim skill path honoring `--config-dir` and `CLAUDE_CONFIG_DIR`
+    /// for Claude Code.
+    pub fn skill_path_with_config_dir(
+        self,
+        home: &Path,
+        root: &Path,
+        project: bool,
+        config_dir: Option<&Path>,
+    ) -> PathBuf {
+        if self == Agent::Claude {
+            if let Some(dir) = config_dir {
+                return dir.join("skills/aim/SKILL.md");
+            }
+            if !project {
+                return claude_config_dir(home).join("skills/aim/SKILL.md");
+            }
+        }
+        self.skill_path_for(root, project)
     }
 }
 
@@ -1776,6 +1820,215 @@ fn toml_unquote(value: &str) -> Option<&str> {
     value.get(..value.find('"')?)
 }
 
+/// Marker prefix embedded in Aim-managed `SKILL.md` files so upgrades and
+/// removal never clobber user-authored skills.
+pub const AIM_SKILL_MARKER_PREFIX: &str = "<!-- aim-managed-skill:";
+
+/// Current Aim-managed skill stub marker.
+pub const AIM_SKILL_MARKER: &str = "<!-- aim-managed-skill:v1 -->";
+
+/// Compact progressive-disclosure `SKILL.md` stub installed into coding agents.
+/// Delegates full command documentation to `aim skill show` so upgrading Aim
+/// updates the agent guide automatically.
+pub const AIM_SKILL_STUB: &str = r#"---
+name: aim
+description: Control Aim terminal multiplexer sessions, windows (tabs), split panes, background processes, and Aim Roam remote hosts using the `aim` CLI and `nd7` permission MCP. Use when the user asks to open, split, focus, zoom, resize, swap, rename, inspect, read, send input to, wait on, or close terminal sessions, tabs, or panes.
+---
+<!-- aim-managed-skill:v1 -->
+# Aim Terminal Multiplexer
+
+Run `aim skill show` before your first Aim command in a session to load the version-matched command guide, targeting rules, and security/permission workflow.
+
+Quick reminders:
+- Inside an Aim pane, `aim` uses `$ND7_BLOCK` and `$ND7_TOKEN` automatically — you have full access to your own pane and every session, window, and pane you create.
+- Use `--json` when creating panes/sessions so you capture exact IDs, and `--focus=false` for background panes.
+- If `aim` returns `permission_denied` on another pane you did not create, call `request_block_access` on the `nd7` MCP server to ask the user for approval.
+"#;
+
+/// Full version-matched guide printed by `aim skill show`.
+pub const AIM_SKILL_GUIDE: &str = r#"# Aim CLI Guide for Coding Agents
+
+Aim (`aim`) is a terminal multiplexer and workspace controller backed by `aimd`.
+Every terminal pane is a **block** (`block:<uuid>`) inside a **window** (tab, `window:<uuid>`) inside a **session** (`session:<uuid>`).
+
+## Environment & Targeting
+
+Inside an Aim pane, these variables are set automatically:
+- `ND7_BLOCK` — your own block ID (`block:<uuid>`).
+- `ND7_TOKEN` — your per-block capability token (used automatically by `aim` against `aimd.sock`).
+- `ND7_SERVER` — socket path for the local `aimd` daemon.
+
+Targeting flags supported by most commands:
+- `-s, --session <TARGET>` — session ID, label (case-insensitive), 1-based index, `>=4`-hex suffix, or a full `block:<uuid>` (resolves to that block's session).
+- `-w, --window <TARGET>` — window ID, label, 1-based tab index, or `>=4`-hex suffix.
+- `-b, --block <TARGET>` — block ID, label, 1-based pane index, or `>=4`-hex suffix.
+- Omitting targets defaults to `$ND7_BLOCK` (your own pane/session) when inside Aim, or the focused pane otherwise.
+- Pass `--json` to get stable machine-readable output with full IDs; `-q` prints IDs only.
+
+## Creating & Modifying Sessions, Windows, and Panes
+
+### Inspect & list
+- `aim ls [--json]` — list visible sessions.
+- `aim ls -s <SESSION> [--json]` — list windows and blocks in a session.
+- `aim session inspect [SESSION] [--json]` — full session layout tree and blocks.
+- `aim window ls [-s SESSION] [--json]` / `aim window inspect [WINDOW] [--json]`.
+- `aim block ls [-s SESSION] [-w WINDOW] [--json]` / `aim block inspect [BLOCK] [--json]`.
+
+### Create sessions, tabs, and splits
+- `aim new [LABEL] [-c DIR] [--json] [-- CMD...]` — create a new session.
+- `aim spawn [-s SESSION] [-c DIR] [-l LABEL] [--focus=false] [--wait] [--json] -- CMD...` — run a command in a new window (tab), or add `--split right|left|down|up [--ratio 0.5]` to open a split pane instead.
+- `aim split [--split right|left|down|up] [--ratio 0.5] [-b BLOCK] [-c DIR] [-l LABEL] [--focus=false] [--wait] [--json] [-- CMD...]` — split a pane (defaults to splitting your current pane to the right).
+- `aim window new [LABEL] [-s SESSION] [-c DIR] [--focus=false] [--json] [-- CMD...]` — open a new tab in a session.
+
+### Modify layout & labels
+- `aim focus <TARGET|left|right|up|down> [-s SESSION] [-w WINDOW] [--json]` — focus a pane by target or direction.
+- `aim zoom [BLOCK] [--on|--off] [-s SESSION] [-w WINDOW] [--json]` — toggle, enable, or disable zoom on a pane.
+- `aim resize [BLOCK|SPLIT] [--ratio 0.1..0.9 | --delta FLOAT] [-s SESSION] [-w WINDOW] [--json]` — resize a pane's enclosing split (or explicit `--split split:<uuid>`).
+- `aim swap <BLOCK_A> <BLOCK_B> [-s SESSION] [-w WINDOW] [--json]` — swap two panes in the same window (`aim swap <OTHER>` swaps your current pane with `<OTHER>`).
+- `aim session rename [SESSION] <LABEL>` — rename a session.
+- `aim window rename [WINDOW] <LABEL> [-s SESSION]` — rename a tab.
+- `aim block rename [BLOCK] <LABEL>` — rename/label a pane (alias: `aim block label`).
+
+### Drive, read, wait, and close panes
+- `aim send [--submit] [-b BLOCK] [TEXT]` — send text (or stdin) to a pane. Prefer `--submit` to paste and press Enter atomically (safe for coding-agent TUIs and shells).
+- `aim send-key [-b BLOCK] <KEY...>` — send named keys (`Enter`, `Tab`, `Escape`, `C-c`, `C-d`, `Up`, `Down`, `Left`, `Right`, `F1`, ...).
+- `aim capture [-b BLOCK] [--format text|vt|unwrapped] [--trim] [--json]` — read a pane's visible screen and scrollback.
+- `aim wait [--for DURATION] [BLOCK] [--json]` — wait for a pane's process to exit (returns its exit code).
+- `aim block respawn [BLOCK] [-c DIR] [-- CMD...]` — restart a pane's command.
+- `aim block close [BLOCK]` / `aim window close [WINDOW]` / `aim kill <SESSION...>` — close panes, tabs, or sessions.
+- `aim events [-s SESSION] [--all] --json` — stream server events as flushed NDJSON.
+- `aim api list` / `aim api describe <METHOD>` / `aim api call <METHOD> '<JSON>'` — inspect or invoke any `aimd` RPC directly.
+
+### Aim Roam (Remote Hosts)
+Prefix any command with `@<host>` or `--host <host>` to route it to a remote `aimd`:
+- `aim host ls [--json]` — list configured remote hosts and connection state.
+- `aim @all ls [--json]` / `aim @tag:<tag> ls [--json]` — instant fleet-wide Shadow Cache query (works offline).
+- `aim @<host> spawn -- ...`, `aim @<host> capture -b <BLOCK> --trim`, etc.
+
+## Security & Permission Escalation (F4 + F6)
+
+Aim enforces strict per-block capability isolation:
+- You automatically hold `read`, `input`, and `lifecycle` capabilities on **your own block (`$ND7_BLOCK`) and every session, window, and pane you create** (plus their descendants).
+- You do **not** have ambient access to sibling panes or other sessions created by the user.
+- If `aim` fails with `permission_denied` on another block, **request approval via the `nd7` MCP server**:
+  - Call `request_block_access` with `target_block` (`block:<uuid>`), `capabilities` (`["read"]`, `["input"]`, `["lifecycle"]`, or a subset), `reason`, and `scope` (`"once"`, `"ttl"`, or `"session"`).
+  - The user sees a native Aim approval prompt; once approved, retry the `aim` command.
+- If a sandboxed Bash command needs filesystem write access outside the workspace, call `request_write_access` on the `nd7` MCP server (applies to Bash commands executed via `nd7-exec`).
+- Call `my_permissions` on the `nd7` MCP server to inspect your active grants and pending requests.
+
+## Best Practices
+
+1. **Track IDs & labels:** Capture IDs via `--json` (e.g. `jq -r '.block_id'`) or pass `-l <label>` when spawning/splitting so follow-up commands target the exact pane.
+2. **Don't steal focus for background work:** Pass `--focus=false` when starting servers, watchers, or log tailers.
+3. **Prefer `aim send --submit`:** Atomic paste + Enter avoids dropped newlines in interactive shells and TUIs.
+4. **Clean up only what you created:** Never close or kill user panes/sessions unless the user explicitly asks you to.
+5. **Targeting conventions:** "here" / "beside me" means your `$ND7_BLOCK` session (use `aim split`); explicit names/IDs always win.
+"#;
+
+/// Installation state of an Aim skill file at one agent path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillStatus {
+    Current,
+    Outdated,
+    Missing,
+    Foreign,
+    Unreadable,
+}
+
+impl SkillStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SkillStatus::Current => "current",
+            SkillStatus::Outdated => "outdated",
+            SkillStatus::Missing => "missing",
+            SkillStatus::Foreign => "foreign",
+            SkillStatus::Unreadable => "unreadable",
+        }
+    }
+
+    pub const fn is_installed_managed(self) -> bool {
+        matches!(self, SkillStatus::Current | SkillStatus::Outdated)
+    }
+}
+
+/// Outcome of installing or updating the Aim skill stub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillInstallOutcome {
+    Installed,
+    Updated,
+    AlreadyCurrent,
+    SkippedForeign,
+}
+
+/// Outcome of removing an Aim skill stub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillRemoveOutcome {
+    Removed,
+    NotFound,
+    SkippedForeign,
+}
+
+/// Classifies the current state of an Aim `SKILL.md` file on disk.
+pub fn inspect_aim_skill(path: &Path) -> SkillStatus {
+    if !path.exists() {
+        return SkillStatus::Missing;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return SkillStatus::Unreadable;
+    };
+    if text == AIM_SKILL_STUB {
+        SkillStatus::Current
+    } else if text.contains(AIM_SKILL_MARKER_PREFIX) {
+        SkillStatus::Outdated
+    } else {
+        SkillStatus::Foreign
+    }
+}
+
+/// Idempotently installs or updates the Aim `SKILL.md` stub at `path`.
+/// Never overwrites a foreign (user-authored) skill unless `force` is true.
+pub fn install_aim_skill(path: &Path, force: bool) -> io::Result<SkillInstallOutcome> {
+    match inspect_aim_skill(path) {
+        SkillStatus::Current => Ok(SkillInstallOutcome::AlreadyCurrent),
+        SkillStatus::Missing => {
+            crate::session::write_atomic(path, AIM_SKILL_STUB.as_bytes(), 0o644)?;
+            Ok(SkillInstallOutcome::Installed)
+        }
+        SkillStatus::Outdated => {
+            crate::session::write_atomic(path, AIM_SKILL_STUB.as_bytes(), 0o644)?;
+            Ok(SkillInstallOutcome::Updated)
+        }
+        SkillStatus::Foreign | SkillStatus::Unreadable if force => {
+            crate::session::write_atomic(path, AIM_SKILL_STUB.as_bytes(), 0o644)?;
+            Ok(SkillInstallOutcome::Updated)
+        }
+        SkillStatus::Foreign | SkillStatus::Unreadable => Ok(SkillInstallOutcome::SkippedForeign),
+    }
+}
+
+/// Removes an Aim-managed `SKILL.md` at `path` (and its empty `aim/` parent
+/// directory). Refuses to delete a foreign skill unless `force` is true.
+pub fn remove_aim_skill(path: &Path, force: bool) -> io::Result<SkillRemoveOutcome> {
+    match inspect_aim_skill(path) {
+        SkillStatus::Missing => Ok(SkillRemoveOutcome::NotFound),
+        SkillStatus::Current | SkillStatus::Outdated => {
+            fs::remove_file(path)?;
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+            Ok(SkillRemoveOutcome::Removed)
+        }
+        SkillStatus::Foreign | SkillStatus::Unreadable if force => {
+            fs::remove_file(path)?;
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+            Ok(SkillRemoveOutcome::Removed)
+        }
+        SkillStatus::Foreign | SkillStatus::Unreadable => Ok(SkillRemoveOutcome::SkippedForeign),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2276,5 +2529,108 @@ mod tests {
             expand_tilde(Path::new("/tmp/custom-claude"), home),
             PathBuf::from("/tmp/custom-claude")
         );
+    }
+
+    #[test]
+    fn aim_skill_paths_match_agent_conventions() {
+        let home = Path::new("/Users/ada");
+        let repo = Path::new("/Users/ada/work/app");
+
+        assert_eq!(
+            Agent::Claude.skill_path_for(home, false),
+            PathBuf::from("/Users/ada/.claude/skills/aim/SKILL.md")
+        );
+        assert_eq!(
+            Agent::Codex.skill_path_for(home, false),
+            PathBuf::from("/Users/ada/.agents/skills/aim/SKILL.md")
+        );
+        assert_eq!(
+            Agent::OpenCode.skill_path_for(home, false),
+            PathBuf::from("/Users/ada/.agents/skills/aim/SKILL.md")
+        );
+        assert_eq!(
+            Agent::Antigravity.skill_path_for(home, false),
+            PathBuf::from("/Users/ada/.gemini/skills/aim/SKILL.md")
+        );
+        assert_eq!(
+            Agent::Gemini.skill_path_for(home, false),
+            PathBuf::from("/Users/ada/.gemini/skills/aim/SKILL.md")
+        );
+
+        assert_eq!(
+            Agent::Claude.skill_path_for(repo, true),
+            PathBuf::from("/Users/ada/work/app/.claude/skills/aim/SKILL.md")
+        );
+        assert_eq!(
+            Agent::Antigravity.skill_path_for(repo, true),
+            PathBuf::from("/Users/ada/work/app/.agents/skills/aim/SKILL.md")
+        );
+        assert_eq!(
+            Agent::Claude.skill_path_with_config_dir(
+                home,
+                home,
+                false,
+                Some(Path::new("/Users/ada/.claude-p")),
+            ),
+            PathBuf::from("/Users/ada/.claude-p/skills/aim/SKILL.md")
+        );
+    }
+
+    #[test]
+    fn aim_skill_install_update_remove_and_foreign_protection() {
+        let dir = scratch("aim-skill");
+        let path = dir.join(".claude/skills/aim/SKILL.md");
+
+        assert_eq!(inspect_aim_skill(&path), SkillStatus::Missing);
+        assert_eq!(
+            install_aim_skill(&path, false).unwrap(),
+            SkillInstallOutcome::Installed
+        );
+        assert_eq!(inspect_aim_skill(&path), SkillStatus::Current);
+        assert_eq!(
+            install_aim_skill(&path, false).unwrap(),
+            SkillInstallOutcome::AlreadyCurrent
+        );
+
+        // Outdated managed skill gets upgraded in place.
+        fs::write(&path, "<!-- aim-managed-skill:v0 -->\nold\n").unwrap();
+        assert_eq!(inspect_aim_skill(&path), SkillStatus::Outdated);
+        assert_eq!(
+            install_aim_skill(&path, false).unwrap(),
+            SkillInstallOutcome::Updated
+        );
+        assert_eq!(inspect_aim_skill(&path), SkillStatus::Current);
+
+        // Foreign skill is never overwritten or removed without force.
+        fs::write(&path, "# My custom aim skill\n").unwrap();
+        assert_eq!(inspect_aim_skill(&path), SkillStatus::Foreign);
+        assert_eq!(
+            install_aim_skill(&path, false).unwrap(),
+            SkillInstallOutcome::SkippedForeign
+        );
+        assert_eq!(
+            remove_aim_skill(&path, false).unwrap(),
+            SkillRemoveOutcome::SkippedForeign
+        );
+        assert!(path.exists());
+
+        // With force, install overwrites and remove deletes the file and empty aim/ dir.
+        assert_eq!(
+            install_aim_skill(&path, true).unwrap(),
+            SkillInstallOutcome::Updated
+        );
+        assert_eq!(inspect_aim_skill(&path), SkillStatus::Current);
+        assert_eq!(
+            remove_aim_skill(&path, false).unwrap(),
+            SkillRemoveOutcome::Removed
+        );
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(
+            remove_aim_skill(&path, false).unwrap(),
+            SkillRemoveOutcome::NotFound
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

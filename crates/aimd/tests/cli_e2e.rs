@@ -496,3 +496,156 @@ env -u ND7_TOKEN "{aim}" ls >/dev/null 2>&1; echo "NOTOKEN_RC=$?"
     }
     assert!(env.run(&["server", "status"]).status.success());
 }
+
+#[test]
+fn cli_layout_commands_focus_zoom_resize_and_swap() {
+    let env = TestEnv::new("layout");
+
+    // Create a session and split it to get two panes in the same window.
+    let created = env.run(&["new", "lay", "--json", "--", "/bin/sh", "-c", "sleep 30"]);
+    assert!(created.status.success(), "stderr: {}", stderr(&created));
+    let created_json: Value = serde_json::from_str(&stdout(&created)).unwrap();
+    let block_a = created_json["block_id"].as_str().unwrap().to_owned();
+
+    let split = env.run(&[
+        "split", "-b", &block_a, "--split", "right", "-l", "pane-b", "--json", "--", "/bin/sh",
+        "-c", "sleep 30",
+    ]);
+    assert!(split.status.success(), "stderr: {}", stderr(&split));
+    let split_json: Value = serde_json::from_str(&stdout(&split)).unwrap();
+    let block_b = split_json["block_id"].as_str().unwrap().to_owned();
+    let split_id = split_json["split_id"].as_str().unwrap().to_owned();
+
+    // Focus block_a explicitly, then move focus right to block_b.
+    let f1 = env.run(&["focus", &block_a, "--json"]);
+    assert!(f1.status.success(), "stderr: {}", stderr(&f1));
+    let f1_json: Value = serde_json::from_str(&stdout(&f1)).unwrap();
+    assert_eq!(f1_json["windows"][0]["focused_block"], block_a);
+
+    let f2 = env.run(&["focus", "-s", "lay", "right", "--json"]);
+    assert!(f2.status.success(), "stderr: {}", stderr(&f2));
+    let f2_json: Value = serde_json::from_str(&stdout(&f2)).unwrap();
+    assert_eq!(f2_json["windows"][0]["focused_block"], block_b);
+
+    // Zoom on, then zoom off.
+    let z_on = env.run(&["zoom", &block_a, "--on", "--json"]);
+    assert!(z_on.status.success(), "stderr: {}", stderr(&z_on));
+    let z_on_json: Value = serde_json::from_str(&stdout(&z_on)).unwrap();
+    assert_eq!(z_on_json["windows"][0]["zoomed_block"], block_a);
+
+    let z_off = env.run(&["zoom", &block_a, "--off", "--json"]);
+    assert!(z_off.status.success(), "stderr: {}", stderr(&z_off));
+    let z_off_json: Value = serde_json::from_str(&stdout(&z_off)).unwrap();
+    assert!(z_off_json["windows"][0]["zoomed_block"].is_null());
+
+    // Resize by target block (auto-finds enclosing split) and by delta.
+    let r1 = env.run(&["resize", &block_a, "--ratio", "0.7", "--json"]);
+    assert!(r1.status.success(), "stderr: {}", stderr(&r1));
+    let r1_json: Value = serde_json::from_str(&stdout(&r1)).unwrap();
+    assert_eq!(r1_json["windows"][0]["layout"]["id"], split_id);
+    let ratio1 = r1_json["windows"][0]["layout"]["ratio"].as_f64().unwrap();
+    assert!((ratio1 - 0.7).abs() < 1e-6, "got ratio {ratio1}");
+
+    let r2 = env.run(&["resize", &split_id, "--delta", "-0.2", "--json"]);
+    assert!(r2.status.success(), "stderr: {}", stderr(&r2));
+    let r2_json: Value = serde_json::from_str(&stdout(&r2)).unwrap();
+    let ratio2 = r2_json["windows"][0]["layout"]["ratio"].as_f64().unwrap();
+    assert!((ratio2 - 0.5).abs() < 1e-6, "got ratio {ratio2}");
+
+    // Swap block_a and block_b.
+    let sw = env.run(&["swap", &block_a, &block_b, "--json"]);
+    assert!(sw.status.success(), "stderr: {}", stderr(&sw));
+    let sw_json: Value = serde_json::from_str(&stdout(&sw)).unwrap();
+    assert_eq!(sw_json["windows"][0]["layout"]["first"]["block"], block_b);
+    assert_eq!(sw_json["windows"][0]["layout"]["second"]["block"], block_a);
+}
+
+#[test]
+fn cli_aim_skill_and_nd7_init_install_skill_stub() {
+    let env = TestEnv::new("skill");
+    let fake_repo = env.run_dir.join("repo");
+    let fake_claude_dir = env.run_dir.join("claude-profile");
+    fs::create_dir_all(&fake_repo).unwrap();
+    fs::create_dir_all(&fake_claude_dir).unwrap();
+
+    // `aim skill show` outputs the version-matched agent guide.
+    let show = Command::new(aim_bin())
+        .args(["skill", "show"])
+        .output()
+        .expect("run aim skill show");
+    assert!(show.status.success(), "stderr: {}", stderr(&show));
+    let guide = stdout(&show);
+    assert!(guide.contains("request_block_access"));
+    assert!(guide.contains("aim split"));
+    assert!(guide.contains("aim focus"));
+
+    // `nd7 init claude --project --no-alias` wires hooks, MCP, AND the Aim skill stub.
+    let init = Command::new(nd7_bin())
+        .args(["init", "claude", "--project", "--no-alias"])
+        .current_dir(&fake_repo)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .expect("run nd7 init --project");
+    assert!(init.status.success(), "stderr: {}", stderr(&init));
+    let project_skill = fake_repo.join(".claude/skills/aim/SKILL.md");
+    assert!(
+        project_skill.is_file(),
+        "expected skill stub at {}",
+        project_skill.display()
+    );
+    let skill_text = fs::read_to_string(&project_skill).unwrap();
+    assert!(skill_text.contains("<!-- aim-managed-skill:"));
+    assert!(skill_text.contains("aim skill show"));
+
+    // `nd7 init claude --config-dir <DIR> --no-alias` installs into the alternate profile.
+    let init_profile = Command::new(nd7_bin())
+        .args([
+            "init",
+            "claude",
+            "--config-dir",
+            &fake_claude_dir.to_string_lossy(),
+            "--no-alias",
+        ])
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .expect("run nd7 init --config-dir");
+    assert!(
+        init_profile.status.success(),
+        "stderr: {}",
+        stderr(&init_profile)
+    );
+    assert!(fake_claude_dir.join("skills/aim/SKILL.md").is_file());
+
+    // `aim skill status claude --project --json` reports `current`.
+    let status = Command::new(aim_bin())
+        .args(["skill", "status", "claude", "--project", "--json"])
+        .current_dir(&fake_repo)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .expect("run aim skill status");
+    assert!(status.status.success(), "stderr: {}", stderr(&status));
+    let parsed: Value = serde_json::from_str(&stdout(&status)).unwrap();
+    assert_eq!(parsed[0]["agent"], "claude");
+    assert_eq!(parsed[0]["status"], "current");
+
+    // `aim skill remove claude --project` cleanly removes it.
+    let removed = Command::new(aim_bin())
+        .args(["skill", "remove", "claude", "--project", "--json"])
+        .current_dir(&fake_repo)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .expect("run aim skill remove");
+    assert!(removed.status.success(), "stderr: {}", stderr(&removed));
+    let rem_json: Value = serde_json::from_str(&stdout(&removed)).unwrap();
+    assert_eq!(rem_json[0]["action"], "removed");
+    assert!(!project_skill.exists());
+
+    // `aim skill setup codex --project --json` installs to .agents/skills/aim/SKILL.md.
+    let setup = Command::new(aim_bin())
+        .args(["skill", "setup", "codex", "--project", "--json"])
+        .current_dir(&fake_repo)
+        .output()
+        .expect("run aim skill setup");
+    assert!(setup.status.success(), "stderr: {}", stderr(&setup));
+    assert!(fake_repo.join(".agents/skills/aim/SKILL.md").is_file());
+}

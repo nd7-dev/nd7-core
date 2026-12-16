@@ -14,9 +14,10 @@ public struct OnboardingAgentStatus: Identifiable, Equatable, Sendable {
     public let binaryPath: String?
     public let hooksWired: Bool
     public let mcpWired: Bool
+    public let skillWired: Bool
 
     public var isConnected: Bool {
-        hooksWired && mcpWired
+        hooksWired && mcpWired && skillWired
     }
 
     public init(
@@ -26,7 +27,8 @@ public struct OnboardingAgentStatus: Identifiable, Equatable, Sendable {
         isDetected: Bool,
         binaryPath: String?,
         hooksWired: Bool,
-        mcpWired: Bool
+        mcpWired: Bool,
+        skillWired: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
@@ -35,6 +37,7 @@ public struct OnboardingAgentStatus: Identifiable, Equatable, Sendable {
         self.binaryPath = binaryPath
         self.hooksWired = hooksWired
         self.mcpWired = mcpWired
+        self.skillWired = skillWired
     }
 }
 
@@ -72,6 +75,7 @@ public enum OnboardingEnvironmentScanner {
         let detectRelPath: String
         let hookRelPath: String
         let mcpRelPaths: [String]
+        let skillRelPath: String
     }
 
     private static let agentSpecs: [AgentSpec] = [
@@ -81,7 +85,8 @@ public enum OnboardingEnvironmentScanner {
             program: .claude,
             detectRelPath: ".claude",
             hookRelPath: ".claude/settings.json",
-            mcpRelPaths: [".claude/settings.json"]
+            mcpRelPaths: [".claude/settings.json"],
+            skillRelPath: ".claude/skills/aim/SKILL.md"
         ),
         AgentSpec(
             id: "codex",
@@ -89,7 +94,8 @@ public enum OnboardingEnvironmentScanner {
             program: .codex,
             detectRelPath: ".codex",
             hookRelPath: ".codex/config.toml",
-            mcpRelPaths: [".codex/config.toml"]
+            mcpRelPaths: [".codex/config.toml"],
+            skillRelPath: ".agents/skills/aim/SKILL.md"
         ),
         AgentSpec(
             id: "agy",
@@ -97,7 +103,8 @@ public enum OnboardingEnvironmentScanner {
             program: .antigravity,
             detectRelPath: ".gemini/config",
             hookRelPath: ".gemini/config/hooks.json",
-            mcpRelPaths: [".gemini/config/mcp_config.json"]
+            mcpRelPaths: [".gemini/config/mcp_config.json"],
+            skillRelPath: ".gemini/skills/aim/SKILL.md"
         ),
         AgentSpec(
             id: "opencode",
@@ -105,7 +112,8 @@ public enum OnboardingEnvironmentScanner {
             program: .opencode,
             detectRelPath: ".config/opencode",
             hookRelPath: ".config/opencode/plugins/nd7.js",
-            mcpRelPaths: [".config/opencode/opencode.jsonc", ".config/opencode/opencode.json"]
+            mcpRelPaths: [".config/opencode/opencode.jsonc", ".config/opencode/opencode.json"],
+            skillRelPath: ".agents/skills/aim/SKILL.md"
         ),
         AgentSpec(
             id: "gemini",
@@ -113,7 +121,8 @@ public enum OnboardingEnvironmentScanner {
             program: .gemini,
             detectRelPath: ".gemini/settings.json",
             hookRelPath: ".gemini/settings.json",
-            mcpRelPaths: [".gemini/settings.json"]
+            mcpRelPaths: [".gemini/settings.json"],
+            skillRelPath: ".gemini/skills/aim/SKILL.md"
         ),
     ]
 
@@ -177,7 +186,8 @@ public enum OnboardingEnvironmentScanner {
                     isDetected: false,
                     binaryPath: nil,
                     hooksWired: false,
-                    mcpWired: false
+                    mcpWired: false,
+                    skillWired: false
                 )
             }
 
@@ -196,6 +206,10 @@ public enum OnboardingEnvironmentScanner {
                 }
             }
 
+            let skillURL = homeDirectory.appendingPathComponent(spec.skillRelPath)
+            let skillText = (try? String(contentsOf: skillURL, encoding: .utf8)) ?? ""
+            let skillWired = checkSkillWired(text: skillText)
+
             return OnboardingAgentStatus(
                 id: spec.id,
                 displayName: spec.displayName,
@@ -203,7 +217,8 @@ public enum OnboardingEnvironmentScanner {
                 isDetected: true,
                 binaryPath: bin,
                 hooksWired: hooksWired,
-                mcpWired: mcpWired
+                mcpWired: mcpWired,
+                skillWired: skillWired
             )
         }
     }
@@ -307,6 +322,11 @@ public enum OnboardingEnvironmentScanner {
             return text.contains("[mcp_servers.nd7]") && text.contains("mcp")
         }
         return text.contains("\"nd7\"") && text.contains("mcp")
+    }
+
+    private static func checkSkillWired(text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return text.contains("<!-- aim-managed-skill:")
     }
 }
 
@@ -641,7 +661,7 @@ private struct OnboardingRootView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Connect your coding agents & CLI")
                     .font(.system(size: 18, weight: .semibold))
-                Text("Aim detected your local AI coding tools below. One click wires lifecycle hooks, the nd7 MCP permission server, and installs `aim` + `nd7` into ~/.local/bin.")
+                Text("Aim detected your local AI coding tools below. One click wires lifecycle hooks, the nd7 MCP permission server, the Aim agent skill, and installs `aim` + `nd7` into ~/.local/bin.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
@@ -927,15 +947,17 @@ private struct OnboardingRootView: View {
             return "Not detected"
         }
         if agent.isConnected {
-            return "Hooks + nd7 MCP wired"
+            return "Hooks + nd7 MCP + Aim skill wired"
         }
-        if agent.hooksWired {
-            return "Hooks wired · nd7 MCP missing"
+        var wired: [String] = []
+        var missing: [String] = []
+        if agent.hooksWired { wired.append("Hooks") } else { missing.append("hooks") }
+        if agent.mcpWired { wired.append("nd7 MCP") } else { missing.append("nd7 MCP") }
+        if agent.skillWired { wired.append("Aim skill") } else { missing.append("Aim skill") }
+        if wired.isEmpty {
+            return agent.binaryPath ?? "Detected · ready to connect"
         }
-        if agent.mcpWired {
-            return "nd7 MCP wired · hooks missing"
-        }
-        return agent.binaryPath ?? "Detected · ready to connect"
+        return "\(wired.joined(separator: " + ")) wired · \(missing.joined(separator: " + ")) missing"
     }
 
     @ViewBuilder

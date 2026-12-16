@@ -22,6 +22,10 @@ multiplexer commands:
   ls [-s S] [-q] [--short]   list sessions (or blocks in a session)
   spawn [OPTS] -- CMD        spawn a command in a new window or split (--split, --wait)
   split [OPTS] [-- CMD]      split a block (--split right|left|down|up, --ratio, --wait)
+  focus <TARGET|DIR>         focus a block by target or direction (left|right|up|down)
+  zoom [BLOCK] [--on|--off]  toggle, enable, or disable zoom on a block
+  resize [TARGET] [OPTS]     resize a block's enclosing split (--ratio R | --delta D)
+  swap <A> [B]               swap two blocks in the same window
   send [--submit] [TEXT]     send text (and optional Enter atomically) to a block
   send-key KEY...            send named terminal keys to a block
   capture [OPTS]             capture a block's scrollback and screen (--format text|vt|unwrapped, --trim)
@@ -36,6 +40,7 @@ multiplexer commands:
   approve <req-id> [OPTS]    approve a pending permission request (--once|--ttl|--session)
   deny <req-id> [OPTS]       deny a pending permission request
   api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
+  skill <show|setup|status|remove>  manage Aim agent skill stubs for coding agents
   server <start|stop|status> manage the background aimd daemon
   doctor [--json] [--strict] check aimd, sockets, sandbox, CLI PATH, config, and agent wiring";
 
@@ -58,6 +63,10 @@ fn main() -> ExitCode {
         Some("ls") => mux::cmd_ls(args),
         Some("spawn") => mux::cmd_spawn_or_split(false, args),
         Some("split") => mux::cmd_spawn_or_split(true, args),
+        Some("focus") => mux::cmd_focus(args),
+        Some("zoom") => mux::cmd_zoom(args),
+        Some("resize") => mux::cmd_resize(args),
+        Some("swap") => mux::cmd_swap(args),
         Some("send") => mux::cmd_send(args),
         Some("send-key") => mux::cmd_send_key(args),
         Some("capture") => mux::cmd_capture(args),
@@ -72,6 +81,7 @@ fn main() -> ExitCode {
         Some("approve") => mux::cmd_approve(args),
         Some("deny") => mux::cmd_deny(args),
         Some("api") => mux::cmd_api(args),
+        Some("skill") => mux::skill::cmd_skill(args),
         Some("server") => mux::cmd_server(args),
         Some("doctor") => mux::doctor::cmd_doctor(args),
         Some("-V" | "--version") => {
