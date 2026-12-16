@@ -346,4 +346,84 @@ struct SettingsAndThemeTests {
         #expect(resolved?.familyName == "Menlo")
         #expect(resolved?.pointSize == 14)
     }
+
+    @Test func ensureConfigFileExistsWritesLivePreferencesAndSkipsSelfReload() throws {
+        let defaults = freshDefaults()
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-ensure-config-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let configURL = tmpDir.appendingPathComponent("config.toml")
+
+        let settings = AppSettings(
+            defaults: defaults,
+            configURL: configURL,
+            watchConfig: false,
+            persistToConfigFile: false
+        )
+        settings.themeID = "nightowl"
+        settings.fontSize = 17
+        settings.ensureConfigFileExists()
+
+        #expect(settings.configFileExisted)
+        let onDisk = try String(contentsOf: configURL, encoding: .utf8)
+        let parsed = AimConfig.parse(onDisk)
+        #expect(parsed.succeeded)
+        #expect(parsed.config.colors.preset == "nightowl")
+        #expect(parsed.config.font.size == 17)
+
+        // Calling reloadConfig immediately after ensureConfigFileExists recognizes lastWrittenTOML
+        // and does not overwrite in-memory preferences.
+        settings.themeID = "aim-light"
+        let reloadResult = settings.reloadConfig()
+        #expect(reloadResult.succeeded)
+        #expect(settings.themeID == "aim-light")
+    }
+
+    @Test func resetToDefaultsResetsBaselineFontSizeAndAllUserDefaultsKeys() throws {
+        let suiteName = "aim.test.resetAll.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-reset-all-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let configURL = tmpDir.appendingPathComponent("config.toml")
+
+        try """
+        [font]
+        size = 20
+        """.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let settings = AppSettings(
+            defaults: defaults,
+            configURL: configURL,
+            watchConfig: false,
+            persistToConfigFile: false
+        )
+        settings.showMenuBarIcon = false
+        settings.sessionRestore = false
+        settings.sessionRestoreScrollback = false
+        settings.sessionRestoreAgents = false
+        settings.sessionCheckpointIntervalSeconds = 180
+
+        settings.resetToDefaults()
+        settings.increaseFontSize()
+        settings.resetFontSize()
+        #expect(settings.fontSize == AppSettings.defaultFontSize)
+
+        // Re-reading from UserDefaults (with no config file) must reflect all 5 reset keys.
+        let missingConfigURL = tmpDir.appendingPathComponent("missing.toml")
+        let fresh = AppSettings(
+            defaults: defaults,
+            configURL: missingConfigURL,
+            watchConfig: false,
+            persistToConfigFile: false
+        )
+        #expect(fresh.showMenuBarIcon)
+        #expect(fresh.sessionRestore)
+        #expect(fresh.sessionRestoreScrollback)
+        #expect(fresh.sessionRestoreAgents)
+        #expect(fresh.sessionCheckpointIntervalSeconds == AimConfig.Session.defaultCheckpointIntervalSeconds)
+    }
 }

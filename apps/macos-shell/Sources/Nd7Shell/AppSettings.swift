@@ -653,6 +653,13 @@ public final class AppSettings {
         }
     }
 
+    isolated deinit {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        watcher?.stop()
+        watcher = nil
+    }
+
     public var theme: AppTheme {
         let base = ThemeCatalog.theme(id: themeID)
         // Apply explicit color overrides only when using the config's preset.
@@ -682,6 +689,7 @@ public final class AppSettings {
 
     /// Starts watching `configURL`'s parent directory for live reloads.
     public func startWatchingConfig() {
+        stopWatchingConfig()
         let watcher = AimConfigWatcher(configURL: configURL) { [weak self] in
             self?.reloadConfig()
         }
@@ -857,14 +865,18 @@ public final class AppSettings {
     }
 
     /// Ensures `~/.config/aim/config.toml` exists with the commented default
-    /// template and restarts the watcher if the parent directory was just created.
+    /// template updated with live preferences, and restarts the watcher if the
+    /// parent directory was just created.
     public func ensureConfigFileExists() {
+        guard !FileManager.default.fileExists(atPath: configURL.path) else { return }
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        syncConfigFromLiveProperties()
         do {
-            let created = try AimConfig.ensureTemplateExists(at: configURL)
-            if created {
-                configFileExisted = true
-                watcher?.start()
-            }
+            let written = try AimConfig.save(config, to: configURL)
+            lastWrittenTOML = written
+            configFileExisted = true
+            watcher?.start()
         } catch {
             let message = "aim config: could not create \(configURL.path): \(error.localizedDescription)"
             configWarnings = [message]
@@ -944,6 +956,7 @@ public final class AppSettings {
         themeID = ThemeCatalog.defaultThemeID
         colorOverrides = AimConfig.Colors(preset: ThemeCatalog.defaultThemeID)
         fontFamily = "SF Mono"
+        baselineFontSize = Self.defaultFontSize
         fontSize = Self.defaultFontSize
         lineHeight = 1.15
         fontLigatures = true
@@ -1009,6 +1022,11 @@ public final class AppSettings {
         defaults.set(showHeatStat, forKey: Keys.showHeatStat)
         defaults.set(showDiskStat, forKey: Keys.showDiskStat)
         defaults.set(statsIntervalSeconds, forKey: Keys.statsIntervalSeconds)
+        defaults.set(showMenuBarIcon, forKey: Keys.showMenuBarIcon)
+        defaults.set(sessionRestore, forKey: Keys.sessionRestore)
+        defaults.set(sessionRestoreScrollback, forKey: Keys.sessionRestoreScrollback)
+        defaults.set(sessionRestoreAgents, forKey: Keys.sessionRestoreAgents)
+        defaults.set(sessionCheckpointIntervalSeconds, forKey: Keys.sessionCheckpointIntervalSeconds)
         persistConfigNow()
     }
 
