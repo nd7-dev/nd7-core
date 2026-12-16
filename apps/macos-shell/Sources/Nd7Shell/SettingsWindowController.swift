@@ -1628,6 +1628,7 @@ private struct SandboxSettingsPane: View {
     ]
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
         SettingsCard(title: "Default Sandbox Behavior") {
             SettingsToggleRow(
                 title: "Enable Seatbelt sandbox by default",
@@ -1833,6 +1834,11 @@ private struct SandboxSettingsPane: View {
             Divider().opacity(0.22)
             HStack {
                 Button {
+                    if let previous = expandedLauncherID {
+                        let finalID = commitLauncherIDDraft(for: previous, revertIfInvalid: true)
+                        envDrafts.removeValue(forKey: finalID)
+                        idDrafts.removeValue(forKey: finalID)
+                    }
                     let nextNum = settings.launchers.count + 1
                     let uniqueID = nextUniqueLauncherID(base: "agent\(nextNum)")
                     let created = AimConfig.PaneLauncher(
@@ -1845,6 +1851,8 @@ private struct SandboxSettingsPane: View {
                         env: [:]
                     )
                     settings.launchers.append(created)
+                    envDrafts[created.id] = formatEnv(created.env)
+                    idDrafts[created.id] = created.id
                     expandedLauncherID = created.id
                 } label: {
                     Label("Add Launcher", systemImage: "plus")
@@ -1856,6 +1864,15 @@ private struct SandboxSettingsPane: View {
                     envDrafts.removeAll()
                     idDrafts.removeAll()
                 }
+            }
+        }
+        }
+        .onDisappear {
+            if let active = expandedLauncherID {
+                let finalID = commitLauncherIDDraft(for: active, revertIfInvalid: true)
+                envDrafts.removeValue(forKey: finalID)
+                idDrafts.removeValue(forKey: finalID)
+                expandedLauncherID = nil
             }
         }
     }
@@ -1959,12 +1976,15 @@ private struct SandboxSettingsPane: View {
                 }
                 Button(isExpanded ? "Done" : "Edit") {
                     if isExpanded {
-                        commitLauncherIDDraft(for: launcher.id, revertIfInvalid: true)
-                        envDrafts.removeValue(forKey: launcher.id)
+                        let finalID = commitLauncherIDDraft(for: launcher.id, revertIfInvalid: true)
+                        envDrafts.removeValue(forKey: finalID)
+                        idDrafts.removeValue(forKey: finalID)
                         expandedLauncherID = nil
                     } else {
                         if let previous = expandedLauncherID, previous != launcher.id {
-                            commitLauncherIDDraft(for: previous, revertIfInvalid: true)
+                            let finalPreviousID = commitLauncherIDDraft(for: previous, revertIfInvalid: true)
+                            envDrafts.removeValue(forKey: finalPreviousID)
+                            idDrafts.removeValue(forKey: finalPreviousID)
                         }
                         envDrafts[launcher.id] = formatEnv(launcher.env)
                         idDrafts[launcher.id] = launcher.id
@@ -2118,33 +2138,16 @@ private struct SandboxSettingsPane: View {
         )
     }
 
-    private func commitLauncherIDDraft(for currentID: String, revertIfInvalid: Bool) {
-        guard let raw = idDrafts[currentID] else { return }
-        guard let index = settings.launchers.firstIndex(where: { $0.id == currentID }) else {
-            idDrafts.removeValue(forKey: currentID)
-            return
-        }
-        switch LauncherIDValidator.validate(
-            raw,
-            currentID: currentID,
-            existingIDs: settings.launchers.map(\.id)
-        ) {
-        case let .valid(sanitized):
-            idDrafts.removeValue(forKey: currentID)
-            if sanitized != currentID {
-                settings.launchers[index].id = sanitized
-                if let draft = envDrafts.removeValue(forKey: currentID) {
-                    envDrafts[sanitized] = draft
-                }
-                if expandedLauncherID == currentID {
-                    expandedLauncherID = sanitized
-                }
-            }
-        case .empty, .duplicate:
-            if revertIfInvalid {
-                idDrafts.removeValue(forKey: currentID)
-            }
-        }
+    @discardableResult
+    private func commitLauncherIDDraft(for currentID: String, revertIfInvalid: Bool) -> String {
+        LauncherIDValidator.commitDraft(
+            for: currentID,
+            revertIfInvalid: revertIfInvalid,
+            launchers: &settings.launchers,
+            idDrafts: &idDrafts,
+            envDrafts: &envDrafts,
+            expandedLauncherID: &expandedLauncherID
+        )
     }
 
     private func formatEnv(_ env: [String: String]) -> String {
@@ -2214,6 +2217,45 @@ enum LauncherIDValidator {
             return .duplicate(sanitized)
         }
         return .valid(sanitized)
+    }
+
+    @discardableResult
+    static func commitDraft(
+        for currentID: String,
+        revertIfInvalid: Bool,
+        launchers: inout [AimConfig.PaneLauncher],
+        idDrafts: inout [String: String],
+        envDrafts: inout [String: String],
+        expandedLauncherID: inout String?
+    ) -> String {
+        guard let raw = idDrafts[currentID] else { return currentID }
+        guard let index = launchers.firstIndex(where: { $0.id == currentID }) else {
+            idDrafts.removeValue(forKey: currentID)
+            return currentID
+        }
+        switch validate(
+            raw,
+            currentID: currentID,
+            existingIDs: launchers.map(\.id)
+        ) {
+        case let .valid(sanitized):
+            idDrafts.removeValue(forKey: currentID)
+            if sanitized != currentID {
+                launchers[index].id = sanitized
+                if let draft = envDrafts.removeValue(forKey: currentID) {
+                    envDrafts[sanitized] = draft
+                }
+                if expandedLauncherID == currentID {
+                    expandedLauncherID = sanitized
+                }
+            }
+            return sanitized
+        case .empty, .duplicate:
+            if revertIfInvalid {
+                idDrafts.removeValue(forKey: currentID)
+            }
+            return currentID
+        }
     }
 }
 

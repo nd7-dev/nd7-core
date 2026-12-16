@@ -340,6 +340,52 @@ struct SettingsAndThemeTests {
         #expect(LauncherIDValidator.validate("claude", currentID: "claude", existingIDs: existing) == .valid("claude"))
     }
 
+    @Test func launcherIDCommitDraftReturnsFinalIDAndReKeysEnvDraftsForCleanup() {
+        var launchers = [
+            AimConfig.PaneLauncher(id: "claude", name: "Claude", command: "claude", args: [], icon: .claude, sandboxed: true, env: [:]),
+            AimConfig.PaneLauncher(id: "agent1", name: "Custom", command: "claude", args: [], icon: .claude, sandboxed: true, env: ["FOO": "bar"]),
+        ]
+        var idDrafts: [String: String] = ["agent1": "ClaudeP"]
+        var envDrafts: [String: String] = ["agent1": "FOO=bar"]
+        var expandedID: String? = "agent1"
+
+        let finalID = LauncherIDValidator.commitDraft(
+            for: "agent1",
+            revertIfInvalid: true,
+            launchers: &launchers,
+            idDrafts: &idDrafts,
+            envDrafts: &envDrafts,
+            expandedLauncherID: &expandedID
+        )
+        #expect(finalID == "claudep")
+        #expect(launchers[1].id == "claudep")
+        #expect(expandedID == "claudep")
+        #expect(idDrafts.isEmpty)
+        #expect(envDrafts["agent1"] == nil)
+        #expect(envDrafts["claudep"] == "FOO=bar")
+
+        // Removing envDrafts using the returned finalID leaves no stale entry behind.
+        envDrafts.removeValue(forKey: finalID)
+        #expect(envDrafts.isEmpty)
+
+        // Invalid duplicate draft with revertIfInvalid: true reverts cleanly and returns original ID.
+        idDrafts["claudep"] = "claude"
+        envDrafts["claudep"] = "FOO=baz"
+        let revertedID = LauncherIDValidator.commitDraft(
+            for: "claudep",
+            revertIfInvalid: true,
+            launchers: &launchers,
+            idDrafts: &idDrafts,
+            envDrafts: &envDrafts,
+            expandedLauncherID: &expandedID
+        )
+        #expect(revertedID == "claudep")
+        #expect(launchers[1].id == "claudep")
+        #expect(idDrafts.isEmpty)
+        envDrafts.removeValue(forKey: revertedID)
+        #expect(envDrafts.isEmpty)
+    }
+
     @Test func terminalPreviewFontResolvesFontFamilyNames() {
         let resolved = TerminalSettingsPane.resolvePreviewNSFont(family: "Menlo", size: 14)
         #expect(resolved != nil)
