@@ -29,13 +29,14 @@ use nd7_proto::{
         BlockInputParams, BlockInputResult, BlockReportStatusParams, BlockRespawnParams,
         BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability, CaptureFormat,
         EmptyParams, GrantEntry, GrantListParams, GrantListResult, GrantModifyParams,
-        GrantRemoveResult, HelpAllResult, InputPart, ServerStopResult, ServerVersionResult,
-        SessionAttachParams, SessionAttachResult, SessionCloseWindowParams,
-        SessionCloseWindowResult, SessionCreateParams, SessionCreateResult, SessionDestroyParams,
-        SessionDestroyResult, SessionFocusBlockParams, SessionFocusDirectionParams,
-        SessionListResult, SessionNewSplitParams, SessionNewSplitResult, SessionNewWindowParams,
-        SessionNewWindowResult, SessionResizePaneParams, SessionSetLabelParams,
-        SessionSwapBlocksParams, SessionZoomBlockParams, WindowSetLabelParams,
+        GrantRemoveResult, HelpAllResult, InputPart, ServerSnapshotResult, ServerStopParams,
+        ServerStopResult, ServerVersionResult, SessionAttachParams, SessionAttachResult,
+        SessionCloseWindowParams, SessionCloseWindowResult, SessionCreateParams,
+        SessionCreateResult, SessionDestroyParams, SessionDestroyResult, SessionFocusBlockParams,
+        SessionFocusDirectionParams, SessionListResult, SessionNewSplitParams,
+        SessionNewSplitResult, SessionNewWindowParams, SessionNewWindowResult,
+        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams,
+        SessionZoomBlockParams, WindowSetLabelParams,
     },
     permissions::{
         PermissionChannel, PermissionDecision, PermissionListFilter, PermissionListParams,
@@ -176,7 +177,7 @@ fn xml_escape(s: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn try_start_daemon_via_launchd(aimd: &Path, run_dir: &Path) -> bool {
+fn try_start_daemon_via_launchd(aimd: &Path, run_dir: &Path, extra_args: &[&str]) -> bool {
     if std::env::var("ND7_NO_LAUNCHD").as_deref() == Ok("1") {
         return false;
     }
@@ -246,6 +247,11 @@ fn try_start_daemon_via_launchd(aimd: &Path, run_dir: &Path) -> bool {
         })
         .unwrap_or_default();
 
+    let extra_args_xml: String = extra_args
+        .iter()
+        .map(|arg| format!("        <string>{}</string>\n", xml_escape(arg)))
+        .collect();
+
     let plist_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -258,7 +264,7 @@ fn try_start_daemon_via_launchd(aimd: &Path, run_dir: &Path) -> bool {
         <string>{aimd}</string>
         <string>--run-dir</string>
         <string>{run_dir}</string>
-    </array>
+{extra_args_xml}    </array>
     <key>ProcessType</key>
     <string>Interactive</string>
     <key>AbandonProcessGroup</key>
@@ -286,6 +292,7 @@ fn try_start_daemon_via_launchd(aimd: &Path, run_dir: &Path) -> bool {
         label = xml_escape(&label),
         aimd = xml_escape(&aimd.to_string_lossy()),
         run_dir = xml_escape(&run_dir.to_string_lossy()),
+        extra_args_xml = extra_args_xml,
         path = xml_escape(&full_path),
         home = xml_escape(&home.to_string_lossy()),
         user_entry = user_entry,
@@ -330,6 +337,10 @@ fn bootout_daemon_launchd_job(run_dir: &Path) {
 }
 
 fn start_daemon_background() -> Result<ServerVersionResult, String> {
+    start_daemon_background_with_args(&[])
+}
+
+fn start_daemon_background_with_args(extra_args: &[&str]) -> Result<ServerVersionResult, String> {
     let run_dir = session::run_dir().map_err(|e| format!("resolve run dir: {e}"))?;
     let owner_sock = run_dir.join("owner.sock");
 
@@ -343,13 +354,14 @@ fn start_daemon_background() -> Result<ServerVersionResult, String> {
     let mut launched_child: Option<std::process::Child> = None;
 
     #[cfg(target_os = "macos")]
-    let via_launchd = try_start_daemon_via_launchd(&aimd, &run_dir);
+    let via_launchd = try_start_daemon_via_launchd(&aimd, &run_dir, extra_args);
     #[cfg(not(target_os = "macos"))]
     let via_launchd = false;
 
     if !via_launchd {
         let mut cmd = Command::new(&aimd);
         cmd.args(["--run-dir", &run_dir.to_string_lossy()])
+            .args(extra_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -3509,20 +3521,28 @@ pub fn cmd_api(mut args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-/// `nd7 server start|stop|status [--json]`
+/// `aim server start|stop|restart|status|snapshot [--json]`
 pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(sub) = args.next() else {
         return emit_error(
             "server",
-            "usage: aim server <start|stop|status> [--json]",
+            "usage: aim server <start|stop|restart|status|snapshot> [--json] [--discard] [--no-restore]",
             2,
             false,
         );
     };
     let mut json_mode = false;
+    let mut discard = false;
+    let mut no_restore = false;
+    let mut no_restore_agents = false;
+    let mut no_save = false;
     for arg in args {
         match arg.as_str() {
             "--json" => json_mode = true,
+            "--discard" => discard = true,
+            "--no-restore" => no_restore = true,
+            "--no-restore-agents" => no_restore_agents = true,
+            "--no-save" => no_save = true,
             other => {
                 return emit_error(
                     "server",
@@ -3534,8 +3554,36 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
         }
     }
 
+    if discard && sub != "stop" {
+        return emit_error(
+            "server",
+            "`--discard` is only valid with `aim server stop`",
+            2,
+            json_mode,
+        );
+    }
+    if (no_restore || no_restore_agents || no_save) && sub != "start" && sub != "restart" {
+        return emit_error(
+            "server",
+            "`--no-restore`, `--no-restore-agents`, and `--no-save` are only valid with `start` or `restart`",
+            2,
+            json_mode,
+        );
+    }
+
+    let mut start_args: Vec<&str> = Vec::new();
+    if no_restore {
+        start_args.push("--no-restore");
+    }
+    if no_restore_agents {
+        start_args.push("--no-restore-agents");
+    }
+    if no_save {
+        start_args.push("--no-save");
+    }
+
     match sub.as_str() {
-        "start" => match start_daemon_background() {
+        "start" => match start_daemon_background_with_args(&start_args) {
             Ok(ver) => {
                 if json_mode {
                     print_json(&json!({
@@ -3557,7 +3605,7 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return emit_client_error("server stop", &e, json_mode),
             };
-            match client.call::<_, ServerStopResult>("server.stop", &EmptyParams {}) {
+            match client.call::<_, ServerStopResult>("server.stop", &ServerStopParams { discard }) {
                 Ok(res) => {
                     // Wait briefly for the daemon to unlink both sockets cleanly.
                     if let Ok(run_dir) = session::run_dir() {
@@ -3567,12 +3615,80 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
                     }
                     if json_mode {
                         print_json(&res)
+                    } else if discard {
+                        println!("aimd stopped (session snapshot discarded)");
+                        ExitCode::SUCCESS
                     } else {
-                        println!("aimd stopped");
+                        println!("aimd stopped (sessions saved for next start)");
                         ExitCode::SUCCESS
                     }
                 }
                 Err(e) => emit_client_error("server stop", &e, json_mode),
+            }
+        }
+        "restart" => {
+            // Stop any running daemon gracefully so it flushes its final snapshot.
+            if let Ok(mut client) = connect_client(false) {
+                if let Err(e) = client.call::<_, ServerStopResult>(
+                    "server.stop",
+                    &ServerStopParams { discard: false },
+                ) {
+                    return emit_client_error("server restart", &e, json_mode);
+                }
+                if let Ok(run_dir) = session::run_dir() {
+                    wait_for_sockets_removed(&run_dir);
+                    #[cfg(target_os = "macos")]
+                    bootout_daemon_launchd_job(&run_dir);
+                }
+            }
+            match start_daemon_background_with_args(&start_args) {
+                Ok(ver) => {
+                    let sessions_restored = connect_client(false)
+                        .ok()
+                        .and_then(|mut c| {
+                            c.call::<_, SessionListResult>("session.list", &EmptyParams {})
+                                .ok()
+                        })
+                        .map_or(0, |list| list.sessions.len());
+                    if json_mode {
+                        print_json(&json!({
+                            "running": true,
+                            "restarted": true,
+                            "version": ver.version,
+                            "protocol_version": ver.protocol_version,
+                            "pid": ver.pid,
+                            "audit_session_id": ver.audit_session_id,
+                            "sessions_restored": sessions_restored,
+                        }))
+                    } else {
+                        println!(
+                            "aimd restarted (pid {}, version {}, {} session(s) restored)",
+                            ver.pid, ver.version, sessions_restored
+                        );
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => emit_error("server restart", &e, 1, json_mode),
+            }
+        }
+        "snapshot" => {
+            let mut client = match connect_client(false) {
+                Ok(c) => c,
+                Err(e) => return emit_client_error("server snapshot", &e, json_mode),
+            };
+            match client.call::<_, ServerSnapshotResult>("server.snapshot", &EmptyParams {}) {
+                Ok(snap) => {
+                    if json_mode {
+                        print_json(&snap)
+                    } else {
+                        println!(
+                            "saved snapshot: {} session(s), {} window(s), {} block(s) ({} B VT) -> {}",
+                            snap.sessions, snap.windows, snap.blocks, snap.vt_bytes, snap.path
+                        );
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => emit_client_error("server snapshot", &e, json_mode),
             }
         }
         "status" => {
@@ -3603,7 +3719,9 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
         }
         other => emit_error(
             "server",
-            &format!("unknown subcommand `{other}` (expected start, stop, or status)"),
+            &format!(
+                "unknown subcommand `{other}` (expected start, stop, restart, status, or snapshot)"
+            ),
             2,
             json_mode,
         ),

@@ -139,6 +139,85 @@ fn cli_server_lifecycle_autostart_api_and_exit_code_4() {
 }
 
 #[test]
+fn cli_server_restart_snapshot_and_discard() {
+    let env = TestEnv::new("rst");
+
+    // Create a session so we can verify persistence across `aim server restart`.
+    let created = env.run(&[
+        "new",
+        "persist-cli",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf 'CLI_RESTART_MARKER\\n'; sleep 30",
+    ]);
+    assert!(created.status.success(), "stderr: {}", stderr(&created));
+    let created_val: Value = serde_json::from_str(&stdout(&created)).unwrap();
+    let sess_id = created_val["session"]["id"].as_str().unwrap().to_owned();
+    let block_id = created_val["block_id"].as_str().unwrap().to_owned();
+
+    // Wait for output to land in the block.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cap = env.run(&["capture", "-b", &block_id, "--format", "text"]);
+        if cap.status.success() && stdout(&cap).contains("CLI_RESTART_MARKER") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "CLI_RESTART_MARKER never appeared in capture"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    // `aim server snapshot --json` writes a snapshot and reports counts.
+    let snap = env.run(&["server", "snapshot", "--json"]);
+    assert!(snap.status.success(), "stderr: {}", stderr(&snap));
+    let snap_val: Value = serde_json::from_str(&stdout(&snap)).unwrap();
+    assert_eq!(snap_val["sessions"], 1);
+    assert_eq!(snap_val["blocks"], 1);
+    assert!(snap_val["vt_bytes"].as_u64().unwrap_or(0) > 0);
+
+    // Record original daemon PID.
+    let st1: Value =
+        serde_json::from_str(&stdout(&env.run(&["server", "status", "--json"]))).unwrap();
+    let pid1 = st1["pid"].as_u64().unwrap();
+
+    // `aim server restart --json` stops & starts a fresh daemon preserving sessions!
+    let restart = env.run(&["server", "restart", "--json"]);
+    assert!(restart.status.success(), "stderr: {}", stderr(&restart));
+    let rst_val: Value = serde_json::from_str(&stdout(&restart)).unwrap();
+    assert_eq!(rst_val["running"], true);
+    assert_eq!(rst_val["restarted"], true);
+    assert_eq!(rst_val["sessions_restored"], 1);
+    assert_ne!(rst_val["pid"].as_u64().unwrap(), pid1);
+
+    // Exact session & block IDs + scrollback are preserved.
+    let ls = env.run(&["ls", "--json"]);
+    assert!(ls.status.success(), "stderr: {}", stderr(&ls));
+    let ls_val: Value = serde_json::from_str(&stdout(&ls)).unwrap();
+    assert_eq!(ls_val["sessions"][0]["id"], sess_id);
+    let cap = env.run(&["capture", "--format", "text", "-b", &block_id]);
+    assert!(cap.status.success(), "stderr: {}", stderr(&cap));
+    let cap_text = stdout(&cap);
+    assert!(cap_text.contains("CLI_RESTART_MARKER"), "cap: {cap_text}");
+    assert!(!cap_text.contains("Session restored"), "cap: {cap_text}");
+
+    // `aim server stop --discard` discards the saved snapshot so next start has 0 sessions.
+    let stop_discard = env.run(&["server", "stop", "--discard"]);
+    assert!(
+        stop_discard.status.success(),
+        "stderr: {}",
+        stderr(&stop_discard)
+    );
+    let start = env.run(&["server", "start", "--json"]);
+    assert!(start.status.success(), "stderr: {}", stderr(&start));
+    let ls_empty: Value = serde_json::from_str(&stdout(&env.run(&["ls", "--json"]))).unwrap();
+    assert_eq!(ls_empty["sessions"].as_array().unwrap().len(), 0);
+}
+
+#[test]
 fn cli_sessions_splits_send_submit_capture_wait_and_exit_codes() {
     let env = TestEnv::new("mux");
 

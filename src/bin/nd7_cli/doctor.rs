@@ -264,7 +264,7 @@ fn check_daemon(env_cfg: &DoctorEnv) -> CheckResult {
                                 ver.version, env_cfg.cli_version
                             ),
                             fix: Some(
-                                "Run `aim server stop && aim server start` to upgrade aimd.".into(),
+                                "Run `aim server restart` to upgrade aimd (sessions are preserved automatically).".into(),
                             ),
                         }
                     }
@@ -274,7 +274,7 @@ fn check_daemon(env_cfg: &DoctorEnv) -> CheckResult {
                     label: "aimd daemon".into(),
                     status: Status::Warn,
                     detail: format!("connected but server.version failed: {e}"),
-                    fix: Some("Restart aimd with `aim server stop && aim server start`.".into()),
+                    fix: Some("Restart aimd with `aim server restart` (sessions are preserved automatically).".into()),
                 },
             }
         }
