@@ -3037,14 +3037,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func updateDaemonUpdateBanner() {
         guard let daemon = backend as? Nd7dBackend,
-              let bundled = Nd7dLocator.bundledDaemonVersion()
+              let bundled = Nd7dLocator.liveBundledDaemonVersion()
         else {
             daemonUpdateBanner.isHidden = true
             return
         }
         let running = daemon.serverVersion.version
         let pairKey = "\(running)->\(bundled)"
-        guard running != bundled, dismissedDaemonUpdatePair != pairKey else {
+        guard Nd7dLocator.isVersion(bundled, newerThan: running),
+              dismissedDaemonUpdatePair != pairKey
+        else {
             daemonUpdateBanner.isHidden = true
             return
         }

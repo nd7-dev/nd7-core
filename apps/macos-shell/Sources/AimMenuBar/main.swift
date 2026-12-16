@@ -410,12 +410,12 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             menu.addItem(summaryItem)
         }
 
-        // Optional upgrade banner when running daemon differs from bundled Aim version.
+        // Optional upgrade banner when on-disk bundled Aim version is strictly newer than aimd.
+        let currentBundled = Nd7dLocator.liveBundledDaemonVersion() ?? bundledVersion
         if snapshot.running,
            let runningVer = snapshot.version,
-           let bundled = bundledVersion,
-           !bundled.isEmpty,
-           runningVer != bundled
+           let bundled = currentBundled,
+           Nd7dLocator.isVersion(bundled, newerThan: runningVer)
         {
             let updateItem = NSMenuItem(
                 title: "Update Available: Restart aimd to v\(bundled) (Restores Sessions)…",
@@ -507,7 +507,11 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         if snapshot.running {
             let alert = NSAlert()
             alert.alertStyle = .informational
-            if let bundled = bundledVersion, !bundled.isEmpty, snapshot.version != bundled {
+            let currentBundled = Nd7dLocator.liveBundledDaemonVersion() ?? bundledVersion
+            if let bundled = currentBundled,
+               let runningVer = snapshot.version,
+               Nd7dLocator.isVersion(bundled, newerThan: runningVer)
+            {
                 alert.messageText = "Update aimd to v\(bundled)?"
             } else {
                 alert.messageText = "Restart aimd daemon?"

@@ -280,6 +280,104 @@ public enum Nd7dLocator {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Reads the live on-disk `CFBundleShortVersionString` from the enclosing
+    /// `Aim.app/Contents/Info.plist` (so long-lived helpers like `AimMenuBar`
+    /// see an updated app bundle immediately), falling back to `Bundle.main`.
+    public static func liveBundledDaemonVersion(
+        executableURL: URL? = Bundle.main.executableURL,
+        bundle: Bundle = .main
+    ) -> String? {
+        if let exe = executableURL?.resolvingSymlinksInPath(),
+           let appBundle = enclosingAimAppBundle(from: exe)
+        {
+            let infoPlist = appBundle.appendingPathComponent("Contents/Info.plist")
+            if let data = try? Data(contentsOf: infoPlist),
+               let dict = try? PropertyListSerialization.propertyList(
+                   from: data, options: [], format: nil
+               ) as? [String: Any],
+               let raw = dict["CFBundleShortVersionString"] as? String
+            {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return bundledDaemonVersion(bundle: bundle)
+    }
+
+    /// Returns `true` strictly when `candidate` is a newer semver (including numeric
+    /// prerelease components like `0.1.0-canary.8` > `0.1.0-canary.7`, and final
+    /// `0.1.0` > `0.1.0-canary.9`) than `current`. Prevents stale helpers from ever
+    /// offering to downgrade a newer running `aimd`.
+    public static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
+        let a = parseSemver(candidate)
+        let b = parseSemver(current)
+        if a.core != b.core {
+            return a.core.lexicographicallyPrecedes(b.core) == false && a.core != b.core
+                ? compareIntArrays(a.core, b.core) > 0
+                : false
+        }
+        switch (a.prerelease.isEmpty, b.prerelease.isEmpty) {
+        case (true, true):
+            return false
+        case (true, false):
+            // Stable release is newer than a prerelease of the same core version.
+            return true
+        case (false, true):
+            return false
+        case (false, false):
+            let count = max(a.prerelease.count, b.prerelease.count)
+            for idx in 0..<count {
+                if idx >= a.prerelease.count { return false }
+                if idx >= b.prerelease.count { return true }
+                let lhs = a.prerelease[idx]
+                let rhs = b.prerelease[idx]
+                if lhs == rhs { continue }
+                if let ln = Int(lhs), let rn = Int(rhs) {
+                    return ln > rn
+                }
+                return lhs > rhs
+            }
+            return false
+        }
+    }
+
+    private static func parseSemver(_ raw: String) -> (core: [Int], prerelease: [String]) {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed.removeFirst()
+        }
+        // Strip build metadata (+...)
+        if let plusIdx = trimmed.firstIndex(of: "+") {
+            trimmed = String(trimmed[..<plusIdx])
+        }
+        let coreStr: String
+        let preStr: String?
+        if let dashIdx = trimmed.firstIndex(of: "-") {
+            coreStr = String(trimmed[..<dashIdx])
+            preStr = String(trimmed[trimmed.index(after: dashIdx)...])
+        } else {
+            coreStr = trimmed
+            preStr = nil
+        }
+        let core = coreStr.split(separator: ".").map { Int($0) ?? 0 }
+        let paddedCore = [
+            core.count > 0 ? core[0] : 0,
+            core.count > 1 ? core[1] : 0,
+            core.count > 2 ? core[2] : 0,
+        ]
+        let prerelease = preStr?.split(separator: ".").map(String.init) ?? []
+        return (paddedCore, prerelease)
+    }
+
+    private static func compareIntArrays(_ lhs: [Int], _ rhs: [Int]) -> Int {
+        for (a, b) in zip(lhs, rhs) where a != b {
+            return a > b ? 1 : -1
+        }
+        return 0
+    }
+
     /// Waits briefly for `<runDir>/owner.sock` to be unlinked after `server.stop`.
     public static func waitForSocketRemoval(socketPath: String, timeoutSeconds: Double = 3.0) {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -526,6 +624,7 @@ public enum AimMenuBarLauncher {
         helperURL: URL,
         runDir: URL,
         appBundleURL: URL?,
+        bundledVersion: String? = Nd7dLocator.liveBundledDaemonVersion(),
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: Any] {
         let label = launchdLabel(for: runDir)
@@ -535,6 +634,9 @@ public enum AimMenuBarLauncher {
         ]
         if let appBundleURL {
             envVars["AIM_APP_BUNDLE_PATH"] = appBundleURL.path
+        }
+        if let bundledVersion, !bundledVersion.isEmpty {
+            envVars["AIM_MENUBAR_VERSION"] = bundledVersion
         }
         if let path = environment["PATH"], !path.isEmpty {
             envVars["PATH"] = path
@@ -551,6 +653,35 @@ public enum AimMenuBarLauncher {
             "StandardOutPath": logPath,
             "StandardErrorPath": logPath,
         ]
+    }
+
+    /// Returns `true` when the installed LaunchAgent plist at `plistURL` already
+    /// points to `expectedHelperPath` and matches `expectedVersion` (so an upgrade
+    /// to a newer `Aim.app` version always restarts a stale `AimMenuBar` process).
+    public static func installedLaunchdPlistMatches(
+        at plistURL: URL,
+        expectedHelperPath: String,
+        expectedVersion: String?
+    ) -> Bool {
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(
+                  from: data, options: [], format: nil
+              ) as? [String: Any]
+        else {
+            return false
+        }
+        guard let args = dict["ProgramArguments"] as? [String],
+              args.first == expectedHelperPath
+        else {
+            return false
+        }
+        if let expectedVersion, !expectedVersion.isEmpty {
+            let env = dict["EnvironmentVariables"] as? [String: String]
+            guard env?["AIM_MENUBAR_VERSION"] == expectedVersion else {
+                return false
+            }
+        }
+        return true
     }
 
     /// Reconciles the menu bar companion with `enabled`.
@@ -571,7 +702,8 @@ public enum AimMenuBarLauncher {
         }
     }
 
-    /// Bootstraps `AimMenuBar` via `launchctl` if not already loaded.
+    /// Bootstraps `AimMenuBar` via `launchctl` if not already loaded, or restarts it
+    /// when `Aim.app` has upgraded to a newer bundled version or different path.
     public static func startIfNeeded(
         runDir: URL,
         executableURL: URL? = Bundle.main.executableURL,
@@ -580,9 +712,20 @@ public enum AimMenuBarLauncher {
         guard let helperURL = findHelperBinary(executableURL: executableURL) else { return }
         let label = launchdLabel(for: runDir)
         let uid = getuid()
+        let currentVersion = Nd7dLocator.liveBundledDaemonVersion(executableURL: executableURL)
+        let existingPlistURL = Nd7dLocator.launchdPlistDirectory()
+            .appendingPathComponent("\(label).plist")
 
-        // If already running under launchd, avoid disturbing it.
-        if Nd7dLocator.runLaunchctl(["print", "gui/\(uid)/\(label)"]) == 0 {
+        // If already running under launchd AND its plist matches the current helper
+        // path & version, avoid disturbing it. Otherwise bootout & relaunch so
+        // upgrades never leave a stale AimMenuBar version running.
+        if Nd7dLocator.runLaunchctl(["print", "gui/\(uid)/\(label)"]) == 0,
+           installedLaunchdPlistMatches(
+               at: existingPlistURL,
+               expectedHelperPath: helperURL.path,
+               expectedVersion: currentVersion
+           )
+        {
             return
         }
 
@@ -597,6 +740,7 @@ public enum AimMenuBarLauncher {
             helperURL: helperURL,
             runDir: runDir,
             appBundleURL: appBundle,
+            bundledVersion: currentVersion,
             environment: environment
         )
         guard let plistURL = Nd7dLocator.writeLaunchdPlist(plist, label: label) else { return }

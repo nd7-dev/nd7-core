@@ -553,6 +553,50 @@ struct Nd7dIntegrationTests {
         #expect(streamOutput.contains("AFTER_LIVE_RESTART"))
     }
 
+    @Test func semverComparatorPreventsDowngradeAndDetectsUpgrades() {
+        #expect(Nd7dLocator.isVersion("0.1.0-canary.8", newerThan: "0.1.0-canary.7"))
+        #expect(Nd7dLocator.isVersion("0.1.0-canary.10", newerThan: "0.1.0-canary.9"))
+        #expect(Nd7dLocator.isVersion("0.1.0", newerThan: "0.1.0-canary.9"))
+        #expect(Nd7dLocator.isVersion("0.2.0-canary.1", newerThan: "0.1.0"))
+        #expect(!Nd7dLocator.isVersion("0.1.0-canary.6", newerThan: "0.1.0-canary.7"))
+        #expect(!Nd7dLocator.isVersion("0.1.0-canary.7", newerThan: "0.1.0-canary.7"))
+        #expect(!Nd7dLocator.isVersion("0.1.0-canary.9", newerThan: "0.1.0"))
+    }
+
+    @Test func menuBarLaunchdPlistMatchTriggersRestartOnVersionUpgrade() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-menubar-plist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let helperURL = URL(fileURLWithPath: "/Applications/Aim.app/Contents/Helpers/Aim Menu Bar.app/Contents/MacOS/AimMenuBar")
+        let plist = AimMenuBarLauncher.makeLaunchdPlist(
+            helperURL: helperURL,
+            runDir: tmpDir,
+            appBundleURL: URL(fileURLWithPath: "/Applications/Aim.app"),
+            bundledVersion: "0.1.0-canary.8"
+        )
+        let plistURL = tmpDir.appendingPathComponent("dev.nd7.aim.menubar.plist")
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: plistURL)
+
+        #expect(AimMenuBarLauncher.installedLaunchdPlistMatches(
+            at: plistURL,
+            expectedHelperPath: helperURL.path,
+            expectedVersion: "0.1.0-canary.8"
+        ))
+        #expect(!AimMenuBarLauncher.installedLaunchdPlistMatches(
+            at: plistURL,
+            expectedHelperPath: helperURL.path,
+            expectedVersion: "0.1.0-canary.9"
+        ))
+        #expect(!AimMenuBarLauncher.installedLaunchdPlistMatches(
+            at: plistURL,
+            expectedHelperPath: "/other/AimMenuBar",
+            expectedVersion: "0.1.0-canary.8"
+        ))
+    }
+
     private func waitUntil(
         timeoutSeconds: Double,
         condition: @escaping @MainActor () -> Bool
