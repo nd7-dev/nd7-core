@@ -2043,13 +2043,16 @@ private struct ActivityInboxRow: View {
                         if let host = entry.host {
                             Text("@\(host)")
                                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(Color(nsColor: PaneHeaderView.remoteAccentColor))
-                                .padding(.horizontal, 4.5)
-                                .padding(.vertical, 0.5)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
                                 .background(
                                     Capsule()
-                                        .fill(Color(nsColor: PaneHeaderView.remoteAccentColor).opacity(0.16))
+                                        .fill(Color(nsColor: PaneHeaderView.remoteAccentColor).opacity(0.14))
                                 )
+                                .layoutPriority(1)
                         }
                         Text(subtitle)
                             .font(.system(size: 10.5))
