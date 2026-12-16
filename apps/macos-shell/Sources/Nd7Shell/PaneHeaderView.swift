@@ -902,6 +902,7 @@ final class PaneCardView: NSView {
     private var isFocusedState = false
     private var showRingState = false
     private var isRemoteState = false
+    private var isPendingCardState = false
     private var headerVisible = true
     private var contentPadding: CGFloat = 8
     private var backgroundOpacity: Double = 1.0
@@ -1000,6 +1001,7 @@ final class PaneCardView: NSView {
         guard terminalView !== view else { return }
         terminalView?.removeFromSuperview()
         terminalView = view
+        view.isHidden = isPendingCardState
         // Keep loadingOverlay, findBar, and jumpToBottomGlass above the Metal surface.
         contentContainer.addSubview(view, positioned: .below, relativeTo: loadingOverlay)
         layOutChildren()
@@ -1076,6 +1078,12 @@ final class PaneCardView: NSView {
     }
 
     func setPending(_ isPending: Bool, hostName: String?) {
+        let changed = isPendingCardState != isPending
+        isPendingCardState = isPending
+        terminalView?.isHidden = isPending
+        if changed {
+            updateSurroundMask()
+        }
         loadingOverlay.setPending(isPending, hostName: hostName, animated: window != nil && animationStyle.isEnabled)
     }
 
@@ -1232,7 +1240,8 @@ final class PaneCardView: NSView {
     private func updateSurroundMask() {
         let path = CGMutablePath()
         path.addRect(bounds)
-        if backgroundOpacity < 0.999, let terminalFrame = terminalView?.frame,
+        if backgroundOpacity < 0.999, !isPendingCardState,
+           let terminalFrame = terminalView?.frame,
            terminalFrame.width > 0, terminalFrame.height > 0
         {
             // Punch out the terminal Metal layer area so surroundFillView fills

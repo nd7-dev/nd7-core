@@ -162,15 +162,17 @@ public final class PaneLayoutView: NSView {
             let wasVisible = !card.isHidden && card.frame.width > 1 && card.frame.height > 1
             cards[block] = nil
             if shouldAnimate && wasVisible {
-                // Keep the departing card's live Metal pixels intact while it
-                // fades smoothly behind the incoming window/sibling, then detach
-                // and remove on completion (zero blank flash or visual tear).
-                let isPendingCard = block.rawValue.hasPrefix("pending-")
+                // Keep the departing card's live Metal pixels intact behind the
+                // incoming card. For full-window switches (including remote
+                // pending handoffs), keep the departing card at full alpha &
+                // scale until the incoming card finishes fading in on top so
+                // translucent glass never dips opacity and flashes wallpaper.
                 animateDepartingCard(
                     card,
                     for: block,
                     duration: departingDuration,
-                    targetScale: isPendingCard ? 1.0 : (isWindowSwitch ? 0.988 : 0.965)
+                    targetScale: isWindowSwitch ? 1.0 : 0.965,
+                    fadeOut: !isWindowSwitch
                 )
             } else {
                 card.detachTerminal()
@@ -513,31 +515,15 @@ public final class PaneLayoutView: NSView {
 
             for block in enteringBlocks {
                 guard let card = cards[block] else { continue }
-                if isPendingHandoff && !block.rawValue.hasPrefix("pending-") {
-                    // Seamless in-place crossfade as the real remote shell
-                    // replaces its optimistic shimmer placeholder.
+                if isWindowChange {
+                    // Full-frame window switch / creation / pending handoff:
+                    // crossfade cleanly in place over the departing card at 1:1
+                    // scale so translucent edges never pull away from the window
+                    // backdrop mask or expose wallpaper bleed-through.
                     animateCardEntrance(
                         card,
                         offset: CGVector(dx: 0, dy: 0),
                         initialScale: 1.0,
-                        initialOpacity: 0,
-                        duration: duration,
-                        timing: timing
-                    )
-                } else if isWindowChange && !isCreation {
-                    animateCardEntrance(
-                        card,
-                        offset: CGVector(dx: 0, dy: 0),
-                        initialScale: 0.988,
-                        initialOpacity: 0,
-                        duration: duration,
-                        timing: timing
-                    )
-                } else if isCreation {
-                    animateCardEntrance(
-                        card,
-                        offset: CGVector(dx: 0, dy: -10),
-                        initialScale: 0.972,
                         initialOpacity: 0,
                         duration: duration,
                         timing: timing
@@ -639,7 +625,8 @@ public final class PaneLayoutView: NSView {
         _ card: PaneCardView,
         for block: BlockID,
         duration: Double,
-        targetScale: CGFloat
+        targetScale: CGFloat,
+        fadeOut: Bool = true
     ) {
         // Place the departing card behind live panes so expanding siblings or
         // incoming windows crossfade cleanly over its rendered terminal frame.
@@ -648,7 +635,7 @@ public final class PaneLayoutView: NSView {
         addSubview(card, positioned: .below, relativeTo: nil)
         card.wantsLayer = true
 
-        if let layer = card.layer {
+        if targetScale != 1.0, let layer = card.layer {
             let bounds = layer.bounds
             let cx = bounds.midX
             let cy = bounds.midY
@@ -667,19 +654,32 @@ public final class PaneLayoutView: NSView {
             layer.add(scaleAnim, forKey: "aimPaneDepartScale")
         }
 
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
-            card.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            Task { @MainActor in
+        if fadeOut {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = duration
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+                card.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.departingCards[block] === card else { return }
+                    self.departingCards[block] = nil
+                    card.layer?.removeAllAnimations()
+                    card.detachTerminal()
+                    card.removeFromSuperview()
+                }
+            })
+        } else {
+            // Keep departing card solid behind the incoming fade-in, then
+            // detach and remove once the incoming card reaches full opacity.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int((duration * 1000).rounded()) + 16))
                 guard let self, self.departingCards[block] === card else { return }
                 self.departingCards[block] = nil
                 card.layer?.removeAllAnimations()
                 card.detachTerminal()
                 card.removeFromSuperview()
             }
-        })
+        }
     }
 
     private func makeDividerView(for divider: SplitDivider) -> SplitDividerView {
