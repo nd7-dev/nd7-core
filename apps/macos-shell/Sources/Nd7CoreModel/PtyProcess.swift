@@ -253,11 +253,12 @@ public final class PtyProcess {
     /// Serializes all master-FD operations (`read`, non-blocking `write` with
     /// `DispatchSourceWrite` backpressure, `ioctl`, and final `close`) on `ioQueue`
     /// so `close(fd)` never races an active read/write or blocks `@MainActor`.
-    private final class FDController: @unchecked Sendable {
+    internal final class FDController: @unchecked Sendable {
         private let fd: Int32
         private let queue: DispatchQueue
         private var closed = false
         private var activeSources = 0
+        private var descriptorCloseCount = 0
         private var reader: (any DispatchSourceRead)?
         private var writer: (any DispatchSourceWrite)?
         private var writeBuffer = Data()
@@ -292,6 +293,10 @@ public final class PtyProcess {
                         } else if count < 0, errno == EAGAIN {
                             return
                         } else {
+                            if let r = self.reader {
+                                self.reader = nil
+                                r.cancel()
+                            }
                             onEOF()
                             return
                         }
@@ -340,9 +345,14 @@ public final class PtyProcess {
                     w.cancel()
                 }
                 if activeSources == 0 {
+                    descriptorCloseCount += 1
                     Darwin.close(fd)
                 }
             }
+        }
+
+        internal func descriptorCloseCountForTesting() -> Int {
+            queue.sync { descriptorCloseCount }
         }
 
         private func drainWriteBufferOnQueue() {
@@ -397,6 +407,7 @@ public final class PtyProcess {
         private func releaseSourceOnQueue() {
             activeSources -= 1
             if closed && activeSources == 0 {
+                descriptorCloseCount += 1
                 Darwin.close(fd)
             }
         }

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import Testing
 
-import Nd7CoreModel
+@testable import Nd7CoreModel
 
 /// The data plane with a real process on the end of it. Every test runs
 /// `/bin/sh`, which starts in milliseconds and leaves when it is told to.
@@ -439,5 +439,45 @@ struct LocalDataPlaneTests {
         #expect(caffeine.layout.leaves.count == 3)
         #expect(caffeine.focusedBlock == caffeine.layout.leaves[0])
         #expect(caffeine.blocks[caffeine.layout.leaves[0]]?.program == .claude)
+    }
+
+    @Test func ptyFDControllerCancelsReaderImmediatelyOnEOFAndClosesFDExactlyOnce() async throws {
+        var fds: [Int32] = [-1, -1]
+        #expect(Darwin.pipe(&fds) == 0)
+        let readFD = fds[0]
+        let writeFD = fds[1]
+
+        let queue = DispatchQueue(label: "dev.nd7.pty.eof.test")
+        let controller = PtyProcess.FDController(fd: readFD, queue: queue)
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let eofCount = Counter()
+
+        controller.start(
+            onOutput: { _ in },
+            onEOF: {
+                eofCount.increment()
+            }
+        )
+
+        // Close write end to trigger level-triggered EOF on readFD without calling controller.close().
+        Darwin.close(writeFD)
+        await waitFor("first EOF notification") { eofCount.get() >= 1 }
+
+        // Wait while intentionally NOT closing controller — reader must already be cancelled so it never spins.
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(eofCount.get() == 1)
+        #expect(controller.descriptorCloseCountForTesting() == 0)
+
+        // Now close() must close the descriptor cleanly exactly once (even if called twice).
+        controller.close()
+        controller.close()
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(controller.descriptorCloseCountForTesting() == 1)
     }
 }
