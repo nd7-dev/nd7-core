@@ -120,6 +120,16 @@ struct ConnectRemoteHostSheet: View {
         }
         .padding(18)
         .frame(width: 420)
+        .preferredColorScheme(theme.isDark ? .dark : .light)
+    }
+
+    nonisolated static func actionLabel(for state: RemoteHostConnectionState) -> String {
+        switch state {
+        case .connecting, .reconnecting: "Connecting…"
+        case .authFailed: "Retry"
+        case .disconnected, .unknown: "Connect"
+        case .connected: "Connected"
+        }
     }
 }
 
@@ -179,7 +189,7 @@ private struct ConnectHostCandidateRow: View {
                             in: Capsule()
                         )
                 } else {
-                    Text(host.state == .disconnected ? "Connect" : "Connecting…")
+                    Text(ConnectRemoteHostSheet.actionLabel(for: host.state))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color(nsColor: PaneHeaderView.remoteAccentColor))
                         .padding(.horizontal, 8)

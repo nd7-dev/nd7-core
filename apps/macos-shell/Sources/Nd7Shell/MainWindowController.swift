@@ -3372,6 +3372,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         sheetWindow.title = "Connect Remote Host"
+        let appearanceName: NSAppearance.Name = settings.theme.isDark ? .darkAqua : .aqua
+        sheetWindow.appearance = NSAppearance(named: appearanceName)
         let controller = NSHostingController(
             rootView: ConnectRemoteHostSheet(
                 hosts: backend.remoteHosts,

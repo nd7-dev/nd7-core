@@ -317,4 +317,12 @@ struct RemoteHostUITests {
         #expect(RemoteHostPrimaryAction.forState(.connecting) == .none)
         #expect(RemoteHostPrimaryAction.forState(.reconnecting) == .none)
     }
+
+    @Test func connectSheetActionLabelsMatchHostStates() {
+        #expect(ConnectRemoteHostSheet.actionLabel(for: .connecting) == "Connecting…")
+        #expect(ConnectRemoteHostSheet.actionLabel(for: .reconnecting) == "Connecting…")
+        #expect(ConnectRemoteHostSheet.actionLabel(for: .authFailed) == "Retry")
+        #expect(ConnectRemoteHostSheet.actionLabel(for: .disconnected) == "Connect")
+        #expect(ConnectRemoteHostSheet.actionLabel(for: .unknown) == "Connect")
+    }
 }
