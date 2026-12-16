@@ -239,19 +239,27 @@ public final class Nd7dBackend: Nd7Backend {
         eventStream?.stop()
         eventStream = nil
 
-        let newVersion: Nd7dServerVersionResult = try await withCheckedThrowingContinuation { cont in
-            queue.async {
-                do {
-                    let version = try Nd7dLocator.restartDaemon(
-                        runDir: dir,
-                        discardSnapshot: discardSnapshot,
-                        environment: environment
-                    )
-                    cont.resume(returning: version)
-                } catch {
-                    cont.resume(throwing: error)
+        let newVersion: Nd7dServerVersionResult
+        do {
+            newVersion = try await withCheckedThrowingContinuation { cont in
+                queue.async {
+                    do {
+                        let version = try Nd7dLocator.restartDaemon(
+                            runDir: dir,
+                            discardSnapshot: discardSnapshot,
+                            environment: environment
+                        )
+                        cont.resume(returning: version)
+                    } catch {
+                        cont.resume(throwing: error)
+                    }
                 }
             }
+        } catch {
+            if !disconnected {
+                scheduleEventStreamReconnect()
+            }
+            throw error
         }
 
         guard !disconnected else { return newVersion }
