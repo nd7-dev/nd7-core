@@ -280,6 +280,25 @@ public func buildMainMenu(keybindings: AimConfig.Keybindings = .init()) -> NSMen
 
     let editItem = NSMenuItem()
     let editMenu = NSMenu(title: "Edit")
+    let undoItem = editMenu.addItem(
+        withTitle: "Undo",
+        action: Selector(("undo:")),
+        keyEquivalent: "z"
+    )
+    undoItem.keyEquivalentModifierMask = [.command]
+    let redoItem = editMenu.addItem(
+        withTitle: "Redo",
+        action: Selector(("redo:")),
+        keyEquivalent: "z"
+    )
+    redoItem.keyEquivalentModifierMask = [.shift, .command]
+    editMenu.addItem(.separator())
+    let cutItem = editMenu.addItem(
+        withTitle: "Cut",
+        action: #selector(NSText.cut(_:)),
+        keyEquivalent: "x"
+    )
+    cutItem.keyEquivalentModifierMask = [.command]
     addItem(
         to: editMenu,
         title: "Copy",

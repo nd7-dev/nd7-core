@@ -62,7 +62,7 @@ let processStartSec = CACurrentMediaTime()
 let benchMode = BenchMode.parse(arguments: launchArguments)
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let processStartSec: CFTimeInterval
     private let arguments: [String]
     private let benchMode: BenchMode?
@@ -71,6 +71,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var backend: (any Nd7Backend)?
     private var daemonBackend: Nd7dBackend?
     private var controller: MainWindowController?
+    private var fallbackSettingsController: SettingsWindowController?
+    private var fallbackOnboardingController: OnboardingWindowController?
     private var benchRunner: BenchRunner?
 
     init(processStartSec: CFTimeInterval, arguments: [String], benchMode: BenchMode?) {
@@ -131,6 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
         controller = nil
+        fallbackSettingsController = nil
+        fallbackOnboardingController = nil
         // Flush any debounced UI settings changes to ~/.config/aim/config.toml.
         settings?.persistConfigNow()
         // Disconnect cleanly from aimd WITHOUT killing the daemon or its panes.
@@ -142,6 +146,128 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         settings?.quitOnLastWindowClose ?? true
+    }
+
+    // MARK: - App-level menu forwarding
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard benchMode == nil else { return false }
+        if menuItem.action == #selector(closePaneAction(_:)) {
+            guard let keyWindow = NSApp.keyWindow else { return false }
+            return keyWindow.sheetParent != nil || keyWindow.styleMask.contains(.closable)
+        }
+        switch menuItem.action {
+        case #selector(openSettingsAction(_:)),
+             #selector(openOnboardingAction(_:)),
+             #selector(openConfigFileAction(_:)),
+             #selector(reloadConfigAction(_:)),
+             #selector(newWindowAction(_:)),
+             #selector(newSessionAction(_:)):
+            return settings != nil
+        default:
+            return true
+        }
+    }
+
+    @objc func showAboutAction(_ sender: Any?) {
+        if let controller {
+            controller.showAboutAction(sender)
+        } else {
+            MainWindowController.showAboutPanel()
+        }
+    }
+
+    @objc func checkForUpdatesAction(_ sender: Any?) {
+        if let controller {
+            controller.checkForUpdatesAction(sender)
+        } else if let updater {
+            updater.checkForUpdates()
+        } else if let url = URL(string: "https://github.com/nd7-dev/aim/releases") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func openOnboardingAction(_ sender: Any?) {
+        if let controller {
+            controller.openOnboardingAction(sender)
+            return
+        }
+        guard let settings else { return }
+        let onboarding = fallbackOnboardingController ?? OnboardingWindowController(
+            settings: settings,
+            updater: updater
+        )
+        fallbackOnboardingController = onboarding
+        onboarding.state.refreshScan()
+        onboarding.showWindow(nil)
+        onboarding.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func openSettingsAction(_ sender: Any?) {
+        if let controller {
+            controller.openSettingsAction(sender)
+            return
+        }
+        guard let settings else { return }
+        settings.ensureConfigFileExists()
+        let settingsWin = fallbackSettingsController ?? SettingsWindowController(
+            settings: settings,
+            updater: updater,
+            onOpenOnboarding: { [weak self] in
+                self?.openOnboardingAction(nil)
+            }
+        )
+        fallbackSettingsController = settingsWin
+        settingsWin.showWindow(nil)
+        settingsWin.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func openConfigFileAction(_ sender: Any?) {
+        if let controller {
+            controller.openConfigFileAction(sender)
+        } else {
+            settings?.openConfigInEditor()
+        }
+    }
+
+    @objc func reloadConfigAction(_ sender: Any?) {
+        if let controller {
+            controller.reloadConfigAction(sender)
+        } else {
+            settings?.reloadConfig()
+        }
+    }
+
+    @objc func newWindowAction(_ sender: Any?) {
+        if let controller {
+            controller.newWindowAction(sender)
+            controller.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            openMainWindow(presentOnboardingIfNeeded: false)
+        }
+    }
+
+    @objc func newSessionAction(_ sender: Any?) {
+        if let controller {
+            controller.newSessionAction(sender)
+            controller.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            openMainWindow(presentOnboardingIfNeeded: false)
+            controller?.newSessionAction(sender)
+        }
+    }
+
+    @objc func closePaneAction(_ sender: Any?) {
+        guard let keyWindow = NSApp.keyWindow else { return }
+        if let sheetParent = keyWindow.sheetParent {
+            sheetParent.endSheet(keyWindow)
+        } else if keyWindow.styleMask.contains(.closable) {
+            keyWindow.performClose(sender)
+        }
     }
 
     private func openMainWindow(presentOnboardingIfNeeded: Bool) {

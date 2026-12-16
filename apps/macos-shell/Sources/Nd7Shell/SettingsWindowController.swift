@@ -139,6 +139,11 @@ public final class SettingsWindowController: NSWindowController {
         navigation.section = section
     }
 
+    /// Closes the Settings window when the user presses `⌘W`.
+    @objc public func closePaneAction(_ sender: Any?) {
+        window?.performClose(sender)
+    }
+
     private func followAppearance() {
         withObservationTracking {
             let appearanceName: NSAppearance.Name = settings.theme.isDark ? .darkAqua : .aqua

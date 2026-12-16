@@ -201,6 +201,33 @@ struct MainWindowControllerTests {
             modifiers: [.option, .command],
             action: #selector(MainWindowController.focusLeftAction(_:))
         ))
+        #expect(has(key: "z", modifiers: [.command], action: Selector(("undo:"))))
+        #expect(has(key: "z", modifiers: [.shift, .command], action: Selector(("redo:"))))
+        #expect(has(key: "x", modifiers: [.command], action: #selector(NSText.cut(_:))))
+    }
+
+    @Test func auxiliaryWindowsRespondToClosePaneAction() {
+        let suite = "aim.test.auxclose.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-auxclose-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let settings = AppSettings(
+            defaults: defaults,
+            configURL: tempDir.appendingPathComponent("config.toml"),
+            watchConfig: false
+        )
+        let settingsWC = SettingsWindowController(settings: settings)
+        let onboardingWC = OnboardingWindowController(
+            settings: settings,
+            state: OnboardingState(homeDirectory: tempDir, bundleURL: tempDir)
+        )
+        #expect(settingsWC.responds(to: #selector(MainWindowController.closePaneAction(_:))))
+        #expect(onboardingWC.responds(to: #selector(MainWindowController.closePaneAction(_:))))
+        settingsWC.close()
+        onboardingWC.close()
     }
 
     @Test func navigatesBackForwardAndSelectsWindowsByNumber() {

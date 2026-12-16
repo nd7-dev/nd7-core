@@ -806,7 +806,17 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     /// Closes the focused pane, and its window or session if it was the last one (⌘W).
+    /// When an auxiliary window (About panel, sheet, etc.) is key, closes that window
+    /// instead of closing a terminal pane behind it.
     @objc public func closePaneAction(_ sender: Any?) {
+        if let keyWindow = NSApp.keyWindow, keyWindow !== host {
+            if let sheetParent = keyWindow.sheetParent {
+                sheetParent.endSheet(keyWindow)
+            } else if keyWindow.styleMask.contains(.closable) {
+                keyWindow.performClose(sender)
+            }
+            return
+        }
         guard let block = currentFocusedBlock() else { return }
         backend.closeBlock(block)
     }
@@ -1102,6 +1112,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Shows the Aim About panel with brand mark and version details.
     @objc public func showAboutAction(_ sender: Any?) {
+        Self.showAboutPanel()
+    }
+
+    public static func showAboutPanel() {
         let credits = NSAttributedString(
             string: "\(AimBrand.subtitle)\n\(AimBrand.tagline)\n\(AimBrand.domain) · by ND7",
             attributes: [
