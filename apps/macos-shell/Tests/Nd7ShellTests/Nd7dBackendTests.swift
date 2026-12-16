@@ -507,9 +507,10 @@ struct Nd7dIntegrationTests {
 
         let sessionID = backend.createSession(
             label: "Persist-Live",
-            workingDirectory: "/tmp",
+            workingDirectory: "/nonexistent/remote-jupiter-path/that/does-not-exist",
             program: .shell
         )
+        #expect(backend.sessions.count == 1)
         let blockID = try #require(backend.sessions.first?.windows.first?.layout.leaves.first)
 
         var streamOutput = ""

@@ -74,6 +74,19 @@ public final class Nd7dBackend: Nd7Backend {
         raw.hasPrefix("pending-")
     }
 
+    /// Returns `path` only when it names an existing directory on this Mac;
+    /// otherwise returns `nil` so local `aimd` falls back cleanly to `$HOME`
+    /// instead of rejecting `session.create` / `new_window` / `new_split` when
+    /// a remote host's path (or deleted local directory) was passed.
+    private static func validatedLocalCwd(_ path: String?) -> String? {
+        guard let path, !path.isEmpty else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir),
+              isDir.boolValue
+        else { return nil }
+        return path
+    }
+
     private nonisolated static func callEphemeral<Params: Encodable, Result: Decodable>(
         socketPath: String,
         method: String,
@@ -374,7 +387,7 @@ public final class Nd7dBackend: Nd7Backend {
             let env: [String: String]?
         }
         let isRemote = host != nil
-        let cwd: String? = (isRemote || workingDirectory.isEmpty) ? nil : workingDirectory
+        let cwd: String? = isRemote ? nil : Self.validatedLocalCwd(workingDirectory)
         let useSandbox = resolveSandboxDecision(launch: launch, cwd: cwd)
         let params = Params(
             label: label.isEmpty ? nil : label,
@@ -487,9 +500,14 @@ public final class Nd7dBackend: Nd7Backend {
         let targetHost = hostForSession(session)
         let isRemote = targetHost != nil
         let explicitLabel: String? = (label.isEmpty || label == "Shell") ? nil : label
-        let cwd: String? = (isRemote && workingDirectory.hasPrefix(NSHomeDirectory()))
-            ? nil
-            : (workingDirectory.isEmpty ? nil : workingDirectory)
+        let cwd: String?
+        if isRemote {
+            cwd = workingDirectory.hasPrefix(NSHomeDirectory()) || workingDirectory.isEmpty
+                ? nil
+                : workingDirectory
+        } else {
+            cwd = Self.validatedLocalCwd(workingDirectory)
+        }
         let useSandbox = resolveSandboxDecision(launch: launch, cwd: cwd)
         let params = Params(
             session: session.rawValue,
@@ -598,7 +616,9 @@ public final class Nd7dBackend: Nd7Backend {
         let targetHost = hostForBlock(block)
         let isRemote = targetHost != nil
         let sourceCwd = currentBlock(block)?.workingDirectory
-        let cwd: String? = (sourceCwd?.isEmpty == false ? sourceCwd : nil)
+        let cwd: String? = isRemote
+            ? (sourceCwd?.isEmpty == false ? sourceCwd : nil)
+            : Self.validatedLocalCwd(sourceCwd)
         let useSandbox = resolveSandboxDecision(launch: launch, cwd: cwd)
         let params = Params(
             block: block.rawValue,
@@ -693,7 +713,9 @@ public final class Nd7dBackend: Nd7Backend {
         let targetHost = hostForBlock(block)
         let isRemote = targetHost != nil
         let sourceCwd = currentBlock(block)?.workingDirectory
-        let cwd: String? = (sourceCwd?.isEmpty == false ? sourceCwd : nil)
+        let cwd: String? = isRemote
+            ? (sourceCwd?.isEmpty == false ? sourceCwd : nil)
+            : Self.validatedLocalCwd(sourceCwd)
         let params = Params(
             block: block.rawValue,
             cwd: cwd,

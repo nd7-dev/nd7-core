@@ -705,12 +705,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Opens a shell in a session of its own (⇧⌘N), inheriting the active
-    /// pane's working directory.
+    /// Opens a shell in a local session of its own (⇧⌘N), inheriting the active
+    /// local pane's working directory (or `$HOME` when viewing a remote pane).
     @objc public func newSessionAction(_ sender: Any?) {
+        settings.setHostFolded("__local__", folded: false)
         let session = backend.createSession(
             label: Self.nextSessionLabel(taken: backend.sessions.map(\.label)),
-            workingDirectory: currentWorkingDirectory(),
+            workingDirectory: currentLocalWorkingDirectory(),
             program: .shell
         )
         if let window = backend.sessions.first(where: { $0.id == session })?.windows.first {
@@ -2747,11 +2748,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Starts a new session running a configured agent launcher.
+    /// Starts a new local session running a configured agent launcher.
     public func newSession(with launcher: AimConfig.PaneLauncher) {
+        settings.setHostFolded("__local__", folded: false)
         let session = backend.createSession(
             label: Self.nextSessionLabel(taken: backend.sessions.map(\.label)),
-            workingDirectory: currentWorkingDirectory(),
+            workingDirectory: currentLocalWorkingDirectory(),
             launch: launcher.toLaunchSpec()
         )
         if let window = backend.sessions.first(where: { $0.id == session })?.windows.first {
@@ -2831,6 +2833,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func currentWindow() -> Nd7CoreModel.Window? {
         backend.sessions.flatMap(\.windows).first(where: { $0.id == shown.id })
+    }
+
+    /// Working directory safe to pass to local `aimd` (`This Mac`): never leaks
+    /// a remote host's path or a deleted directory into local session creation.
+    private func currentLocalWorkingDirectory() -> String {
+        if currentSession()?.host != nil {
+            return NSHomeDirectory()
+        }
+        let dir = currentWorkingDirectory()
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue {
+            return dir
+        }
+        return NSHomeDirectory()
     }
 
     private func currentWorkingDirectory() -> String {

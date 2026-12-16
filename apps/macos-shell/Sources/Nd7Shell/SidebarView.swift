@@ -729,38 +729,75 @@ struct SidebarView: View {
             ZStack(alignment: .topLeading) {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Button {
-                            guard hasAnyRemoteHosts else { return }
-                            if let foldAnimation {
-                                withAnimation(foldAnimation) {
+                        HStack(spacing: 4) {
+                            Button {
+                                guard hasAnyRemoteHosts else { return }
+                                if let foldAnimation {
+                                    withAnimation(foldAnimation) {
+                                        settings.toggleHostFolded("__local__")
+                                    }
+                                } else {
                                     settings.toggleHostFolded("__local__")
                                 }
-                            } else {
-                                settings.toggleHostFolded("__local__")
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "laptopcomputer")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(theme.foregroundColor.opacity(0.55))
-                                    .frame(width: 18, height: 18)
-                                Text("This Mac")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(theme.foregroundColor.opacity(0.86))
-                                Spacer(minLength: 0)
-                                if hasAnyRemoteHosts && (localHostHovered || localFolded) {
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundStyle(theme.foregroundColor.opacity(0.42))
-                                        .rotationEffect(.degrees(localFolded ? 0 : 90))
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "laptopcomputer")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(theme.foregroundColor.opacity(0.55))
+                                        .frame(width: 18, height: 18)
+                                    Text("This Mac")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(theme.foregroundColor.opacity(0.86))
+                                    Spacer(minLength: 0)
+                                    if hasAnyRemoteHosts && (localHostHovered || localFolded) {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(theme.foregroundColor.opacity(0.42))
+                                            .rotationEffect(.degrees(localFolded ? 0 : 90))
+                                    }
                                 }
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+
+                            if localHostHovered || localSessions.isEmpty {
+                                Button {
+                                    settings.setHostFolded("__local__", folded: false)
+                                    newSession()
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(theme.foregroundColor.opacity(0.62))
+                                        .frame(width: 20, height: 20)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("New local session on This Mac (⇧⌘N)")
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                         .onHover { localHostHovered = $0 }
+
+                        if !localFolded && localSessions.isEmpty && activeFilter.isEmpty {
+                            Button {
+                                newSession()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(theme.foregroundColor.opacity(0.48))
+                                    Text("New session")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(theme.foregroundColor.opacity(0.52))
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
 
                         ForEach(flatRows) { row in
                             switch row {
