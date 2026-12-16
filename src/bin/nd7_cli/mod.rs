@@ -4,6 +4,7 @@
 
 pub mod doctor;
 pub mod mcp;
+pub mod remote_cli;
 pub mod target;
 
 use std::{
@@ -90,9 +91,10 @@ fn socket_and_token() -> Result<(PathBuf, Option<String>, bool), String> {
 fn connect_client(autostart: bool) -> Result<ControlClient, ClientError> {
     let (sock, token, is_owner) =
         socket_and_token().map_err(|msg| ClientError::Io(io::Error::other(msg)))?;
+    let remote_host = remote_cli::active_rpc_host();
 
     match ControlClient::connect(&sock, token.clone()) {
-        Ok(c) => Ok(c),
+        Ok(c) => Ok(c.with_host(remote_host)),
         Err(ClientError::PermissionDenied(_)) if is_owner => {
             Err(ClientError::PermissionDenied(format!(
                 "cannot connect to {} (running inside a sandboxed block without ND7_TOKEN?)",
@@ -107,7 +109,7 @@ fn connect_client(autostart: bool) -> Result<ControlClient, ClientError> {
                     "{e}; autostart failed: {start_err}"
                 ))));
             }
-            ControlClient::connect(&sock, token)
+            ControlClient::connect(&sock, token).map(|c| c.with_host(remote_host))
         }
         Err(err) => Err(err),
     }
@@ -454,6 +456,9 @@ fn parse_duration_ms(s: &str) -> Result<u64, String> {
 }
 
 fn default_cwd(explicit: Option<String>) -> Option<String> {
+    if remote_cli::active_rpc_host().is_some() {
+        return explicit;
+    }
     explicit.or_else(|| {
         env::current_dir()
             .ok()
@@ -533,6 +538,11 @@ pub fn cmd_new(args: impl Iterator<Item = String>) -> ExitCode {
 
 /// `nd7 ls [-s S] [-q] [--short] [--json]`
 pub fn cmd_ls(mut args: impl Iterator<Item = String>) -> ExitCode {
+    if let Some(spec) = remote_cli::active_host_spec()
+        && (spec == "all" || spec.starts_with("tag:"))
+    {
+        return remote_cli::cmd_ls_fleet(&spec, args);
+    }
     let mut session_arg = None;
     let mut quiet = false;
     let mut short = false;

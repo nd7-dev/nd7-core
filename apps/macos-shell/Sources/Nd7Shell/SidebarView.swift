@@ -101,6 +101,7 @@ public struct ActivityInboxEntry: Identifiable, Equatable, Sendable {
     public let workingSince: Date?
     public let isMuted: Bool
     public let directory: String
+    public let host: String?
 
     public init(
         sessionID: SessionID,
@@ -114,7 +115,8 @@ public struct ActivityInboxEntry: Identifiable, Equatable, Sendable {
         isUnreadDone: Bool,
         workingSince: Date?,
         isMuted: Bool,
-        directory: String
+        directory: String,
+        host: String? = nil
     ) {
         self.sessionID = sessionID
         self.sessionLabel = sessionLabel
@@ -128,6 +130,7 @@ public struct ActivityInboxEntry: Identifiable, Equatable, Sendable {
         self.workingSince = workingSince
         self.isMuted = isMuted
         self.directory = directory
+        self.host = host
     }
 }
 
@@ -168,7 +171,8 @@ public func buildActivityInboxSections(
             let dir = abbreviateHomePath(activeBlock?.workingDirectory ?? "")
 
             if !trimmedFilter.isEmpty {
-                let haystack = "\(window.label) \(session.label) \(dir)"
+                let hostToken = session.host.map { "@\($0) \($0)" } ?? "local this mac"
+                let haystack = "\(window.label) \(session.label) \(dir) \(hostToken)"
                 if fuzzyScore(query: trimmedFilter, candidate: haystack) == nil {
                     continue
                 }
@@ -199,7 +203,8 @@ public func buildActivityInboxSections(
                 isUnreadDone: isUnread,
                 workingSince: earliestStart,
                 isMuted: mutedWindowIDs.contains(window.id),
-                directory: dir
+                directory: dir,
+                host: session.host
             )
 
             if isBlocked {
@@ -395,10 +400,18 @@ struct SidebarView: View {
     let onFinishEditing: () -> Void
     let openSettings: () -> Void
     let openSandboxSettings: () -> Void
+    let connectRemoteHost: (String) -> Void
+    let disconnectRemoteHost: (String) -> Void
+    let probeRemoteHost: (String) -> Void
+    let removeRemoteHost: (String) -> Void
+    let newSessionOnHost: (String) -> Void
+    let presentConnectHostSheet: () -> Void
 
     @Namespace private var selectionNamespace
     @State private var dragController = SidebarLiveDragController()
     @State private var idleSectionExpanded = false
+    @State private var availableHostsExpanded = false
+    @State private var localHostHovered = false
 
     private var motionMultiplier: Double {
         settings.animationStyle.durationMultiplier
@@ -441,6 +454,46 @@ struct SidebarView: View {
         dragController.draftSessions ?? backend.sessions
     }
 
+    private var localSessions: [Session] {
+        displayedSessions.filter { !$0.isRemote }
+    }
+
+    private var remoteSessionsByHost: [String: [Session]] {
+        Dictionary(grouping: displayedSessions.filter(\.isRemote)) { $0.host ?? "" }
+    }
+
+    /// Remote hosts shown as top-level collapsible groups below `This Mac`.
+    private var prominentRemoteHosts: [RemoteHostInfo] {
+        var result: [RemoteHostInfo] = []
+        var seen = Set<String>()
+        for host in backend.remoteHosts {
+            let hasSessions = !(remoteSessionsByHost[host.name]?.isEmpty ?? true)
+            if host.isProminentInSidebar || hasSessions {
+                result.append(host)
+                seen.insert(host.name)
+            }
+        }
+        // Keep any remote sessions visible even before `host.list` catches up.
+        for hostName in remoteSessionsByHost.keys.sorted() where !hostName.isEmpty && !seen.contains(hostName) {
+            result.append(
+                RemoteHostInfo(
+                    name: hostName,
+                    sshTarget: hostName,
+                    state: .connected
+                )
+            )
+            seen.insert(hostName)
+        }
+        return result
+    }
+
+    /// Disconnected `~/.ssh/config` hosts tucked quietly under a collapsed
+    /// disclosure at the bottom of the sidebar until needed.
+    private var availableRemoteHosts: [RemoteHostInfo] {
+        let prominentNames = Set(prominentRemoteHosts.map(\.name))
+        return backend.remoteHosts.filter { !prominentNames.contains($0.name) }
+    }
+
     private var structureKey: [StructureEntry] {
         displayedSessions.map { session in
             StructureEntry(
@@ -449,6 +502,26 @@ struct SidebarView: View {
                 collapsedForDrag: dragController.draggedSessionID == session.id,
                 windowIDs: session.windows.map(\.id)
             )
+        }
+    }
+
+    private func filterSessions(_ sessions: [Session], query: String) -> [Session] {
+        guard !query.isEmpty else { return sessions }
+        return sessions.compactMap { session in
+            let hostToken = session.host.map { "@\($0) \($0)" } ?? "this mac local"
+            if fuzzyScore(query: query, candidate: "\(session.label) \(hostToken)") != nil {
+                return session
+            }
+            let matchingWindows = session.windows.filter { window in
+                let dir = window.focusedBlock
+                    .flatMap { window.blocks[$0]?.workingDirectory }
+                    .map { abbreviateHomePath($0) } ?? ""
+                return fuzzyScore(query: query, candidate: "\(window.label) \(dir) \(hostToken)") != nil
+            }
+            guard !matchingWindows.isEmpty else { return nil }
+            var copy = session
+            copy.windows = matchingWindows
+            return copy
         }
     }
 
@@ -520,6 +593,11 @@ struct SidebarView: View {
                         }
                     }
                     Divider()
+                    Button {
+                        presentConnectHostSheet()
+                    } label: {
+                        Label("Connect Remote Host…", systemImage: "network")
+                    }
                     Button("Configure Agents & Sandbox…", action: openSandboxSettings)
                 } label: {
                     Image(systemName: "plus")
@@ -627,43 +705,62 @@ struct SidebarView: View {
             let activeFilter = uiState.isFilterVisible
                 ? uiState.filterText.trimmingCharacters(in: .whitespacesAndNewlines)
                 : ""
-            let filteredSessions: [Session] = activeFilter.isEmpty
-                ? displayedSessions
-                : displayedSessions.compactMap { session in
-                    let sessionMatches = fuzzyScore(query: activeFilter, candidate: session.label) != nil
-                    if sessionMatches {
-                        return session
-                    }
-                    let matchingWindows = session.windows.filter { window in
-                        let dir = window.focusedBlock
-                            .flatMap { window.blocks[$0]?.workingDirectory }
-                            .map { abbreviateHomePath($0) } ?? ""
-                        return fuzzyScore(query: activeFilter, candidate: "\(window.label) \(dir)") != nil
-                    }
-                    guard !matchingWindows.isEmpty else { return nil }
-                    var copy = session
-                    copy.windows = matchingWindows
-                    return copy
+            let filteredLocalSessions = filterSessions(localSessions, query: activeFilter)
+            let localFolded = activeFilter.isEmpty && settings.isHostFolded("__local__")
+            let hasAnyRemoteHosts = !prominentRemoteHosts.isEmpty || !availableRemoteHosts.isEmpty
+            let flatRows = localFolded
+                ? []
+                : dragController.buildFlatRows(
+                    from: filteredLocalSessions,
+                    isSessionFolded: { activeFilter.isEmpty && settings.isSessionFolded($0) }
+                )
+            let visibleProminentHosts: [RemoteHostInfo] = activeFilter.isEmpty
+                ? prominentRemoteHosts
+                : prominentRemoteHosts.filter { host in
+                    let hostMatches = fuzzyScore(query: activeFilter, candidate: "@\(host.name) \(host.name) \(host.sshTarget)") != nil
+                    let sessionsMatch = !filterSessions(remoteSessionsByHost[host.name] ?? [], query: activeFilter).isEmpty
+                    return hostMatches || sessionsMatch
                 }
-            let flatRows = dragController.buildFlatRows(
-                from: filteredSessions,
-                isSessionFolded: { activeFilter.isEmpty && settings.isSessionFolded($0) }
-            )
+            let visibleAvailableHosts: [RemoteHostInfo] = activeFilter.isEmpty
+                ? availableRemoteHosts
+                : availableRemoteHosts.filter { host in
+                    fuzzyScore(query: activeFilter, candidate: "@\(host.name) \(host.name) \(host.sshTarget)") != nil
+                }
             ZStack(alignment: .topLeading) {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "laptopcomputer")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(theme.foregroundColor.opacity(0.55))
-                                .frame(width: 18, height: 18)
-                            Text("This Mac")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(theme.foregroundColor.opacity(0.86))
-                            Spacer(minLength: 0)
+                        Button {
+                            guard hasAnyRemoteHosts else { return }
+                            if let foldAnimation {
+                                withAnimation(foldAnimation) {
+                                    settings.toggleHostFolded("__local__")
+                                }
+                            } else {
+                                settings.toggleHostFolded("__local__")
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "laptopcomputer")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(theme.foregroundColor.opacity(0.55))
+                                    .frame(width: 18, height: 18)
+                                Text("This Mac")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(theme.foregroundColor.opacity(0.86))
+                                Spacer(minLength: 0)
+                                if hasAnyRemoteHosts && (localHostHovered || localFolded) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(theme.foregroundColor.opacity(0.42))
+                                        .rotationEffect(.degrees(localFolded ? 0 : 90))
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .buttonStyle(.plain)
+                        .onHover { localHostHovered = $0 }
 
                         ForEach(flatRows) { row in
                             switch row {
@@ -744,7 +841,7 @@ struct SidebarView: View {
                                             dragController.beginOrUpdateDrag(
                                                 payload: .session(session.id),
                                                 value: value,
-                                                sessions: backend.sessions,
+                                                sessions: localSessions,
                                                 shownWindowID: shown.id,
                                                 isSessionFolded: { settings.isSessionFolded($0) },
                                                 unfoldSession: { sid in
@@ -818,7 +915,7 @@ struct SidebarView: View {
                                             dragController.beginOrUpdateDrag(
                                                 payload: .window(window.id),
                                                 value: value,
-                                                sessions: backend.sessions,
+                                                sessions: localSessions,
                                                 shownWindowID: shown.id,
                                                 isSessionFolded: { settings.isSessionFolded($0) },
                                                 unfoldSession: { sid in
@@ -869,6 +966,215 @@ struct SidebarView: View {
                                         closeWindow(window.id, sessionID)
                                     }
                                 }
+                            }
+                        }
+
+                        // Remote host groups (each mirrors "This Mac" with a subtle
+                        // 1.5 pt tinted vertical rail along its sessions and windows).
+                        ForEach(visibleProminentHosts) { host in
+                            let hostFolded = activeFilter.isEmpty && settings.isHostFolded(host.name)
+                            let hostSessions = filterSessions(
+                                remoteSessionsByHost[host.name] ?? [],
+                                query: activeFilter
+                            )
+
+                            RemoteHostHeaderRow(
+                                host: host,
+                                folded: hostFolded,
+                                theme: theme,
+                                onToggleFold: {
+                                    if let foldAnimation {
+                                        withAnimation(foldAnimation) {
+                                            settings.toggleHostFolded(host.name)
+                                        }
+                                    } else {
+                                        settings.toggleHostFolded(host.name)
+                                    }
+                                },
+                                onNewSession: {
+                                    settings.setHostFolded(host.name, folded: false)
+                                    newSessionOnHost(host.name)
+                                },
+                                onConnect: { connectRemoteHost(host.name) },
+                                onDisconnect: { disconnectRemoteHost(host.name) },
+                                onProbe: { probeRemoteHost(host.name) },
+                                onRemove: { removeRemoteHost(host.name) }
+                            )
+                            .padding(.top, 8)
+
+                            if !hostFolded {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    if hostSessions.isEmpty {
+                                        RemoteHostEmptyRow(
+                                            host: host,
+                                            theme: theme,
+                                            onConnect: { connectRemoteHost(host.name) },
+                                            onNewSession: { newSessionOnHost(host.name) }
+                                        )
+                                    } else {
+                                        ForEach(hostSessions) { session in
+                                            let folded = activeFilter.isEmpty && settings.isSessionFolded(session.id)
+                                            let sessionPendingCount = backend.pendingPermissions.filter {
+                                                $0.sessionID == session.id
+                                            }.count
+
+                                            SessionHeaderRow(
+                                                session: session,
+                                                folded: folded,
+                                                pendingPermissionCount: sessionPendingCount,
+                                                showBusy: settings.showBusyIndicators,
+                                                animationStyle: settings.animationStyle,
+                                                theme: theme,
+                                                launchers: [],
+                                                isDropHighlighted: false,
+                                                editing: editing,
+                                                onToggleFold: {
+                                                    if let foldAnimation {
+                                                        withAnimation(foldAnimation) {
+                                                            settings.toggleSessionFolded(session.id)
+                                                        }
+                                                    } else {
+                                                        settings.toggleSessionFolded(session.id)
+                                                    }
+                                                },
+                                                onNewWindow: {
+                                                    settings.setSessionFolded(session.id, folded: false)
+                                                    newWindowInSession(session.id)
+                                                },
+                                                onNewWindowWithLauncher: { launcher in
+                                                    settings.setSessionFolded(session.id, folded: false)
+                                                    newWindowWithLauncher(session.id, launcher)
+                                                },
+                                                onCommitRename: { newLabel in
+                                                    renameSession(session.id, newLabel)
+                                                },
+                                                onFinishEditing: onFinishEditing,
+                                                onDestroy: { destroySession(session) }
+                                            )
+                                            .transition(rowTransition)
+
+                                            if !folded {
+                                                ForEach(session.windows) { window in
+                                                    let selected = window.id == shown.id
+                                                    let windowPendingCount = backend.pendingPermissions.filter {
+                                                        window.blocks[$0.blockID] != nil
+                                                    }.count
+
+                                                    WindowRow(
+                                                        window: window,
+                                                        pendingPermissionCount: windowPendingCount,
+                                                        isMuted: uiState.mutedWindowIDs.contains(window.id),
+                                                        isUnread: uiState.unreadWindowIDs.contains(window.id),
+                                                        showBusy: settings.showBusyIndicators,
+                                                        animationStyle: settings.animationStyle,
+                                                        preferredFontFamily: settings.fontFamily,
+                                                        theme: theme,
+                                                        selected: selected,
+                                                        selectionNamespace: selectionNamespace,
+                                                        editing: editing,
+                                                        onSelect: { select(window.id) },
+                                                        onCommitRename: { newLabel in
+                                                            renameWindow(window.id, newLabel)
+                                                        },
+                                                        onFinishEditing: onFinishEditing,
+                                                        onClose: { closeWindow(window.id, session.id) }
+                                                    )
+                                                    .transition(rowTransition)
+                                                    .contextMenu {
+                                                        Button("Rename Window…") {
+                                                            editing.beginRenaming(window: window)
+                                                        }
+                                                        Divider()
+                                                        Button("Split Right") {
+                                                            splitWindow(window.id, .horizontal)
+                                                        }
+                                                        Button("Split Down") {
+                                                            splitWindow(window.id, .vertical)
+                                                        }
+                                                        Divider()
+                                                        Button(uiState.mutedWindowIDs.contains(window.id) ? "Unmute Notifications" : "Mute Notifications") {
+                                                            toggleMuteWindow(window.id)
+                                                        }
+                                                        Button("Mark as Unread") {
+                                                            markWindowUnread(window.id)
+                                                        }
+                                                        Divider()
+                                                        Button("Close Window", role: .destructive) {
+                                                            closeWindow(window.id, session.id)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.leading, 8)
+                                .overlay(alignment: .leading) {
+                                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                        .fill(
+                                            Color(nsColor: PaneHeaderView.remoteAccentColor)
+                                                .opacity(host.state == .connected ? 0.44 : 0.22)
+                                        )
+                                        .frame(width: 1.5)
+                                        .padding(.leading, 3)
+                                        .padding(.vertical, 3)
+                                }
+                            }
+                        }
+
+                        // Quiet collapsed disclosure for discovered disconnected SSH hosts.
+                        if !visibleAvailableHosts.isEmpty {
+                            let showAvailable = availableHostsExpanded || !activeFilter.isEmpty
+                            Button {
+                                if let foldAnimation {
+                                    withAnimation(foldAnimation) {
+                                        availableHostsExpanded.toggle()
+                                    }
+                                } else {
+                                    availableHostsExpanded.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .rotationEffect(.degrees(showAvailable ? 90 : 0))
+                                    Text(visibleAvailableHosts.count == 1
+                                        ? "1 Remote Host"
+                                        : "\(visibleAvailableHosts.count) Remote Hosts")
+                                        .font(.system(size: 11, weight: .medium))
+                                    Spacer(minLength: 0)
+                                }
+                                .foregroundStyle(theme.foregroundColor.opacity(0.42))
+                                .padding(.horizontal, 10)
+                                .padding(.top, 10)
+                                .padding(.bottom, 3)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if showAvailable {
+                                ForEach(visibleAvailableHosts) { host in
+                                    AvailableRemoteHostRow(
+                                        host: host,
+                                        theme: theme,
+                                        onConnect: { connectRemoteHost(host.name) }
+                                    )
+                                }
+
+                                Button(action: presentConnectHostSheet) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "plus.circle")
+                                            .font(.system(size: 11))
+                                        Text("Add Remote Host…")
+                                            .font(.system(size: 11.5))
+                                        Spacer(minLength: 0)
+                                    }
+                                    .foregroundStyle(theme.foregroundColor.opacity(0.46))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 5)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -1268,7 +1574,12 @@ private struct WindowRow: View {
             // attention/busy glyph, or the hover close button so hovering never
             // shifts row height or width.
             ZStack(alignment: .trailing) {
-                if pendingPermissionCount > 0 {
+                if window.blocks.values.contains(where: \.isPending) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .opacity(showCloseButton ? 0 : 0.85)
+                        .allowsHitTesting(false)
+                } else if pendingPermissionCount > 0 {
                     HStack(spacing: 3) {
                         Image(systemName: "exclamationmark.shield.fill")
                             .font(.system(size: 10.5, weight: .semibold))
@@ -1685,11 +1996,24 @@ private struct ActivityInboxRow: View {
                         }
                     }
 
-                    Text(subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(theme.foregroundColor.opacity(0.45))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    HStack(spacing: 5) {
+                        if let host = entry.host {
+                            Text("@\(host)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color(nsColor: PaneHeaderView.remoteAccentColor))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 0.5)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(nsColor: PaneHeaderView.remoteAccentColor).opacity(0.16))
+                                )
+                        }
+                        Text(subtitle)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.foregroundColor.opacity(0.45))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
 
                 Spacer(minLength: 4)
@@ -1760,5 +2084,307 @@ private struct ActivityInboxRow: View {
             return entry.sessionLabel
         }
         return "\(entry.sessionLabel) · \(entry.directory)"
+    }
+}
+
+// MARK: - Remote Host Sidebar Views
+
+private struct RemoteHostHeaderRow: View {
+    let host: RemoteHostInfo
+    let folded: Bool
+    let theme: AppTheme
+    let onToggleFold: () -> Void
+    let onNewSession: () -> Void
+    let onConnect: () -> Void
+    let onDisconnect: () -> Void
+    let onProbe: () -> Void
+    let onRemove: () -> Void
+
+    @State private var hovered = false
+
+    private var statusDotColor: Color {
+        switch host.state {
+        case .connected:
+            switch host.transport {
+            case .quic:
+                return Color(red: 0.20, green: 0.78, blue: 0.35)
+            case .sshMux:
+                return Color(nsColor: PaneHeaderView.remoteAccentColor)
+            case .none, .unknown:
+                return Color(red: 0.20, green: 0.78, blue: 0.35)
+            }
+        case .connecting, .reconnecting:
+            return Color.orange
+        case .authFailed:
+            return Color.red
+        case .disconnected, .unknown:
+            return theme.foregroundColor.opacity(0.32)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Button(action: onToggleFold) {
+                HStack(spacing: 8) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(systemName: host.hostSymbolName)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(
+                                host.state == .connected
+                                    ? Color(nsColor: PaneHeaderView.remoteAccentColor).opacity(0.88)
+                                    : theme.foregroundColor.opacity(0.50)
+                            )
+                            .frame(width: 18, height: 18)
+
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 6, height: 6)
+                            .overlay(
+                                Circle()
+                                    .stroke(theme.sidebarBackgroundColor, lineWidth: 1)
+                            )
+                            .offset(x: 1, y: 1)
+                    }
+
+                    Text(host.name)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(
+                            theme.foregroundColor.opacity(host.state == .disconnected ? 0.56 : 0.88)
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if folded {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(theme.foregroundColor.opacity(0.38))
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            if hovered {
+                HStack(spacing: 2) {
+                    Button {
+                        if host.state == .disconnected {
+                            onConnect()
+                        } else {
+                            onNewSession()
+                        }
+                    } label: {
+                        Image(systemName: host.state == .disconnected ? "bolt.horizontal" : "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.foregroundColor.opacity(0.70))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(host.state == .disconnected ? "Connect \(host.name)" : "New Session on \(host.name)")
+
+                    Menu {
+                        hostMenuItems
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.foregroundColor.opacity(0.65))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                }
+            } else {
+                statusPill
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
+        )
+        .onHover { hovered = $0 }
+        .contextMenu {
+            hostMenuItems
+        }
+    }
+
+    @ViewBuilder
+    private var statusPill: some View {
+        switch host.state {
+        case .connected:
+            let accent = host.transport == .sshMux
+                ? Color.indigo
+                : Color(nsColor: PaneHeaderView.remoteAccentColor)
+            HStack(spacing: 2.5) {
+                Image(systemName: host.transportSymbolName)
+                    .font(.system(size: 8.5, weight: .semibold))
+                if let rtt = host.rttMs {
+                    Text("\(rtt)ms")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                }
+            }
+            .foregroundStyle(accent.opacity(0.92))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule()
+                    .fill(accent.opacity(0.14))
+            )
+        case .connecting, .reconnecting:
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 8.5, weight: .semibold))
+                Text(host.state == .connecting ? "…" : "roam")
+                    .font(.system(size: 9.5, weight: .medium))
+            }
+            .foregroundStyle(Color.orange)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule()
+                    .fill(Color.orange.opacity(0.15))
+            )
+        case .authFailed:
+            Text("auth")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Color.red)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    Capsule()
+                        .fill(Color.red.opacity(0.15))
+                )
+        case .disconnected, .unknown:
+            Text("offline")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(theme.foregroundColor.opacity(0.38))
+        }
+    }
+
+    @ViewBuilder
+    private var hostMenuItems: some View {
+        if host.state == .disconnected || host.state == .authFailed || host.state == .unknown {
+            Button("Connect \(host.name)") { onConnect() }
+        } else {
+            Button("New Session on \(host.name)") { onNewSession() }
+            Button("Probe / Migrate Connection") { onProbe() }
+            Button("Disconnect \(host.name)") { onDisconnect() }
+        }
+        Divider()
+        Button("Copy SSH Target (\(host.sshTarget))") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(host.sshTarget, forType: .string)
+        }
+        if !host.adHoc {
+            Divider()
+            Button("Remove Host", role: .destructive) { onRemove() }
+        }
+    }
+}
+
+private struct RemoteHostEmptyRow: View {
+    let host: RemoteHostInfo
+    let theme: AppTheme
+    let onConnect: () -> Void
+    let onNewSession: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button {
+            switch host.state {
+            case .disconnected, .authFailed, .unknown:
+                onConnect()
+            case .connected:
+                onNewSession()
+            case .connecting, .reconnecting:
+                break
+            }
+        } label: {
+            HStack(spacing: 6) {
+                switch host.state {
+                case .connecting, .reconnecting:
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(host.state == .connecting ? "Connecting…" : "Reconnecting…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.55))
+                case .disconnected, .authFailed, .unknown:
+                    Image(systemName: "bolt.horizontal")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(nsColor: PaneHeaderView.remoteAccentColor).opacity(0.85))
+                    Text(host.state == .authFailed ? "Retry Connect" : "Connect")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.62))
+                case .connected:
+                    Image(systemName: "plus")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.48))
+                    Text("New session")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.52))
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct AvailableRemoteHostRow: View {
+    let host: RemoteHostInfo
+    let theme: AppTheme
+    let onConnect: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: onConnect) {
+            HStack(spacing: 8) {
+                Image(systemName: host.hostSymbolName)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.42))
+                    .frame(width: 16, height: 16)
+                Text(host.name)
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.86 : 0.58))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if hovered {
+                    Text("Connect")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(nsColor: PaneHeaderView.remoteAccentColor))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule()
+                                .fill(Color(nsColor: PaneHeaderView.remoteAccentColor).opacity(0.14))
+                        )
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help("Connect to \(host.name) (\(host.sshTarget)) via Aim Roam")
     }
 }

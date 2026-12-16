@@ -31,7 +31,8 @@ public final class Nd7dControlClient: @unchecked Sendable {
     /// `EPIPE`, `ECONNRESET`, `ENOTCONN`, `EBADF`) by reconnecting transparently.
     public func call<Params: Encodable, Result: Decodable>(
         _ method: String,
-        params: Params
+        params: Params,
+        host: String? = nil
     ) throws -> Result {
         try lock.withLock {
             guard !closed else { throw Nd7dWireError.eof }
@@ -39,12 +40,12 @@ public final class Nd7dControlClient: @unchecked Sendable {
                 try reconnectLocked()
             }
             do {
-                return try sendAndReceiveLocked(method, params: params)
+                return try sendAndReceiveLocked(method, params: params, host: host)
             } catch where Self.isReconnectableTransportError(error) {
                 dropSocketLocked()
                 guard !closed else { throw error }
                 try reconnectLocked()
-                return try sendAndReceiveLocked(method, params: params)
+                return try sendAndReceiveLocked(method, params: params, host: host)
             }
         }
     }
@@ -67,11 +68,12 @@ public final class Nd7dControlClient: @unchecked Sendable {
 
     private func sendAndReceiveLocked<Params: Encodable, Result: Decodable>(
         _ method: String,
-        params: Params
+        params: Params,
+        host: String?
     ) throws -> Result {
         let reqID = nextID
         nextID += 1
-        let request = Nd7dRpcRequest(id: reqID, method: method, params: params)
+        let request = Nd7dRpcRequest(id: reqID, method: method, params: params, host: host)
         let payload = try encoder.encode(request)
         try Nd7dWire.writeControlFrame(fd: fd, payload: payload)
 
@@ -128,6 +130,7 @@ public final class Nd7dEventStream: @unchecked Sendable {
 
     public init(
         socketPath: String,
+        host: String? = nil,
         onEvent: @escaping @Sendable (Nd7dEventFrame) -> Void,
         onDisconnect: (@Sendable () -> Void)? = nil
     ) throws {
@@ -136,7 +139,12 @@ public final class Nd7dEventStream: @unchecked Sendable {
 
         let handle = try Nd7dWire.connectUnixSocket(path: socketPath)
         do {
-            let req = Nd7dRpcRequest(id: 1, method: "session.attach", params: AttachParams(all: true))
+            let req = Nd7dRpcRequest(
+                id: 1,
+                method: "session.attach",
+                params: AttachParams(all: true),
+                host: host
+            )
             let payload = try JSONEncoder().encode(req)
             try Nd7dWire.writeControlFrame(fd: handle, payload: payload)
 

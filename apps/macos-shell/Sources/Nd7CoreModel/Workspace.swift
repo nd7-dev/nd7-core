@@ -53,10 +53,20 @@ public struct Session: Identifiable, Hashable, Sendable {
     public let id: SessionID
     public var label: String
     public var windows: [Window]
+    /// Remote host alias owning this session (`nil` = `This Mac`).
+    public var host: String?
 
-    public init(id: SessionID = SessionID(), label: String, windows: [Window]) {
+    public var isRemote: Bool { host != nil }
+
+    public init(
+        id: SessionID = SessionID(),
+        label: String,
+        windows: [Window],
+        host: String? = nil
+    ) {
         self.id = id
         self.label = label
         self.windows = windows
+        self.host = host
     }
 }

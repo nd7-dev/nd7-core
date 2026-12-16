@@ -33,6 +33,16 @@ pub struct ServerVersionResult {
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -507,6 +517,19 @@ pub struct GrantListResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DataAttachParams {
     pub block: BlockId,
+    /// Last output sequence received before disconnect; allows gapless delta
+    /// replay from the server's bounded replay ring instead of a full snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<u64>,
+    /// Client understands `0x05` / `0x06` / `0x07` zstd-compressed data frames.
+    #[serde(default)]
+    pub accept_zstd: bool,
+    /// Enable congestion-aware viewport snapshot-skip pacing for WAN/cellular links.
+    #[serde(default)]
+    pub remote_pacing: bool,
+    /// Client understands `0x08` JSON link-status frames emitted by local `aimd`.
+    #[serde(default)]
+    pub accept_link_status: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -514,6 +537,207 @@ pub struct DataAttachResult {
     pub block: BlockId,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default)]
+    pub snapshot_seq: u64,
+    #[serde(default)]
+    pub delta_resumed: bool,
+}
+
+// --- Remote hosts & Edge Hub (Aim Roam, owner-only) ---
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HostConnectionState {
+    Connected,
+    Connecting,
+    Reconnecting,
+    #[default]
+    Disconnected,
+    AuthFailed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HostTransportKind {
+    Quic,
+    SshMux,
+    #[default]
+    None,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttentionCounts {
+    #[serde(default)]
+    pub working: usize,
+    #[serde(default)]
+    pub blocked: usize,
+    #[serde(default)]
+    pub done: usize,
+    #[serde(default)]
+    pub idle: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostStatusView {
+    pub name: String,
+    pub ssh_target: String,
+    pub state: HostConnectionState,
+    pub transport: HostTransportKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<u64>,
+    #[serde(default)]
+    pub reconnect_count: u64,
+    #[serde(default)]
+    pub session_count: usize,
+    #[serde(default)]
+    pub block_count: usize,
+    #[serde(default)]
+    pub attention: AttentionCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub autoconnect: bool,
+    #[serde(default)]
+    pub ad_hoc: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_host: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostListResult {
+    pub hosts: Vec<HostStatusView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostAddParams {
+    pub name: String,
+    pub ssh_target: String,
+    #[serde(default)]
+    pub autoconnect: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostRemoveParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostRemoveResult {
+    pub removed: bool,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostTargetParams {
+    pub host: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostSessionsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub include_local: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HostSessionsEntry {
+    pub host: String,
+    pub is_local: bool,
+    pub state: HostConnectionState,
+    pub transport: HostTransportKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<u64>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub sessions: Vec<SessionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HostSessionsResult {
+    pub entries: Vec<HostSessionsEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostDoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostDoctorResult {
+    pub host: String,
+    pub ssh_target: String,
+    pub transport: HostTransportKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    pub checks: Vec<HostDoctorCheck>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteIssueTicketParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteIssueTicketResult {
+    pub protocol_version: u32,
+    pub server_version: String,
+    pub os: String,
+    pub arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_enabled: Option<bool>,
+    pub quic_port: u16,
+    #[serde(default)]
+    pub remote_addrs: Vec<String>,
+    pub cert_spki_sha256: String,
+    pub bootstrap_token: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteRevokeAllResult {
+    pub revoked_connections: usize,
+    pub revoked_credentials: usize,
 }
 
 fn default_true() -> bool {
@@ -695,6 +919,46 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
         doc::<PermissionIssueDelegateTokenParams, PermissionIssueDelegateTokenResult>(
             "permission.issue_delegate_token",
             "Mint a scoped approve-only delegate token restricted to permission.list and permission.resolve (owner only).",
+        ),
+        doc::<EmptyParams, HostListResult>(
+            "host.list",
+            "List configured, discovered, and active remote hosts with live connection state and shadow-cached summaries (owner only).",
+        ),
+        doc::<HostAddParams, HostStatusView>(
+            "host.add",
+            "Persist a named remote host entry in hosts.toml (owner only).",
+        ),
+        doc::<HostRemoveParams, HostRemoveResult>(
+            "host.remove",
+            "Disconnect and remove a persisted remote host entry from hosts.toml (owner only).",
+        ),
+        doc::<HostTargetParams, HostStatusView>(
+            "host.connect",
+            "Connect or reconnect a remote host via QUIC roaming with automatic SSH-mux fallback (owner only).",
+        ),
+        doc::<HostTargetParams, HostStatusView>(
+            "host.disconnect",
+            "Disconnect a remote host cleanly without stopping its remote aimd daemon (owner only).",
+        ),
+        doc::<HostTargetParams, HostStatusView>(
+            "host.probe",
+            "Trigger an immediate path probe or QUIC socket migration for a remote host (owner only).",
+        ),
+        doc::<HostTargetParams, HostDoctorResult>(
+            "host.doctor",
+            "Diagnose SSH reachability, remote aimd version, Linux linger status, and QUIC vs SSH-mux transport (owner only).",
+        ),
+        doc::<HostSessionsParams, HostSessionsResult>(
+            "host.sessions",
+            "Return instant shadow-cached session summaries across all or tagged remote hosts, even while offline (owner only).",
+        ),
+        doc::<RemoteIssueTicketParams, RemoteIssueTicketResult>(
+            "remote.issue_ticket",
+            "Start or reuse the on-demand QUIC endpoint and mint a single-use bootstrap token for SSH remote-accept (owner only).",
+        ),
+        doc::<EmptyParams, RemoteRevokeAllResult>(
+            "remote.revoke_all",
+            "Immediately close all active remote QUIC connections and revoke all in-memory resume credentials (owner only).",
         ),
     ]
 }

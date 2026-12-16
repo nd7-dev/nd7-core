@@ -35,6 +35,7 @@ public final class AppSettings {
         static let statsIntervalSeconds = "aim.settings.stats.intervalSeconds"
         static let showMenuBarIcon = "aim.settings.menuBar.enabled"
         static let foldedSessionIDs = "aim.settings.foldedSessionIDs"
+        static let foldedHostNames = "aim.settings.foldedHostNames"
     }
 
     public let configURL: URL
@@ -361,6 +362,10 @@ public final class AppSettings {
         didSet { defaults.set(Array(foldedSessionIDs).sorted(), forKey: Keys.foldedSessionIDs) }
     }
 
+    public var foldedHostNames: Set<String> {
+        didSet { defaults.set(Array(foldedHostNames).sorted(), forKey: Keys.foldedHostNames) }
+    }
+
     public init(
         defaults: UserDefaults = .standard,
         configURL: URL = AimConfig.resolvePath(),
@@ -483,6 +488,7 @@ public final class AppSettings {
         self.showPaneHeaders = defaults.object(forKey: Keys.showPaneHeaders) as? Bool ?? true
         self.closeOnCleanExit = defaults.object(forKey: Keys.closeOnCleanExit) as? Bool ?? true
         self.foldedSessionIDs = Set(defaults.stringArray(forKey: Keys.foldedSessionIDs) ?? [])
+        self.foldedHostNames = Set(defaults.stringArray(forKey: Keys.foldedHostNames) ?? [])
 
         if watchConfig {
             startWatchingConfig()
@@ -713,6 +719,26 @@ public final class AppSettings {
 
     public func expandAllSessions() {
         foldedSessionIDs.removeAll()
+    }
+
+    public func isHostFolded(_ hostName: String) -> Bool {
+        foldedHostNames.contains(hostName)
+    }
+
+    public func toggleHostFolded(_ hostName: String) {
+        if foldedHostNames.contains(hostName) {
+            foldedHostNames.remove(hostName)
+        } else {
+            foldedHostNames.insert(hostName)
+        }
+    }
+
+    public func setHostFolded(_ hostName: String, folded: Bool) {
+        if folded {
+            foldedHostNames.insert(hostName)
+        } else {
+            foldedHostNames.remove(hostName)
+        }
     }
 
     public func increaseFontSize() {

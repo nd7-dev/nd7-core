@@ -388,6 +388,9 @@ public struct Block: Identifiable, Hashable, Sendable {
     public var isRootShell: Bool
     public var completionSeq: UInt64
     public var sandbox: SandboxState
+    /// True while a remote pane/window is optimistically opening in the UI
+    /// before the remote `aimd` RPC returns the real block ID.
+    public var isPending: Bool
 
     /// The block that spawned this one, when an agent did. F4 hangs the
     /// block's default permissions on this.
@@ -405,6 +408,7 @@ public struct Block: Identifiable, Hashable, Sendable {
         isRootShell: Bool? = nil,
         completionSeq: UInt64 = 0,
         sandbox: SandboxState? = nil,
+        isPending: Bool = false,
         creator: BlockID? = nil
     ) {
         self.id = id
@@ -418,6 +422,7 @@ public struct Block: Identifiable, Hashable, Sendable {
         self.isRootShell = isRootShell ?? program.isShell
         self.completionSeq = completionSeq
         self.sandbox = sandbox ?? SandboxState(sandboxed: false, projectRoot: workingDirectory)
+        self.isPending = isPending
         self.creator = creator
     }
 }

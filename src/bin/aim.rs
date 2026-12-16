@@ -9,7 +9,13 @@ mod mux;
 
 use std::{env, process::ExitCode};
 
-const USAGE: &str = "usage: aim <command>
+const USAGE: &str = "usage: aim [@HOST | --host HOST] <command>
+
+remote targeting:
+  @<host> | --host <host>    route any command to a remote aimd via Aim Roam (QUIC / SSH-Mux)
+  @all | @tag:<tag>          instant fleet-wide Shadow Cache query (works offline: `aim @all ls`)
+  host <ls|add|rm|connect|disconnect|probe|doctor|revoke-all>  manage remote hosts
+  attach [TARGET]            interactively attach to a local or remote block (Ctrl-] detaches)
 
 multiplexer commands:
   new [LABEL] [-- CMD]       create a new session
@@ -34,9 +40,20 @@ multiplexer commands:
   doctor [--json] [--strict] check aimd, sockets, sandbox, CLI PATH, config, and agent wiring";
 
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let (host, rest) = match mux::remote_cli::parse_global_host_args(raw_args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("aim: {msg}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    mux::remote_cli::set_active_host(host);
+    let mut args = rest.into_iter();
 
     match args.next().as_deref() {
+        Some("host") => mux::remote_cli::cmd_host(args),
+        Some("attach") => mux::remote_cli::cmd_attach(args),
         Some("new") => mux::cmd_new(args),
         Some("ls") => mux::cmd_ls(args),
         Some("spawn") => mux::cmd_spawn_or_split(false, args),

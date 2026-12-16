@@ -71,6 +71,7 @@ public struct PaletteWindowEntry: Identifiable, Equatable, Sendable {
     public let isMuted: Bool
     public let workingDurationText: String?
     public let mruRank: Int
+    public let host: String?
 
     public init(
         id: WindowID,
@@ -83,7 +84,8 @@ public struct PaletteWindowEntry: Identifiable, Equatable, Sendable {
         isCurrent: Bool = false,
         isMuted: Bool = false,
         workingDurationText: String? = nil,
-        mruRank: Int = Int.max
+        mruRank: Int = Int.max,
+        host: String? = nil
     ) {
         self.id = id
         self.windowLabel = windowLabel
@@ -96,6 +98,7 @@ public struct PaletteWindowEntry: Identifiable, Equatable, Sendable {
         self.isMuted = isMuted
         self.workingDurationText = workingDurationText
         self.mruRank = mruRank
+        self.host = host
     }
 
     public var needsAttention: Bool {
@@ -133,9 +136,10 @@ public func filterPaletteWindows(
     let scored: [(index: Int, score: Int, item: PaletteWindowEntry)] = entries.enumerated().compactMap {
         index, item in
         let titleScore = fuzzyScore(query: trimmed, candidate: item.windowLabel).map { $0 + 500 }
+        let hostToken = item.host.map { "@\($0) \($0)" } ?? "local this mac"
         let combinedScore = fuzzyScore(
             query: trimmed,
-            candidate: "\(item.sessionLabel) \(item.windowLabel)"
+            candidate: "\(hostToken) \(item.sessionLabel) \(item.windowLabel)"
         )
         guard var best = [titleScore, combinedScore].compactMap({ $0 }).max() else {
             return nil
@@ -602,10 +606,23 @@ struct CommandPaletteOverlay: View {
                             .foregroundStyle(theme.foregroundColor.opacity(0.45))
                     }
                 }
-                Text(entry.sessionLabel)
-                    .font(.system(size: 11))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.48))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    if let host = entry.host {
+                        Text("@\(host)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color(nsColor: PaneHeaderView.remoteAccentColor))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 0.5)
+                            .background(
+                                Color(nsColor: PaneHeaderView.remoteAccentColor).opacity(0.16),
+                                in: .capsule
+                            )
+                    }
+                    Text(entry.sessionLabel)
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.48))
+                        .lineLimit(1)
+                }
             }
 
             Spacer(minLength: 8)

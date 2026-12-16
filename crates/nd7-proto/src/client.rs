@@ -1,6 +1,11 @@
 //! Synchronous blocking Unix-socket client for `aimd` control and data planes.
 
-use std::{fmt, io, os::unix::net::UnixStream, path::Path, time::Duration};
+use std::{
+    fmt, io,
+    os::unix::{io::AsRawFd, net::UnixStream},
+    path::Path,
+    time::Duration,
+};
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -11,11 +16,12 @@ use crate::{
         write_control_frame,
     },
     data::{
-        FRAME_INPUT, FRAME_RESIZE, FRAME_VT_SNAPSHOT, ResizePayload, read_data_frame,
-        write_data_frame,
+        FRAME_INPUT, FRAME_PTY_OUTPUT, FRAME_PTY_OUTPUT_ZSTD, FRAME_RESIZE, FRAME_VT_SNAPSHOT,
+        FRAME_VT_SNAPSHOT_ZSTD, FRAME_VT_VIEWPORT_ZSTD, MAX_DATA_FRAME_BYTES, ResizePayload,
+        decompress_frame_payload, read_data_frame, write_data_frame,
     },
     id::BlockId,
-    methods::DataAttachParams,
+    methods::{DataAttachParams, DataAttachResult},
 };
 
 /// Errors produced by [`ControlClient`] or [`DataClient`].
@@ -80,6 +86,7 @@ fn connect_unix(path: &Path) -> Result<UnixStream, ClientError> {
 pub struct ControlClient {
     stream: UnixStream,
     token: Option<String>,
+    host: Option<String>,
     next_id: u64,
     pending_events: Vec<EventFrame>,
 }
@@ -91,9 +98,26 @@ impl ControlClient {
         Ok(Self {
             stream,
             token,
+            host: None,
             next_id: 1,
             pending_events: Vec::new(),
         })
+    }
+
+    /// Sets an optional remote host target routed by local `aimd` (`owner.sock` only).
+    pub fn with_host(mut self, host: Option<String>) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Updates the remote host target on an existing control client.
+    pub fn set_host(&mut self, host: Option<String>) {
+        self.host = host;
+    }
+
+    /// Returns the currently targeted remote host, if any.
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
     }
 
     /// Sets an optional read timeout on the underlying socket.
@@ -116,6 +140,7 @@ impl ControlClient {
             method: method.to_owned(),
             params,
             token: self.token.clone(),
+            host: self.host.clone(),
         };
         write_control_frame(&mut self.stream, &req).map_err(ClientError::Io)?;
 
@@ -176,6 +201,17 @@ impl ControlClient {
     }
 }
 
+/// Options for [`DataClient::attach_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct DataAttachOptions {
+    pub token: Option<String>,
+    pub host: Option<String>,
+    pub last_seq: Option<u64>,
+    pub accept_zstd: bool,
+    pub remote_pacing: bool,
+    pub accept_link_status: bool,
+}
+
 /// Blocking binary data-plane client attached to a single block.
 pub struct DataClient {
     stream: UnixStream,
@@ -189,13 +225,39 @@ impl DataClient {
         block: BlockId,
         token: Option<String>,
     ) -> Result<(Self, Vec<u8>), ClientError> {
+        let (client, snapshot, _ack) = Self::attach_with_options(
+            path,
+            block,
+            DataAttachOptions {
+                token,
+                ..Default::default()
+            },
+        )?;
+        Ok((client, snapshot))
+    }
+
+    /// Connects to `path`, performs `data.attach` with full Aim Roam options
+    /// (remote `host`, `last_seq` delta resume, zstd compression, remote pacing,
+    /// and `0x08` link-status frames), returning `(client, initial_vt_bytes, ack)`.
+    pub fn attach_with_options(
+        path: &Path,
+        block: BlockId,
+        opts: DataAttachOptions,
+    ) -> Result<(Self, Vec<u8>, DataAttachResult), ClientError> {
         let mut stream = connect_unix(path)?;
         let req = Request {
             id: 1,
             method: "data.attach".to_owned(),
-            params: serde_json::to_value(DataAttachParams { block })
-                .map_err(|e| ClientError::Io(io::Error::other(e)))?,
-            token,
+            params: serde_json::to_value(DataAttachParams {
+                block,
+                last_seq: opts.last_seq,
+                accept_zstd: opts.accept_zstd,
+                remote_pacing: opts.remote_pacing,
+                accept_link_status: opts.accept_link_status,
+            })
+            .map_err(|e| ClientError::Io(io::Error::other(e)))?,
+            token: opts.token,
+            host: opts.host,
         };
         write_control_frame(&mut stream, &req).map_err(ClientError::Io)?;
         let resp: Response = read_control_frame(&mut stream).map_err(ClientError::Io)?;
@@ -206,16 +268,38 @@ impl DataClient {
                 Err(ClientError::Rpc(err))
             };
         }
+        let ack: DataAttachResult = serde_json::from_value(resp.result.unwrap_or(Value::Null))
+            .map_err(|e| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
 
-        let mut snapshot = Vec::new();
-        let frame_type = read_data_frame(&mut stream, &mut snapshot).map_err(ClientError::Io)?;
-        if frame_type != FRAME_VT_SNAPSHOT {
-            return Err(ClientError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("expected initial 0x04 VT snapshot frame, got 0x{frame_type:02x}"),
-            )));
-        }
-        Ok((Self { stream }, snapshot))
+        let mut initial = Vec::new();
+        let frame_type = read_data_frame(&mut stream, &mut initial).map_err(ClientError::Io)?;
+        let decoded = match frame_type {
+            FRAME_VT_SNAPSHOT | FRAME_PTY_OUTPUT => initial,
+            FRAME_VT_SNAPSHOT_ZSTD | FRAME_PTY_OUTPUT_ZSTD | FRAME_VT_VIEWPORT_ZSTD => {
+                decompress_frame_payload(&initial, MAX_DATA_FRAME_BYTES).map_err(ClientError::Io)?
+            }
+            other => {
+                return Err(ClientError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "expected initial VT snapshot/delta frame (0x01/0x04/0x05/0x06/0x07), got 0x{other:02x}"
+                    ),
+                )));
+            }
+        };
+        Ok((Self { stream }, decoded, ack))
+    }
+
+    /// Clones the underlying Unix socket so one thread can read while another writes.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            stream: self.stream.try_clone()?,
+        })
+    }
+
+    /// Returns the raw file descriptor of the underlying Unix socket.
+    pub fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.stream.as_raw_fd()
     }
 
     /// Sets an optional read timeout on the data stream.
@@ -226,6 +310,20 @@ impl DataClient {
     /// Reads the next binary data frame into `buf`, returning its type byte.
     pub fn read_frame(&mut self, buf: &mut Vec<u8>) -> io::Result<u8> {
         read_data_frame(&mut self.stream, buf)
+    }
+
+    /// Reads the next binary data frame, transparently decompressing `0x05`/`0x06`/`0x07`
+    /// zstd payloads into `buf` and returning the original frame type byte.
+    pub fn read_frame_decoded(&mut self, buf: &mut Vec<u8>) -> io::Result<u8> {
+        let frame_type = read_data_frame(&mut self.stream, buf)?;
+        match frame_type {
+            FRAME_VT_SNAPSHOT_ZSTD | FRAME_PTY_OUTPUT_ZSTD | FRAME_VT_VIEWPORT_ZSTD => {
+                let raw = decompress_frame_payload(buf, MAX_DATA_FRAME_BYTES)?;
+                *buf = raw;
+            }
+            _ => {}
+        }
+        Ok(frame_type)
     }
 
     /// Sends raw terminal input bytes (`0x02`) to the block's PTY.

@@ -36,11 +36,30 @@ pub fn inspect_foreground(
     {
         macos::inspect_foreground_macos(master_fd, root_pid)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::inspect_foreground_linux(master_fd, root_pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (master_fd, root_pid);
         (None, Vec::new())
     }
+}
+
+/// Parses `(ppid, pgrp)` from a Linux `/proc/<pid>/stat` line.
+///
+/// Format: `<pid> (<comm>) <state> <ppid> <pgrp> ...` where `<comm>` may contain
+/// spaces and parentheses, so we locate the LAST `')'`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_stat_ppid_pgrp(stat: &str) -> Option<(u32, u32)> {
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 1..)?.trim_start();
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let pgrp = fields.next()?.parse::<u32>().ok()?;
+    Some((ppid, pgrp))
 }
 
 fn is_interpreter_name(name: &str) -> bool {
@@ -387,6 +406,143 @@ mod macos {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::fs;
+
+    pub fn inspect_foreground_linux(
+        master_fd: RawFd,
+        root_pid: u32,
+    ) -> (Option<ProcessInfo>, Vec<ProcessInfo>) {
+        if master_fd < 0 || root_pid == 0 {
+            return (None, Vec::new());
+        }
+
+        let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
+        let fg_pid = if pgrp > 0 {
+            pick_foreground_pid(pgrp as u32).unwrap_or(pgrp as u32)
+        } else {
+            root_pid
+        };
+
+        let Some((foreground, mut cur_ppid)) = inspect_pid_with_ppid(fg_pid) else {
+            return (None, Vec::new());
+        };
+
+        let mut ancestors = Vec::new();
+        if fg_pid != root_pid {
+            let mut visited = vec![fg_pid];
+            for _ in 0..16 {
+                if cur_ppid <= 1 || cur_ppid == root_pid || visited.contains(&cur_ppid) {
+                    break;
+                }
+                visited.push(cur_ppid);
+                let Some((info, next_ppid)) = inspect_pid_with_ppid(cur_ppid) else {
+                    break;
+                };
+                ancestors.push(info);
+                cur_ppid = next_ppid;
+            }
+        }
+
+        (Some(foreground), ancestors)
+    }
+
+    fn pick_foreground_pid(target_pgrp: u32) -> Option<u32> {
+        let entries = fs::read_dir("/proc").ok()?;
+        let mut members: Vec<(u32, u32)> = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((ppid, pgrp)) = parse_linux_stat_ppid_pgrp(&stat) else {
+                continue;
+            };
+            if pgrp == target_pgrp {
+                members.push((pid, ppid));
+            }
+        }
+        if members.is_empty() {
+            return Some(target_pgrp);
+        }
+        if members.len() == 1 {
+            return Some(members[0].0);
+        }
+        let parents: Vec<u32> = members.iter().map(|&(_, ppid)| ppid).collect();
+        members
+            .iter()
+            .map(|&(pid, _)| pid)
+            .filter(|pid| !parents.contains(pid))
+            .max()
+            .or(Some(target_pgrp))
+    }
+
+    pub fn inspect_pid_with_ppid(pid: u32) -> Option<(ProcessInfo, u32)> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (ppid, _pgrp) = parse_linux_stat_ppid_pgrp(&stat)?;
+
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let exe_path = fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty());
+
+        let cwd = fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty());
+
+        let name = exe_path
+            .as_deref()
+            .and_then(basename)
+            .map(|s| s.to_owned())
+            .or(comm)
+            .unwrap_or_else(|| format!("pid:{pid}"));
+
+        let (argv0, script) = read_safe_cmdline(pid, &name);
+
+        Some((
+            ProcessInfo {
+                pid,
+                name: truncate_utf8(&name, 128),
+                path: exe_path.map(|p| truncate_utf8(&p, 1024)),
+                invoked_path: None,
+                argv0,
+                script,
+                cwd: cwd.map(|c| truncate_utf8(&c, 1024)),
+                sandboxed: false,
+            },
+            ppid,
+        ))
+    }
+
+    fn read_safe_cmdline(pid: u32, exec_name: &str) -> (Option<String>, Option<String>) {
+        let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return (None, None);
+        };
+        if bytes.is_empty() {
+            return (None, None);
+        }
+        let args: Vec<&str> = bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .collect();
+        extract_safe_argv0_and_script(exec_name, &args)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,6 +578,19 @@ mod tests {
         assert_eq!(script_curl, None);
     }
 
+    #[test]
+    fn parses_linux_proc_stat_with_parens_and_spaces() {
+        assert_eq!(
+            parse_linux_stat_ppid_pgrp("42 (Web Content (1)) S 12 42 12 0 -1 4194304"),
+            Some((12, 42))
+        );
+        assert_eq!(
+            parse_linux_stat_ppid_pgrp("100 (zsh) S 99 100 99"),
+            Some((99, 100))
+        );
+        assert_eq!(parse_linux_stat_ppid_pgrp("malformed"), None);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn inspects_current_process_on_macos() {
@@ -431,6 +600,18 @@ mod tests {
         assert!(!info.name.is_empty());
         assert!(info.path.is_some());
         assert!(info.cwd.is_some());
+        assert!(ppid > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inspects_current_process_on_linux() {
+        let pid = std::process::id();
+        let (info, ppid) = linux::inspect_pid_with_ppid(pid).expect("inspect self");
+        assert_eq!(info.pid, pid);
+        assert!(!info.name.is_empty());
+        assert!(info.cwd.is_some());
+        assert!(!info.sandboxed);
         assert!(ppid > 0);
     }
 }

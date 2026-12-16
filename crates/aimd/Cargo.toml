@@ -17,12 +17,23 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23"
+blake3 = "1.8.7"
 bytes = "1"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+futures-util = "0.3"
 libc = "0.2"
 nd7-core = { path = "../.." }
 nd7-proto = { path = "../nd7-proto" }
 nd7term = { git = "https://github.com/nd7-dev/libnd7term", rev = "d0c9d75" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "signal", "macros", "process"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+toml = "0.8"
+yamux = "0.13"
+zstd = "0.13"

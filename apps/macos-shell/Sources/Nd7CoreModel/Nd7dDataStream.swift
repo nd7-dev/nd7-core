@@ -14,6 +14,9 @@ import Foundation
 public final class Nd7dDataStream: @unchecked Sendable {
     private struct DataAttachParams: Encodable {
         let block: String
+        let accept_zstd: Bool
+        let remote_pacing: Bool
+        let accept_link_status: Bool
     }
 
     public let blockID: BlockID
@@ -25,18 +28,22 @@ public final class Nd7dDataStream: @unchecked Sendable {
     private let writeQueue: DispatchQueue
     private let onSnapshot: @Sendable (Data) -> Void
     private let onOutput: @Sendable (Data) -> Void
+    private let onLinkStatus: (@Sendable (RemoteHostLinkStatus) -> Void)?
     private let onClose: (@Sendable () -> Void)?
 
     public init(
         socketPath: String,
         blockID: BlockID,
+        host: String? = nil,
         onSnapshot: @escaping @Sendable (Data) -> Void,
         onOutput: @escaping @Sendable (Data) -> Void,
+        onLinkStatus: (@Sendable (RemoteHostLinkStatus) -> Void)? = nil,
         onClose: (@Sendable () -> Void)? = nil
     ) throws {
         self.blockID = blockID
         self.onSnapshot = onSnapshot
         self.onOutput = onOutput
+        self.onLinkStatus = onLinkStatus
         self.onClose = onClose
         self.writeQueue = DispatchQueue(
             label: "dev.nd7.data.write.\(blockID.rawValue.suffix(8))",
@@ -46,10 +53,19 @@ public final class Nd7dDataStream: @unchecked Sendable {
         let handle = try Nd7dWire.connectUnixSocket(path: socketPath)
         let ackResult: Nd7dDataAttachResult
         do {
+            let isRemote = host != nil
             let req = Nd7dRpcRequest(
                 id: 1,
                 method: "data.attach",
-                params: DataAttachParams(block: blockID.rawValue)
+                params: DataAttachParams(
+                    block: blockID.rawValue,
+                    // Local aimd splicer handles zstd + viewport pacing on the WAN hop
+                    // and delivers plain VT + 0x08 link status over local owner.sock.
+                    accept_zstd: false,
+                    remote_pacing: isRemote,
+                    accept_link_status: isRemote
+                ),
+                host: host
             )
             let payload = try JSONEncoder().encode(req)
             try Nd7dWire.writeControlFrame(fd: handle, payload: payload)
@@ -142,6 +158,12 @@ public final class Nd7dDataStream: @unchecked Sendable {
                     case .ptyOutput:
                         if !payload.isEmpty {
                             self.onOutput(payload)
+                        }
+                    case .linkStatus:
+                        if let status = try? JSONDecoder().decode(
+                            RemoteHostLinkStatus.self, from: payload
+                        ) {
+                            self.onLinkStatus?(status)
                         }
                     case .input, .resize:
                         break

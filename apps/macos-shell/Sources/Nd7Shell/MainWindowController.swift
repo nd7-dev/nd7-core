@@ -86,6 +86,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var isRailCollapsed: Bool
     private var lastAppliedKeybindings: AimConfig.Keybindings?
     private var mruWindowOrder: [WindowID] = []
+    private var lastSidebarWindowOrder: [WindowID] = []
     private var navBackStack: [(WindowID, BlockID?)] = []
     private var navForwardStack: [(WindowID, BlockID?)] = []
     private var isNavigatingHistory = false
@@ -403,7 +404,25 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                     self?.refocusCurrentTerminal()
                 },
                 openSettings: { [weak self] in self?.openSettingsAction(nil) },
-                openSandboxSettings: { [weak self] in self?.openSettings(section: .sandbox) }
+                openSandboxSettings: { [weak self] in self?.openSettings(section: .sandbox) },
+                connectRemoteHost: { [weak self] host in
+                    self?.connectRemoteHost(host)
+                },
+                disconnectRemoteHost: { [weak self] host in
+                    self?.disconnectRemoteHost(host)
+                },
+                probeRemoteHost: { [weak self] host in
+                    self?.probeRemoteHost(host)
+                },
+                removeRemoteHost: { [weak self] host in
+                    self?.removeRemoteHost(host)
+                },
+                newSessionOnHost: { [weak self] host in
+                    self?.newSessionOnHost(host)
+                },
+                presentConnectHostSheet: { [weak self] in
+                    self?.presentConnectRemoteHostSheet()
+                }
             )
         )
         rail.sizingOptions = []
@@ -450,6 +469,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         paneLayout.onOpenSandboxSettings = { [weak self] in
             self?.openSettings(section: .sandbox)
+        }
+        paneLayout.onProbeRemoteHost = { [weak self] host in
+            self?.probeRemoteHost(host)
+        }
+        paneLayout.onDisconnectRemoteHost = { [weak self] host in
+            self?.disconnectRemoteHost(host)
+        }
+        paneLayout.onConnectRemoteHost = { [weak self] host in
+            self?.connectRemoteHost(host)
         }
         paneLayout.onResizeSplit = { [weak self] split, ratio in
             guard let self else { return }
@@ -1117,7 +1145,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                         isCurrent: window.id == shown.id,
                         isMuted: notifications.isWindowMuted(window.id),
                         workingDurationText: durationText,
-                        mruRank: rank
+                        mruRank: rank,
+                        host: session.host
                     )
                 )
             }
@@ -1417,6 +1446,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 symbol: "rectangle.stack.badge.plus",
                 shortcut: shortcut("new_session"),
                 keywords: "create session workspace group"
+            ),
+            QuickActionItem(
+                id: "remote.connect",
+                title: "Connect Remote Host…",
+                category: .windows,
+                symbol: "network",
+                keywords: "ssh remote host roam quic connect server machine"
+            ),
+            QuickActionItem(
+                id: "remote.probe_all",
+                title: "Probe / Migrate Remote Connections",
+                category: .windows,
+                symbol: "bolt.horizontal.circle",
+                keywords: "remote host probe migrate quic rtt roam network wifi"
             ),
             QuickActionItem(
                 id: "windows.switcher",
@@ -2121,6 +2164,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             if let session = currentSession() {
                 requestDestroySession(session)
             }
+        case "remote.connect":
+            presentConnectRemoteHostSheet()
+        case "remote.probe_all":
+            probeAllRemoteHosts()
 
         case "terminal.find": openFindAction(nil)
         case "terminal.insert_path": insertPathAction(nil)
@@ -2522,7 +2569,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func cycleWindow(delta: Int) {
-        let windows = backend.sessions.flatMap(\.windows)
+        let windows = sidebarOrderedWindows(
+            sessions: backend.sessions,
+            remoteHosts: backend.remoteHosts
+        )
         guard windows.count > 1,
               let index = windows.firstIndex(where: { $0.id == shown.id })
         else { return }
@@ -2837,20 +2887,43 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// to show, and the window closes.
     private func layOut() {
         registry.dropClosedBlocks()
-        let windows = backend.sessions.flatMap(\.windows)
-        guard let target = windows.first(where: { $0.id == shown.id }) ?? windows.first else {
+        if let replacement = backend.consumeReplacedWindowID(for: shown.id) {
+            shown.id = replacement
+            pendingPaneTransition = .automatic
+        }
+        let windows = sidebarOrderedWindows(
+            sessions: backend.sessions,
+            remoteHosts: backend.remoteHosts
+        )
+        guard let target = fallbackWindowAfterClose(
+            shownID: shown.id,
+            previousOrder: lastSidebarWindowOrder,
+            currentWindows: windows
+        ) else {
+            lastSidebarWindowOrder = []
             host.close()
             return
         }
+        lastSidebarWindowOrder = windows.map(\.id)
 
         // Only on a real change: writing the same id back would wake the
         // rail, and this method with it, for nothing.
         if shown.id != target.id {
             shown.id = target.id
         }
+        let owningSession = backend.sessions.first { session in
+            session.windows.contains { $0.id == target.id }
+        }
+        let remoteHost = owningSession.flatMap { backend.hostInfo(for: $0) }
+        let blockLinkStatus = backend.blockLinkStatus
+
         let pendingPermissions = backend.pendingPermissions
         let pendingByBlock = Dictionary(grouping: pendingPermissions, by: \.blockID)
-        host.title = target.label
+        if let remoteHost {
+            host.title = "@\(remoteHost.name) — \(target.label)"
+        } else {
+            host.title = target.label
+        }
         let transition = pendingPaneTransition
         pendingPaneTransition = .automatic
         paneLayout.show(
@@ -2862,7 +2935,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             isSandboxed: backend.isSandboxed,
             zoomedBlock: target.zoomedBlock,
             transition: transition,
-            pendingPermissionsByBlock: pendingByBlock
+            pendingPermissionsByBlock: pendingByBlock,
+            remoteHost: remoteHost,
+            blockLinkStatus: blockLinkStatus
         )
         let isKeyAndActive = NSApp.isActive && host.isKeyWindow
         paneLayout.setWindowFocused(isKeyAndActive)
@@ -2905,6 +2980,211 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         workingSince = workingSince.filter { activeWorkingBlocks.contains($0.key) }
     }
+
+    // MARK: - Remote Host Actions
+
+    private func connectRemoteHost(_ hostName: String) {
+        showToast(symbol: "network", message: "Connecting to \(hostName)…")
+        settings.setHostFolded(hostName, folded: false)
+        backend.connectRemoteHost(hostName) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(info):
+                let transport = info.transportDisplayName
+                let rtt = info.rttMs.map { " · \($0)ms" } ?? ""
+                self.showToast(
+                    symbol: info.transportSymbolName,
+                    message: "Connected to \(info.name) (\(transport)\(rtt))"
+                )
+                // Focus an existing window on this host, or create one if empty.
+                let hostSessions = self.backend.sessions.filter { $0.host == hostName }
+                if let firstWindow = hostSessions.first?.windows.first {
+                    self.show(firstWindow.id)
+                } else {
+                    self.newSessionOnHost(hostName)
+                }
+            case let .failure(error):
+                self.showToast(
+                    symbol: "exclamationmark.triangle",
+                    message: "Connect \(hostName) failed: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    private func disconnectRemoteHost(_ hostName: String) {
+        backend.disconnectRemoteHost(hostName)
+        showToast(symbol: "wifi.slash", message: "Disconnected \(hostName)")
+    }
+
+    private func probeRemoteHost(_ hostName: String) {
+        showToast(symbol: "arrow.triangle.2.circlepath", message: "Probing \(hostName)…")
+        backend.probeRemoteHost(hostName) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(info):
+                let rtt = info.rttMs.map { " · \($0)ms" } ?? ""
+                self.showToast(
+                    symbol: info.transportSymbolName,
+                    message: "\(info.name): \(info.transportDisplayName)\(rtt)"
+                )
+            case let .failure(error):
+                self.showToast(
+                    symbol: "exclamationmark.triangle",
+                    message: "Probe \(hostName) failed: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    private func probeAllRemoteHosts() {
+        let connected = backend.remoteHosts.filter { $0.state != .disconnected }
+        guard !connected.isEmpty else {
+            showToast(symbol: "network", message: "No connected remote hosts")
+            return
+        }
+        showToast(symbol: "arrow.triangle.2.circlepath", message: "Probing \(connected.count) remote host(s)…")
+        for host in connected {
+            backend.probeRemoteHost(host.name, completion: nil)
+        }
+    }
+
+    private func removeRemoteHost(_ hostName: String) {
+        backend.removeRemoteHost(hostName)
+        showToast(symbol: "trash", message: "Removed host \(hostName)")
+    }
+
+    private func newSessionOnHost(_ hostName: String) {
+        let existingCount = backend.sessions.filter { $0.host == hostName }.count
+        let label = "Session \(existingCount + 1)"
+        pendingPaneTransition = .newSession
+        let sessionID = backend.createSession(
+            onHost: hostName,
+            label: label,
+            workingDirectory: "",
+            launch: PaneLaunchSpec(program: .shell)
+        )
+        if let firstWindow = backend.sessions.first(where: { $0.id == sessionID })?.windows.first {
+            show(firstWindow.id)
+        }
+    }
+
+    private func presentConnectRemoteHostSheet() {
+        backend.refreshRemoteHosts()
+        let sheetWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        sheetWindow.title = "Connect Remote Host"
+        let controller = NSHostingController(
+            rootView: ConnectRemoteHostSheet(
+                hosts: backend.remoteHosts,
+                theme: settings.theme,
+                onConnectExisting: { [weak self, weak sheetWindow] hostName in
+                    if let sheetWindow {
+                        self?.host.endSheet(sheetWindow)
+                    }
+                    self?.connectRemoteHost(hostName)
+                },
+                onAddAndConnect: { [weak self, weak sheetWindow] name, target, autoconnect in
+                    if let sheetWindow {
+                        self?.host.endSheet(sheetWindow)
+                    }
+                    self?.addAndConnectRemoteHost(name: name, sshTarget: target, autoconnect: autoconnect)
+                },
+                onCancel: { [weak self, weak sheetWindow] in
+                    if let sheetWindow {
+                        self?.host.endSheet(sheetWindow)
+                    }
+                }
+            )
+        )
+        sheetWindow.contentViewController = controller
+        host.beginSheet(sheetWindow)
+    }
+
+    private func addAndConnectRemoteHost(name: String, sshTarget: String, autoconnect: Bool) {
+        showToast(symbol: "network", message: "Adding & connecting \(name)…")
+        settings.setHostFolded(name, folded: false)
+        backend.addRemoteHost(name: name, sshTarget: sshTarget, autoconnect: autoconnect) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                self.connectRemoteHost(name)
+            case let .failure(error):
+                self.showToast(
+                    symbol: "exclamationmark.triangle",
+                    message: "Add \(name) failed: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+}
+
+/// Returns all windows across local and remote sessions in their exact sidebar
+/// display order (`This Mac` first, followed by remote host groups matching
+/// `SidebarView`'s ordering).
+public func sidebarOrderedWindows(
+    sessions: [Session],
+    remoteHosts: [RemoteHostInfo]
+) -> [Nd7CoreModel.Window] {
+    var ordered: [Nd7CoreModel.Window] = []
+    for session in sessions where !session.isRemote {
+        ordered.append(contentsOf: session.windows)
+    }
+    let remoteByHost = Dictionary(grouping: sessions.filter(\.isRemote)) { $0.host ?? "" }
+    var seenHosts = Set<String>()
+    for host in remoteHosts {
+        guard let hostSessions = remoteByHost[host.name], !hostSessions.isEmpty else { continue }
+        seenHosts.insert(host.name)
+        for session in hostSessions {
+            ordered.append(contentsOf: session.windows)
+        }
+    }
+    for hostName in remoteByHost.keys.sorted() where !hostName.isEmpty && !seenHosts.contains(hostName) {
+        for session in remoteByHost[hostName] ?? [] {
+            ordered.append(contentsOf: session.windows)
+        }
+    }
+    return ordered
+}
+
+/// Resolves which window should be displayed after a layout change or close.
+///
+/// - If `shownID` still exists in `currentWindows`, keeps it.
+/// - Otherwise walks **backward** from `shownID`'s previous sidebar position to
+///   pick the previous surviving window in sidebar order.
+/// - If `shownID` was the first row (no surviving window above it), walks
+///   forward to the next surviving window, falling back to `currentWindows.first`.
+public func fallbackWindowAfterClose(
+    shownID: WindowID,
+    previousOrder: [WindowID],
+    currentWindows: [Nd7CoreModel.Window]
+) -> Nd7CoreModel.Window? {
+    if let existing = currentWindows.first(where: { $0.id == shownID }) {
+        return existing
+    }
+    guard !currentWindows.isEmpty else { return nil }
+    let byID = Dictionary(uniqueKeysWithValues: currentWindows.map { ($0.id, $0) })
+    if let oldIndex = previousOrder.firstIndex(of: shownID) {
+        if oldIndex > 0 {
+            for idx in stride(from: oldIndex - 1, through: 0, by: -1) {
+                if let candidate = byID[previousOrder[idx]] {
+                    return candidate
+                }
+            }
+        }
+        if oldIndex + 1 < previousOrder.count {
+            for idx in (oldIndex + 1)..<previousOrder.count {
+                if let candidate = byID[previousOrder[idx]] {
+                    return candidate
+                }
+            }
+        }
+    }
+    return currentWindows.first
 }
 
 /// Custom `NSWindow` subclass that intercepts configured non-Command shortcuts

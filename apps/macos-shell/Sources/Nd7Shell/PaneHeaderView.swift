@@ -90,6 +90,133 @@ public func exitedBadgeTitle(for activity: ActivityState) -> String? {
     return nil
 }
 
+/// Visual tone for the remote host Liquid Glass chip in `PaneHeaderView`.
+public enum RemoteHostBadgeTone: Equatable, Sendable {
+    case quic
+    case sshMux
+    case reconnecting
+    case offline
+}
+
+/// Resolved presentation model for a remote pane's host badge chip.
+public struct RemoteHostBadgeContent: Equatable, Sendable {
+    public let title: String
+    public let symbol: String
+    public let tone: RemoteHostBadgeTone
+    public let toolTip: String
+
+    public init(title: String, symbol: String, tone: RemoteHostBadgeTone, toolTip: String) {
+        self.title = title
+        self.symbol = symbol
+        self.tone = tone
+        self.toolTip = toolTip
+    }
+}
+
+/// Formats the pane header's remote host chip (`⚡ gpu-1 · 57ms`, `⇄ build-1 · 148ms`,
+/// `↻ gpu-1 · reconnecting…`, or compact `⚡ gpu-1` on narrow splits).
+public func remoteHostBadge(
+    host: RemoteHostInfo,
+    linkStatus: RemoteHostLinkStatus? = nil,
+    compact: Bool = false
+) -> RemoteHostBadgeContent {
+    let effectiveState: RemoteHostConnectionState = {
+        if let raw = linkStatus?.state.lowercased() {
+            switch raw {
+            case "connected": return .connected
+            case "connecting": return .connecting
+            case "reconnecting": return .reconnecting
+            case "offline", "disconnected": return .disconnected
+            default: break
+            }
+        }
+        return host.state
+    }()
+
+    let effectiveTransport: RemoteHostTransportKind = {
+        if let raw = linkStatus?.transport?.lowercased() {
+            switch raw {
+            case "quic": return .quic
+            case "ssh_mux", "sshmux", "ssh-mux", "yamux": return .sshMux
+            default: break
+            }
+        }
+        return host.transport
+    }()
+
+    let effectiveRtt = linkStatus?.rttMs ?? host.rttMs
+    let osLabel = host.isMacOS ? "macOS" : (host.os.map { $0.capitalized } ?? "Remote")
+
+    switch effectiveState {
+    case .reconnecting:
+        let title = compact ? host.name : "\(host.name) · reconnecting…"
+        return RemoteHostBadgeContent(
+            title: title,
+            symbol: "arrow.triangle.2.circlepath",
+            tone: .reconnecting,
+            toolTip: "Reconnecting to \(host.name) (\(host.sshTarget)). Click for connection actions."
+        )
+    case .connecting:
+        let title = compact ? host.name : "\(host.name) · connecting…"
+        return RemoteHostBadgeContent(
+            title: title,
+            symbol: "arrow.triangle.2.circlepath",
+            tone: .reconnecting,
+            toolTip: "Connecting to \(host.name) (\(host.sshTarget)). Click for connection actions."
+        )
+    case .authFailed:
+        let title = compact ? host.name : "\(host.name) · auth failed"
+        return RemoteHostBadgeContent(
+            title: title,
+            symbol: "exclamationmark.triangle.fill",
+            tone: .reconnecting,
+            toolTip: "Authentication failed for \(host.name) (\(host.sshTarget)). Click to retry."
+        )
+    case .disconnected, .unknown:
+        let title = compact ? host.name : "\(host.name) · offline"
+        return RemoteHostBadgeContent(
+            title: title,
+            symbol: "wifi.slash",
+            tone: .offline,
+            toolTip: "\(host.name) (\(host.sshTarget)) is offline. Click to reconnect."
+        )
+    case .connected:
+        let tone: RemoteHostBadgeTone
+        let symbol: String
+        let transportLabel: String
+        switch effectiveTransport {
+        case .quic:
+            tone = .quic
+            symbol = "bolt.fill"
+            transportLabel = "QUIC"
+        case .sshMux:
+            tone = .sshMux
+            symbol = "arrow.left.arrow.right"
+            transportLabel = "SSH-Mux"
+        case .none, .unknown:
+            tone = .quic
+            symbol = host.hostSymbolName
+            transportLabel = "Connected"
+        }
+
+        let title: String
+        let rttDetail: String
+        if let rtt = effectiveRtt {
+            title = compact ? host.name : "\(host.name) · \(rtt)ms"
+            rttDetail = " · \(rtt)ms"
+        } else {
+            title = host.name
+            rttDetail = ""
+        }
+        return RemoteHostBadgeContent(
+            title: title,
+            symbol: symbol,
+            tone: tone,
+            toolTip: "\(host.name) (\(host.sshTarget)) · \(osLabel) · \(transportLabel)\(rttDetail). Click for connection actions."
+        )
+    }
+}
+
 /// The top bar of a single terminal pane: program icon, block title,
 /// home-abbreviated working directory, the two-state sandbox badge, and dim
 /// split / zoom / close controls.
@@ -103,6 +230,9 @@ public final class PaneHeaderView: NSView {
     public var onClose: (() -> Void)?
     public var onToggleSandbox: ((Bool) -> Void)?
     public var onOpenSandboxSettings: (() -> Void)?
+    public var onProbeRemoteHost: ((String) -> Void)?
+    public var onDisconnectRemoteHost: ((String) -> Void)?
+    public var onConnectRemoteHost: ((String) -> Void)?
     public var onDragBegin: (() -> Void)?
     public var onDragMove: ((NSPoint) -> Void)?
     public var onDragEnd: ((NSPoint) -> Void)?
@@ -115,10 +245,17 @@ public final class PaneHeaderView: NSView {
     public var currentTitle: String { titleField.stringValue }
     public var programKind: ProgramKind { currentProgram }
 
+    /// Distinct cyan-blue focus accent used for remote host panes so they are
+    /// immediately distinguishable from local `This Mac` panes.
+    public static let remoteAccentColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
+
     private let iconView = NSImageView()
     private let titleField = NSTextField(labelWithString: "")
     private let directoryField = NSTextField(labelWithString: "")
     private let exitedBadge = NSTextField(labelWithString: "")
+    private let remoteGlass = NSGlassEffectView()
+    private let remoteIcon = NSImageView()
+    private let remoteLabel = NSTextField(labelWithString: "")
     private let badgeGlass = NSGlassEffectView()
     private let badgeIcon = NSImageView()
     private let badgeLabel = NSTextField(labelWithString: "")
@@ -149,6 +286,9 @@ public final class PaneHeaderView: NSView {
     private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
     private var currentProgram: ProgramKind = .shell
     private var currentSandbox: SandboxState = SandboxState(sandboxed: false, projectRoot: "")
+    private var currentRemoteHost: RemoteHostInfo?
+    private var currentLinkStatus: RemoteHostLinkStatus?
+    private var isCompactRemoteBadge = false
     private var emphasized = true
     private var showFocusBar = false
     private var dragOriginInWindow: NSPoint?
@@ -171,13 +311,21 @@ public final class PaneHeaderView: NSView {
     /// Whether the pane-zoom ("fullsize") button is currently shown (hidden on single-pane windows).
     public var isZoomButtonVisible: Bool { !zoomButton.isHidden }
 
+    /// Whether the remote host Liquid Glass chip is currently visible.
+    public var isRemoteBadgeVisible: Bool { !remoteGlass.isHidden }
+
+    /// Current text shown in the remote host chip.
+    public var remoteBadgeTitle: String { remoteLabel.stringValue }
+
     /// Updates the header from the block model and window state.
     public func configure(
         block: Block,
         isSandboxed: Bool,
         isZoomed: Bool,
         canZoom: Bool = true,
-        badgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly
+        badgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly,
+        remoteHost: RemoteHostInfo? = nil,
+        linkStatus: RemoteHostLinkStatus? = nil
     ) {
         currentProgram = block.program
         updateProgramIcon()
@@ -191,6 +339,11 @@ public final class PaneHeaderView: NSView {
         } else {
             exitedBadge.isHidden = true
         }
+
+        currentRemoteHost = remoteHost
+        currentLinkStatus = linkStatus
+        updateRemoteBadgeAppearance()
+        updateFocusBarColor()
 
         var sandbox = block.sandbox
         sandbox.sandboxed = isSandboxed
@@ -300,9 +453,65 @@ public final class PaneHeaderView: NSView {
         activeTheme = theme
         layer?.backgroundColor = theme.headerTintColor.cgColor
         hairline.layer?.backgroundColor = theme.headerDividerColor.cgColor
-        focusBar.layer?.backgroundColor = theme.focusRingColor.cgColor
+        updateFocusBarColor()
         updateProgramIcon()
+        updateRemoteBadgeAppearance()
         updateForegroundColors()
+    }
+
+    public override func layout() {
+        super.layout()
+        let shouldCompact = bounds.width > 0 && bounds.width < 380
+        if shouldCompact != isCompactRemoteBadge {
+            isCompactRemoteBadge = shouldCompact
+            updateRemoteBadgeAppearance()
+        }
+    }
+
+    private func updateFocusBarColor() {
+        let color = currentRemoteHost != nil
+            ? Self.remoteAccentColor
+            : activeTheme.focusRingColor
+        focusBar.layer?.backgroundColor = color.cgColor
+    }
+
+    private func updateRemoteBadgeAppearance() {
+        guard let host = currentRemoteHost else {
+            remoteGlass.isHidden = true
+            remoteGlass.toolTip = nil
+            return
+        }
+        let badge = remoteHostBadge(
+            host: host,
+            linkStatus: currentLinkStatus,
+            compact: isCompactRemoteBadge
+        )
+        remoteGlass.isHidden = false
+        remoteLabel.stringValue = badge.title
+        remoteIcon.image = NSImage(
+            systemSymbolName: badge.symbol,
+            accessibilityDescription: badge.title
+        )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+        remoteGlass.toolTip = badge.toolTip
+
+        switch badge.tone {
+        case .quic:
+            remoteIcon.contentTintColor = Self.remoteAccentColor
+            remoteLabel.textColor = activeTheme.foregroundNSColor.withAlphaComponent(0.84)
+            remoteGlass.tintColor = Self.remoteAccentColor.withAlphaComponent(0.16)
+        case .sshMux:
+            remoteIcon.contentTintColor = NSColor.systemIndigo
+            remoteLabel.textColor = activeTheme.foregroundNSColor.withAlphaComponent(0.82)
+            remoteGlass.tintColor = NSColor.systemIndigo.withAlphaComponent(0.16)
+        case .reconnecting:
+            remoteIcon.contentTintColor = .systemOrange
+            remoteLabel.textColor = .systemOrange
+            remoteGlass.tintColor = NSColor.systemOrange.withAlphaComponent(0.18)
+        case .offline:
+            remoteIcon.contentTintColor = .secondaryLabelColor
+            remoteLabel.textColor = .secondaryLabelColor
+            remoteGlass.tintColor = NSColor.white.withAlphaComponent(0.06)
+        }
     }
 
     private func updateProgramIcon() {
@@ -347,6 +556,41 @@ public final class PaneHeaderView: NSView {
         directoryField.lineBreakMode = .byTruncatingMiddle
         directoryField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         directoryField.setContentCompressionResistancePriority(.init(200), for: .horizontal)
+
+        remoteIcon.setContentHuggingPriority(.required, for: .horizontal)
+        remoteIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        remoteLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        remoteLabel.lineBreakMode = .byClipping
+        remoteLabel.setContentHuggingPriority(.required, for: .horizontal)
+        remoteLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let remoteStack = NSStackView(views: [remoteIcon, remoteLabel])
+        remoteStack.orientation = .horizontal
+        remoteStack.alignment = .centerY
+        remoteStack.spacing = 4
+        remoteStack.edgeInsets = NSEdgeInsets(top: 2, left: 7, bottom: 2, right: 7)
+        remoteStack.translatesAutoresizingMaskIntoConstraints = false
+        remoteStack.setContentHuggingPriority(.required, for: .horizontal)
+        remoteStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let remoteContainer = NSView()
+        remoteContainer.addSubview(remoteStack)
+        NSLayoutConstraint.activate([
+            remoteStack.leadingAnchor.constraint(equalTo: remoteContainer.leadingAnchor),
+            remoteStack.trailingAnchor.constraint(equalTo: remoteContainer.trailingAnchor),
+            remoteStack.topAnchor.constraint(equalTo: remoteContainer.topAnchor),
+            remoteStack.bottomAnchor.constraint(equalTo: remoteContainer.bottomAnchor),
+        ])
+
+        remoteGlass.cornerRadius = 6
+        remoteGlass.contentView = remoteContainer
+        remoteGlass.isHidden = true
+        remoteGlass.translatesAutoresizingMaskIntoConstraints = false
+        remoteGlass.setContentHuggingPriority(.required, for: .horizontal)
+        remoteGlass.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let remoteClick = NSClickGestureRecognizer(target: self, action: #selector(remoteBadgeClicked(_:)))
+        remoteGlass.addGestureRecognizer(remoteClick)
 
         badgeIcon.setContentHuggingPriority(.required, for: .horizontal)
         badgeIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -415,7 +659,7 @@ public final class PaneHeaderView: NSView {
         exitedBadge.setContentHuggingPriority(.required, for: .horizontal)
         exitedBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let rightStack = NSStackView(views: [exitedBadge, badgeGlass, controls])
+        let rightStack = NSStackView(views: [exitedBadge, remoteGlass, badgeGlass, controls])
         rightStack.orientation = .horizontal
         rightStack.alignment = .centerY
         rightStack.spacing = 8
@@ -531,6 +775,94 @@ public final class PaneHeaderView: NSView {
     @objc private func openSandboxSettingsFromMenu() {
         onOpenSandboxSettings?()
     }
+
+    @objc private func remoteBadgeClicked(_ recognizer: NSClickGestureRecognizer) {
+        onClick?()
+        guard let host = currentRemoteHost else { return }
+        let menu = NSMenu(title: "Remote Host")
+
+        let headerItem = NSMenuItem(
+            title: "\(host.name) (\(host.sshTarget))",
+            action: nil,
+            keyEquivalent: ""
+        )
+        headerItem.isEnabled = false
+        menu.addItem(headerItem)
+
+        let osLabel = host.isMacOS ? "macOS" : (host.os.map { $0.capitalized } ?? "Remote")
+        let transportLabel = host.transportDisplayName
+        let rttLabel = (currentLinkStatus?.rttMs ?? host.rttMs).map { "\($0)ms" } ?? "—"
+        let statusDetail = NSMenuItem(
+            title: "\(osLabel) · \(transportLabel) · RTT \(rttLabel)",
+            action: nil,
+            keyEquivalent: ""
+        )
+        statusDetail.isEnabled = false
+        menu.addItem(statusDetail)
+        menu.addItem(.separator())
+
+        if host.state == .disconnected {
+            let connectItem = NSMenuItem(
+                title: "Connect Host",
+                action: #selector(connectRemoteHostFromMenu),
+                keyEquivalent: ""
+            )
+            connectItem.target = self
+            menu.addItem(connectItem)
+        } else {
+            let probeItem = NSMenuItem(
+                title: "Probe / Migrate Connection",
+                action: #selector(probeRemoteHostFromMenu),
+                keyEquivalent: ""
+            )
+            probeItem.target = self
+            menu.addItem(probeItem)
+
+            let disconnectItem = NSMenuItem(
+                title: "Disconnect Host",
+                action: #selector(disconnectRemoteHostFromMenu),
+                keyEquivalent: ""
+            )
+            disconnectItem.target = self
+            menu.addItem(disconnectItem)
+        }
+
+        menu.addItem(.separator())
+        let copyItem = NSMenuItem(
+            title: "Copy SSH Target",
+            action: #selector(copyRemoteTargetFromMenu),
+            keyEquivalent: ""
+        )
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        let anchor = NSPoint(x: 0, y: -4)
+        menu.popUp(positioning: nil, at: anchor, in: remoteGlass)
+    }
+
+    @objc private func connectRemoteHostFromMenu() {
+        if let name = currentRemoteHost?.name {
+            onConnectRemoteHost?(name)
+        }
+    }
+
+    @objc private func probeRemoteHostFromMenu() {
+        if let name = currentRemoteHost?.name {
+            onProbeRemoteHost?(name)
+        }
+    }
+
+    @objc private func disconnectRemoteHostFromMenu() {
+        if let name = currentRemoteHost?.name {
+            onDisconnectRemoteHost?(name)
+        }
+    }
+
+    @objc private func copyRemoteTargetFromMenu() {
+        guard let target = currentRemoteHost?.sshTarget else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(target, forType: .string)
+    }
 }
 
 /// One popped-up frosted-glass terminal window floating on top of the app's
@@ -560,6 +892,7 @@ final class PaneCardView: NSView {
     private let contentContainer = NSView()
     private let surroundFillView = NSView()
     private let surroundMask = CAShapeLayer()
+    private let loadingOverlay = PaneLoadingOverlayView()
     private let jumpToBottomGlass = NSGlassEffectView()
     private let jumpToBottomButton = NSButton()
     private var terminalView: NSView?
@@ -568,6 +901,7 @@ final class PaneCardView: NSView {
     private var theme: AppTheme = ThemeCatalog.defaultTheme
     private var isFocusedState = false
     private var showRingState = false
+    private var isRemoteState = false
     private var headerVisible = true
     private var contentPadding: CGFloat = 8
     private var backgroundOpacity: Double = 1.0
@@ -594,6 +928,7 @@ final class PaneCardView: NSView {
         contentContainer.addSubview(surroundFillView)
         contentContainer.addSubview(header)
         contentContainer.addSubview(approvalBanner)
+        contentContainer.addSubview(loadingOverlay)
         contentContainer.addSubview(findBar)
         setUpJumpToBottomPill()
         contentContainer.addSubview(jumpToBottomGlass)
@@ -665,8 +1000,8 @@ final class PaneCardView: NSView {
         guard terminalView !== view else { return }
         terminalView?.removeFromSuperview()
         terminalView = view
-        // Keep findBar and jumpToBottomGlass above the Metal surface.
-        contentContainer.addSubview(view, positioned: .below, relativeTo: findBar)
+        // Keep loadingOverlay, findBar, and jumpToBottomGlass above the Metal surface.
+        contentContainer.addSubview(view, positioned: .below, relativeTo: loadingOverlay)
         layOutChildren()
     }
 
@@ -692,6 +1027,7 @@ final class PaneCardView: NSView {
             .withAlphaComponent(CGFloat(clamped)).cgColor
         header.applyTheme(theme)
         approvalBanner.configure(requests: pendingPermissions, theme: theme)
+        loadingOverlay.applyTheme(theme)
         findBar.applyTheme(theme)
         jumpToBottomGlass.tintColor = theme.sidebarBackgroundNSColor.withAlphaComponent(theme.isDark ? 0.72 : 0.88)
         jumpToBottomButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.92)
@@ -733,11 +1069,21 @@ final class PaneCardView: NSView {
         animationStyle = style
     }
 
+    func setRemote(_ isRemote: Bool) {
+        guard isRemoteState != isRemote else { return }
+        isRemoteState = isRemote
+        updateBorderAppearance(animated: window != nil && animationStyle.isEnabled)
+    }
+
+    func setPending(_ isPending: Bool, hostName: String?) {
+        loadingOverlay.setPending(isPending, hostName: hostName, animated: window != nil && animationStyle.isEnabled)
+    }
+
     func setFocused(_ focused: Bool, showRing: Bool) {
         let changed = isFocusedState != focused || showRingState != showRing
         isFocusedState = focused
         showRingState = showRing
-        header.setEmphasized(!showRing || focused, showFocusBar: false)
+        header.setEmphasized(!showRing || focused, showFocusBar: isRemoteState && focused && !showRing)
         updateBorderAppearance(animated: changed && window != nil && animationStyle.isEnabled)
     }
 
@@ -747,10 +1093,26 @@ final class PaneCardView: NSView {
     }
 
     private func updateBorderAppearance(animated: Bool = false) {
-        let targetWidth: CGFloat = (showRingState && isFocusedState) ? 1.5 : 1.0
-        let targetColor: CGColor = (showRingState && isFocusedState)
-            ? theme.focusRingColor.cgColor
-            : theme.cardBorderColor.cgColor
+        let targetWidth: CGFloat
+        let targetColor: CGColor
+        if isRemoteState {
+            let remoteAccent = PaneHeaderView.remoteAccentColor
+            if showRingState && isFocusedState {
+                targetWidth = 1.5
+                targetColor = remoteAccent.withAlphaComponent(0.88).cgColor
+            } else if isFocusedState {
+                targetWidth = 1.25
+                targetColor = remoteAccent.withAlphaComponent(0.50).cgColor
+            } else {
+                targetWidth = 1.0
+                targetColor = remoteAccent.withAlphaComponent(0.24).cgColor
+            }
+        } else {
+            targetWidth = (showRingState && isFocusedState) ? 1.5 : 1.0
+            targetColor = (showRingState && isFocusedState)
+                ? theme.focusRingColor.cgColor
+                : theme.cardBorderColor.cgColor
+        }
 
         if animated, let containerLayer = contentContainer.layer {
             let duration = 0.14 * animationStyle.durationMultiplier
@@ -830,6 +1192,12 @@ final class PaneCardView: NSView {
             width: max(0, bounds.width - padX * 2),
             height: terminalHeight
         )
+        loadingOverlay.frame = NSRect(
+            x: 0,
+            y: 0,
+            width: bounds.width,
+            height: max(0, bounds.height - topChromeHeight)
+        )
         layOutFloatingOverlays()
         updateSurroundMask()
     }
@@ -885,5 +1253,155 @@ final class PaneCardView: NSView {
         }
         surroundMask.frame = bounds
         surroundMask.path = path
+    }
+}
+
+/// Animated Liquid Glass shimmer + spinner overlay displayed inside an
+/// optimistic remote pane while the remote `aimd` spawns the PTY (~50–200 ms).
+@MainActor
+private final class PaneLoadingOverlayView: NSView {
+    private let shimmerLayer = CAGradientLayer()
+    private let pillGlass = NSGlassEffectView()
+    private let spinner = NSProgressIndicator()
+    private let label = NSTextField(labelWithString: "")
+    private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
+    private var isPendingState = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        isHidden = true
+        alphaValue = 0
+
+        shimmerLayer.startPoint = CGPoint(x: 0.0, y: 0.25)
+        shimmerLayer.endPoint = CGPoint(x: 1.0, y: 0.75)
+        shimmerLayer.locations = [0.0, 0.5, 1.0]
+        layer?.addSublayer(shimmerLayer)
+
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [spinner, label])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 13)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let pillContent = NSView()
+        pillContent.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: pillContent.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: pillContent.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: pillContent.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: pillContent.bottomAnchor),
+        ])
+
+        pillGlass.cornerRadius = 11
+        pillGlass.contentView = pillContent
+        pillGlass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(pillGlass)
+        NSLayoutConstraint.activate([
+            pillGlass.centerXAnchor.constraint(equalTo: centerXAnchor),
+            pillGlass.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pillGlass.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -24),
+        ])
+
+        applyTheme(activeTheme)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("PaneLoadingOverlayView is created in code")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shimmerLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        activeTheme = theme
+        let accent = PaneHeaderView.remoteAccentColor
+        let baseAlpha: CGFloat = theme.isDark ? 0.04 : 0.03
+        let highlightAlpha: CGFloat = theme.isDark ? 0.14 : 0.10
+        shimmerLayer.colors = [
+            accent.withAlphaComponent(baseAlpha).cgColor,
+            accent.withAlphaComponent(highlightAlpha).cgColor,
+            accent.withAlphaComponent(baseAlpha).cgColor,
+        ]
+        pillGlass.tintColor = accent.withAlphaComponent(theme.isDark ? 0.16 : 0.12)
+        label.textColor = theme.foregroundNSColor.withAlphaComponent(0.86)
+    }
+
+    func setPending(_ isPending: Bool, hostName: String?, animated: Bool) {
+        if let hostName, !hostName.isEmpty {
+            label.stringValue = "Opening on \(hostName)…"
+        } else {
+            label.stringValue = "Opening remote pane…"
+        }
+        guard isPendingState != isPending else { return }
+        isPendingState = isPending
+
+        if isPending {
+            isHidden = false
+            spinner.startAnimation(nil)
+            startShimmerAnimation()
+            if animated {
+                alphaValue = 0
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.14
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    animator().alphaValue = 1
+                }
+            } else {
+                alphaValue = 1
+            }
+        } else {
+            stopShimmerAnimation()
+            if animated {
+                NSAnimationContext.runAnimationGroup({ context in
+                    context.duration = 0.14
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    animator().alphaValue = 0
+                }, completionHandler: { [weak self] in
+                    Task { @MainActor in
+                        guard let self, !self.isPendingState else { return }
+                        self.spinner.stopAnimation(nil)
+                        self.isHidden = true
+                    }
+                })
+            } else {
+                spinner.stopAnimation(nil)
+                alphaValue = 0
+                isHidden = true
+            }
+        }
+    }
+
+    private func startShimmerAnimation() {
+        shimmerLayer.removeAnimation(forKey: "aimRemoteShimmer")
+        let anim = CABasicAnimation(keyPath: "locations")
+        anim.fromValue = [-0.8, -0.4, 0.0]
+        anim.toValue = [1.0, 1.4, 1.8]
+        anim.duration = 1.15
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        anim.repeatCount = .infinity
+        shimmerLayer.add(anim, forKey: "aimRemoteShimmer")
+    }
+
+    private func stopShimmerAnimation() {
+        shimmerLayer.removeAnimation(forKey: "aimRemoteShimmer")
     }
 }

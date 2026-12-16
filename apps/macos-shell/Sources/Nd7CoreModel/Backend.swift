@@ -224,6 +224,57 @@ public protocol Nd7Backend: AnyObject {
     func subscribeToOutput(
         of block: BlockID, handler: @escaping (Data) -> Void
     ) -> OutputSubscription
+
+    // MARK: - Remote Hosts (Aim Roam Edge Hub)
+
+    /// Known remote hosts (configured, active, and discovered from `~/.ssh/config`).
+    var remoteHosts: [RemoteHostInfo] { get }
+
+    /// Live per-block link status updates (`0x08 FRAME_LINK_STATUS`) for remote panes.
+    var blockLinkStatus: [BlockID: RemoteHostLinkStatus] { get }
+
+    /// Triggers an asynchronous refresh of `remoteHosts` from local `aimd`.
+    func refreshRemoteHosts()
+
+    /// Connects (or reconnects) a remote host via local `aimd` Edge Hub.
+    func connectRemoteHost(
+        _ host: String,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
+    )
+
+    /// Disconnects a remote host cleanly without stopping its remote `aimd`.
+    func disconnectRemoteHost(_ host: String)
+
+    /// Triggers an immediate path probe / Tier-1 QUIC socket migration on `host`.
+    func probeRemoteHost(
+        _ host: String,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
+    )
+
+    /// Persists a named remote host entry in `~/.config/aim/hosts.toml`.
+    func addRemoteHost(
+        name: String,
+        sshTarget: String,
+        autoconnect: Bool,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
+    )
+
+    /// Disconnects and removes a persisted remote host from `hosts.toml`.
+    func removeRemoteHost(_ name: String)
+
+    /// Creates a new session on a specific host (`nil` = `This Mac`).
+    @discardableResult
+    func createSession(
+        onHost host: String?,
+        label: String,
+        workingDirectory: String,
+        launch: PaneLaunchSpec
+    ) -> SessionID
+
+    /// When an optimistic pending remote window resolves to its real server
+    /// `WindowID`, returns and consumes the replacement so the UI keeps the
+    /// newly opened remote window selected seamlessly.
+    func consumeReplacedWindowID(for windowID: WindowID) -> WindowID?
 }
 
 public extension Nd7Backend {
@@ -268,4 +319,59 @@ public extension Nd7Backend {
     func moveWindow(_ window: WindowID, toSession targetSession: SessionID, atIndex index: Int?) {}
 
     func swapBlocks(_ a: BlockID, _ b: BlockID, in window: WindowID) {}
+
+    var remoteHosts: [RemoteHostInfo] { [] }
+    var blockLinkStatus: [BlockID: RemoteHostLinkStatus] { [:] }
+    func refreshRemoteHosts() {}
+    func connectRemoteHost(
+        _ host: String,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        completion?(.failure(Nd7dWireError.invalidData("remote hosts unavailable on local backend")))
+    }
+    func disconnectRemoteHost(_ host: String) {}
+    func probeRemoteHost(
+        _ host: String,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        completion?(.failure(Nd7dWireError.invalidData("remote hosts unavailable on local backend")))
+    }
+    func addRemoteHost(
+        name: String,
+        sshTarget: String,
+        autoconnect: Bool = false,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        completion?(.failure(Nd7dWireError.invalidData("remote hosts unavailable on local backend")))
+    }
+    func removeRemoteHost(_ name: String) {}
+    func consumeReplacedWindowID(for windowID: WindowID) -> WindowID? { nil }
+
+    @discardableResult
+    func createSession(
+        onHost host: String?,
+        label: String,
+        workingDirectory: String,
+        launch: PaneLaunchSpec
+    ) -> SessionID {
+        createSession(label: label, workingDirectory: workingDirectory, launch: launch)
+    }
+
+    /// Returns the remote host metadata owning `session`, or `nil` for local sessions.
+    func hostInfo(for session: Session) -> RemoteHostInfo? {
+        guard let host = session.host else { return nil }
+        return remoteHosts.first { $0.name == host }
+    }
+
+    /// Returns the remote host metadata owning `block`, or `nil` for local blocks.
+    func hostInfo(forBlock block: BlockID) -> RemoteHostInfo? {
+        for session in sessions {
+            guard let host = session.host else { continue }
+            if session.windows.contains(where: { $0.blocks[block] != nil }) {
+                return remoteHosts.first { $0.name == host }
+                    ?? RemoteHostInfo(name: host, sshTarget: host, state: .connected)
+            }
+        }
+        return nil
+    }
 }

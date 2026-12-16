@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -15,20 +15,23 @@ use nd7_proto::{
     PROTOCOL_VERSION,
     control::{ErrorCode, EventFrame, MAX_CONTROL_FRAME_BYTES, Request, Response, RpcError},
     data::{
-        FRAME_INPUT, FRAME_PTY_OUTPUT, FRAME_RESIZE, FRAME_VT_SNAPSHOT, MAX_DATA_FRAME_BYTES,
-        ResizePayload, encode_data_header,
+        FRAME_INPUT, FRAME_PTY_OUTPUT, FRAME_PTY_OUTPUT_ZSTD, FRAME_RESIZE, FRAME_VT_SNAPSHOT,
+        FRAME_VT_SNAPSHOT_ZSTD, FRAME_VT_VIEWPORT_ZSTD, MAX_DATA_FRAME_BYTES, ResizePayload,
+        ZSTD_OUTPUT_THRESHOLD_BYTES, compress_frame_payload, encode_data_header,
     },
     id::{BlockId, SessionId},
     methods::{
         BlockCaptureParams, BlockCloseParams, BlockInputParams, BlockReportStatusParams,
         BlockRespawnParams, BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability,
         DataAttachParams, DataAttachResult, GrantListParams, GrantModifyParams, HelpAllResult,
-        ServerStopResult, ServerVersionResult, ServerWhoamiResult, SessionAttachParams,
-        SessionAttachResult, SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams,
-        SessionDestroyResult, SessionFocusBlockParams, SessionFocusDirectionParams,
-        SessionNewSplitParams, SessionNewWindowParams, SessionReorderParams,
-        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams,
-        SessionZoomBlockParams, WindowMoveParams, WindowSetLabelParams, all_method_docs,
+        HostAddParams, HostRemoveParams, HostSessionsParams, HostTargetParams,
+        RemoteIssueTicketParams, ServerStopResult, ServerVersionResult, ServerWhoamiResult,
+        SessionAttachParams, SessionAttachResult, SessionCloseWindowParams, SessionCreateParams,
+        SessionDestroyParams, SessionDestroyResult, SessionFocusBlockParams,
+        SessionFocusDirectionParams, SessionNewSplitParams, SessionNewWindowParams,
+        SessionReorderParams, SessionResizePaneParams, SessionSetLabelParams,
+        SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams, WindowMoveParams,
+        WindowSetLabelParams, all_method_docs,
     },
     permissions::{
         PermissionCancelParams, PermissionIssueDelegateTokenParams, PermissionListParams,
@@ -39,18 +42,24 @@ use nd7_proto::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     sync::{broadcast, mpsc},
 };
 
 use crate::{
-    peer::{current_uid, is_descendant_of_verified, peer_cred},
+    peer::{PeerCred, current_uid, is_descendant_of_verified, peer_cred},
     state::{Principal, ServerState},
 };
 
 /// Maximum batched bytes coalesced into a single `0x01` data-plane frame.
 const DATA_BATCH_MAX_BYTES: usize = 256 * 1024;
+/// Backlog threshold (bytes) above which a `remote_pacing` stream switches to viewport-only resync.
+const REMOTE_PACING_LAG_BYTES: usize = 64 * 1024;
+/// Write duration above which a `remote_pacing` stream treats the link as congested.
+const REMOTE_PACING_STALL_THRESHOLD: Duration = Duration::from_millis(200);
+/// Minimum interval between viewport-only congestion resync frames (max 4 Hz).
+const REMOTE_PACING_VIEWPORT_COOLDOWN: Duration = Duration::from_millis(250);
 
 /// Which listener socket accepted a peer connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +200,9 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
     let mut proc_poll = tokio::time::interval(std::time::Duration::from_millis(400));
     proc_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Start Aim Roam Edge Hub background tasks (wake/IP watcher, autoconnect, idle reaper).
+    state.remote_hub.start_background_tasks();
+
     // Background F6 expiry task: times out pending requests past deadline,
     // revokes expired TTL grants, and unlinks expired unused `once` grants.
     let expiry_state = Arc::clone(&state);
@@ -244,13 +256,26 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
     }
 
     expiry_task.abort();
+    state.remote_hub.shutdown().await;
+    let _ = state.quic_server.revoke_all();
     state.shutdown_all_blocks();
     listeners.unlink_sockets();
     Ok(())
 }
 
+/// Serves an already-authenticated owner stream (e.g. from a remote QUIC stream
+/// or `yamux` SSH-stdio bridge) through the exact same control/event/data plane
+/// used by `owner.sock`.
+pub async fn handle_owner_stream<S>(stream: S, state: Arc<ServerState>, uid: u32) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let cred = PeerCred { uid, pid: None };
+    handle_stream(stream, SocketKind::Owner, cred, state).await
+}
+
 async fn handle_connection(
-    mut stream: UnixStream,
+    stream: UnixStream,
     socket_kind: SocketKind,
     expected_uid: u32,
     state: Arc<ServerState>,
@@ -260,7 +285,18 @@ async fn handle_connection(
     if cred.uid != expected_uid {
         return Ok(());
     }
+    handle_stream(stream, socket_kind, cred, state).await
+}
 
+async fn handle_stream<S>(
+    mut stream: S,
+    socket_kind: SocketKind,
+    cred: PeerCred,
+    state: Arc<ServerState>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut frame_buf = Vec::with_capacity(4096);
     let Some(first_req) = read_control_request(&mut stream, &mut frame_buf).await? else {
         return Ok(());
@@ -281,13 +317,43 @@ async fn handle_connection(
         }
     };
 
+    // Strict owner-only enforcement for remote host routing (no lateral movement by sandboxed blocks).
+    if first_req.host.is_some() && principal != Principal::Owner {
+        let err = RpcError::new(
+            ErrorCode::PermissionDenied,
+            "remote host routing is only permitted for owner principals",
+        );
+        state.audit.record_api_call(
+            Some(principal),
+            &first_req.method,
+            &first_req.params,
+            err.code.as_str(),
+        );
+        let _ = write_control_response(&mut stream, &Response::err(first_req.id, err)).await;
+        return Ok(());
+    }
+
     // Data plane upgrade on `data.attach`.
     if first_req.method == "data.attach" {
+        if let Some(host) = first_req
+            .host
+            .as_deref()
+            .filter(|h| !h.is_empty() && *h != "local")
+            .map(ToOwned::to_owned)
+        {
+            return crate::remote::splicer::proxy_remote_data_attach(
+                stream,
+                host,
+                first_req,
+                Arc::clone(&state.remote_hub),
+            )
+            .await;
+        }
         return handle_data_plane(stream, first_req, principal, state).await;
     }
 
     // Control plane connection (supports interleaved requests + `session.attach` events).
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
 
     let writer_task = tokio::spawn(async move {
@@ -299,7 +365,11 @@ async fn handle_connection(
             if writer.write_all(&frame).await.is_err() {
                 break;
             }
+            if writer.flush().await.is_err() {
+                break;
+            }
         }
+        let _ = writer.shutdown().await;
     });
 
     let mut event_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -320,7 +390,53 @@ async fn handle_connection(
 
         if req.method == "session.attach" {
             let audit_params = req.params.clone();
-            if matches!(req_principal, Principal::ApproveDelegate(_)) {
+            let remote_host = req
+                .host
+                .as_deref()
+                .filter(|h| !h.is_empty() && *h != "local")
+                .map(ToOwned::to_owned);
+            if let Some(host) = remote_host {
+                if req_principal != Principal::Owner {
+                    let err = RpcError::new(
+                        ErrorCode::PermissionDenied,
+                        "remote host routing is only permitted for owner principals",
+                    );
+                    state.audit.record_api_call(
+                        Some(req_principal),
+                        "session.attach",
+                        &audit_params,
+                        err.code.as_str(),
+                    );
+                    let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
+                } else {
+                    match parse_params::<SessionAttachParams>(req.params) {
+                        Ok(params) => {
+                            if let Some(handle) = event_task.take() {
+                                handle.abort();
+                            }
+                            match state
+                                .remote_hub
+                                .forward_session_attach(&host, req.id, params, out_tx.clone())
+                                .await
+                            {
+                                Ok((resp, handle)) => {
+                                    if send_json(&out_tx, &resp).await.is_err() {
+                                        handle.abort();
+                                        break;
+                                    }
+                                    event_task = Some(handle);
+                                }
+                                Err(err) => {
+                                    let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
+                        }
+                    }
+                }
+            } else if matches!(req_principal, Principal::ApproveDelegate(_)) {
                 let err = RpcError::new(
                     ErrorCode::PermissionDenied,
                     "approve delegate token is not permitted to call `session.attach`",
@@ -389,7 +505,16 @@ async fn handle_connection(
                                                 break;
                                             }
                                         }
-                                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                        Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                                            let resync_ev = EventFrame {
+                                                seq: ev_state.current_seq(),
+                                                event: "server.resync_required".to_owned(),
+                                                payload: serde_json::json!({ "dropped": dropped }),
+                                            };
+                                            if send_json(&ev_tx, &resync_ev).await.is_err() {
+                                                break;
+                                            }
+                                        }
                                         Err(broadcast::error::RecvError::Closed) => break,
                                     }
                                 }
@@ -410,8 +535,36 @@ async fn handle_connection(
         } else {
             let method = req.method.clone();
             let audit_params = req.params.clone();
-            let stop_after = method == "server.stop" && req_principal == Principal::Owner;
-            let resp = dispatch_rpc(req, req_principal, cred.uid, &state).await;
+            let is_remote = req
+                .host
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && h != "local");
+            if is_remote && req_principal != Principal::Owner {
+                let err = RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "remote host routing is only permitted for owner principals",
+                );
+                state.audit.record_api_call(
+                    Some(req_principal),
+                    &method,
+                    &audit_params,
+                    err.code.as_str(),
+                );
+                let _ = send_json(&out_tx, &Response::err(req.id, err)).await;
+                current_req = read_control_request(&mut reader, &mut frame_buf)
+                    .await
+                    .unwrap_or_default();
+                continue;
+            }
+            // Guard: `server.stop` with a remote `host` stops the REMOTE daemon, never local `aimd`.
+            let stop_after =
+                !is_remote && method == "server.stop" && req_principal == Principal::Owner;
+            let resp = if is_remote {
+                let target_host = req.host.clone().unwrap_or_default();
+                state.remote_hub.forward_rpc(&target_host, req).await
+            } else {
+                dispatch_rpc(req, req_principal, cred.uid, &state).await
+            };
             let result_code = match &resp.error {
                 None => "ok",
                 Some(e) => e.code.as_str(),
@@ -421,8 +574,12 @@ async fn handle_connection(
                 .record_api_call(Some(req_principal), &method, &audit_params, result_code);
             let _ = send_json(&out_tx, &resp).await;
             if stop_after {
+                // Flush the `server.stop` response to the client (including QUIC/yamux
+                // remote callers) before tearing down listeners and QUIC endpoints.
+                drop(out_tx);
+                let _ = writer_task.await;
                 state.trigger_shutdown();
-                break;
+                return Ok(());
             }
         }
 
@@ -526,12 +683,15 @@ fn authenticate(
     }
 }
 
-async fn handle_data_plane(
-    mut stream: UnixStream,
+async fn handle_data_plane<S>(
+    mut stream: S,
     req: Request,
     principal: Principal,
     state: Arc<ServerState>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let audit_params = req.params.clone();
     let params = match parse_params::<DataAttachParams>(req.params) {
         Ok(p) => p,
@@ -570,7 +730,38 @@ async fn handle_data_plane(
     // handshake; `last_seq` deduplicates any chunks already captured in `snapshot`.
     let mut output_rx = rt.subscribe_output();
     let (cols, rows) = rt.dims();
-    let (snapshot, mut last_seq) = rt.snapshot_vt_with_seq();
+    let accept_zstd = params.accept_zstd;
+    let remote_pacing = params.remote_pacing;
+
+    let (initial_frame_type, initial_payload, mut last_seq, delta_resumed) = if let Some(req_seq) =
+        params.last_seq
+        && let Some((delta_chunks, cur_seq)) = rt.replay_since(req_seq)
+    {
+        let total_delta: usize = delta_chunks.iter().map(|c| c.len()).sum();
+        let mut joined = Vec::with_capacity(total_delta);
+        for c in delta_chunks {
+            joined.extend_from_slice(&c);
+        }
+        if accept_zstd && joined.len() >= ZSTD_OUTPUT_THRESHOLD_BYTES {
+            match compress_frame_payload(&joined) {
+                Ok(z) if z.len() < joined.len() => (FRAME_PTY_OUTPUT_ZSTD, z, cur_seq, true),
+                _ => (FRAME_PTY_OUTPUT, joined, cur_seq, true),
+            }
+        } else {
+            (FRAME_PTY_OUTPUT, joined, cur_seq, true)
+        }
+    } else if accept_zstd {
+        match rt.snapshot_vt_zstd_with_seq(false) {
+            Ok((z, seq)) => (FRAME_VT_SNAPSHOT_ZSTD, z.to_vec(), seq, false),
+            Err(_) => {
+                let (snap, seq) = rt.snapshot_vt_with_seq();
+                (FRAME_VT_SNAPSHOT, snap, seq, false)
+            }
+        }
+    } else {
+        let (snap, seq) = rt.snapshot_vt_with_seq();
+        (FRAME_VT_SNAPSHOT, snap, seq, false)
+    };
 
     let ack = Response::ok(
         req.id,
@@ -578,21 +769,45 @@ async fn handle_data_plane(
             block: params.block,
             cols,
             rows,
+            snapshot_seq: last_seq,
+            delta_resumed,
         })
         .expect("serializes"),
     );
     write_control_response(&mut stream, &ack).await?;
-    write_data_frame_async(&mut stream, FRAME_VT_SNAPSHOT, &snapshot).await?;
+    write_data_frame_async(&mut stream, initial_frame_type, &initial_payload).await?;
 
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let rt_in = Arc::clone(&rt);
     let rt_out = Arc::clone(&rt);
     let block_id = params.block;
 
-    // Server -> client: batched 0x01 PTY output frames with automatic 0x04
-    // resync snapshots on broadcast lag (never silently dropping VT bytes).
+    // Server -> client: batched 0x01/0x06 PTY output frames with automatic 0x04/0x05
+    // resync on broadcast lag, plus 0x07 viewport-only congestion pacing (<= 4 Hz)
+    // when `remote_pacing` is active over slow WAN/cellular links.
     let out_task = tokio::spawn(async move {
         let mut batch: Vec<Bytes> = Vec::with_capacity(16);
+        let mut last_viewport_resync: Option<Instant> = None;
+        let mut congested = false;
+
+        let send_resync = |rt_out: &Arc<crate::pty::BlockRuntime>,
+                           use_viewport: bool,
+                           accept_zstd: bool|
+         -> (u8, Vec<u8>, u64) {
+            if use_viewport {
+                if accept_zstd && let Ok((z, seq)) = rt_out.snapshot_viewport_zstd_with_seq() {
+                    return (FRAME_VT_VIEWPORT_ZSTD, z.to_vec(), seq);
+                }
+                let (raw, seq) = rt_out.snapshot_viewport_vt_with_seq();
+                return (FRAME_VT_SNAPSHOT, raw, seq);
+            }
+            if accept_zstd && let Ok((z, seq)) = rt_out.snapshot_vt_zstd_with_seq(true) {
+                return (FRAME_VT_SNAPSHOT_ZSTD, z.to_vec(), seq);
+            }
+            let (raw, seq) = rt_out.snapshot_resync_vt_with_seq();
+            (FRAME_VT_SNAPSHOT, raw, seq)
+        };
+
         loop {
             let first = match output_rx.recv().await {
                 Ok((seq, chunk)) => {
@@ -603,9 +818,21 @@ async fn handle_data_plane(
                     chunk
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let (resync_payload, snap_seq) = rt_out.snapshot_resync_vt_with_seq();
+                    if remote_pacing {
+                        if let Some(prev) = last_viewport_resync {
+                            let elapsed = prev.elapsed();
+                            if elapsed < REMOTE_PACING_VIEWPORT_COOLDOWN {
+                                tokio::time::sleep(REMOTE_PACING_VIEWPORT_COOLDOWN - elapsed).await;
+                            }
+                        }
+                        while let Ok((s, _)) = output_rx.try_recv() {
+                            last_seq = last_seq.max(s);
+                        }
+                        last_viewport_resync = Some(Instant::now());
+                    }
+                    let (ft, payload, snap_seq) = send_resync(&rt_out, remote_pacing, accept_zstd);
                     last_seq = snap_seq;
-                    if write_data_frame_async(&mut writer, FRAME_VT_SNAPSHOT, &resync_payload)
+                    if write_data_frame_async(&mut writer, ft, &payload)
                         .await
                         .is_err()
                     {
@@ -639,33 +866,74 @@ async fn handle_data_plane(
                 }
             }
 
-            if lagged_in_batch {
-                let (resync_payload, snap_seq) = rt_out.snapshot_resync_vt_with_seq();
+            let over_pacing_budget =
+                remote_pacing && (congested || total_len > REMOTE_PACING_LAG_BYTES);
+            if lagged_in_batch || over_pacing_budget {
+                if remote_pacing {
+                    if let Some(prev) = last_viewport_resync {
+                        let elapsed = prev.elapsed();
+                        if elapsed < REMOTE_PACING_VIEWPORT_COOLDOWN {
+                            tokio::time::sleep(REMOTE_PACING_VIEWPORT_COOLDOWN - elapsed).await;
+                        }
+                    }
+                    // Drain any chunks queued during cooldown so snapshot reflects latest state.
+                    loop {
+                        match output_rx.try_recv() {
+                            Ok((s, _)) => last_seq = last_seq.max(s),
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    last_viewport_resync = Some(Instant::now());
+                }
+                let (ft, payload, snap_seq) = send_resync(&rt_out, remote_pacing, accept_zstd);
                 last_seq = snap_seq;
-                if write_data_frame_async(&mut writer, FRAME_VT_SNAPSHOT, &resync_payload)
+                let started = Instant::now();
+                if write_data_frame_async(&mut writer, ft, &payload)
                     .await
                     .is_err()
                 {
                     break;
                 }
+                congested = remote_pacing && started.elapsed() >= REMOTE_PACING_STALL_THRESHOLD;
                 continue;
             }
 
-            let Ok(header) = encode_data_header(FRAME_PTY_OUTPUT, total_len) else {
-                break;
-            };
-            if writer.write_all(&header).await.is_err() {
-                break;
-            }
-            let mut failed = false;
-            for chunk in &batch {
-                if writer.write_all(chunk).await.is_err() {
-                    failed = true;
+            let started = Instant::now();
+            if accept_zstd && total_len >= ZSTD_OUTPUT_THRESHOLD_BYTES {
+                let mut joined = Vec::with_capacity(total_len);
+                for chunk in &batch {
+                    joined.extend_from_slice(chunk);
+                }
+                let write_res = match compress_frame_payload(&joined) {
+                    Ok(z) if z.len() < joined.len() => {
+                        write_data_frame_async(&mut writer, FRAME_PTY_OUTPUT_ZSTD, &z).await
+                    }
+                    _ => write_data_frame_async(&mut writer, FRAME_PTY_OUTPUT, &joined).await,
+                };
+                if write_res.is_err() {
+                    break;
+                }
+            } else {
+                let Ok(header) = encode_data_header(FRAME_PTY_OUTPUT, total_len) else {
+                    break;
+                };
+                if writer.write_all(&header).await.is_err() {
+                    break;
+                }
+                let mut failed = false;
+                for chunk in &batch {
+                    if writer.write_all(chunk).await.is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed {
                     break;
                 }
             }
-            if failed {
-                break;
+            if remote_pacing {
+                congested = started.elapsed() >= REMOTE_PACING_STALL_THRESHOLD;
             }
         }
     });
@@ -736,6 +1004,15 @@ async fn dispatch_rpc(
             protocol_version: PROTOCOL_VERSION,
             pid: std::process::id(),
             audit_session_id: Some(state.audit.session_id().to_owned()),
+            os: Some(std::env::consts::OS.to_owned()),
+            arch: Some(std::env::consts::ARCH.to_owned()),
+            sandbox_backend: Some(if cfg!(target_os = "macos") {
+                "seatbelt".to_owned()
+            } else {
+                "none".to_owned()
+            }),
+            quic_supported: Some(true),
+            linger_enabled: detect_linux_linger(),
         }),
         "server.whoami" => to_val(ServerWhoamiResult {
             principal: principal.to_info(),
@@ -874,6 +1151,147 @@ async fn dispatch_rpc(
             parse_params::<PermissionIssueDelegateTokenParams>(req.params)
                 .and_then(|p| state.permission_issue_delegate_token(principal, p))
                 .and_then(to_val)
+        }
+        "host.list" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "host.list is only permitted on owner.sock",
+                ))
+            } else {
+                to_val(state.remote_hub.host_list().await)
+            }
+        }
+        "host.add" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "host.add is only permitted on owner.sock",
+                ))
+            } else {
+                match parse_params::<HostAddParams>(req.params) {
+                    Ok(p) => state.remote_hub.host_add(p).await.and_then(to_val),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "host.remove" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "host.remove is only permitted on owner.sock",
+                ))
+            } else {
+                match parse_params::<HostRemoveParams>(req.params) {
+                    Ok(p) => state.remote_hub.host_remove(p).await.and_then(to_val),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "host.connect" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "host.connect is only permitted on owner.sock",
+                ))
+            } else {
+                match parse_params::<HostTargetParams>(req.params) {
+                    Ok(p) => state
+                        .remote_hub
+                        .connect_host(&p.host)
+                        .await
+                        .and_then(to_val),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "host.disconnect" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "host.disconnect is only permitted on owner.sock",
+                ))
+            } else {
+                match parse_params::<HostTargetParams>(req.params) {
+                    Ok(p) => state
+                        .remote_hub
+                        .disconnect_host(&p.host)
+                        .await
+                        .and_then(to_val),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "host.probe" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "host.probe is only permitted on owner.sock",
+                ))
+            } else {
+                match parse_params::<HostTargetParams>(req.params) {
+                    Ok(p) => state.remote_hub.probe_host(&p.host).await.and_then(to_val),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "host.doctor" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "host.doctor is only permitted on owner.sock",
+                ))
+            } else {
+                match parse_params::<HostTargetParams>(req.params) {
+                    Ok(p) => state.remote_hub.host_doctor(&p.host).await.and_then(to_val),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "host.sessions" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "host.sessions is only permitted on owner.sock",
+                ))
+            } else {
+                match parse_params::<HostSessionsParams>(req.params) {
+                    Ok(p) => {
+                        let local = p
+                            .include_local
+                            .then(|| state.session_list(principal).sessions);
+                        to_val(state.remote_hub.host_sessions(&p, local).await)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "remote.issue_ticket" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "remote.issue_ticket is only permitted on owner.sock",
+                ))
+            } else {
+                match parse_params::<RemoteIssueTicketParams>(req.params) {
+                    Ok(p) => state
+                        .quic_server
+                        .issue_ticket(Arc::clone(state), p.quic_port, p.ttl_secs)
+                        .map_err(|e| RpcError::new(ErrorCode::Internal, e))
+                        .and_then(to_val),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "remote.revoke_all" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "remote.revoke_all is only permitted on owner.sock",
+                ))
+            } else {
+                to_val(state.quic_server.revoke_all())
+            }
         }
         other => Err(RpcError::new(
             ErrorCode::MethodNotFound,
@@ -1070,6 +1488,23 @@ async fn read_data_frame_async<R: AsyncReadExt + Unpin>(
         reader.read_exact(buf).await?;
     }
     Ok(Some(header[4]))
+}
+
+/// Returns `Some(true|false)` on Linux indicating whether `systemd-logind`
+/// user lingering is enabled for the current user, and `None` on non-Linux OSes.
+pub fn detect_linux_linger() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        if !Path::new("/run/systemd/system").exists() {
+            return None;
+        }
+        let user = std::env::var("USER").ok().filter(|u| !u.is_empty())?;
+        Some(Path::new("/var/lib/systemd/linger").join(user).exists())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]

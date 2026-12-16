@@ -17,6 +17,8 @@ public final class Nd7dBackend: Nd7Backend {
     public private(set) var sessions: [Session] = []
     public private(set) var auditEntries: [AuditEntry] = []
     public private(set) var pendingPermissions: [PermissionRequest] = []
+    public private(set) var remoteHosts: [RemoteHostInfo] = []
+    public private(set) var blockLinkStatus: [BlockID: RemoteHostLinkStatus] = [:]
 
     /// Live `[sandbox]` configuration synced from `AppSettings` / `config.toml`.
     /// Controls default sandbox behavior for new shells, agents, and workspaces,
@@ -37,6 +39,8 @@ public final class Nd7dBackend: Nd7Backend {
 
     @ObservationIgnored private let controlClient: Nd7dControlClient
     @ObservationIgnored private var eventStream: Nd7dEventStream?
+    @ObservationIgnored private var remoteEventStreams: [String: Nd7dEventStream] = [:]
+    @ObservationIgnored private var remoteHostPollTask: Task<Void, Never>?
     @ObservationIgnored private let shellPath: String?
     @ObservationIgnored private var dataStreams: [BlockID: Nd7dDataStream] = [:]
     @ObservationIgnored private var listeners: [Listener] = []
@@ -54,7 +58,36 @@ public final class Nd7dBackend: Nd7Backend {
     @ObservationIgnored private let refreshQueue = DispatchQueue(
         label: "dev.nd7.control.refresh", qos: .userInitiated
     )
+    @ObservationIgnored private let remoteRpcQueue = DispatchQueue(
+        label: "dev.nd7.control.remote", qos: .userInitiated, attributes: .concurrent
+    )
+    @ObservationIgnored private var replacedWindowIDs: [WindowID: WindowID] = [:]
+    @ObservationIgnored private var pendingSplits: [BlockID: (sessionID: SessionID, windowID: WindowID, anchorBlock: BlockID, axis: SplitAxis, block: Block)] = [:]
+    @ObservationIgnored private var pendingWindows: [WindowID: (sessionID: SessionID, window: Window)] = [:]
+    @ObservationIgnored private var pendingRemoteSessions: Set<SessionID> = []
+    @ObservationIgnored private var connectingDataStreams: Set<BlockID> = []
+    @ObservationIgnored private var connectingRemoteEventStreams: Set<String> = []
+    @ObservationIgnored private var pendingDataInput: [BlockID: Data] = [:]
     @ObservationIgnored private var disconnected = false
+
+    private static func isPendingID(_ raw: String) -> Bool {
+        raw.hasPrefix("pending-")
+    }
+
+    private nonisolated static func callEphemeral<Params: Encodable, Result: Decodable>(
+        socketPath: String,
+        method: String,
+        params: Params,
+        host: String?
+    ) throws -> Result {
+        let client = try Nd7dControlClient(socketPath: socketPath)
+        defer { client.close() }
+        return try client.call(method, params: params, host: host)
+    }
+
+    public func consumeReplacedWindowID(for windowID: WindowID) -> WindowID? {
+        replacedWindowIDs.removeValue(forKey: windowID)
+    }
 
     private static let echoWindowSeconds: TimeInterval = 0.25
     private static let quietPeriodSeconds: TimeInterval = 1.5
@@ -114,6 +147,8 @@ public final class Nd7dBackend: Nd7Backend {
 
         try refreshAllSessionsSync()
         refreshPendingPermissionsAsync()
+        refreshRemoteHosts()
+        startRemoteHostPolling()
     }
 
     /// Cleanly disconnects control, event, and data sockets WITHOUT killing
@@ -123,6 +158,12 @@ public final class Nd7dBackend: Nd7Backend {
         disconnected = true
         eventReconnectTask?.cancel()
         eventReconnectTask = nil
+        remoteHostPollTask?.cancel()
+        remoteHostPollTask = nil
+        for stream in remoteEventStreams.values {
+            stream.stop()
+        }
+        remoteEventStreams.removeAll()
         for task in dataReconnectTasks.values {
             task.cancel()
         }
@@ -197,6 +238,16 @@ public final class Nd7dBackend: Nd7Backend {
     public func createSession(
         label: String, workingDirectory: String, launch: PaneLaunchSpec
     ) -> SessionID {
+        createSession(onHost: nil, label: label, workingDirectory: workingDirectory, launch: launch)
+    }
+
+    @discardableResult
+    public func createSession(
+        onHost host: String?,
+        label: String,
+        workingDirectory: String,
+        launch: PaneLaunchSpec
+    ) -> SessionID {
         struct Params: Encodable {
             let label: String?
             let argv: [String]?
@@ -205,21 +256,84 @@ public final class Nd7dBackend: Nd7Backend {
             let sandbox_policy: SandboxPolicyWire?
             let env: [String: String]?
         }
-        let cwd: String? = workingDirectory.isEmpty ? nil : workingDirectory
+        let isRemote = host != nil
+        let cwd: String? = (isRemote || workingDirectory.isEmpty) ? nil : workingDirectory
         let useSandbox = resolveSandboxDecision(launch: launch, cwd: cwd)
         let params = Params(
             label: label.isEmpty ? nil : label,
-            argv: resolvedArgv(for: launch),
+            argv: resolvedArgv(for: launch, isRemote: isRemote),
             cwd: cwd,
             no_sandbox: !useSandbox,
-            sandbox_policy: useSandbox ? SandboxPolicyWire(from: sandboxConfig.policy) : nil,
+            sandbox_policy: (useSandbox && !isRemote) ? SandboxPolicyWire(from: sandboxConfig.policy) : nil,
             env: launch.env.isEmpty ? nil : launch.env
         )
+        if let host {
+            let placeholderSessionID = SessionID(rawValue: "pending-sess-\(UUID().uuidString)")
+            let placeholderWindowID = WindowID(rawValue: "pending-win-\(UUID().uuidString)")
+            let placeholderBlockID = BlockID(rawValue: "pending-blk-\(UUID().uuidString)")
+            let placeholderBlock = Block(
+                id: placeholderBlockID,
+                label: "Opening on \(host)…",
+                workingDirectory: "",
+                program: launch.program,
+                isPending: true
+            )
+            let placeholderWindow = Window(
+                id: placeholderWindowID,
+                label: label.isEmpty ? "Shell" : label,
+                layout: .leaf(placeholderBlockID),
+                blocks: [placeholderBlockID: placeholderBlock],
+                focusedBlock: placeholderBlockID
+            )
+            let placeholderSession = Session(
+                id: placeholderSessionID,
+                label: label.isEmpty ? "Session \(sessions.filter { $0.host == host }.count + 1)" : label,
+                windows: [placeholderWindow],
+                host: host
+            )
+            pendingRemoteSessions.insert(placeholderSessionID)
+            sessions.append(placeholderSession)
+
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let res: Nd7dSessionCreateResult = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "session.create",
+                        params: params,
+                        host: host
+                    )
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.pendingRemoteSessions.remove(placeholderSessionID)
+                            self.sessions.removeAll { $0.id == placeholderSessionID }
+                            if let firstWin = res.session.windows.first {
+                                self.replacedWindowIDs[placeholderWindowID] = WindowID(rawValue: firstWin.id)
+                            }
+                            self.upsertSessionView(res.session, host: host)
+                            self.refreshRemoteHosts()
+                        }
+                    }
+                } catch {
+                    fputs("aim: session.create failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.pendingRemoteSessions.remove(placeholderSessionID)
+                            self.sessions.removeAll { $0.id == placeholderSessionID }
+                        }
+                    }
+                }
+            }
+            return placeholderSessionID
+        }
+
         do {
             let res: Nd7dSessionCreateResult = try controlClient.call(
-                "session.create", params: params
+                "session.create", params: params, host: host
             )
-            upsertSessionView(res.session)
+            upsertSessionView(res.session, host: host)
             return SessionID(rawValue: res.session.id)
         } catch {
             fputs("aim: session.create failed: \(error.localizedDescription)\n", stderr)
@@ -253,28 +367,93 @@ public final class Nd7dBackend: Nd7Backend {
             let sandbox_policy: SandboxPolicyWire?
             let env: [String: String]?
         }
+        let targetHost = hostForSession(session)
+        let isRemote = targetHost != nil
         let explicitLabel: String? = (label.isEmpty || label == "Shell") ? nil : label
-        let cwd: String? = workingDirectory.isEmpty ? nil : workingDirectory
+        let cwd: String? = (isRemote && workingDirectory.hasPrefix(NSHomeDirectory()))
+            ? nil
+            : (workingDirectory.isEmpty ? nil : workingDirectory)
         let useSandbox = resolveSandboxDecision(launch: launch, cwd: cwd)
         let params = Params(
             session: session.rawValue,
             label: explicitLabel,
-            argv: resolvedArgv(for: launch),
+            argv: resolvedArgv(for: launch, isRemote: isRemote),
             cwd: cwd,
             focus: true,
             no_sandbox: !useSandbox,
-            sandbox_policy: useSandbox ? SandboxPolicyWire(from: sandboxConfig.policy) : nil,
+            sandbox_policy: (useSandbox && !isRemote) ? SandboxPolicyWire(from: sandboxConfig.policy) : nil,
             env: launch.env.isEmpty ? nil : launch.env
         )
+        if let targetHost {
+            guard !Self.isPendingID(session.rawValue),
+                  let sessionIdx = sessions.firstIndex(where: { $0.id == session })
+            else { return nil }
+
+            let placeholderWinID = WindowID(rawValue: "pending-win-\(UUID().uuidString)")
+            let placeholderBlkID = BlockID(rawValue: "pending-blk-\(UUID().uuidString)")
+            let placeholderBlock = Block(
+                id: placeholderBlkID,
+                label: "Opening on \(targetHost)…",
+                workingDirectory: "",
+                program: launch.program,
+                isPending: true
+            )
+            let placeholderWindow = Window(
+                id: placeholderWinID,
+                label: explicitLabel ?? "Shell",
+                layout: .leaf(placeholderBlkID),
+                blocks: [placeholderBlkID: placeholderBlock],
+                focusedBlock: placeholderBlkID
+            )
+            pendingWindows[placeholderWinID] = (sessionID: session, window: placeholderWindow)
+            sessions[sessionIdx].windows.append(placeholderWindow)
+
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let res: Nd7dSessionNewWindowResult = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "session.new_window",
+                        params: params,
+                        host: targetHost
+                    )
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.pendingWindows.removeValue(forKey: placeholderWinID)
+                            let realWinID = WindowID(rawValue: res.windowId)
+                            self.replacedWindowIDs[placeholderWinID] = realWinID
+                            if let explicitLabel {
+                                self.windowLabels[realWinID] = explicitLabel
+                            }
+                            self.upsertSessionView(res.session, host: targetHost)
+                        }
+                    }
+                } catch {
+                    fputs("aim: session.new_window failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.pendingWindows.removeValue(forKey: placeholderWinID)
+                            if let idx = self.sessions.firstIndex(where: { $0.id == session }) {
+                                self.sessions[idx].windows.removeAll { $0.id == placeholderWinID }
+                            }
+                        }
+                    }
+                }
+            }
+            return placeholderWinID
+        }
+
         do {
             let res: Nd7dSessionNewWindowResult = try controlClient.call(
-                "session.new_window", params: params
+                "session.new_window", params: params, host: targetHost
             )
             let winID = WindowID(rawValue: res.windowId)
             if let explicitLabel {
                 windowLabels[winID] = explicitLabel
             }
-            upsertSessionView(res.session)
+            upsertSessionView(res.session, host: targetHost)
             return winID
         } catch {
             fputs("aim: session.new_window failed: \(error.localizedDescription)\n", stderr)
@@ -299,24 +478,86 @@ public final class Nd7dBackend: Nd7Backend {
             let sandbox_policy: SandboxPolicyWire?
             let env: [String: String]?
         }
+        let targetHost = hostForBlock(block)
+        let isRemote = targetHost != nil
         let sourceCwd = currentBlock(block)?.workingDirectory
         let cwd: String? = (sourceCwd?.isEmpty == false ? sourceCwd : nil)
         let useSandbox = resolveSandboxDecision(launch: launch, cwd: cwd)
         let params = Params(
             block: block.rawValue,
             direction: axis == .horizontal ? "right" : "down",
-            argv: resolvedArgv(for: launch),
+            argv: resolvedArgv(for: launch, isRemote: isRemote),
             cwd: cwd,
             focus: true,
             no_sandbox: !useSandbox,
-            sandbox_policy: useSandbox ? SandboxPolicyWire(from: sandboxConfig.policy) : nil,
+            sandbox_policy: (useSandbox && !isRemote) ? SandboxPolicyWire(from: sandboxConfig.policy) : nil,
             env: launch.env.isEmpty ? nil : launch.env
         )
+        if let targetHost {
+            guard !Self.isPendingID(block.rawValue),
+                  let place = place(ofBlock: block)
+            else { return nil }
+
+            let sessionID = sessions[place.session].id
+            let windowID = sessions[place.session].windows[place.window].id
+            let placeholderBlkID = BlockID(rawValue: "pending-blk-\(UUID().uuidString)")
+            let placeholderBlock = Block(
+                id: placeholderBlkID,
+                label: "Opening on \(targetHost)…",
+                workingDirectory: sourceCwd ?? "",
+                program: launch.program,
+                isPending: true
+            )
+            sessions[place.session].windows[place.window].blocks[placeholderBlkID] = placeholderBlock
+            sessions[place.session].windows[place.window].layout =
+                sessions[place.session].windows[place.window].layout.splitting(
+                    block, with: placeholderBlkID, axis: axis
+                )
+            sessions[place.session].windows[place.window].focusedBlock = placeholderBlkID
+            sessions[place.session].windows[place.window].zoomedBlock = nil
+            pendingSplits[placeholderBlkID] = (
+                sessionID: sessionID,
+                windowID: windowID,
+                anchorBlock: block,
+                axis: axis,
+                block: placeholderBlock
+            )
+
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let res: Nd7dSessionNewSplitResult = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "session.new_split",
+                        params: params,
+                        host: targetHost
+                    )
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.pendingSplits.removeValue(forKey: placeholderBlkID)
+                            self.upsertSessionView(res.session, host: targetHost)
+                        }
+                    }
+                } catch {
+                    fputs("aim: session.new_split failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.pendingSplits.removeValue(forKey: placeholderBlkID)
+                            self.removeOptimisticBlock(placeholderBlkID)
+                        }
+                    }
+                }
+            }
+            return placeholderBlkID
+        }
+
         do {
             let res: Nd7dSessionNewSplitResult = try controlClient.call(
-                "session.new_split", params: params
+                "session.new_split", params: params, host: targetHost
             )
-            upsertSessionView(res.session)
+            upsertSessionView(res.session, host: targetHost)
             return BlockID(rawValue: res.blockId)
         } catch {
             fputs("aim: session.new_split failed: \(error.localizedDescription)\n", stderr)
@@ -332,6 +573,8 @@ public final class Nd7dBackend: Nd7Backend {
             let sandboxed: Bool
             let sandbox_policy: SandboxPolicyWire?
         }
+        let targetHost = hostForBlock(block)
+        let isRemote = targetHost != nil
         let sourceCwd = currentBlock(block)?.workingDirectory
         let cwd: String? = (sourceCwd?.isEmpty == false ? sourceCwd : nil)
         let params = Params(
@@ -339,12 +582,38 @@ public final class Nd7dBackend: Nd7Backend {
             cwd: cwd,
             no_sandbox: !sandboxed,
             sandboxed: sandboxed,
-            sandbox_policy: sandboxed ? SandboxPolicyWire(from: sandboxConfig.policy) : nil
+            sandbox_policy: (sandboxed && !isRemote) ? SandboxPolicyWire(from: sandboxConfig.policy) : nil
         )
+        if let targetHost {
+            let sockPath = socketPath
+            let sid = place(ofBlock: block).map { sessions[$0.session].id }
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let _: Nd7dBlockView = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "block.respawn",
+                        params: params,
+                        host: targetHost
+                    )
+                    if let sid {
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                self?.refreshSessionAsync(sid, host: targetHost)
+                            }
+                        }
+                    }
+                } catch {
+                    fputs("aim: block.respawn failed: \(error.localizedDescription)\n", stderr)
+                }
+            }
+            return
+        }
         do {
-            let _: Nd7dBlockView = try controlClient.call("block.respawn", params: params)
+            let _: Nd7dBlockView = try controlClient.call(
+                "block.respawn", params: params, host: targetHost
+            )
             if let place = place(ofBlock: block) {
-                refreshSessionAsync(sessions[place.session].id)
+                refreshSessionAsync(sessions[place.session].id, host: targetHost)
             }
         } catch {
             fputs("aim: block.respawn failed: \(error.localizedDescription)\n", stderr)
@@ -355,15 +624,54 @@ public final class Nd7dBackend: Nd7Backend {
         struct Params: Encodable {
             let block: String
         }
+        let targetHost = hostForBlock(block)
         closeDataStream(for: block)
+        blockLinkStatus.removeValue(forKey: block)
+        if Self.isPendingID(block.rawValue) {
+            pendingSplits.removeValue(forKey: block)
+            removeOptimisticBlock(block)
+            return
+        }
+        if let targetHost {
+            removeOptimisticBlock(block)
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let res: Nd7dBlockCloseResult = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "block.close",
+                        params: Params(block: block.rawValue),
+                        host: targetHost
+                    )
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            if res.sessionDestroyed {
+                                self.removeSession(containingBlock: block)
+                            } else if let view = res.session {
+                                self.upsertSessionView(view, host: targetHost)
+                            }
+                        }
+                    }
+                } catch {
+                    fputs("aim: block.close failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.refreshAllSessionsAsync(host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let res: Nd7dBlockCloseResult = try controlClient.call(
-                "block.close", params: Params(block: block.rawValue)
+                "block.close", params: Params(block: block.rawValue), host: targetHost
             )
             if res.sessionDestroyed {
                 removeSession(containingBlock: block)
             } else if let view = res.session {
-                upsertSessionView(view)
+                upsertSessionView(view, host: targetHost)
             }
         } catch {
             fputs("aim: block.close failed: \(error.localizedDescription)\n", stderr)
@@ -375,21 +683,71 @@ public final class Nd7dBackend: Nd7Backend {
             let session: String
             let window: String
         }
+        let targetHost = hostForSession(session)
         if let place = place(ofWindow: window) {
             for block in sessions[place.session].windows[place.window].layout.leaves {
                 closeDataStream(for: block)
+                blockLinkStatus.removeValue(forKey: block)
             }
         }
         windowLabels.removeValue(forKey: window)
+        if Self.isPendingID(window.rawValue) {
+            pendingWindows.removeValue(forKey: window)
+            if let idx = sessions.firstIndex(where: { $0.id == session }) {
+                sessions[idx].windows.removeAll { $0.id == window }
+                if sessions[idx].windows.isEmpty {
+                    sessions.remove(at: idx)
+                }
+            }
+            return
+        }
+        if let targetHost {
+            if let idx = sessions.firstIndex(where: { $0.id == session }) {
+                sessions[idx].windows.removeAll { $0.id == window }
+                if sessions[idx].windows.isEmpty {
+                    sessions.remove(at: idx)
+                }
+            }
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let res: Nd7dSessionCloseWindowResult = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "session.close_window",
+                        params: Params(session: session.rawValue, window: window.rawValue),
+                        host: targetHost
+                    )
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            if res.sessionDestroyed {
+                                self.sessions.removeAll { $0.id == session }
+                            } else if let view = res.session {
+                                self.upsertSessionView(view, host: targetHost)
+                            }
+                        }
+                    }
+                } catch {
+                    fputs("aim: session.close_window failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.refreshAllSessionsAsync(host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let res: Nd7dSessionCloseWindowResult = try controlClient.call(
                 "session.close_window",
-                params: Params(session: session.rawValue, window: window.rawValue)
+                params: Params(session: session.rawValue, window: window.rawValue),
+                host: targetHost
             )
             if res.sessionDestroyed {
                 sessions.removeAll { $0.id == session }
             } else if let view = res.session {
-                upsertSessionView(view)
+                upsertSessionView(view, host: targetHost)
             }
         } catch {
             fputs("aim: session.close_window failed: \(error.localizedDescription)\n", stderr)
@@ -400,17 +758,46 @@ public final class Nd7dBackend: Nd7Backend {
         struct Params: Encodable {
             let session: String
         }
+        let targetHost = hostForSession(session)
         if let existing = sessions.first(where: { $0.id == session }) {
             for win in existing.windows {
                 windowLabels.removeValue(forKey: win.id)
                 for block in win.layout.leaves {
                     closeDataStream(for: block)
+                    blockLinkStatus.removeValue(forKey: block)
                 }
             }
         }
+        if Self.isPendingID(session.rawValue) {
+            pendingRemoteSessions.remove(session)
+            sessions.removeAll { $0.id == session }
+            return
+        }
+        if let targetHost {
+            sessions.removeAll { $0.id == session }
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let _: Nd7dSessionDestroyResult = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "session.destroy",
+                        params: Params(session: session.rawValue),
+                        host: targetHost
+                    )
+                } catch {
+                    fputs("aim: session.destroy failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.refreshAllSessionsAsync(host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let _: Nd7dSessionDestroyResult = try controlClient.call(
-                "session.destroy", params: Params(session: session.rawValue)
+                "session.destroy", params: Params(session: session.rawValue), host: targetHost
             )
             sessions.removeAll { $0.id == session }
         } catch {
@@ -428,11 +815,33 @@ public final class Nd7dBackend: Nd7Backend {
             let session: String
             let label: String
         }
+        let targetHost = hostForSession(session)
+        if Self.isPendingID(session.rawValue) { return }
+        if let targetHost {
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                if let view: Nd7dSessionView = try? Self.callEphemeral(
+                    socketPath: sockPath,
+                    method: "session.set_label",
+                    params: Params(session: session.rawValue, label: trimmed),
+                    host: targetHost
+                ) {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.upsertSessionView(view, host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let view: Nd7dSessionView = try controlClient.call(
-                "session.set_label", params: Params(session: session.rawValue, label: trimmed)
+                "session.set_label",
+                params: Params(session: session.rawValue, label: trimmed),
+                host: targetHost
             )
-            upsertSessionView(view)
+            upsertSessionView(view, host: targetHost)
         } catch {
             fputs("aim: session.set_label failed: \(error.localizedDescription)\n", stderr)
         }
@@ -451,13 +860,35 @@ public final class Nd7dBackend: Nd7Backend {
             let window: String
             let label: String
         }
+        let targetHost = sessions[place.session].host
+        if Self.isPendingID(window.rawValue) { return }
+        if let targetHost {
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                if let view: Nd7dSessionView = try? Self.callEphemeral(
+                    socketPath: sockPath,
+                    method: "window.set_label",
+                    params: Params(session: sessionID.rawValue, window: window.rawValue, label: trimmed),
+                    host: targetHost
+                ) {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.windowLabels.removeValue(forKey: window)
+                            self?.upsertSessionView(view, host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let view: Nd7dSessionView = try controlClient.call(
                 "window.set_label",
-                params: Params(session: sessionID.rawValue, window: window.rawValue, label: trimmed)
+                params: Params(session: sessionID.rawValue, window: window.rawValue, label: trimmed),
+                host: targetHost
             )
             windowLabels.removeValue(forKey: window)
-            upsertSessionView(view)
+            upsertSessionView(view, host: targetHost)
         } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
             // Older nd7d without `window.set_label`: keep the local optimistic
             // label cleanly without spamming stderr.
@@ -486,13 +917,27 @@ public final class Nd7dBackend: Nd7Backend {
               sessions[place.session].windows[place.window].focusedBlock != block
         else { return }
         sessions[place.session].windows[place.window].focusedBlock = block
+        if Self.isPendingID(block.rawValue) { return }
 
+        let targetHost = sessions[place.session].host
         struct Params: Encodable { let block: String }
-        let client = controlClient
         let raw = block.rawValue
+        if let targetHost {
+            let sockPath = socketPath
+            remoteRpcQueue.async {
+                let _: Nd7dSessionView? = try? Self.callEphemeral(
+                    socketPath: sockPath,
+                    method: "session.focus_block",
+                    params: Params(block: raw),
+                    host: targetHost
+                )
+            }
+            return
+        }
+        let client = controlClient
         refreshQueue.async {
             let _: Nd7dSessionView? = try? client.call(
-                "session.focus_block", params: Params(block: raw)
+                "session.focus_block", params: Params(block: raw), host: nil
             )
         }
     }
@@ -553,12 +998,32 @@ public final class Nd7dBackend: Nd7Backend {
         case .up: "up"
         case .down: "down"
         }
+        let targetHost = sessions[place.session].host
+        if let targetHost {
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                if let view: Nd7dSessionView = try? Self.callEphemeral(
+                    socketPath: sockPath,
+                    method: "session.focus_direction",
+                    params: Params(session: sessionID.rawValue, window: window.rawValue, direction: dirStr),
+                    host: targetHost
+                ) {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.upsertSessionView(view, host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let view: Nd7dSessionView = try controlClient.call(
                 "session.focus_direction",
-                params: Params(session: sessionID.rawValue, window: window.rawValue, direction: dirStr)
+                params: Params(session: sessionID.rawValue, window: window.rawValue, direction: dirStr),
+                host: targetHost
             )
-            upsertSessionView(view)
+            upsertSessionView(view, host: targetHost)
         } catch {
             fputs("aim: session.focus_direction failed: \(error.localizedDescription)\n", stderr)
         }
@@ -570,12 +1035,34 @@ public final class Nd7dBackend: Nd7Backend {
         guard let targetBlock = win.zoomedBlock ?? win.focusedBlock ?? win.layout.leaves.first else {
             return
         }
+        let targetHost = sessions[place.session].host
+        if Self.isPendingID(targetBlock.rawValue) { return }
         struct Params: Encodable { let block: String }
+        if let targetHost {
+            sessions[place.session].windows[place.window].zoomedBlock =
+                win.zoomedBlock == nil ? targetBlock : nil
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                if let view: Nd7dSessionView = try? Self.callEphemeral(
+                    socketPath: sockPath,
+                    method: "session.zoom_block",
+                    params: Params(block: targetBlock.rawValue),
+                    host: targetHost
+                ) {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.upsertSessionView(view, host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let view: Nd7dSessionView = try controlClient.call(
-                "session.zoom_block", params: Params(block: targetBlock.rawValue)
+                "session.zoom_block", params: Params(block: targetBlock.rawValue), host: targetHost
             )
-            upsertSessionView(view)
+            upsertSessionView(view, host: targetHost)
         } catch {
             fputs("aim: session.zoom_block failed: \(error.localizedDescription)\n", stderr)
         }
@@ -587,15 +1074,28 @@ public final class Nd7dBackend: Nd7Backend {
             sessions[place.session].windows[place.window].layout =
                 sessions[place.session].windows[place.window].layout.settingRatio(split, clamped)
         }
+        let targetHost = place(ofWindow: window).flatMap { sessions[$0.session].host }
         struct Params: Encodable {
             let split: String
             let ratio: Double
         }
-        let client = controlClient
         let raw = split.rawValue
+        if let targetHost {
+            let sockPath = socketPath
+            remoteRpcQueue.async {
+                let _: Nd7dSessionView? = try? Self.callEphemeral(
+                    socketPath: sockPath,
+                    method: "session.resize_pane",
+                    params: Params(split: raw, ratio: clamped),
+                    host: targetHost
+                )
+            }
+            return
+        }
+        let client = controlClient
         refreshQueue.async {
             let _: Nd7dSessionView? = try? client.call(
-                "session.resize_pane", params: Params(split: raw, ratio: clamped)
+                "session.resize_pane", params: Params(split: raw, ratio: clamped), host: nil
             )
         }
     }
@@ -634,6 +1134,9 @@ public final class Nd7dBackend: Nd7Backend {
         guard let srcPlace = place(ofWindow: window),
               let dstSessionIdx = sessions.firstIndex(where: { $0.id == targetSession })
         else { return }
+        let targetHost = hostForSession(targetSession)
+        // Cross-host window moves are not supported across separate daemons.
+        guard targetHost == sessions[srcPlace.session].host else { return }
         let srcSessionID = sessions[srcPlace.session].id
 
         let resolvedIndex: Int
@@ -658,6 +1161,44 @@ public final class Nd7dBackend: Nd7Backend {
             let target_session: String
             let index: Int?
         }
+        if let targetHost {
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let res: Nd7dWindowMoveResult = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "window.move",
+                        params: Params(
+                            window: window.rawValue,
+                            target_session: targetSession.rawValue,
+                            index: resolvedIndex
+                        ),
+                        host: targetHost
+                    )
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.upsertSessionView(res.targetSession, host: targetHost)
+                            if res.sourceSessionDestroyed {
+                                self.sessions.removeAll { $0.id == srcSessionID }
+                            } else if let srcView = res.sourceSession {
+                                self.upsertSessionView(srcView, host: targetHost)
+                            }
+                        }
+                    }
+                } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
+                    // Older remote aimd without `window.move`.
+                } catch {
+                    fputs("aim: window.move failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.refreshAllSessionsAsync(host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let res: Nd7dWindowMoveResult = try controlClient.call(
                 "window.move",
@@ -665,21 +1206,22 @@ public final class Nd7dBackend: Nd7Backend {
                     window: window.rawValue,
                     target_session: targetSession.rawValue,
                     index: resolvedIndex
-                )
+                ),
+                host: targetHost
             )
             // Apply target session FIRST so moved blocks remain live across
             // sessions before updating/removing the source session.
-            upsertSessionView(res.targetSession)
+            upsertSessionView(res.targetSession, host: targetHost)
             if res.sourceSessionDestroyed {
                 sessions.removeAll { $0.id == srcSessionID }
             } else if let srcView = res.sourceSession {
-                upsertSessionView(srcView)
+                upsertSessionView(srcView, host: targetHost)
             }
         } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
             // Older nd7d without `window.move`: keep the local optimistic arrangement.
         } catch {
             fputs("aim: window.move failed: \(error.localizedDescription)\n", stderr)
-            refreshAllSessionsAsync()
+            refreshAllSessionsAsync(host: targetHost)
         }
     }
 
@@ -694,19 +1236,49 @@ public final class Nd7dBackend: Nd7Backend {
         sessions[place.session].windows[place.window].layout =
             sessions[place.session].windows[place.window].layout.swapping(a, b)
 
+        if Self.isPendingID(a.rawValue) || Self.isPendingID(b.rawValue) { return }
+        let targetHost = sessions[place.session].host
         struct Params: Encodable {
             let a: String
             let b: String
         }
+        if let targetHost {
+            let sockPath = socketPath
+            let sid = sessions[place.session].id
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let view: Nd7dSessionView = try Self.callEphemeral(
+                        socketPath: sockPath,
+                        method: "session.swap_blocks",
+                        params: Params(a: a.rawValue, b: b.rawValue),
+                        host: targetHost
+                    )
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.upsertSessionView(view, host: targetHost)
+                        }
+                    }
+                } catch {
+                    fputs("aim: session.swap_blocks failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.refreshSessionAsync(sid, host: targetHost)
+                        }
+                    }
+                }
+            }
+            return
+        }
         do {
             let view: Nd7dSessionView = try controlClient.call(
                 "session.swap_blocks",
-                params: Params(a: a.rawValue, b: b.rawValue)
+                params: Params(a: a.rawValue, b: b.rawValue),
+                host: targetHost
             )
-            upsertSessionView(view)
+            upsertSessionView(view, host: targetHost)
         } catch {
             fputs("aim: session.swap_blocks failed: \(error.localizedDescription)\n", stderr)
-            refreshSessionAsync(sessions[place.session].id)
+            refreshSessionAsync(sessions[place.session].id, host: targetHost)
         }
     }
 
@@ -714,7 +1286,15 @@ public final class Nd7dBackend: Nd7Backend {
 
     public func sendInput(_ data: Data, to block: BlockID) {
         lastInput[block] = Date()
-        dataStreams[block]?.sendInput(data)
+        if let stream = dataStreams[block] {
+            stream.sendInput(data)
+        } else if connectingDataStreams.contains(block) {
+            var buf = pendingDataInput[block] ?? Data()
+            if buf.count + data.count <= 4096 {
+                buf.append(data)
+                pendingDataInput[block] = buf
+            }
+        }
     }
 
     public func resizeBlock(_ block: BlockID, to grid: GridSize) {
@@ -745,13 +1325,21 @@ public final class Nd7dBackend: Nd7Backend {
     }
 
     private func ensureDataStream(for block: BlockID) {
-        guard !disconnected, dataStreams[block] == nil else { return }
+        guard !disconnected,
+              !Self.isPendingID(block.rawValue),
+              dataStreams[block] == nil,
+              !connectingDataStreams.contains(block)
+        else { return }
         dataReconnectTasks.removeValue(forKey: block)?.cancel()
         let isReattach = everAttachedBlocks.contains(block)
-        do {
-            let stream = try Nd7dDataStream(
-                socketPath: socketPath,
+        let targetHost = hostForBlock(block)
+        let sockPath = socketPath
+
+        let makeStream: @Sendable () throws -> Nd7dDataStream = { [weak self] in
+            try Nd7dDataStream(
+                socketPath: sockPath,
                 blockID: block,
+                host: targetHost,
                 onSnapshot: { [weak self] data in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
@@ -773,6 +1361,17 @@ public final class Nd7dBackend: Nd7Backend {
                         }
                     }
                 },
+                onLinkStatus: { [weak self] status in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self, !self.disconnected else { return }
+                            self.blockLinkStatus[block] = status
+                            if status.state == "connected" {
+                                self.refreshRemoteHosts()
+                            }
+                        }
+                    }
+                },
                 onClose: { [weak self] in
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
@@ -781,20 +1380,70 @@ public final class Nd7dBackend: Nd7Backend {
                     }
                 }
             )
-            dataStreams[block] = stream
-            dataReconnectAttempts.removeValue(forKey: block)
-            everAttachedBlocks.insert(block)
-            if let grid = grids[block] {
-                stream.sendResize(
-                    columns: grid.columns,
-                    rows: grid.rows,
-                    cellWidthPx: grid.cellWidthPx,
-                    cellHeightPx: grid.cellHeightPx
-                )
+        }
+
+        if targetHost != nil {
+            // Remote `data.attach` crosses the WAN — NEVER block `@MainActor`!
+            connectingDataStreams.insert(block)
+            remoteRpcQueue.async { [weak self] in
+                do {
+                    let stream = try makeStream()
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else {
+                                stream.close()
+                                return
+                            }
+                            self.connectingDataStreams.remove(block)
+                            guard !self.disconnected,
+                                  self.dataStreams[block] == nil,
+                                  self.listeners.contains(where: { $0.block == block })
+                            else {
+                                self.pendingDataInput.removeValue(forKey: block)
+                                stream.close()
+                                return
+                            }
+                            self.installDataStream(stream, for: block)
+                        }
+                    }
+                } catch {
+                    fputs("aim: data.attach(\(block.rawValue)) failed: \(error.localizedDescription)\n", stderr)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.connectingDataStreams.remove(block)
+                            self.pendingDataInput.removeValue(forKey: block)
+                            self.scheduleDataStreamReconnect(for: block)
+                        }
+                    }
+                }
             }
+            return
+        }
+
+        do {
+            let stream = try makeStream()
+            installDataStream(stream, for: block)
         } catch {
             fputs("aim: data.attach(\(block.rawValue)) failed: \(error.localizedDescription)\n", stderr)
             scheduleDataStreamReconnect(for: block)
+        }
+    }
+
+    private func installDataStream(_ stream: Nd7dDataStream, for block: BlockID) {
+        dataStreams[block] = stream
+        dataReconnectAttempts.removeValue(forKey: block)
+        everAttachedBlocks.insert(block)
+        if let grid = grids[block] {
+            stream.sendResize(
+                columns: grid.columns,
+                rows: grid.rows,
+                cellWidthPx: grid.cellWidthPx,
+                cellHeightPx: grid.cellHeightPx
+            )
+        }
+        if let buffered = pendingDataInput.removeValue(forKey: block), !buffered.isEmpty {
+            stream.sendInput(buffered)
         }
     }
 
@@ -895,6 +1544,8 @@ public final class Nd7dBackend: Nd7Backend {
     }
 
     private func closeDataStream(for block: BlockID) {
+        connectingDataStreams.remove(block)
+        pendingDataInput.removeValue(forKey: block)
         dataReconnectTasks.removeValue(forKey: block)?.cancel()
         dataReconnectAttempts.removeValue(forKey: block)
         everAttachedBlocks.remove(block)
@@ -968,7 +1619,7 @@ public final class Nd7dBackend: Nd7Backend {
 
     // MARK: - Live server events & session sync
 
-    private func handleEvent(_ event: Nd7dEventFrame) {
+    private func handleEvent(_ event: Nd7dEventFrame, host: String? = nil) {
         guard !disconnected else { return }
 
         switch event.event {
@@ -991,8 +1642,8 @@ public final class Nd7dBackend: Nd7Backend {
                 pendingPermissions.removeAll { $0.sessionID == sid }
             }
 
-        case "sessions.reordered":
-            refreshAllSessionsAsync()
+        case "sessions.reordered", "server.resync_required":
+            refreshAllSessionsAsync(host: host)
 
         case "block.exited":
             guard let rawBlock = event.payload.block else { return }
@@ -1012,21 +1663,23 @@ public final class Nd7dBackend: Nd7Backend {
             }
 
         case "permission.requested", "permission.resolved", "permission.expired", "permission.consumed":
-            refreshPendingPermissionsAsync()
+            if host == nil {
+                refreshPendingPermissionsAsync()
+            }
             if let rawSession = event.payload.session {
-                refreshSessionAsync(SessionID(rawValue: rawSession))
+                refreshSessionAsync(SessionID(rawValue: rawSession), host: host)
             }
 
         default:
             if let rawSession = event.payload.session {
-                refreshSessionAsync(SessionID(rawValue: rawSession))
+                refreshSessionAsync(SessionID(rawValue: rawSession), host: host)
             } else {
-                refreshAllSessionsAsync()
+                refreshAllSessionsAsync(host: host)
             }
         }
     }
 
-    /// Forces a synchronous refresh of every session from `nd7d`.
+    /// Forces a synchronous refresh of every local session from `nd7d`.
     public func refreshAllSessionsSync() throws {
         struct ViewParams: Encodable { let session: String }
         let list: Nd7dSessionListResult = try controlClient.call(
@@ -1039,13 +1692,312 @@ public final class Nd7dBackend: Nd7Backend {
             ) {
                 let sid = SessionID(rawValue: view.id)
                 let existing = sessions.first(where: { $0.id == sid })
-                loaded.append(applyWindowLabelOverrides(
+                var mapped = applyWindowLabelOverrides(
                     view.toSession(existing: existing, fallbackIndex: idx + 1),
                     from: view
-                ))
+                )
+                mapped.host = nil
+                loaded.append(mapped)
             }
         }
-        sessions = loaded
+        let remoteSessions = sessions.filter { $0.host != nil }
+        sessions = loaded + remoteSessions
+    }
+
+    // MARK: - Remote Hosts (Aim Roam Edge Hub)
+
+    private func startRemoteHostPolling() {
+        remoteHostPollTask?.cancel()
+        remoteHostPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, !self.disconnected else { return }
+                self.refreshRemoteHosts()
+            }
+        }
+    }
+
+    public func refreshRemoteHosts() {
+        guard !disconnected else { return }
+        let sockPath = socketPath
+        remoteRpcQueue.async { [weak self] in
+            do {
+                let res: Nd7dHostListResult = try Self.callEphemeral(
+                    socketPath: sockPath,
+                    method: "host.list",
+                    params: Nd7dEmptyParams(),
+                    host: nil
+                )
+                let mapped = res.hosts.map { $0.toModel() }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.disconnected else { return }
+                        if self.remoteHosts != mapped {
+                            self.remoteHosts = mapped
+                        }
+                        self.syncRemoteHostSubscriptions(mapped)
+                    }
+                }
+            } catch let Nd7dWireError.rpcError(code, _) where code == "method_not_found" {
+                // Older aimd without Aim Roam remote host RPCs: stay silently local-only.
+            } catch {
+                // Transient local socket error; next poll recovers.
+            }
+        }
+    }
+
+    private func syncRemoteHostSubscriptions(_ hosts: [RemoteHostInfo]) {
+        let connectedNames = Set(hosts.filter { $0.state == .connected }.map(\.name))
+
+        // Stop event streams for hosts that disconnected.
+        for (name, stream) in remoteEventStreams where !connectedNames.contains(name) {
+            stream.stop()
+            remoteEventStreams.removeValue(forKey: name)
+        }
+
+        // Start event streams + load sessions for newly connected remote hosts.
+        for name in connectedNames where remoteEventStreams[name] == nil {
+            ensureRemoteEventStream(for: name)
+            refreshAllSessionsAsync(host: name)
+        }
+    }
+
+    private func ensureRemoteEventStream(for hostName: String) {
+        guard !disconnected,
+              remoteEventStreams[hostName] == nil,
+              !connectingRemoteEventStreams.contains(hostName)
+        else { return }
+        connectingRemoteEventStreams.insert(hostName)
+        let sock = socketPath
+        remoteRpcQueue.async { [weak self] in
+            let stream = try? Nd7dEventStream(
+                socketPath: sock,
+                host: hostName,
+                onEvent: { [weak self] event in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.handleEvent(event, host: hostName)
+                        }
+                    }
+                },
+                onDisconnect: { [weak self] in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.remoteEventStreams.removeValue(forKey: hostName)
+                            self?.refreshRemoteHosts()
+                        }
+                    }
+                }
+            )
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else {
+                        stream?.stop()
+                        return
+                    }
+                    self.connectingRemoteEventStreams.remove(hostName)
+                    guard let stream, !self.disconnected else {
+                        stream?.stop()
+                        return
+                    }
+                    self.remoteEventStreams[hostName]?.stop()
+                    self.remoteEventStreams[hostName] = stream
+                }
+            }
+        }
+    }
+
+    public func connectRemoteHost(
+        _ host: String,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        guard !disconnected else { return }
+        struct Params: Encodable { let host: String }
+        // Optimistically show `.connecting` immediately in the sidebar.
+        if let idx = remoteHosts.firstIndex(where: { $0.name == host }) {
+            let cur = remoteHosts[idx]
+            remoteHosts[idx] = RemoteHostInfo(
+                name: cur.name,
+                sshTarget: cur.sshTarget,
+                state: .connecting,
+                transport: cur.transport,
+                rttMs: cur.rttMs,
+                lastSeenMs: cur.lastSeenMs,
+                reconnectCount: cur.reconnectCount,
+                sessionCount: cur.sessionCount,
+                blockCount: cur.blockCount,
+                attention: cur.attention,
+                serverVersion: cur.serverVersion,
+                os: cur.os,
+                arch: cur.arch,
+                sandboxBackend: cur.sandboxBackend,
+                lingerEnabled: cur.lingerEnabled,
+                lastError: nil,
+                autoconnect: cur.autoconnect,
+                adHoc: cur.adHoc,
+                tags: cur.tags,
+                quicPort: cur.quicPort,
+                quicHost: cur.quicHost
+            )
+        }
+        let sock = socketPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let connClient = try Nd7dControlClient(socketPath: sock)
+                defer { connClient.close() }
+                let view: Nd7dHostStatusView = try connClient.call(
+                    "host.connect", params: Params(host: host)
+                )
+                let model = view.toModel()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.disconnected else { return }
+                        self.upsertRemoteHost(model)
+                        self.ensureRemoteEventStream(for: model.name)
+                        self.refreshAllSessionsAsync(host: model.name)
+                        self.refreshRemoteHosts()
+                        completion?(.success(model))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.refreshRemoteHosts()
+                        completion?(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
+    public func disconnectRemoteHost(_ host: String) {
+        guard !disconnected else { return }
+        struct Params: Encodable { let host: String }
+        remoteEventStreams.removeValue(forKey: host)?.stop()
+        // Close data streams for blocks belonging to this host, while keeping cached sessions visible or cleared cleanly.
+        for session in sessions where session.host == host {
+            for win in session.windows {
+                for bid in win.layout.leaves {
+                    closeDataStream(for: bid)
+                    blockLinkStatus.removeValue(forKey: bid)
+                }
+            }
+        }
+        sessions.removeAll { $0.host == host }
+        let sockPath = socketPath
+        remoteRpcQueue.async { [weak self] in
+            let _: Nd7dHostStatusView? = try? Self.callEphemeral(
+                socketPath: sockPath,
+                method: "host.disconnect",
+                params: Params(host: host),
+                host: nil
+            )
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.refreshRemoteHosts()
+                }
+            }
+        }
+    }
+
+    public func probeRemoteHost(
+        _ host: String,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        guard !disconnected else { return }
+        struct Params: Encodable { let host: String }
+        let sock = socketPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let probeClient = try Nd7dControlClient(socketPath: sock)
+                defer { probeClient.close() }
+                let view: Nd7dHostStatusView = try probeClient.call(
+                    "host.probe", params: Params(host: host)
+                )
+                let model = view.toModel()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.disconnected else { return }
+                        self.upsertRemoteHost(model)
+                        self.refreshRemoteHosts()
+                        completion?(.success(model))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.refreshRemoteHosts()
+                        completion?(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
+    public func addRemoteHost(
+        name: String,
+        sshTarget: String,
+        autoconnect: Bool = false,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        guard !disconnected else { return }
+        struct Params: Encodable {
+            let name: String
+            let ssh_target: String
+            let autoconnect: Bool
+        }
+        let client = controlClient
+        refreshQueue.async { [weak self] in
+            do {
+                let view: Nd7dHostStatusView = try client.call(
+                    "host.add",
+                    params: Params(name: name, ssh_target: sshTarget, autoconnect: autoconnect)
+                )
+                let model = view.toModel()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.disconnected else { return }
+                        self.upsertRemoteHost(model)
+                        self.refreshRemoteHosts()
+                        completion?(.success(model))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        completion?(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
+    public func removeRemoteHost(_ name: String) {
+        guard !disconnected else { return }
+        struct Params: Encodable { let name: String }
+        remoteEventStreams.removeValue(forKey: name)?.stop()
+        sessions.removeAll { $0.host == name }
+        remoteHosts.removeAll { $0.name == name }
+        let client = controlClient
+        refreshQueue.async { [weak self] in
+            let _: Nd7dHostRemoveResult? = try? client.call(
+                "host.remove", params: Params(name: name)
+            )
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.refreshRemoteHosts()
+                }
+            }
+        }
+    }
+
+    private func upsertRemoteHost(_ info: RemoteHostInfo) {
+        if let idx = remoteHosts.firstIndex(where: { $0.name == info.name }) {
+            remoteHosts[idx] = info
+        } else {
+            remoteHosts.append(info)
+            remoteHosts.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
     }
 
     private func refreshPendingPermissionsAsync() {
@@ -1073,33 +2025,66 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
-    private func refreshSessionAsync(_ sessionID: SessionID) {
+    private func refreshSessionAsync(_ sessionID: SessionID, host: String? = nil) {
         struct ViewParams: Encodable { let session: String }
-        let client = controlClient
+        let targetHost = host ?? hostForSession(sessionID)
         let raw = sessionID.rawValue
+        if let targetHost {
+            let sockPath = socketPath
+            remoteRpcQueue.async { [weak self] in
+                guard let view: Nd7dSessionView = try? Self.callEphemeral(
+                    socketPath: sockPath,
+                    method: "session.view",
+                    params: ViewParams(session: raw),
+                    host: targetHost
+                ) else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.upsertSessionView(view, host: targetHost)
+                    }
+                }
+            }
+            return
+        }
+        let client = controlClient
         refreshQueue.async { [weak self] in
             guard let view: Nd7dSessionView = try? client.call(
-                "session.view", params: ViewParams(session: raw)
+                "session.view", params: ViewParams(session: raw), host: nil
             ) else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.upsertSessionView(view)
+                    self?.upsertSessionView(view, host: nil)
                 }
             }
         }
     }
 
-    private func refreshAllSessionsAsync() {
+    private func refreshAllSessionsAsync(host: String? = nil) {
+        let sockPath = socketPath
         let client = controlClient
-        refreshQueue.async { [weak self] in
+        let queue = host != nil ? remoteRpcQueue : refreshQueue
+        queue.async { [weak self] in
             struct ViewParams: Encodable { let session: String }
-            guard let list: Nd7dSessionListResult = try? client.call(
-                "session.list", params: Nd7dEmptyParams()
+            let rpcClient: Nd7dControlClient
+            let shouldClose: Bool
+            if host != nil {
+                guard let ephemeral = try? Nd7dControlClient(socketPath: sockPath) else { return }
+                rpcClient = ephemeral
+                shouldClose = true
+            } else {
+                rpcClient = client
+                shouldClose = false
+            }
+            defer {
+                if shouldClose { rpcClient.close() }
+            }
+            guard let list: Nd7dSessionListResult = try? rpcClient.call(
+                "session.list", params: Nd7dEmptyParams(), host: host
             ) else { return }
             var views: [Nd7dSessionView] = []
             for summary in list.sessions {
-                if let view: Nd7dSessionView = try? client.call(
-                    "session.view", params: ViewParams(session: summary.id)
+                if let view: Nd7dSessionView = try? rpcClient.call(
+                    "session.view", params: ViewParams(session: summary.id), host: host
                 ) {
                     views.append(view)
                 }
@@ -1107,13 +2092,25 @@ public final class Nd7dBackend: Nd7Backend {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, !self.disconnected else { return }
-                    self.sessions = views.enumerated().map { idx, view in
+                    let refreshed: [Session] = views.enumerated().map { idx, view in
                         let sid = SessionID(rawValue: view.id)
                         let existing = self.sessions.first(where: { $0.id == sid })
-                        return self.applyWindowLabelOverrides(
+                        var mapped = self.applyWindowLabelOverrides(
                             view.toSession(existing: existing, fallbackIndex: idx + 1),
                             from: view
                         )
+                        mapped.host = host
+                        return mapped
+                    }
+                    if host == nil {
+                        let remotes = self.sessions.filter { $0.host != nil }
+                        self.sessions = refreshed + remotes
+                    } else {
+                        let others = self.sessions.filter { $0.host != host }
+                        let pendingForHost = self.sessions.filter {
+                            $0.host == host && self.pendingRemoteSessions.contains($0.id)
+                        }
+                        self.sessions = others + refreshed + pendingForHost
                     }
                 }
             }
@@ -1137,13 +2134,39 @@ public final class Nd7dBackend: Nd7Backend {
         sessions = reordered
     }
 
-    private func upsertSessionView(_ view: Nd7dSessionView) {
+    private func upsertSessionView(_ view: Nd7dSessionView, host: String? = nil) {
         let sid = SessionID(rawValue: view.id)
         if let idx = sessions.firstIndex(where: { $0.id == sid }) {
-            let mapped = applyWindowLabelOverrides(
+            let resolvedHost = host ?? sessions[idx].host
+            var mapped = applyWindowLabelOverrides(
                 view.toSession(existing: sessions[idx], fallbackIndex: idx + 1),
                 from: view
             )
+            mapped.host = resolvedHost
+            // Preserve any in-flight optimistic splits or windows for this session
+            // if an unrelated live event arrived before the remote RPC returned.
+            for (placeholderBlkID, pending) in pendingSplits where pending.sessionID == sid {
+                if let winIdx = mapped.windows.firstIndex(where: { $0.id == pending.windowID }),
+                   mapped.windows[winIdx].blocks[pending.anchorBlock] != nil,
+                   mapped.windows[winIdx].blocks[placeholderBlkID] == nil
+                {
+                    let prevNonPendingCount = sessions[idx].windows
+                        .first(where: { $0.id == pending.windowID })?
+                        .blocks.values.filter { !$0.isPending }.count ?? 0
+                    if mapped.windows[winIdx].blocks.count <= prevNonPendingCount {
+                        mapped.windows[winIdx].blocks[placeholderBlkID] = pending.block
+                        mapped.windows[winIdx].layout = mapped.windows[winIdx].layout.splitting(
+                            pending.anchorBlock, with: placeholderBlkID, axis: pending.axis
+                        )
+                        mapped.windows[winIdx].focusedBlock = placeholderBlkID
+                    }
+                }
+            }
+            for (_, pendingWin) in pendingWindows where pendingWin.sessionID == sid {
+                if !mapped.windows.contains(where: { $0.id == pendingWin.window.id }) {
+                    mapped.windows.append(pendingWin.window)
+                }
+            }
             let previousBlocks = Set(sessions[idx].windows.flatMap(\.layout.leaves))
             sessions[idx] = mapped
             // Only close data streams for blocks that do not exist in ANY live
@@ -1151,13 +2174,36 @@ public final class Nd7dBackend: Nd7Backend {
             let allLiveBlocks = Set(sessions.flatMap(\.windows).flatMap(\.layout.leaves))
             for bid in previousBlocks.subtracting(allLiveBlocks) {
                 closeDataStream(for: bid)
+                blockLinkStatus.removeValue(forKey: bid)
             }
         } else {
-            let mapped = applyWindowLabelOverrides(
+            var mapped = applyWindowLabelOverrides(
                 view.toSession(existing: nil, fallbackIndex: sessions.count + 1),
                 from: view
             )
+            mapped.host = host
             sessions.append(mapped)
+        }
+    }
+
+    private func removeOptimisticBlock(_ block: BlockID) {
+        guard let place = place(ofBlock: block) else { return }
+        var win = sessions[place.session].windows[place.window]
+        win.blocks.removeValue(forKey: block)
+        if let remaining = win.layout.removing(block) {
+            win.layout = remaining
+            if win.focusedBlock == block {
+                win.focusedBlock = remaining.leaves.first
+            }
+            if win.zoomedBlock == block {
+                win.zoomedBlock = nil
+            }
+            sessions[place.session].windows[place.window] = win
+        } else {
+            sessions[place.session].windows.remove(at: place.window)
+            if sessions[place.session].windows.isEmpty {
+                sessions.remove(at: place.session)
+            }
         }
     }
 
@@ -1203,7 +2249,14 @@ public final class Nd7dBackend: Nd7Backend {
         return [shellPath, "-l"]
     }
 
-    private func resolvedArgv(for launch: PaneLaunchSpec) -> [String]? {
+    private func resolvedArgv(for launch: PaneLaunchSpec, isRemote: Bool = false) -> [String]? {
+        if isRemote {
+            guard let argv = launch.argv, !argv.isEmpty else {
+                // Let the remote host spawn its own login shell (e.g. /bin/bash on Linux).
+                return nil
+            }
+            return argv
+        }
         guard var argv = launch.argv, !argv.isEmpty else {
             return defaultArgv()
         }
@@ -1240,6 +2293,15 @@ public final class Nd7dBackend: Nd7Backend {
             if !path.isEmpty { return path }
         }
         return ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+    }
+
+    private func hostForSession(_ session: SessionID) -> String? {
+        sessions.first(where: { $0.id == session })?.host
+    }
+
+    private func hostForBlock(_ block: BlockID) -> String? {
+        guard let p = place(ofBlock: block) else { return nil }
+        return sessions[p.session].host
     }
 
     private func currentBlock(_ block: BlockID) -> Block? {

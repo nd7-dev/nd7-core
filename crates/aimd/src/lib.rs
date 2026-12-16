@@ -7,6 +7,7 @@ pub mod peer;
 pub mod permissions;
 pub mod proc_inspect;
 pub mod pty;
+pub mod remote;
 pub mod server;
 pub mod state;
 pub mod tree;

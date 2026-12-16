@@ -48,6 +48,10 @@ pub struct Request {
     pub params: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Optional target remote host alias or SSH target routed by local `aimd`.
+    /// Strictly restricted to `Principal::Owner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 fn default_empty_object() -> Value {
@@ -219,15 +223,30 @@ mod tests {
             method: "server.version".to_owned(),
             params: json!({}),
             token: None,
+            host: None,
         };
         let mut wire = Vec::new();
         write_control_frame(&mut wire, &req).unwrap();
 
         let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
         assert_eq!(len, wire.len() - 4);
+        // `host: None` must be omitted from JSON wire bytes for backward compat.
+        assert!(!String::from_utf8_lossy(&wire[4..]).contains("\"host\""));
 
         let decoded: Request = read_control_frame(&mut &wire[..]).unwrap();
         assert_eq!(decoded, req);
+
+        let routed = Request {
+            id: 43,
+            method: "session.list".to_owned(),
+            params: json!({}),
+            token: None,
+            host: Some("gpu1".to_owned()),
+        };
+        let mut routed_wire = Vec::new();
+        write_control_frame(&mut routed_wire, &routed).unwrap();
+        let decoded_routed: Request = read_control_frame(&mut &routed_wire[..]).unwrap();
+        assert_eq!(decoded_routed, routed);
     }
 
     #[test]

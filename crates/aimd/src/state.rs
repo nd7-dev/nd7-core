@@ -41,6 +41,7 @@ use crate::{
         write_block_policy_files,
     },
     pty::{BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, SpawnSpec},
+    remote::{RemoteHub, quic::QuicServerManager},
     tree,
 };
 
@@ -229,6 +230,8 @@ pub struct ServerState {
     pub nd7_bin: PathBuf,
     pub nd7_exec_bin: Option<PathBuf>,
     pub audit: Arc<AuditLog>,
+    pub remote_hub: Arc<RemoteHub>,
+    pub quic_server: Arc<QuicServerManager>,
     pub(crate) inner: Mutex<InnerState>,
     next_seq: AtomicU64,
     event_tx: broadcast::Sender<EventFrame>,
@@ -464,6 +467,8 @@ impl ServerState {
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAP);
         let (shutdown_tx, _) = watch::channel(false);
+        let remote_hub = RemoteHub::new(home.clone());
+        let quic_server = Arc::new(QuicServerManager::new());
         Arc::new(Self {
             home,
             run_dir,
@@ -473,6 +478,8 @@ impl ServerState {
             nd7_bin,
             nd7_exec_bin,
             audit,
+            remote_hub,
+            quic_server,
             inner: Mutex::new(InnerState::default()),
             next_seq: AtomicU64::new(1),
             event_tx,

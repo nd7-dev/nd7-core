@@ -2,7 +2,7 @@
 //! state, and zero-copy `Bytes` output fan-out for a single block.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::c_int,
     fs::File,
     io::{self, Write},
@@ -22,9 +22,12 @@ use std::{
 use bytes::Bytes;
 use nd7_core::agent_config;
 use nd7_core::policy::SandboxPolicyOverrides;
-use nd7_proto::{id::BlockId, layout::AgentAttentionState, methods::CaptureFormat};
+use nd7_proto::{
+    data::compress_frame_payload, id::BlockId, layout::AgentAttentionState, methods::CaptureFormat,
+};
 use nd7term::{
-    Config as TermConfig, Event as TermEvent, EventCollector, Mode, Rgb, Terminal,
+    Config as TermConfig, Event as TermEvent, EventCollector, Mode, Rgb, ScreenPoint, Selection,
+    Terminal,
     formatter::{Format, FormatterOptions, extras, format_terminal},
     grid::{ColorScheme, DeviceAttributes, ProgramStatusReport, ProgramStatusState},
     osc::ProgressState,
@@ -56,12 +59,102 @@ const DEFAULT_CURSOR: Rgb = Rgb::new(0x24, 0xA1, 0x48);
 /// Prefix prepended to mid-session resync `0x04` VT snapshots (`RIS` + `CSI 3 J`)
 /// so attached clients reset modes/screen/cursor and clear scrollback before replaying.
 pub const VT_RESYNC_RESET_PREFIX: &[u8] = b"\x1bc\x1b[3J";
+/// Prefix prepended to viewport-only congestion resync (`0x07`) frames so clients
+/// reset visible screen cells (`CSI H` + `CSI 2 J` + `SGR 0`) without wiping scrollback.
+pub const VT_VIEWPORT_RESET_PREFIX: &[u8] = b"\x1b[0m\x1b[H\x1b[2J";
+/// Maximum total bytes retained per block in the gapless reconnect replay ring.
+pub const REPLAY_RING_MAX_BYTES: usize = 64 * 1024;
 
 struct TerminalState {
     terminal: Terminal,
     output_seq: u64,
     cell_width_px: u32,
     cell_height_px: u32,
+    replay_ring: VecDeque<(u64, Bytes)>,
+    replay_ring_bytes: usize,
+    replay_ring_evicted: bool,
+}
+
+impl TerminalState {
+    fn push_replay_chunk(&mut self, seq: u64, chunk: Bytes) {
+        if chunk.len() > REPLAY_RING_MAX_BYTES {
+            self.replay_ring.clear();
+            self.replay_ring_bytes = 0;
+            self.replay_ring_evicted = true;
+            return;
+        }
+        while self.replay_ring_bytes + chunk.len() > REPLAY_RING_MAX_BYTES {
+            if let Some((_, dropped)) = self.replay_ring.pop_front() {
+                self.replay_ring_bytes = self.replay_ring_bytes.saturating_sub(dropped.len());
+                self.replay_ring_evicted = true;
+            } else {
+                break;
+            }
+        }
+        self.replay_ring_bytes += chunk.len();
+        self.replay_ring.push_back((seq, chunk));
+    }
+
+    /// Returns exact missed chunks since `last_seq` if contiguous in the ring.
+    fn replay_since(&self, last_seq: u64) -> Option<(Vec<Bytes>, u64)> {
+        if last_seq == self.output_seq {
+            return Some((Vec::new(), self.output_seq));
+        }
+        if last_seq > self.output_seq {
+            return None;
+        }
+        let first_seq = self.replay_ring.front().map(|(s, _)| *s)?;
+        // Need chunk `last_seq + 1` to still be present in the ring.
+        if first_seq > last_seq.saturating_add(1) {
+            return None;
+        }
+        let chunks: Vec<Bytes> = self
+            .replay_ring
+            .iter()
+            .filter(|(s, _)| *s > last_seq)
+            .map(|(_, b)| b.clone())
+            .collect();
+        Some((chunks, self.output_seq))
+    }
+}
+
+/// Renders only the visible viewport (`rows x cols`) plus active terminal modes
+/// and cursor state in O(rows) time, avoiding 10,000-line scrollback serialization
+/// during active WAN congestion bursts.
+pub fn format_viewport_vt(term: &Terminal) -> Vec<u8> {
+    let cols = term.cols();
+    let rows = term.rows();
+    let total = term.total_rows();
+    if cols == 0 || rows == 0 || total == 0 {
+        return VT_VIEWPORT_RESET_PREFIX.to_vec();
+    }
+    let start_y = total.saturating_sub(usize::from(rows));
+    let end_y = total.saturating_sub(1);
+    let sel = Selection {
+        start: ScreenPoint::new(start_y, 0),
+        end: ScreenPoint::new(end_y, cols - 1),
+        rectangle: false,
+    };
+    let opts = FormatterOptions {
+        emit: Format::Vt,
+        unwrap: false,
+        trim: false,
+        selection: Some(sel),
+        extras: extras::MODES
+            | extras::SCROLLING_REGION
+            | extras::CURSOR
+            | extras::STYLE
+            | extras::HYPERLINK
+            | extras::KEYBOARD
+            | extras::KITTY_KEYBOARD
+            | extras::CHARSETS,
+        ..FormatterOptions::default()
+    };
+    let body = format_terminal(term, &opts);
+    let mut out = Vec::with_capacity(VT_VIEWPORT_RESET_PREFIX.len() + body.len());
+    out.extend_from_slice(VT_VIEWPORT_RESET_PREFIX);
+    out.extend_from_slice(&body);
+    out
 }
 
 fn new_daemon_terminal(cols: u16, rows: u16) -> Terminal {
@@ -148,7 +241,7 @@ impl BlockRuntime {
 
         let (program, args, display_argv) = resolve_spawn_argv(&spec)?;
 
-        let (mut cmd, policy_hash) = build_command(&program, &spec)?;
+        let (mut cmd, effective_sandboxed, policy_hash) = build_command(&program, &spec)?;
         let once_dir = spec.run_dir.join("once").join(spec.block_id.to_string());
         cmd.args(&args)
             .current_dir(&spec.cwd)
@@ -242,6 +335,9 @@ impl BlockRuntime {
             output_seq: 0,
             cell_width_px: 0,
             cell_height_px: 0,
+            replay_ring: VecDeque::new(),
+            replay_ring_bytes: 0,
+            replay_ring_evicted: false,
         }));
         let title = Arc::new(Mutex::new(None));
 
@@ -315,7 +411,7 @@ impl BlockRuntime {
             exit_rx,
             argv: display_argv,
             cwd: spec.cwd,
-            sandboxed: spec.sandboxed,
+            sandboxed: effective_sandboxed,
             policy_hash,
         })
     }
@@ -477,6 +573,37 @@ impl BlockRuntime {
         payload.extend_from_slice(VT_RESYNC_RESET_PREFIX);
         payload.extend_from_slice(&snap);
         (payload, seq)
+    }
+
+    /// Generates a zstd-compressed full VT snapshot (`0x05`) and its `output_seq`.
+    pub fn snapshot_vt_zstd_with_seq(&self, resync: bool) -> io::Result<(Bytes, u64)> {
+        let (raw, seq) = if resync {
+            self.snapshot_resync_vt_with_seq()
+        } else {
+            self.snapshot_vt_with_seq()
+        };
+        let compressed = compress_frame_payload(&raw)?;
+        Ok((Bytes::from(compressed), seq))
+    }
+
+    /// Generates a viewport-only VT snapshot (`rows x cols`) and its `output_seq`.
+    pub fn snapshot_viewport_vt_with_seq(&self) -> (Vec<u8>, u64) {
+        let state = self.terminal.lock().expect("terminal lock poisoned");
+        (format_viewport_vt(&state.terminal), state.output_seq)
+    }
+
+    /// Generates a zstd-compressed viewport-only VT snapshot (`0x07`) and its `output_seq`.
+    pub fn snapshot_viewport_zstd_with_seq(&self) -> io::Result<(Bytes, u64)> {
+        let (raw, seq) = self.snapshot_viewport_vt_with_seq();
+        let compressed = compress_frame_payload(&raw)?;
+        Ok((Bytes::from(compressed), seq))
+    }
+
+    /// Returns exact missed chunks since `last_seq` if still contiguous in the
+    /// 64 KiB replay ring; returns `None` when a full VT snapshot is required.
+    pub fn replay_since(&self, last_seq: u64) -> Option<(Vec<Bytes>, u64)> {
+        let state = self.terminal.lock().expect("terminal lock poisoned");
+        state.replay_since(last_seq)
     }
 
     /// Generates a full `0x04` VT replay snapshot for newly attached clients.
@@ -657,7 +784,8 @@ fn pty_reader_loop(
             }
             state.output_seq = state.output_seq.wrapping_add(1);
             let seq = state.output_seq;
-            // Send while holding the state lock so `output_seq` and the
+            state.push_replay_chunk(seq, chunk.clone());
+            // Send while holding the state lock so `output_seq`, replay ring, and the
             // broadcast channel stay strictly ordered relative to snapshots.
             let _ = output_tx.send((seq, chunk));
         }
@@ -798,9 +926,9 @@ fn resolve_spawn_argv(spec: &SpawnSpec) -> io::Result<(String, Vec<String>, Vec<
 }
 
 #[cfg(target_os = "macos")]
-fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, String)> {
+fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, bool, String)> {
     if !spec.sandboxed {
-        return Ok((Command::new(program), "none".to_owned()));
+        return Ok((Command::new(program), false, "none".to_owned()));
     }
     let nd7_dir = nd7_core::policy::canonical_or_join(&spec.home.join(".nd7"));
     let owner_sock = nd7_core::policy::canonical_or_join(&spec.owner_sock);
@@ -819,31 +947,16 @@ fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, String
     let hash = nd7_core::policy::profile_hash(&profile);
     Ok((
         nd7_core::sandbox::spawn_with_profile(&profile, program, &[]),
+        true,
         hash,
     ))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, String)> {
-    let hash = if spec.sandboxed {
-        let nd7_dir = nd7_core::policy::canonical_or_join(&spec.home.join(".nd7"));
-        let owner_sock = nd7_core::policy::canonical_or_join(&spec.owner_sock);
-        let run_dir = nd7_core::policy::canonical_or_join(&spec.run_dir);
-        let nd7_exec = spec
-            .nd7_exec_bin
-            .as_deref()
-            .map(nd7_core::policy::canonical_or_join);
-        let profile = nd7_core::policy::render_block_profile_for_daemon(
-            &nd7_dir,
-            &owner_sock,
-            &run_dir,
-            nd7_exec.as_deref(),
-        );
-        nd7_core::policy::profile_hash(&profile)
-    } else {
-        "none".to_owned()
-    };
-    Ok((Command::new(program), hash))
+fn build_command(program: &str, _spec: &SpawnSpec) -> io::Result<(Command, bool, String)> {
+    // Non-macOS kernel sandboxing (Linux Landlock/seccomp) is not yet enforced;
+    // report `sandboxed = false` and `"none"` truthfully instead of claiming confinement.
+    Ok((Command::new(program), false, "none".to_owned()))
 }
 
 fn open_pty_pair(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
@@ -1096,5 +1209,79 @@ mod tests {
             server.format_text(true, false),
             "resync snapshot must converge client terminal identically to server"
         );
+    }
+
+    #[test]
+    fn replay_ring_serves_gapless_delta_and_evicts_over_budget() {
+        let mut state = TerminalState {
+            terminal: new_daemon_terminal(80, 24),
+            output_seq: 0,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            replay_ring: VecDeque::new(),
+            replay_ring_bytes: 0,
+            replay_ring_evicted: false,
+        };
+        for seq in 1..=5u64 {
+            state.output_seq = seq;
+            state.push_replay_chunk(seq, Bytes::from(format!("chunk-{seq}\n")));
+        }
+
+        // Up-to-date client gets empty delta.
+        let (empty, cur) = state.replay_since(5).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(cur, 5);
+
+        // Client lagging by 2 chunks gets exact gapless delta.
+        let (delta, cur) = state.replay_since(3).unwrap();
+        assert_eq!(cur, 5);
+        assert_eq!(
+            delta,
+            vec![Bytes::from("chunk-4\n"), Bytes::from("chunk-5\n")]
+        );
+
+        // Overflow ring (> 64 KiB): older seqs return None (forcing snapshot).
+        let big = Bytes::from(vec![b'x'; 20 * 1024]);
+        for seq in 6..=10u64 {
+            state.output_seq = seq;
+            state.push_replay_chunk(seq, big.clone());
+        }
+        assert!(state.replay_ring_evicted);
+        assert!(state.replay_ring_bytes <= REPLAY_RING_MAX_BYTES);
+        assert!(state.replay_since(3).is_none());
+        let (recent, cur) = state.replay_since(9).unwrap();
+        assert_eq!(cur, 10);
+        assert_eq!(recent.len(), 1);
+    }
+
+    #[test]
+    fn viewport_snapshot_is_orders_of_magnitude_smaller_than_full_scrollback() {
+        let mut term = new_daemon_terminal(100, 30);
+        for i in 0..5000 {
+            let line = format!("\x1b[32m[{i:05}]\x1b[0m compiling crate_mod_{i} elapsed=12ms\r\n");
+            term.feed(line.as_bytes());
+        }
+        let full_raw = term.snapshot_vt();
+        let full_zstd = compress_frame_payload(&full_raw).unwrap();
+        let viewport_raw = format_viewport_vt(&term);
+        let viewport_zstd = compress_frame_payload(&viewport_raw).unwrap();
+
+        assert!(
+            viewport_zstd.len() < full_zstd.len() / 5,
+            "viewport zstd ({}) should be dramatically smaller than full 5k scrollback zstd ({})",
+            viewport_zstd.len(),
+            full_zstd.len()
+        );
+        assert!(
+            viewport_zstd.len() < 4096,
+            "viewport zstd should stay tiny (<4 KiB), got {} bytes",
+            viewport_zstd.len()
+        );
+
+        // Feeding viewport snapshot into a fresh client converges the visible screen.
+        let mut client = new_daemon_terminal(100, 30);
+        client.feed(&viewport_raw);
+        let client_text = client.format_text(true, false);
+        assert!(client_text.contains("[04999]"));
     }
 }

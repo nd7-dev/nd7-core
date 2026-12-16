@@ -44,6 +44,8 @@ public enum Nd7dDataFrameType: UInt8, Equatable, Sendable {
     case resize = 0x03
     /// Server → client: initial VT replay snapshot sent immediately after `data.attach`.
     case vtSnapshot = 0x04
+    /// Local hub → client: JSON link status emitted during transparent stream splicing.
+    case linkStatus = 0x08
 }
 
 /// Payload for a `0x03` (`resize`) binary data-plane frame.
@@ -338,11 +340,13 @@ public struct Nd7dRpcRequest<Params: Encodable>: Encodable {
     public let id: UInt64
     public let method: String
     public let params: Params
+    public let host: String?
 
-    public init(id: UInt64, method: String, params: Params) {
+    public init(id: UInt64, method: String, params: Params, host: String? = nil) {
         self.id = id
         self.method = method
         self.params = params
+        self.host = host
     }
 }
 
@@ -923,4 +927,89 @@ public struct Nd7dPermissionRequestView: Decodable, Equatable, Sendable {
 
 public struct Nd7dPermissionListResult: Decodable, Equatable, Sendable {
     public let requests: [Nd7dPermissionRequestView]
+}
+
+// MARK: - Remote Host Wire DTOs (Aim Roam)
+
+public struct Nd7dHostStatusView: Decodable, Equatable, Sendable {
+    public let name: String
+    public let sshTarget: String
+    public let state: RemoteHostConnectionState
+    public let transport: RemoteHostTransportKind
+    public let rttMs: Int?
+    public let lastSeenMs: UInt64?
+    public let reconnectCount: UInt64?
+    public let sessionCount: Int?
+    public let blockCount: Int?
+    public let attention: RemoteHostAttentionCounts?
+    public let serverVersion: String?
+    public let os: String?
+    public let arch: String?
+    public let sandboxBackend: String?
+    public let lingerEnabled: Bool?
+    public let lastError: String?
+    public let autoconnect: Bool?
+    public let adHoc: Bool?
+    public let tags: [String]?
+    public let quicPort: UInt16?
+    public let quicHost: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case sshTarget = "ssh_target"
+        case state
+        case transport
+        case rttMs = "rtt_ms"
+        case lastSeenMs = "last_seen_ms"
+        case reconnectCount = "reconnect_count"
+        case sessionCount = "session_count"
+        case blockCount = "block_count"
+        case attention
+        case serverVersion = "server_version"
+        case os
+        case arch
+        case sandboxBackend = "sandbox_backend"
+        case lingerEnabled = "linger_enabled"
+        case lastError = "last_error"
+        case autoconnect
+        case adHoc = "ad_hoc"
+        case tags
+        case quicPort = "quic_port"
+        case quicHost = "quic_host"
+    }
+
+    public func toModel() -> RemoteHostInfo {
+        RemoteHostInfo(
+            name: name,
+            sshTarget: sshTarget,
+            state: state,
+            transport: transport,
+            rttMs: rttMs,
+            lastSeenMs: lastSeenMs,
+            reconnectCount: reconnectCount ?? 0,
+            sessionCount: sessionCount ?? 0,
+            blockCount: blockCount ?? 0,
+            attention: attention ?? RemoteHostAttentionCounts(),
+            serverVersion: serverVersion,
+            os: os,
+            arch: arch,
+            sandboxBackend: sandboxBackend,
+            lingerEnabled: lingerEnabled,
+            lastError: lastError,
+            autoconnect: autoconnect ?? false,
+            adHoc: adHoc ?? false,
+            tags: tags ?? [],
+            quicPort: quicPort,
+            quicHost: quicHost
+        )
+    }
+}
+
+public struct Nd7dHostListResult: Decodable, Equatable, Sendable {
+    public let hosts: [Nd7dHostStatusView]
+}
+
+public struct Nd7dHostRemoveResult: Decodable, Equatable, Sendable {
+    public let removed: Bool
+    public let name: String
 }

@@ -42,6 +42,9 @@ public final class PaneLayoutView: NSView {
     public var onClose: ((BlockID) -> Void)?
     public var onToggleSandbox: ((BlockID, Bool) -> Void)?
     public var onOpenSandboxSettings: (() -> Void)?
+    public var onProbeRemoteHost: ((String) -> Void)?
+    public var onDisconnectRemoteHost: ((String) -> Void)?
+    public var onConnectRemoteHost: ((String) -> Void)?
     public var onResizeSplit: ((SplitID, Double) -> Void)?
     public var onSwapBlocks: ((BlockID, BlockID) -> Void)?
     public var onResolvePermission: ((RequestID, Bool, PermissionScope?) -> Void)?
@@ -126,7 +129,9 @@ public final class PaneLayoutView: NSView {
         isSandboxed: Bool,
         zoomedBlock: BlockID?,
         transition: PaneTransitionHint = .automatic,
-        pendingPermissionsByBlock: [BlockID: [PermissionRequest]] = [:]
+        pendingPermissionsByBlock: [BlockID: [PermissionRequest]] = [:],
+        remoteHost: RemoteHostInfo? = nil,
+        blockLinkStatus: [BlockID: RemoteHostLinkStatus] = [:]
     ) {
         let hadLayout = self.layout != nil
         let layoutChanged = self.layout != layout
@@ -145,10 +150,13 @@ public final class PaneLayoutView: NSView {
 
         let isWindowSwitch = !previousVisible.isEmpty
             && previousVisible.isDisjoint(with: nextVisible)
+        let isPendingHandoff = previousVisible.contains { $0.rawValue.hasPrefix("pending-") }
         let isCreation = transition == .newWindow || transition == .newSession
-        let departingDuration: Double = (isWindowSwitch && !isCreation)
-            ? 0.18 * animationStyle.durationMultiplier
-            : 0.16 * animationStyle.durationMultiplier
+        let departingDuration: Double = isPendingHandoff
+            ? 0.14 * animationStyle.durationMultiplier
+            : ((isWindowSwitch && !isCreation)
+                ? 0.18 * animationStyle.durationMultiplier
+                : 0.16 * animationStyle.durationMultiplier)
 
         for (block, card) in cards where panes[block] == nil {
             let wasVisible = !card.isHidden && card.frame.width > 1 && card.frame.height > 1
@@ -157,11 +165,12 @@ public final class PaneLayoutView: NSView {
                 // Keep the departing card's live Metal pixels intact while it
                 // fades smoothly behind the incoming window/sibling, then detach
                 // and remove on completion (zero blank flash or visual tear).
+                let isPendingCard = block.rawValue.hasPrefix("pending-")
                 animateDepartingCard(
                     card,
                     for: block,
                     duration: departingDuration,
-                    targetScale: isWindowSwitch ? 0.988 : 0.965
+                    targetScale: isPendingCard ? 1.0 : (isWindowSwitch ? 0.988 : 0.965)
                 )
             } else {
                 card.detachTerminal()
@@ -191,9 +200,15 @@ public final class PaneLayoutView: NSView {
                     isSandboxed: model.sandbox.sandboxed,
                     isZoomed: zoomedBlock == block,
                     canZoom: layout.leaves.count > 1,
-                    badgeMode: sandboxBadgeMode
+                    badgeMode: sandboxBadgeMode,
+                    remoteHost: remoteHost,
+                    linkStatus: blockLinkStatus[block]
                 )
+                card.setPending(model.isPending, hostName: remoteHost?.name)
+            } else {
+                card.setPending(false, hostName: nil)
             }
+            card.setRemote(remoteHost != nil)
             card.setPendingPermissions(pendingPermissionsByBlock[block] ?? [])
             card.attachTerminal(pane.view)
             if card.superview !== self {
@@ -381,6 +396,15 @@ public final class PaneLayoutView: NSView {
         card.header.onOpenSandboxSettings = { [weak self] in
             self?.onOpenSandboxSettings?()
         }
+        card.header.onProbeRemoteHost = { [weak self] host in
+            self?.onProbeRemoteHost?(host)
+        }
+        card.header.onDisconnectRemoteHost = { [weak self] host in
+            self?.onDisconnectRemoteHost?(host)
+        }
+        card.header.onConnectRemoteHost = { [weak self] host in
+            self?.onConnectRemoteHost?(host)
+        }
         card.header.onDragBegin = { [weak self] in self?.beginPaneDrag(block) }
         card.header.onDragMove = { [weak self] pt in self?.updatePaneDrag(block, pointInWindow: pt) }
         card.header.onDragEnd = { [weak self] pt in self?.finishPaneDrag(block, pointInWindow: pt) }
@@ -439,8 +463,11 @@ public final class PaneLayoutView: NSView {
         if animated {
             let nextVisible = Set(frames.keys)
             let isWindowChange = !previousVisible.isEmpty && previousVisible.isDisjoint(with: nextVisible)
+            let isPendingHandoff = previousVisible.contains { $0.rawValue.hasPrefix("pending-") }
             let isCreation = transition == .newWindow || transition == .newSession
-            let baseDuration: Double = (isWindowChange && !isCreation) ? 0.18 : 0.22
+            let baseDuration: Double = isPendingHandoff
+                ? 0.14
+                : ((isWindowChange && !isCreation) ? 0.18 : 0.22)
             let duration = baseDuration * animationStyle.durationMultiplier
             let timing = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
 
@@ -486,7 +513,18 @@ public final class PaneLayoutView: NSView {
 
             for block in enteringBlocks {
                 guard let card = cards[block] else { continue }
-                if isWindowChange && !isCreation {
+                if isPendingHandoff && !block.rawValue.hasPrefix("pending-") {
+                    // Seamless in-place crossfade as the real remote shell
+                    // replaces its optimistic shimmer placeholder.
+                    animateCardEntrance(
+                        card,
+                        offset: CGVector(dx: 0, dy: 0),
+                        initialScale: 1.0,
+                        initialOpacity: 0,
+                        duration: duration,
+                        timing: timing
+                    )
+                } else if isWindowChange && !isCreation {
                     animateCardEntrance(
                         card,
                         offset: CGVector(dx: 0, dy: 0),
