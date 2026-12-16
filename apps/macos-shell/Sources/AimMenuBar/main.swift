@@ -167,6 +167,11 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private let menu = NSMenu()
     private var snapshot = MenuBarSnapshot()
     private var eventStream: Nd7dEventStream?
+    private var eventStreamGeneration: UInt64 = 0
+    private var isConnectingEventStream = false
+    private var isDaemonOperationInFlight = false
+    private var isRefreshingSnapshot = false
+    private var needsAnotherSnapshotRefresh = false
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt = 0
     private var pollTimer: Timer?
@@ -196,7 +201,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.eventStream == nil {
+                if self.eventStream == nil && !self.isConnectingEventStream && !self.isDaemonOperationInFlight {
                     self.connectEventStreamAsync()
                 }
                 self.refreshSnapshotAsync()
@@ -208,10 +213,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         shuttingDown = true
         pollTimer?.invalidate()
         pollTimer = nil
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        eventStream?.stop()
-        eventStream = nil
+        teardownEventStream()
     }
 
     // MARK: - NSMenuDelegate
@@ -223,8 +225,26 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
 
     // MARK: - Live Daemon Sync
 
+    private func teardownEventStream() {
+        eventStreamGeneration &+= 1
+        isConnectingEventStream = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        eventStream?.stop()
+        eventStream = nil
+    }
+
     private func connectEventStreamAsync() {
-        guard !shuttingDown, eventStream == nil else { return }
+        guard !shuttingDown,
+              !isDaemonOperationInFlight,
+              eventStream == nil,
+              !isConnectingEventStream
+        else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isConnectingEventStream = true
+        eventStreamGeneration &+= 1
+        let generation = eventStreamGeneration
         let sock = socketPath
         ioQueue.async { [weak self] in
             do {
@@ -233,24 +253,26 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                     onEvent: { [weak self] _ in
                         DispatchQueue.main.async {
                             MainActor.assumeIsolated {
-                                self?.refreshSnapshotAsync()
+                                guard let self, self.eventStreamGeneration == generation else { return }
+                                self.refreshSnapshotAsync()
                             }
                         }
                     },
                     onDisconnect: { [weak self] in
                         DispatchQueue.main.async {
                             MainActor.assumeIsolated {
-                                self?.handleEventStreamDisconnect()
+                                self?.handleEventStreamDisconnect(generation: generation)
                             }
                         }
                     }
                 )
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, !self.shuttingDown else {
+                        guard let self, !self.shuttingDown, self.eventStreamGeneration == generation else {
                             stream.stop()
                             return
                         }
+                        self.isConnectingEventStream = false
                         self.eventStream = stream
                         self.reconnectAttempt = 0
                         self.refreshSnapshotAsync()
@@ -259,21 +281,31 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             } catch {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.scheduleReconnect()
+                        guard let self, self.eventStreamGeneration == generation else { return }
+                        self.isConnectingEventStream = false
+                        self.scheduleReconnect()
                     }
                 }
             }
         }
     }
 
-    private func handleEventStreamDisconnect() {
+    private func handleEventStreamDisconnect(generation: UInt64) {
+        guard !shuttingDown, eventStreamGeneration == generation else { return }
+        isConnectingEventStream = false
+        eventStream?.stop()
         eventStream = nil
         refreshSnapshotAsync()
         scheduleReconnect()
     }
 
     private func scheduleReconnect() {
-        guard !shuttingDown, reconnectTask == nil, eventStream == nil else { return }
+        guard !shuttingDown,
+              !isDaemonOperationInFlight,
+              reconnectTask == nil,
+              eventStream == nil,
+              !isConnectingEventStream
+        else { return }
         let delay = Self.backoffSeconds[min(reconnectAttempt, Self.backoffSeconds.count - 1)]
         reconnectAttempt += 1
         reconnectTask = Task { @MainActor [weak self] in
@@ -285,16 +317,29 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     private func refreshSnapshotAsync() {
+        guard !shuttingDown else { return }
+        if isRefreshingSnapshot {
+            needsAnotherSnapshotRefresh = true
+            return
+        }
+        isRefreshingSnapshot = true
+        needsAnotherSnapshotRefresh = false
         let sock = socketPath
         ioQueue.async { [weak self] in
             let next = Self.fetchSnapshot(socketPath: sock)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, !self.shuttingDown else { return }
+                    guard let self else { return }
+                    self.isRefreshingSnapshot = false
+                    guard !self.shuttingDown else { return }
                     if self.snapshot != next {
                         self.snapshot = next
                         self.updateStatusIcon()
                         self.rebuildMenu()
+                    }
+                    if self.needsAnotherSnapshotRefresh {
+                        self.needsAnotherSnapshotRefresh = false
+                        self.refreshSnapshotAsync()
                     }
                 }
             }
@@ -526,15 +571,19 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
 
+        teardownEventStream()
+        isDaemonOperationInFlight = true
         let dir = runDir
         ioQueue.async { [weak self] in
             _ = try? Nd7dLocator.restartDaemon(runDir: dir, discardSnapshot: false)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.eventStream?.stop()
-                    self?.eventStream = nil
-                    self?.connectEventStreamAsync()
-                    self?.refreshSnapshotAsync()
+                    guard let self else { return }
+                    self.isDaemonOperationInFlight = false
+                    guard !self.shuttingDown else { return }
+                    self.reconnectAttempt = 0
+                    self.connectEventStreamAsync()
+                    self.refreshSnapshotAsync()
                 }
             }
         }
@@ -561,14 +610,17 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         }
         let discard = (response == .alertSecondButtonReturn)
 
+        teardownEventStream()
+        isDaemonOperationInFlight = true
         let dir = runDir
         ioQueue.async { [weak self] in
             Nd7dLocator.stopDaemon(runDir: dir, discardSnapshot: discard)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.eventStream?.stop()
-                    self?.eventStream = nil
-                    self?.refreshSnapshotAsync()
+                    guard let self else { return }
+                    self.isDaemonOperationInFlight = false
+                    guard !self.shuttingDown else { return }
+                    self.refreshSnapshotAsync()
                 }
             }
         }
