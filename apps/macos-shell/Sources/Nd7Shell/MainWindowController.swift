@@ -1060,6 +1060,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             : nil
         let controller = settingsController ?? SettingsWindowController(
             settings: settings,
+            backend: backend,
             updater: updater,
             onSendTestNotification: { [weak self] in
                 self?.notifications.sendTestNotification()
@@ -2068,6 +2069,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 keywords: "preferences sandbox seatbelt agents launchers claude claudep agy codex opencode env policy"
             ),
             QuickActionItem(
+                id: "settings.remote_hosts",
+                title: "Open Settings: Remote Hosts",
+                category: .settings,
+                symbol: "network",
+                keywords: "preferences remote hosts ssh roam quic tailscale autoconnect add edit remove hide restore hosts.toml"
+            ),
+            QuickActionItem(
                 id: "panes.respawn_sandboxed",
                 title: "Respawn Current Pane Sandboxed",
                 category: .panes,
@@ -2399,6 +2407,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "settings.themes": openSettings(section: .themes)
         case "settings.terminal": openSettings(section: .terminal)
         case "settings.sandbox": openSettings(section: .sandbox)
+        case "settings.remote_hosts": openSettings(section: .remoteHosts)
         case "settings.interface": openSettings(section: .interface)
         case "settings.shortcuts": openSettings(section: .shortcuts)
         case "settings.open_config": openConfigFileAction(nil)

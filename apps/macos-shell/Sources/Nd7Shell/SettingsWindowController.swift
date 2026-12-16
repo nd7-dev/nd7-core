@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -12,6 +13,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     case themes
     case terminal
     case sandbox
+    case remoteHosts
     case notifications
     case shortcuts
 
@@ -24,6 +26,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .themes: "Themes"
         case .terminal: "Terminal"
         case .sandbox: "Sandbox & Agents"
+        case .remoteHosts: "Remote Hosts"
         case .notifications: "Notifications"
         case .shortcuts: "Shortcuts"
         }
@@ -36,6 +39,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .themes: "paintpalette.fill"
         case .terminal: "terminal.fill"
         case .sandbox: "shield.lefthalf.filled"
+        case .remoteHosts: "network"
         case .notifications: "bell.badge.fill"
         case .shortcuts: "command"
         }
@@ -48,6 +52,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .themes: .purple
         case .terminal: .teal
         case .sandbox: .green
+        case .remoteHosts: .cyan
         case .notifications: .red
         case .shortcuts: .orange
         }
@@ -60,6 +65,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .themes: "themes colors palette dark light rex appearance"
         case .terminal: "terminal font typography size cursor block underline bar blink smooth animation glide smear warp comet trail motion"
         case .sandbox: "sandbox seatbelt shield agents launchers claude claudep agy antigravity codex opencode gemini env policy network ssh keychain workspace"
+        case .remoteHosts: "remote hosts ssh roam quic tailscale autoconnect add edit remove hide restore hosts.toml"
         case .notifications: "notifications alerts sound dock badge claude agent blocked done osc 9 777"
         case .shortcuts: "shortcuts keys keybindings split zoom switcher"
         }
@@ -91,6 +97,7 @@ public final class SettingsWindowController: NSWindowController {
 
     public init(
         settings: AppSettings,
+        backend: (any Nd7Backend)? = nil,
         updater: AimUpdater? = nil,
         onSendTestNotification: (@MainActor () -> Void)? = nil,
         onOpenOnboarding: (@MainActor () -> Void)? = nil,
@@ -115,6 +122,7 @@ public final class SettingsWindowController: NSWindowController {
 
         let root = SettingsRootView(
             settings: settings,
+            backend: backend,
             updater: updater,
             navigation: navigation,
             onSendTestNotification: onSendTestNotification,
@@ -159,6 +167,7 @@ public final class SettingsWindowController: NSWindowController {
 
 private struct SettingsRootView: View {
     @Bindable var settings: AppSettings
+    let backend: (any Nd7Backend)?
     let updater: AimUpdater?
     @Bindable var navigation: SettingsNavigation
     let onSendTestNotification: (@MainActor () -> Void)?
@@ -229,6 +238,8 @@ private struct SettingsRootView: View {
                         TerminalSettingsPane(settings: settings)
                     case .sandbox:
                         SandboxSettingsPane(settings: settings)
+                    case .remoteHosts:
+                        RemoteHostsSettingsPane(backend: backend)
                     case .notifications:
                         NotificationsSettingsPane(
                             settings: settings,
@@ -2262,5 +2273,654 @@ enum LauncherIDValidator {
 private extension Array {
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil
+    }
+}
+
+// MARK: - Remote Hosts Settings Pane
+
+struct RemoteHostsSettingsPane: View {
+    let backend: (any Nd7Backend)?
+
+    @State private var isAddingHost = false
+    @State private var addDraft = RemoteHostFormDraft()
+    @State private var addError: String?
+    @State private var isSubmittingAdd = false
+
+    @State private var expandedHostNames: Set<String> = []
+    @State private var editDrafts: [String: RemoteHostFormDraft] = [:]
+    @State private var editErrors: [String: String] = [:]
+    @State private var savingHostNames: Set<String> = []
+    @State private var fileActionError: String?
+
+    var body: some View {
+        if let backend {
+            let hosts = Self.sortedHosts(backend.remoteHosts)
+            let hidden = backend.hiddenSSHHosts
+            let connectedCount = hosts.filter { $0.state == .connected }.count
+            let savedCount = hosts.filter { !$0.adHoc }.count
+            let discoveredCount = hosts.filter(\.adHoc).count
+
+            SettingsCard(title: "Aim Roam Hosts") {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(Self.summaryText(
+                            connected: connectedCount,
+                            saved: savedCount,
+                            discovered: discoveredCount
+                        ))
+                        .font(.system(size: 13, weight: .medium))
+                        Text("Manage saved hosts in ~/.config/aim/hosts.toml and discovered ~/.ssh/config aliases.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        openHostsConfigFile()
+                    } label: {
+                        Label("Open hosts.toml", systemImage: "doc.text")
+                    }
+                    Button {
+                        if isAddingHost {
+                            isAddingHost = false
+                            addError = nil
+                        } else {
+                            addDraft = RemoteHostFormDraft()
+                            addError = nil
+                            isAddingHost = true
+                        }
+                    } label: {
+                        Label(isAddingHost ? "Cancel Add" : "Add Host", systemImage: isAddingHost ? "xmark" : "plus")
+                    }
+                }
+
+                if let fileActionError {
+                    RemoteHostInlineErrorView(message: fileActionError)
+                }
+            }
+            .onAppear {
+                backend.refreshRemoteHosts()
+            }
+
+            if isAddingHost {
+                addHostCard(backend: backend)
+            }
+
+            SettingsCard(title: "Configured & Discovered Hosts") {
+                if hosts.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "network")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        Text("No remote hosts found. Click “Add Host” or configure aliases in ~/.ssh/config.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
+                            if index > 0 {
+                                Divider().opacity(0.25)
+                            }
+                            hostRow(host: host, backend: backend)
+                        }
+                    }
+                }
+            }
+
+            if !hidden.isEmpty {
+                SettingsCard(title: "Hidden ~/.ssh/config Hosts") {
+                    HStack(alignment: .center) {
+                        Text("These SSH config aliases are hidden via ignored_ssh_hosts in hosts.toml.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Restore All") {
+                            backend.restoreAllHiddenSSHHosts()
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Divider().opacity(0.25)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(hidden, id: \.self) { alias in
+                            HStack(spacing: 8) {
+                                Image(systemName: "eye.slash")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18)
+                                Text(alias)
+                                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                Spacer()
+                                Button("Restore") {
+                                    backend.restoreHiddenSSHHost(alias)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            SettingsCard(title: "Remote Hosts") {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Remote host management requires an active Aim daemon session.")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("You can still inspect or edit ~/.config/aim/hosts.toml directly.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        openHostsConfigFile()
+                    } label: {
+                        Label("Open hosts.toml", systemImage: "doc.text")
+                    }
+                }
+                if let fileActionError {
+                    RemoteHostInlineErrorView(message: fileActionError)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func addHostCard(backend: any Nd7Backend) -> some View {
+        let validation = addDraft.validated()
+        let inlineError: String? = {
+            if let addError, !addError.isEmpty { return addError }
+            guard addDraft.hasAnyInput else { return nil }
+            if case let .failure(err) = validation { return err.message }
+            return nil
+        }()
+        let canSubmit: Bool = {
+            guard !isSubmittingAdd else { return false }
+            if case .success = validation { return true }
+            return false
+        }()
+
+        SettingsCard(title: "Add Remote Host") {
+            RemoteHostFullFormFields(
+                draft: $addDraft,
+                onSubmit: { submitAdd(backend: backend, connectAfterSave: true) }
+            )
+
+            if let inlineError {
+                RemoteHostInlineErrorView(message: inlineError)
+            }
+
+            HStack(spacing: 8) {
+                Button("Cancel") {
+                    isAddingHost = false
+                    addDraft = RemoteHostFormDraft()
+                    addError = nil
+                }
+                .disabled(isSubmittingAdd)
+
+                Spacer()
+
+                if isSubmittingAdd {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                Button("Add") {
+                    submitAdd(backend: backend, connectAfterSave: false)
+                }
+                .disabled(!canSubmit)
+
+                Button("Add & Connect") {
+                    submitAdd(backend: backend, connectAfterSave: true)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSubmit)
+            }
+        }
+        .onChange(of: addDraft) { _, _ in
+            if addError != nil { addError = nil }
+        }
+    }
+
+    @ViewBuilder
+    private func hostRow(host: RemoteHostInfo, backend: any Nd7Backend) -> some View {
+        let isExpanded = expandedHostNames.contains(host.name)
+        let isSaving = savingHostNames.contains(host.name)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: host.hostSymbolName)
+                        .font(.system(size: 13))
+                        .foregroundStyle(
+                            host.state == .connected
+                                ? Color(nsColor: PaneHeaderView.remoteAccentColor)
+                                : .secondary
+                        )
+                        .frame(width: 22, height: 22)
+
+                    Circle()
+                        .fill(statusDotColor(for: host))
+                        .frame(width: 7, height: 7)
+                        .offset(x: 1, y: 1)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(host.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+
+                        SettingsHostBadge(
+                            text: host.adHoc ? "SSH Config" : "Saved",
+                            tint: host.adHoc ? .secondary : Color(nsColor: PaneHeaderView.remoteAccentColor)
+                        )
+
+                        if host.autoconnect {
+                            SettingsHostBadge(text: "Auto", tint: .green)
+                        }
+
+                        if host.state == .connected {
+                            let badge = host.rttMs.map { "\(host.transportDisplayName) · \($0)ms" }
+                                ?? host.transportDisplayName
+                            SettingsHostBadge(
+                                text: badge,
+                                tint: host.transport == .sshMux
+                                    ? .indigo
+                                    : Color(nsColor: PaneHeaderView.remoteAccentColor),
+                                monospaced: true
+                            )
+                        } else if host.state == .authFailed {
+                            SettingsHostBadge(text: "Auth Failed", tint: .red)
+                        } else if host.state == .connecting || host.state == .reconnecting {
+                            SettingsHostBadge(
+                                text: host.state == .connecting ? "Connecting…" : "Reconnecting…",
+                                tint: .orange
+                            )
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(host.sshTarget)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        if let detail = Self.metadataSummary(for: host) {
+                            Text("· \(detail)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary.opacity(0.85))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    switch host.state {
+                    case .connected:
+                        Button("Disconnect") {
+                            backend.disconnectRemoteHost(host.name)
+                        }
+                        .controlSize(.small)
+                    case .connecting, .reconnecting:
+                        Button(host.state == .connecting ? "Connecting…" : "Reconnecting…") {}
+                            .controlSize(.small)
+                            .disabled(true)
+                    case .authFailed:
+                        Button("Retry") {
+                            backend.connectRemoteHost(host.name, completion: nil)
+                        }
+                        .controlSize(.small)
+                    case .disconnected, .unknown:
+                        Button("Connect") {
+                            backend.connectRemoteHost(host.name, completion: nil)
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Button(isExpanded ? "Done" : "Edit") {
+                        if isExpanded {
+                            collapseEditor(for: host.name)
+                        } else {
+                            editDrafts[host.name] = RemoteHostFormDraft(host: host)
+                            editErrors.removeValue(forKey: host.name)
+                            expandedHostNames.insert(host.name)
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(isSaving)
+
+                    Button(host.adHoc ? "Hide" : "Remove", role: .destructive) {
+                        collapseEditor(for: host.name)
+                        backend.removeRemoteHost(host.name)
+                    }
+                    .controlSize(.small)
+                    .disabled(isSaving)
+                }
+            }
+
+            if isExpanded {
+                inlineEditPanel(for: host, backend: backend, isSaving: isSaving)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inlineEditPanel(
+        for host: RemoteHostInfo,
+        backend: any Nd7Backend,
+        isSaving: Bool
+    ) -> some View {
+        let draftBinding = Binding<RemoteHostFormDraft>(
+            get: { editDrafts[host.name] ?? RemoteHostFormDraft(host: host) },
+            set: { newValue in
+                editDrafts[host.name] = newValue
+                if editErrors[host.name] != nil {
+                    editErrors.removeValue(forKey: host.name)
+                }
+            }
+        )
+        let currentDraft = draftBinding.wrappedValue
+        let validation = currentDraft.validated()
+        let inlineError: String? = {
+            if let rpc = editErrors[host.name], !rpc.isEmpty { return rpc }
+            if case let .failure(err) = validation { return err.message }
+            return nil
+        }()
+        let canSave: Bool = {
+            guard !isSaving else { return false }
+            if case .success = validation { return true }
+            return false
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            if host.adHoc {
+                Text("Discovered from ~/.ssh/config — saving customizes this host in ~/.config/aim/hosts.toml.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            RemoteHostFullFormFields(
+                draft: draftBinding,
+                onSubmit: {
+                    submitEdit(
+                        for: host,
+                        draft: currentDraft,
+                        backend: backend,
+                        connectAfterSave: host.state != .connected
+                    )
+                }
+            )
+
+            if let inlineError {
+                RemoteHostInlineErrorView(message: inlineError)
+            }
+
+            HStack(spacing: 8) {
+                Button("Cancel") {
+                    collapseEditor(for: host.name)
+                }
+                .controlSize(.small)
+                .disabled(isSaving)
+
+                Spacer()
+
+                if isSaving {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                Button("Save") {
+                    submitEdit(for: host, draft: currentDraft, backend: backend, connectAfterSave: false)
+                }
+                .controlSize(.small)
+                .disabled(!canSave)
+
+                if host.state != .connected {
+                    Button("Save & Connect") {
+                        submitEdit(for: host, draft: currentDraft, backend: backend, connectAfterSave: true)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+                }
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        )
+    }
+
+    private func collapseEditor(for hostName: String) {
+        expandedHostNames.remove(hostName)
+        editDrafts.removeValue(forKey: hostName)
+        editErrors.removeValue(forKey: hostName)
+    }
+
+    private func submitAdd(backend: any Nd7Backend, connectAfterSave: Bool) {
+        guard !isSubmittingAdd, case let .success(input) = addDraft.validated() else { return }
+        addError = nil
+        isSubmittingAdd = true
+        backend.addRemoteHost(
+            name: input.name,
+            sshTarget: input.sshTarget,
+            autoconnect: input.autoconnect,
+            quicHost: input.quicHost,
+            quicPort: input.quicPort,
+            tags: input.tags
+        ) { result in
+            isSubmittingAdd = false
+            switch result {
+            case .success:
+                isAddingHost = false
+                addDraft = RemoteHostFormDraft()
+                addError = nil
+                if connectAfterSave {
+                    backend.connectRemoteHost(input.name, completion: nil)
+                }
+            case let .failure(error):
+                addError = error.localizedDescription
+            }
+        }
+    }
+
+    private func submitEdit(
+        for host: RemoteHostInfo,
+        draft: RemoteHostFormDraft,
+        backend: any Nd7Backend,
+        connectAfterSave: Bool
+    ) {
+        guard !savingHostNames.contains(host.name), case let .success(input) = draft.validated() else { return }
+        editErrors.removeValue(forKey: host.name)
+        savingHostNames.insert(host.name)
+        let originalName = host.name
+        backend.updateRemoteHost(
+            originalName: originalName,
+            name: input.name,
+            sshTarget: input.sshTarget,
+            autoconnect: input.autoconnect,
+            quicHost: input.quicHost,
+            quicPort: input.quicPort,
+            tags: input.tags
+        ) { result in
+            savingHostNames.remove(originalName)
+            switch result {
+            case .success:
+                collapseEditor(for: originalName)
+                if connectAfterSave {
+                    backend.connectRemoteHost(input.name, completion: nil)
+                }
+            case let .failure(error):
+                editErrors[originalName] = error.localizedDescription
+            }
+        }
+    }
+
+    private func openHostsConfigFile() {
+        let url = AimHostsConfig.defaultURL()
+        do {
+            try Self.ensureHostsFileExists(at: url)
+            fileActionError = nil
+            NSWorkspace.shared.open(url)
+        } catch {
+            fileActionError = "Failed to open hosts.toml: \(error.localizedDescription)"
+        }
+    }
+
+    private func statusDotColor(for host: RemoteHostInfo) -> Color {
+        switch host.state {
+        case .connected:
+            return host.transport == .sshMux
+                ? Color(nsColor: PaneHeaderView.remoteAccentColor)
+                : Color(red: 0.20, green: 0.78, blue: 0.35)
+        case .connecting, .reconnecting:
+            return Color.orange
+        case .authFailed:
+            return Color.red
+        case .disconnected, .unknown:
+            return Color.secondary.opacity(0.45)
+        }
+    }
+
+    /// Creates `~/.config/aim/hosts.toml` with `0600` permissions if it does not yet exist.
+    nonisolated static func ensureHostsFileExists(at url: URL = AimHostsConfig.defaultURL()) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            return
+        }
+        let dir = url.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        if fd < 0 {
+            if errno == EEXIST { return }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        _ = Darwin.fchmod(fd, S_IRUSR | S_IWUSR)
+        _ = Darwin.close(fd)
+    }
+
+    /// Sorts hosts for Settings display: connected/active hosts first, then saved
+    /// hosts, then discovered `~/.ssh/config` hosts, alphabetical within each tier.
+    nonisolated static func sortedHosts(_ hosts: [RemoteHostInfo]) -> [RemoteHostInfo] {
+        func tier(_ host: RemoteHostInfo) -> Int {
+            switch host.state {
+            case .connected, .connecting, .reconnecting:
+                return 0
+            case .disconnected, .authFailed, .unknown:
+                return host.adHoc ? 2 : 1
+            }
+        }
+        return hosts.sorted { lhs, rhs in
+            let lt = tier(lhs)
+            let rt = tier(rhs)
+            if lt != rt { return lt < rt }
+            let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.name < rhs.name
+        }
+    }
+
+    nonisolated static func summaryText(connected: Int, saved: Int, discovered: Int) -> String {
+        if connected == 0 && saved == 0 && discovered == 0 {
+            return "No remote hosts configured"
+        }
+        var parts: [String] = []
+        if connected > 0 {
+            parts.append("\(connected) connected")
+        }
+        parts.append("\(saved) saved")
+        if discovered > 0 {
+            parts.append("\(discovered) from ~/.ssh/config")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    nonisolated static func metadataSummary(for host: RemoteHostInfo) -> String? {
+        var parts: [String] = []
+        if let qHost = host.quicHost, !qHost.isEmpty {
+            if let qPort = host.quicPort {
+                parts.append("QUIC \(qHost):\(qPort)")
+            } else {
+                parts.append("QUIC \(qHost)")
+            }
+        } else if let qPort = host.quicPort {
+            parts.append("QUIC :\(qPort)")
+        }
+        if !host.tags.isEmpty {
+            parts.append(host.tags.map { "#\($0)" }.joined(separator: " "))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+private struct RemoteHostFullFormFields: View {
+    @Binding var draft: RemoteHostFormDraft
+    let onSubmit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            RemoteHostPrimaryFields(draft: $draft, onSubmit: onSubmit)
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("QUIC Host")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField("Optional direct IP / Tailscale host", text: $draft.quicHost)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(onSubmit)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("QUIC Port")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField("Auto", text: $draft.quicPortText)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(onSubmit)
+                }
+                .frame(width: 90)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Tags")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField("gpu, prod", text: $draft.tagsText)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(onSubmit)
+                }
+            }
+        }
+    }
+}
+
+private struct SettingsHostBadge: View {
+    let text: String
+    let tint: Color
+    var monospaced: Bool = false
+
+    var body: some View {
+        Text(text)
+            .font(
+                monospaced
+                    ? .system(size: 10, weight: .medium, design: .monospaced)
+                    : .system(size: 10, weight: .semibold)
+            )
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(tint.opacity(0.14), in: Capsule())
     }
 }
