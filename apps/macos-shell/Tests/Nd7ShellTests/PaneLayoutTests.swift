@@ -1,8 +1,27 @@
+import AppKit
 import CoreGraphics
 import Testing
 
 import Nd7CoreModel
 import Nd7Shell
+import Nd7TerminalSurface
+
+@MainActor
+private final class DummyPaneSurface: TerminalSurface {
+    let view = NSView()
+    weak var delegate: (any TerminalSurfaceDelegate)?
+    func feed(_ vtBytes: Data) {}
+    func resize(pixelSize: CGSize, scale: CGFloat) {}
+    func setFocus(_ focused: Bool) {}
+    func applyAppearance(_ appearance: TerminalAppearance) {}
+}
+
+@MainActor
+private final class DummyPaneSurfaceFactory: TerminalSurfaceFactory {
+    func makeSurface(blockID: String, workingDirectory: String) -> any TerminalSurface {
+        DummyPaneSurface()
+    }
+}
 
 /// Where the split tree's frames land in a view, where y grows upward.
 @MainActor
@@ -185,5 +204,80 @@ struct PaneLayoutTests {
         let gapMidX = (leftFrame.maxX + rightFrame.minX) / 2
         #expect(abs(divider.frame.midX - gapMidX) < 0.001)
         #expect(abs((rightFrame.minX - leftFrame.maxX) - gap) < 0.001)
+    }
+
+    @Test func redundantSameWindowLayoutDoesNotFlushActiveCrossfade() {
+        let backend = LocalNd7Backend(shellPath: "/bin/sh")
+        let session = backend.createSession(label: "One", workingDirectory: "/tmp", program: .shell)
+        let secondWinID = backend.newWindow(in: session, label: "Two", workingDirectory: "/tmp", program: .shell)!
+        let winA = backend.sessions[0].windows[0]
+        let winB = backend.sessions[0].windows.first { $0.id == secondWinID }!
+        let blockA = winA.layout.leaves[0]
+        let blockB = winB.layout.leaves[0]
+        defer {
+            backend.closeBlock(blockA)
+            backend.closeBlock(blockB)
+        }
+
+        let factory = DummyPaneSurfaceFactory()
+        let paneA = TerminalPaneController(backend: backend, block: blockA, factory: factory)
+        let paneB = TerminalPaneController(backend: backend, block: blockB, factory: factory)
+
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let layoutView = PaneLayoutView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        layoutView.animationStyle = .snappy
+        window.contentView = layoutView
+        window.orderFront(nil)
+
+        // Show Window A initially.
+        layoutView.show(
+            layout: winA.layout,
+            blocks: winA.blocks,
+            panes: [blockA: paneA],
+            isSandboxed: false,
+            zoomedBlock: nil
+        )
+        #expect(layoutView.activeDepartingCardCount == 0)
+
+        // Switch to Window B -> starts crossfade with A departing behind B.
+        layoutView.show(
+            layout: winB.layout,
+            blocks: winB.blocks,
+            panes: [blockB: paneB],
+            isSandboxed: false,
+            zoomedBlock: nil
+        )
+        #expect(layoutView.activeDepartingCardCount == 1)
+
+        // Redundant same-window refresh (like `follow()` firing 1ms after `show()`):
+        // must NOT flush A's departing card mid-crossfade.
+        layoutView.show(
+            layout: winB.layout,
+            blocks: winB.blocks,
+            panes: [blockB: paneB],
+            isSandboxed: false,
+            zoomedBlock: nil
+        )
+        #expect(layoutView.activeDepartingCardCount == 1)
+
+        // Rapid switch back to Window A flushes A's old departing card cleanly
+        // before re-attaching A's terminal view, and starts B departing.
+        layoutView.show(
+            layout: winA.layout,
+            blocks: winA.blocks,
+            panes: [blockA: paneA],
+            isSandboxed: false,
+            zoomedBlock: nil
+        )
+        #expect(layoutView.activeDepartingCardCount == 1)
+        #expect(paneA.view.superview != nil)
     }
 }

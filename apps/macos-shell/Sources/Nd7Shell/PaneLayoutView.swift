@@ -84,6 +84,9 @@ public final class PaneLayoutView: NSView {
     private var swapOverlayView: PaneSwapTargetOverlayView?
     private var dragGhostPill: PaneDragGhostView?
 
+    /// Number of departing pane cards currently finishing a crossfade behind live panes.
+    public var activeDepartingCardCount: Int { departingCards.count }
+
     /// Internal breathing room inside each pane around the terminal canvas.
     private var contentPadding: CGFloat = 8
     /// Live terminal background opacity (`0.0..=1.0`).
@@ -150,10 +153,20 @@ public final class PaneLayoutView: NSView {
             && animationStyle.isEnabled
             && (previousVisible != nextVisible || previousZoom != zoomedBlock || layoutChanged)
 
-        // Cancel any in-flight departing animations cleanly before re-attaching
-        // incoming panes so rapid switching (A -> B -> A) never double-attaches
-        // a terminal view or leaves stale ghost cards behind.
-        flushDepartingCards()
+        let cardsBeingRemoved = cards.keys.contains { panes[$0] == nil }
+        let reenteringDeparting = panes.keys.contains { departingCards[$0] != nil }
+        let transitionChanged = previousVisible != nextVisible
+            || previousZoom != zoomedBlock
+            || layoutChanged
+            || cardsBeingRemoved
+
+        // Cancel in-flight departing animations only when starting a new layout
+        // transition or re-attaching a departing block (A -> B -> A). Redundant
+        // same-window refreshes (such as `follow()` running 1ms after `show()`)
+        // must leave the active crossfade's departing card intact.
+        if transitionChanged || reenteringDeparting {
+            flushDepartingCards()
+        }
 
         let isWindowSwitch = !previousVisible.isEmpty
             && previousVisible.isDisjoint(with: nextVisible)
