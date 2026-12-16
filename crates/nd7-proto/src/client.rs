@@ -1,8 +1,9 @@
 //! Synchronous blocking Unix-socket client for `aimd` control and data planes.
 
 use std::{
+    collections::VecDeque,
     fmt, fs,
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     os::unix::{io::AsRawFd, net::UnixStream},
     path::Path,
     time::Duration,
@@ -89,13 +90,17 @@ fn connect_unix(path: &Path) -> Result<UnixStream, ClientError> {
     })
 }
 
+/// Maximum number of server-pushed events buffered on a [`ControlClient`]
+/// while awaiting an RPC response before failing closed.
+pub const MAX_PENDING_CONTROL_EVENTS: usize = 4096;
+
 /// Blocking control-plane client speaking length-prefixed JSON-RPC over Unix sockets.
 pub struct ControlClient {
     stream: UnixStream,
     token: Option<String>,
     host: Option<String>,
     next_id: u64,
-    pending_events: Vec<EventFrame>,
+    pending_events: VecDeque<EventFrame>,
 }
 
 impl ControlClient {
@@ -107,7 +112,7 @@ impl ControlClient {
             token,
             host: None,
             next_id: 1,
-            pending_events: Vec::new(),
+            pending_events: VecDeque::new(),
         })
     }
 
@@ -155,7 +160,14 @@ impl ControlClient {
             let msg: ServerMessage =
                 read_control_frame(&mut self.stream).map_err(ClientError::Io)?;
             match msg {
-                ServerMessage::Event(ev) => self.pending_events.push(ev),
+                ServerMessage::Event(ev) => {
+                    if self.pending_events.len() >= MAX_PENDING_CONTROL_EVENTS {
+                        return Err(ClientError::Io(io::Error::other(format!(
+                            "pending control event queue exceeded max of {MAX_PENDING_CONTROL_EVENTS} events"
+                        ))));
+                    }
+                    self.pending_events.push_back(ev);
+                }
                 ServerMessage::Response(resp) if resp.id == id => {
                     if let Some(err) = resp.error {
                         return if err.code == ErrorCode::PermissionDenied {
@@ -191,8 +203,8 @@ impl ControlClient {
 
     /// Reads the next event frame after calling `session.attach`.
     pub fn read_event(&mut self) -> Result<EventFrame, ClientError> {
-        if !self.pending_events.is_empty() {
-            return Ok(self.pending_events.remove(0));
+        if let Some(ev) = self.pending_events.pop_front() {
+            return Ok(ev);
         }
         loop {
             let msg: ServerMessage =
@@ -356,7 +368,8 @@ pub fn upload_file(
     block: Option<BlockId>,
 ) -> Result<FileUploadCompleteResult, ClientError> {
     let resolved = fs::canonicalize(file_path).map_err(ClientError::Io)?;
-    let meta = fs::metadata(&resolved).map_err(ClientError::Io)?;
+    let mut f = fs::File::open(&resolved).map_err(ClientError::Io)?;
+    let meta = f.metadata().map_err(ClientError::Io)?;
     if !meta.is_file() {
         return Err(ClientError::Rpc(RpcError::new(
             ErrorCode::InvalidParams,
@@ -378,17 +391,25 @@ pub fn upload_file(
         .unwrap_or("upload.bin")
         .to_owned();
 
-    // Pass 1: streaming SHA-256 digest in O(1) memory.
+    // Pass 1: streaming SHA-256 digest in O(1) memory on the pinned open FD.
     let mut hasher = Sha256::new();
     {
-        let mut f = fs::File::open(&resolved).map_err(ClientError::Io)?;
+        let mut limited = (&mut f).take(size);
         let mut buf = vec![0u8; 64 * 1024];
+        let mut hashed = 0u64;
         loop {
-            let n = f.read(&mut buf).map_err(ClientError::Io)?;
+            let n = limited.read(&mut buf).map_err(ClientError::Io)?;
             if n == 0 {
                 break;
             }
             hasher.update(&buf[..n]);
+            hashed += n as u64;
+        }
+        if hashed != size {
+            return Err(ClientError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("file shrank while hashing: expected {size} bytes, read {hashed}"),
+            )));
         }
     }
     let digest = hasher.finalize();
@@ -430,10 +451,11 @@ pub fn upload_file(
     let chunk_size = ready.max_chunk_bytes.clamp(4096, MAX_FILE_CHUNK_BYTES);
     let try_zstd = ready.accepts_zstd && should_compress_upload_filename(&filename);
 
-    let mut f = fs::File::open(&resolved).map_err(ClientError::Io)?;
+    f.seek(SeekFrom::Start(0)).map_err(ClientError::Io)?;
+    let mut limited = (&mut f).take(size);
     let mut buf = vec![0u8; chunk_size];
     loop {
-        let n = f.read(&mut buf).map_err(ClientError::Io)?;
+        let n = limited.read(&mut buf).map_err(ClientError::Io)?;
         if n == 0 {
             break;
         }

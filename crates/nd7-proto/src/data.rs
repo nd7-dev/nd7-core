@@ -111,13 +111,23 @@ pub fn compress_frame_payload(raw: &[u8]) -> io::Result<Vec<u8>> {
 pub fn decompress_frame_payload(compressed: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
     let limit = max_bytes.min(MAX_DATA_FRAME_BYTES);
     let mut decoder = zstd::stream::read::Decoder::new(compressed)?;
+    // Cap zstd's internal window allocation so a tiny crafted frame with a huge
+    // windowLog cannot allocate 128 MiB+ before emitting output.
+    let window_log = limit
+        .max(1024)
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(10, 25);
+    decoder.window_log_max(window_log)?;
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = decoder.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+        };
         if out.len().saturating_add(n) > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -222,9 +232,19 @@ pub fn read_data_frame<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<u8> 
         ));
     }
     r.read_exact(&mut header[4..5])?;
-    buf.resize(payload_len, 0);
+    buf.clear();
+    buf.reserve(payload_len.min(64 * 1024));
     if payload_len > 0 {
-        r.read_exact(buf)?;
+        r.by_ref().take(payload_len as u64).read_to_end(buf)?;
+        if buf.len() < payload_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated data frame: expected {payload_len} bytes, got {}",
+                    buf.len()
+                ),
+            ));
+        }
     }
     Ok(header[4])
 }

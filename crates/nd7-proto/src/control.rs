@@ -167,8 +167,20 @@ pub fn read_control_bytes<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<(
             format!("control frame size {len} exceeds max {MAX_CONTROL_FRAME_BYTES}"),
         ));
     }
-    buf.resize(len, 0);
-    r.read_exact(buf)?;
+    buf.clear();
+    buf.reserve(len.min(64 * 1024));
+    if len > 0 {
+        r.by_ref().take(len as u64).read_to_end(buf)?;
+        if buf.len() < len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated control frame: expected {len} bytes, got {}",
+                    buf.len()
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -186,13 +198,18 @@ pub(crate) fn write_all_vectored<W: Write>(
     mut body: &[u8],
 ) -> io::Result<()> {
     while !head.is_empty() || !body.is_empty() {
-        let written = if head.is_empty() {
-            w.write(body)?
+        let res = if head.is_empty() {
+            w.write(body)
         } else if body.is_empty() {
-            w.write(head)?
+            w.write(head)
         } else {
             let slices = [IoSlice::new(head), IoSlice::new(body)];
-            w.write_vectored(&slices)?
+            w.write_vectored(&slices)
+        };
+        let written = match res {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         };
         if written == 0 {
             return Err(io::Error::new(
@@ -203,7 +220,11 @@ pub(crate) fn write_all_vectored<W: Write>(
         if written >= head.len() {
             let rem = written - head.len();
             head = &[];
-            body = &body[rem..];
+            body = body.get(rem..).ok_or_else(|| {
+                io::Error::other(format!(
+                    "writer reported {written} bytes written, exceeding remaining buffer"
+                ))
+            })?;
         } else {
             head = &head[written..];
         }

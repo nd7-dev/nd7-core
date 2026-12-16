@@ -351,14 +351,29 @@ pub struct PermissionIssueDelegateTokenResult {
     pub expires_at_ms: Option<u64>,
 }
 
-/// Sanitizes an untrusted permission reason or note: replaces control chars and
-/// whitespace runs with a single ASCII space, trims ends, and caps at
+fn is_invisible_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitizes an untrusted permission reason or note: strips Unicode Bidi
+/// override/isolate and zero-width format characters, replaces control chars
+/// and whitespace runs with a single ASCII space, trims ends, and caps at
 /// [`MAX_REASON_BYTES`] (512 UTF-8 bytes) on a valid UTF-8 char boundary.
 pub fn sanitize_reason(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_REASON_BYTES));
     let mut pending_space = false;
 
     for ch in raw.chars() {
+        if is_invisible_or_bidi(ch) {
+            continue;
+        }
         if ch.is_control() || ch.is_whitespace() {
             if !out.is_empty() {
                 pending_space = true;

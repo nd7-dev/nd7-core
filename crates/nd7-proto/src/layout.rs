@@ -47,6 +47,9 @@ pub enum FocusDirection {
     Down,
 }
 
+/// Default maximum split-tree nesting depth accepted by [`LayoutNode::validate`].
+pub const DEFAULT_MAX_LAYOUT_DEPTH: usize = 64;
+
 /// Binary tiled split-tree node for a window's layout.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -62,6 +65,54 @@ pub enum LayoutNode {
         first: Box<LayoutNode>,
         second: Box<LayoutNode>,
     },
+}
+
+impl LayoutNode {
+    /// Iteratively validates that the split tree does not exceed `max_depth`
+    /// and that every split ratio is finite and strictly within `(0.0, 1.0)`.
+    pub fn validate(&self, max_depth: usize) -> Result<(), String> {
+        let mut stack = vec![(self, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > max_depth {
+                return Err(format!("layout nesting depth exceeds maximum {max_depth}"));
+            }
+            if let LayoutNode::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } = node
+            {
+                if !ratio.is_finite() || *ratio <= 0.0 || *ratio >= 1.0 {
+                    return Err(format!(
+                        "invalid split ratio {ratio} (must be finite and within (0.0, 1.0))"
+                    ));
+                }
+                stack.push((first, depth + 1));
+                stack.push((second, depth + 1));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LayoutNode {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        let placeholder = || LayoutNode::Leaf {
+            block: BlockId::from_uuid(uuid::Uuid::nil()),
+        };
+        if let LayoutNode::Split { first, second, .. } = self {
+            stack.push(std::mem::replace(first.as_mut(), placeholder()));
+            stack.push(std::mem::replace(second.as_mut(), placeholder()));
+        }
+        while let Some(mut node) = stack.pop() {
+            if let LayoutNode::Split { first, second, .. } = &mut node {
+                stack.push(std::mem::replace(first.as_mut(), placeholder()));
+                stack.push(std::mem::replace(second.as_mut(), placeholder()));
+            }
+        }
+    }
 }
 
 /// 5-state server-side agent attention model (`blocked > working > done > idle > unknown`).
