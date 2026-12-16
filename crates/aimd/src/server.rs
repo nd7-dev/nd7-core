@@ -24,7 +24,7 @@ use nd7_proto::{
     id::{BlockId, SessionId},
     methods::{
         BlockCaptureParams, BlockCloseParams, BlockInputParams, BlockReportStatusParams,
-        BlockRespawnParams, BlockSetLabelParams, BlockWaitParams, BlockWaitResult, Capability,
+        BlockRespawnParams, BlockSetLabelParams, BlockWaitParams, BlockWaitResult,
         DataAttachParams, DataAttachResult, FileUploadCompleteResult, FileUploadParams,
         FileUploadReadyResult, GrantListParams, GrantModifyParams, HelpAllResult, HostAddParams,
         HostRemoveParams, HostSessionsParams, HostTargetParams, RemoteIssueTicketParams,
@@ -69,6 +69,28 @@ const REMOTE_PACING_LAG_BYTES: usize = 64 * 1024;
 const REMOTE_PACING_STALL_THRESHOLD: Duration = Duration::from_millis(200);
 /// Minimum interval between viewport-only congestion resync frames (max 4 Hz).
 const REMOTE_PACING_VIEWPORT_COOLDOWN: Duration = Duration::from_millis(250);
+/// Concurrent connection cap for `owner.sock` (prevents task/FD exhaustion).
+const MAX_OWNER_CONNS: usize = 256;
+/// Concurrent connection cap for `aimd.sock` (prevents block-side DoS).
+const MAX_BLOCK_CONNS: usize = 128;
+/// Maximum time allowed for an unauthenticated client to send its initial request frame.
+const PRE_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Backoff after socket accept errors (`EMFILE`/`ENFILE`) to avoid 100% CPU spin.
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
+/// Periodic capability re-check interval for non-owner `data.attach` streams.
+const DATA_ATTACH_CAP_RECHECK: Duration = Duration::from_secs(1);
+/// Maximum initial reservation before incrementally reading a length-prefixed frame.
+const MAX_FRAME_INITIAL_RESERVE: usize = 64 * 1024;
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// Which listener socket accepted a peer connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +307,9 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
         }
     });
 
+    let owner_conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_OWNER_CONNS));
+    let block_conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_BLOCK_CONNS));
+
     loop {
         tokio::select! {
             _ = proc_poll.tick() => {
@@ -293,23 +318,47 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
             res = listeners.owner_listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let _ = handle_connection(stream, SocketKind::Owner, expected_uid, st).await;
-                        });
+                        match Arc::clone(&owner_conn_sem).try_acquire_owned() {
+                            Ok(permit) => {
+                                let st = Arc::clone(&state);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let _ = handle_connection(stream, SocketKind::Owner, expected_uid, st).await;
+                                });
+                            }
+                            Err(_) => {
+                                eprintln!("aimd: owner.sock connection cap ({MAX_OWNER_CONNS}) reached; dropping connection");
+                                drop(stream);
+                            }
+                        }
                     }
-                    Err(e) => eprintln!("aimd: owner.sock accept error: {e}"),
+                    Err(e) => {
+                        eprintln!("aimd: owner.sock accept error: {e}");
+                        tokio::time::sleep(ACCEPT_ERR_BACKOFF).await;
+                    }
                 }
             }
             res = listeners.block_listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let _ = handle_connection(stream, SocketKind::Block, expected_uid, st).await;
-                        });
+                        match Arc::clone(&block_conn_sem).try_acquire_owned() {
+                            Ok(permit) => {
+                                let st = Arc::clone(&state);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let _ = handle_connection(stream, SocketKind::Block, expected_uid, st).await;
+                                });
+                            }
+                            Err(_) => {
+                                eprintln!("aimd: aimd.sock connection cap ({MAX_BLOCK_CONNS}) reached; dropping connection");
+                                drop(stream);
+                            }
+                        }
                     }
-                    Err(e) => eprintln!("aimd: aimd.sock accept error: {e}"),
+                    Err(e) => {
+                        eprintln!("aimd: aimd.sock accept error: {e}");
+                        tokio::time::sleep(ACCEPT_ERR_BACKOFF).await;
+                    }
                 }
             }
             _ = shutdown_rx.changed() => {
@@ -385,8 +434,16 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut frame_buf = Vec::with_capacity(4096);
-    let Some(first_req) = read_control_request(&mut stream, &mut frame_buf).await? else {
-        return Ok(());
+    let first_req = match tokio::time::timeout(
+        PRE_AUTH_READ_TIMEOUT,
+        read_control_request(&mut stream, &mut frame_buf),
+    )
+    .await
+    {
+        Ok(Ok(Some(req))) => req,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Ok(()),
     };
 
     let principal = match authenticate(socket_kind, cred.pid, first_req.token.as_deref(), &state) {
@@ -478,6 +535,13 @@ where
 
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
+            if frame.len() > MAX_CONTROL_FRAME_BYTES {
+                eprintln!(
+                    "aimd: dropping oversized control frame ({} > {MAX_CONTROL_FRAME_BYTES})",
+                    frame.len()
+                );
+                break;
+            }
             let header = (frame.len() as u32).to_be_bytes();
             if writer.write_all(&header).await.is_err() {
                 break;
@@ -692,8 +756,25 @@ where
             state
                 .audit
                 .record_api_call(Some(req_principal), &method, &audit_params, result_code);
-            let _ = send_json(&out_tx, &resp).await;
+            let req_id = resp.id;
+            if send_json(&out_tx, &resp).await.is_err() {
+                let fallback = Response::err(
+                    req_id,
+                    RpcError::new(
+                        ErrorCode::LimitExceeded,
+                        format!(
+                            "control response exceeds maximum frame size ({MAX_CONTROL_FRAME_BYTES} bytes)"
+                        ),
+                    ),
+                );
+                let _ = send_json(&out_tx, &fallback).await;
+            }
             if stop_after {
+                // Abort any active `session.attach` event task BEFORE dropping `out_tx`
+                // so its cloned `ev_tx` cannot keep `out_rx` alive and deadlock `writer_task`.
+                if let Some(handle) = event_task.take() {
+                    handle.abort();
+                }
                 // Flush the `server.stop` response to the client (including QUIC/yamux
                 // remote callers) before tearing down listeners and QUIC endpoints.
                 drop(out_tx);
@@ -1123,9 +1204,16 @@ async fn read_upload_frame_async<R: AsyncRead + Unpin>(
     }
     let mut ft = [0u8; 1];
     r.read_exact(&mut ft).await?;
-    buf.resize(payload_len, 0);
+    buf.clear();
+    buf.reserve(payload_len.min(MAX_FRAME_INITIAL_RESERVE));
     if payload_len > 0 {
-        r.read_exact(buf).await?;
+        r.take(payload_len as u64).read_to_end(buf).await?;
+        if buf.len() != payload_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated upload frame payload",
+            ));
+        }
     }
     Ok(Some(ft[0]))
 }
@@ -1154,8 +1242,9 @@ where
         }
     };
 
-    // Enforce `read` capability on `data.attach` handshake (F4).
-    let rt = match state.block_runtime_with_cap(principal, params.block, Capability::Read) {
+    // Enforce persistent/TTL `read` capability on `data.attach` handshake (F4/F6);
+    // single-use `once` grants may not open indefinite live streams.
+    let rt = match state.block_runtime_for_data_attach(principal, params.block) {
         Ok(r) => r,
         Err(err) => {
             state.audit.record_api_call(
@@ -1227,6 +1316,7 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let rt_in = Arc::clone(&rt);
     let rt_out = Arc::clone(&rt);
+    let out_state = Arc::clone(&state);
     let block_id = params.block;
 
     // Server -> client: batched 0x01/0x06 PTY output frames with automatic 0x04/0x05
@@ -1236,6 +1326,8 @@ where
         let mut batch: Vec<Bytes> = Vec::with_capacity(16);
         let mut last_viewport_resync: Option<Instant> = None;
         let mut congested = false;
+        let mut cap_recheck = tokio::time::interval(DATA_ATTACH_CAP_RECHECK);
+        cap_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let send_resync = |rt_out: &Arc<crate::pty::BlockRuntime>,
                            use_viewport: bool,
@@ -1256,7 +1348,23 @@ where
         };
 
         loop {
-            let first = match output_rx.recv().await {
+            let recv_res = if principal != Principal::Owner {
+                tokio::select! {
+                    _ = cap_recheck.tick() => {
+                        if !out_state.can_read_block(principal, block_id) {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = output_rx.recv() => res,
+                }
+            } else {
+                output_rx.recv().await
+            };
+            if principal != Principal::Owner && !out_state.can_read_block(principal, block_id) {
+                break;
+            }
+            let first = match recv_res {
                 Ok((seq, chunk)) => {
                     if seq <= last_seq {
                         continue;
@@ -1387,8 +1495,21 @@ where
 
     // Client -> server: 0x02 input and 0x03 resize frames (require `input` capability!).
     // Interactive data-plane keystrokes are intentionally NOT logged as `input` audit events.
+    // Drive `out_task` and the reader loop together with an abort-on-drop guard so invalid
+    // frames or early `out_task` exit (revocation/close) never leak tasks or `BlockRuntime`.
+    let mut out_guard = AbortOnDrop(Some(out_task));
     let mut in_buf = Vec::with_capacity(4096);
-    while let Some(frame_type) = read_data_frame_async(&mut reader, &mut in_buf).await? {
+    loop {
+        let frame_res = tokio::select! {
+            _ = out_guard.0.as_mut().expect("out_task active") => {
+                out_guard.0 = None;
+                break;
+            }
+            res = read_data_frame_async(&mut reader, &mut in_buf) => res,
+        };
+        let Some(frame_type) = frame_res? else {
+            break;
+        };
         match frame_type {
             FRAME_INPUT => {
                 if state.can_input_block(principal, block_id) {
@@ -1410,7 +1531,7 @@ where
         }
     }
 
-    out_task.abort();
+    drop(out_guard);
     Ok(())
 }
 
@@ -1887,6 +2008,9 @@ fn to_val<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
 
 async fn send_json<T: serde::Serialize>(tx: &mpsc::Sender<Vec<u8>>, msg: &T) -> Result<(), ()> {
     let bytes = serde_json::to_vec(msg).map_err(|_| ())?;
+    if bytes.len() > MAX_CONTROL_FRAME_BYTES {
+        return Err(());
+    }
     tx.send(bytes).await.map_err(|_| ())
 }
 
@@ -1907,8 +2031,15 @@ async fn read_control_request<R: AsyncReadExt + Unpin>(
             format!("control frame size {len} exceeds max {MAX_CONTROL_FRAME_BYTES}"),
         ));
     }
-    buf.resize(len, 0);
-    reader.read_exact(buf).await?;
+    buf.clear();
+    buf.reserve(len.min(MAX_FRAME_INITIAL_RESERVE));
+    reader.take(len as u64).read_to_end(buf).await?;
+    if buf.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated control frame payload",
+        ));
+    }
     let req =
         serde_json::from_slice(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(req))
@@ -1919,6 +2050,15 @@ async fn write_control_response<W: AsyncWriteExt + Unpin>(
     resp: &Response,
 ) -> io::Result<()> {
     let bytes = serde_json::to_vec(resp).map_err(io::Error::other)?;
+    if bytes.len() > MAX_CONTROL_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "control response size {} exceeds max {MAX_CONTROL_FRAME_BYTES}",
+                bytes.len()
+            ),
+        ));
+    }
     let header = (bytes.len() as u32).to_be_bytes();
     writer.write_all(&header).await?;
     writer.write_all(&bytes).await?;
@@ -1963,9 +2103,16 @@ async fn read_data_frame_async<R: AsyncReadExt + Unpin>(
         ));
     }
     reader.read_exact(&mut header[4..5]).await?;
-    buf.resize(payload_len, 0);
+    buf.clear();
+    buf.reserve(payload_len.min(MAX_FRAME_INITIAL_RESERVE));
     if payload_len > 0 {
-        reader.read_exact(buf).await?;
+        reader.take(payload_len as u64).read_to_end(buf).await?;
+        if buf.len() != payload_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated data frame payload",
+            ));
+        }
     }
     Ok(Some(header[4]))
 }

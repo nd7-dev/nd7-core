@@ -59,6 +59,9 @@ use crate::{
 pub const MAX_SESSIONS: usize = 64;
 pub const MAX_WINDOWS_PER_SESSION: usize = 64;
 pub const MAX_BLOCKS_PER_WINDOW: usize = 64;
+/// Maximum byte length returned by `block.capture` (keeps JSON-RPC envelope
+/// safely below `MAX_CONTROL_FRAME_BYTES`).
+pub const MAX_CAPTURE_BYTES: usize = 12 * 1024 * 1024;
 
 const EVENT_CHANNEL_CAP: usize = 1024;
 
@@ -2509,6 +2512,31 @@ impl ServerState {
         Ok(result)
     }
 
+    /// Looks up a block runtime for persistent `data.attach` streaming.
+    /// Requires persistent or TTL `Read` capability (single-use `once` grants
+    /// are NOT allowed to open indefinite live output streams).
+    pub fn block_runtime_for_data_attach(
+        &self,
+        principal: Principal,
+        block_id: BlockId,
+    ) -> Result<Arc<BlockRuntime>, RpcError> {
+        let inner = self.inner.lock().expect("state lock poisoned");
+        let mut found = None;
+        'outer: for s in &inner.sessions {
+            for w in &s.windows {
+                if let Some(b) = w.blocks.get(&block_id) {
+                    found = Some(Arc::clone(&b.runtime));
+                    break 'outer;
+                }
+            }
+        }
+        let rt = found.ok_or_else(|| {
+            RpcError::new(ErrorCode::NotFound, format!("block not found: {block_id}"))
+        })?;
+        inner.require_capability(principal, block_id, Capability::Read)?;
+        Ok(rt)
+    }
+
     pub fn block_runtime_with_cap(
         &self,
         principal: Principal,
@@ -2583,7 +2611,14 @@ impl ServerState {
         params: BlockCaptureParams,
     ) -> Result<BlockCaptureResult, RpcError> {
         let rt = self.block_runtime_with_cap(principal, params.block, Capability::Read)?;
-        let (content, cols, rows) = rt.capture(params.format, params.trim, params.unwrap);
+        let (mut content, cols, rows) = rt.capture(params.format, params.trim, params.unwrap);
+        if content.len() > MAX_CAPTURE_BYTES {
+            let mut start = content.len() - MAX_CAPTURE_BYTES;
+            while start < content.len() && !content.is_char_boundary(start) {
+                start += 1;
+            }
+            content = content[start..].to_owned();
+        }
         Ok(BlockCaptureResult {
             content,
             format: params.format,
