@@ -428,6 +428,33 @@ struct Nd7dWireTests {
         holdRelease.signal()
     }
 
+    @Test func sharedFDDefersCloseUntilAllActiveUsersRelease() throws {
+        var fds: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        defer { Darwin.close(fds[1]) }
+
+        let shared = Nd7dSharedFD(fd: fds[0])
+        let acquiredA = try #require(shared.acquire())
+        let acquiredB = try #require(shared.acquire())
+        #expect(acquiredA == fds[0])
+        #expect(acquiredB == fds[0])
+
+        // Closing while two users hold the FD shuts it down without closing the descriptor yet.
+        shared.close()
+        #expect(shared.isClosed)
+        #expect(shared.acquire() == nil)
+        #expect(fcntl(fds[0], F_GETFD) != -1)
+
+        // After the first user releases, the FD is still open for the second user.
+        shared.release()
+        #expect(fcntl(fds[0], F_GETFD) != -1)
+
+        // Once the last user releases, Darwin.close(fd) runs exactly once.
+        shared.release()
+        #expect(fcntl(fds[0], F_GETFD) == -1)
+        #expect(errno == EBADF)
+    }
+
     @Test func classifiesInteractiveShellArgvAndAutoCloseExitPolicy() {
         // Interactive shells vs one-shot command wrappers / direct launchers.
         #expect(BlockProcessInfo.isInteractiveShellArgv(["/bin/zsh", "-l"]))

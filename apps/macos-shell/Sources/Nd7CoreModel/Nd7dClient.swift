@@ -195,6 +195,71 @@ public final class Nd7dControlClient: @unchecked Sendable {
     }
 }
 
+/// Reference-counted POSIX socket descriptor wrapper shared by a stream and its
+/// background I/O threads/queues. `close()` wakes blocked `read`/`write` calls
+/// via `shutdown(SHUT_RDWR)` and defers the single `Darwin.close(fd)` until all
+/// active I/O users have exited, preventing POSIX FD-reuse / use-after-close races.
+internal final class Nd7dSharedFD: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32
+    private var closed = false
+    private var activeUsers = 0
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    deinit {
+        close()
+    }
+
+    var isClosed: Bool {
+        lock.withLock { closed }
+    }
+
+    func acquire() -> Int32? {
+        lock.withLock {
+            guard !closed, fd >= 0 else { return nil }
+            activeUsers += 1
+            return fd
+        }
+    }
+
+    func release() {
+        let fdToClose: Int32 = lock.withLock {
+            activeUsers -= 1
+            if closed, activeUsers == 0, fd >= 0 {
+                let handle = fd
+                fd = -1
+                return handle
+            }
+            return -1
+        }
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
+        }
+    }
+
+    func close() {
+        let (fdToShutdown, fdToClose): (Int32, Int32) = lock.withLock {
+            closed = true
+            guard fd >= 0 else { return (-1, -1) }
+            let handle = fd
+            if activeUsers > 0 {
+                return (handle, -1)
+            }
+            fd = -1
+            return (handle, handle)
+        }
+        if fdToShutdown >= 0 {
+            Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        }
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
+        }
+    }
+}
+
 /// Dedicated `owner.sock` connection subscribed to `nd7d`'s monotonic server
 /// event stream (`session.attach { all: true }`), reading frames on a
 /// background thread so the main actor is never blocked.
@@ -203,9 +268,7 @@ public final class Nd7dEventStream: @unchecked Sendable {
         let all: Bool
     }
 
-    private let lock = NSLock()
-    private var fd: Int32 = -1
-    private var stopped = false
+    private let sharedFD: Nd7dSharedFD
     private let onEvent: @Sendable (Nd7dEventFrame) -> Void
     private let onDisconnect: (@Sendable () -> Void)?
 
@@ -241,8 +304,8 @@ public final class Nd7dEventStream: @unchecked Sendable {
             throw error
         }
 
-        self.fd = handle
-        startReaderThread(handle: handle)
+        self.sharedFD = Nd7dSharedFD(fd: handle)
+        startReaderThread()
     }
 
     deinit {
@@ -250,33 +313,23 @@ public final class Nd7dEventStream: @unchecked Sendable {
     }
 
     public func stop() {
-        let handleToClose: Int32 = lock.withLock {
-            stopped = true
-            let handle = fd
-            fd = -1
-            return handle
-        }
-        if handleToClose >= 0 {
-            Darwin.shutdown(handleToClose, SHUT_RDWR)
-            Darwin.close(handleToClose)
-        }
+        sharedFD.close()
     }
 
-    private func isStopped() -> Bool {
-        lock.withLock { stopped }
-    }
-
-    private func startReaderThread(handle: Int32) {
+    private func startReaderThread() {
+        guard let handle = sharedFD.acquire() else { return }
+        let fdBox = sharedFD
         let thread = Thread { [weak self] in
+            defer { fdBox.release() }
             let decoder = JSONDecoder()
-            while let self, !self.isStopped() {
+            while let self, !fdBox.isClosed {
                 do {
                     let frameBytes = try Nd7dWire.readControlFrame(fd: handle)
                     if let event = try? decoder.decode(Nd7dEventFrame.self, from: frameBytes) {
                         self.onEvent(event)
                     }
                 } catch {
-                    if !self.isStopped() {
+                    if !fdBox.isClosed {
                         self.onDisconnect?()
                     }
                     break

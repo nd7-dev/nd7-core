@@ -22,9 +22,7 @@ public final class Nd7dDataStream: @unchecked Sendable {
     public let blockID: BlockID
     public let initialGrid: GridSize
 
-    private let lock = NSLock()
-    private var fd: Int32
-    private var closed = false
+    private let sharedFD: Nd7dSharedFD
     private let writeQueue: DispatchQueue
     private let onSnapshot: @Sendable (Data) -> Void
     private let onOutput: @Sendable (Data) -> Void
@@ -86,9 +84,9 @@ public final class Nd7dDataStream: @unchecked Sendable {
             throw error
         }
 
-        self.fd = handle
+        self.sharedFD = Nd7dSharedFD(fd: handle)
         self.initialGrid = GridSize(columns: Int(ackResult.cols), rows: Int(ackResult.rows))
-        startReaderThread(handle: handle)
+        startReaderThread()
     }
 
     deinit {
@@ -98,8 +96,10 @@ public final class Nd7dDataStream: @unchecked Sendable {
     /// Sends raw terminal input (`0x02`) asynchronously to `nd7d`.
     public func sendInput(_ data: Data) {
         guard !data.isEmpty else { return }
-        writeQueue.async { [weak self] in
-            guard let self, let handle = self.activeFD() else { return }
+        let fdBox = sharedFD
+        writeQueue.async {
+            guard let handle = fdBox.acquire() else { return }
+            defer { fdBox.release() }
             try? Nd7dWire.writeDataFrame(fd: handle, type: .input, payload: data)
         }
     }
@@ -115,39 +115,25 @@ public final class Nd7dDataStream: @unchecked Sendable {
             cellWidthPx: cellWidthPx,
             cellHeightPx: cellHeightPx
         ).encode()
-        writeQueue.async { [weak self] in
-            guard let self, let handle = self.activeFD() else { return }
+        let fdBox = sharedFD
+        writeQueue.async {
+            guard let handle = fdBox.acquire() else { return }
+            defer { fdBox.release() }
             try? Nd7dWire.writeDataFrame(fd: handle, type: .resize, payload: payload)
         }
     }
 
     /// Disconnects this pane's data stream without closing the remote block.
     public func close() {
-        let handleToClose: Int32 = lock.withLock {
-            closed = true
-            let handle = fd
-            fd = -1
-            return handle
-        }
-        if handleToClose >= 0 {
-            Darwin.shutdown(handleToClose, SHUT_RDWR)
-            Darwin.close(handleToClose)
-        }
+        sharedFD.close()
     }
 
-    private func activeFD() -> Int32? {
-        lock.withLock {
-            closed || fd < 0 ? nil : fd
-        }
-    }
-
-    private func isClosed() -> Bool {
-        lock.withLock { closed }
-    }
-
-    private func startReaderThread(handle: Int32) {
+    private func startReaderThread() {
+        guard let handle = sharedFD.acquire() else { return }
+        let fdBox = sharedFD
         let thread = Thread { [weak self] in
-            while let self, !self.isClosed() {
+            defer { fdBox.release() }
+            while let self, !fdBox.isClosed {
                 do {
                     let (frameType, payload) = try Nd7dWire.readDataFrame(fd: handle)
                     switch frameType {
@@ -169,7 +155,7 @@ public final class Nd7dDataStream: @unchecked Sendable {
                         break
                     }
                 } catch {
-                    if !self.isClosed() {
+                    if !fdBox.isClosed {
                         self.onClose?()
                     }
                     break
