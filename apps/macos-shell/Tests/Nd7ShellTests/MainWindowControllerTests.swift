@@ -11,17 +11,30 @@ import Nd7TerminalSurface
 private final class FakeSurface: TerminalSurface {
     let view = NSView()
     weak var delegate: (any TerminalSurfaceDelegate)?
+    var searchQueries: [String] = []
+    var clearSearchCount = 0
 
     func feed(_ vtBytes: Data) {}
     func resize(pixelSize: CGSize, scale: CGFloat) {}
     func setFocus(_ focused: Bool) {}
     func applyAppearance(_ appearance: TerminalAppearance) {}
+    func search(query: String, caseSensitive: Bool) -> (total: Int, current: Int) {
+        searchQueries.append(query)
+        return query.isEmpty ? (0, 0) : (2, 1)
+    }
+    func clearSearch() {
+        clearSearchCount += 1
+    }
 }
 
 @MainActor
 private final class FakeSurfaceFactory: TerminalSurfaceFactory {
+    var surfacesByBlock: [String: FakeSurface] = [:]
+
     func makeSurface(blockID: String, workingDirectory: String) -> any TerminalSurface {
-        FakeSurface()
+        let surface = FakeSurface()
+        surfacesByBlock[blockID] = surface
+        return surface
     }
 }
 
@@ -33,6 +46,7 @@ struct MainWindowControllerTests {
     private struct Shell {
         let backend: LocalNd7Backend
         let controller: MainWindowController
+        let factory: FakeSurfaceFactory
 
         var windows: [Window] { backend.sessions.flatMap(\.windows) }
 
@@ -61,13 +75,14 @@ struct MainWindowControllerTests {
         let defaults = UserDefaults(suiteName: suite)!
         let missingConfig = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("aim-win-test-\(UUID().uuidString)/config.toml")
+        let factory = FakeSurfaceFactory()
         let controller = MainWindowController(
             backend: backend,
             showing: backend.sessions[0].windows[0].id,
-            factory: FakeSurfaceFactory(),
+            factory: factory,
             settings: AppSettings(defaults: defaults, configURL: missingConfig, watchConfig: false)
         )
-        return Shell(backend: backend, controller: controller)
+        return Shell(backend: backend, controller: controller, factory: factory)
     }
 
     /// Waits for the window to catch up with the model, and fails the test
@@ -321,5 +336,35 @@ struct MainWindowControllerTests {
         )
         #expect(Nd7RenderSurface.normalizeWorkingDirectory("/tmp/work") == "/tmp/work")
         #expect(Nd7RenderSurface.normalizeWorkingDirectory("relative/path") == nil)
+    }
+
+    @Test func backgroundLayoutPreservesActiveFindBarFirstResponder() async throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let window = try #require(shell.controller.window)
+        window.orderFront(nil)
+        window.layoutIfNeeded()
+
+        shell.controller.openFindAction(nil)
+        #expect(MainWindowController.isEditingTextInput(in: window))
+
+        // Trigger a background model mutation that schedules `follow()` -> `layOut()`.
+        shell.backend.setLabel("Updated Title", forWindow: shell.windows[0].id)
+        await waitFor("window title update") { window.title == "Updated Title" }
+
+        #expect(MainWindowController.isEditingTextInput(in: window))
+    }
+
+    @Test func switchingWindowsClearsOpenFindHighlightsOnDepartingSurface() throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let firstBlock = shell.block(inWindow: 0)
+        let surface = try #require(shell.factory.surfacesByBlock[firstBlock.rawValue])
+
+        shell.controller.openFindAction(nil)
+        #expect(surface.clearSearchCount == 0)
+
+        shell.controller.show(shell.windows[1].id)
+        #expect(surface.clearSearchCount == 1)
     }
 }

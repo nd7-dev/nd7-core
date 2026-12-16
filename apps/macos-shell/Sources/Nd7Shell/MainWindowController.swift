@@ -96,6 +96,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var contextMenuLinkTarget: (target: String, isFilePath: Bool)?
     private var dismissedDaemonUpdatePair: String?
     private var isRestartingDaemon = false
+    private var lastLaidOutWindowID: WindowID?
+    private var lastLaidOutFocusedBlockID: BlockID?
 
     private static let minRailWidth: CGFloat = 180
     private static let maxRailWidth: CGFloat = 380
@@ -3070,6 +3072,29 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         daemonUpdateBanner.isHidden = false
     }
 
+    /// Returns whether `window.firstResponder` is currently an active UI text
+    /// input (such as `PaneFindBarView`, `SidebarFilterBar`, or an inline
+    /// sidebar rename field) so background layout passes do not steal keyboard
+    /// focus while the user is typing.
+    public static func isEditingTextInput(in window: NSWindow) -> Bool {
+        guard let responder = window.firstResponder else { return false }
+        if let field = responder as? NSTextField {
+            return field.window === window && !field.isHiddenOrHasHiddenAncestor
+        }
+        if let textView = responder as? NSTextView {
+            if textView.isFieldEditor {
+                if let hostView = textView.delegate as? NSView {
+                    return hostView.window === window && !hostView.isHiddenOrHasHiddenAncestor
+                }
+                return textView.window === window && !textView.isHiddenOrHasHiddenAncestor
+            }
+            return textView.isEditable
+                && textView.window === window
+                && !textView.isHiddenOrHasHiddenAncestor
+        }
+        return false
+    }
+
     /// Shows what the model now says about the window on screen. A window that
     /// is gone leaves the first one that remains; the last one leaves nothing
     /// to show, and the window closes.
@@ -3113,6 +3138,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         } else {
             host.title = target.label
         }
+        let windowChanged = lastLaidOutWindowID != target.id
+        let focusedBlockChanged = lastLaidOutFocusedBlockID != target.focusedBlock
+        lastLaidOutWindowID = target.id
+        lastLaidOutFocusedBlockID = target.focusedBlock
+
         let transition = pendingPaneTransition
         pendingPaneTransition = .automatic
         paneLayout.show(
@@ -3133,7 +3163,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if commandPaletteView == nil && railEditing.target == nil,
            let focused = target.focusedBlock
         {
-            paneLayout.focus(focused)
+            let preserveTextInput = !windowChanged
+                && !focusedBlockChanged
+                && Self.isEditingTextInput(in: host)
+            paneLayout.focus(focused, makeFirstResponder: !preserveTextInput)
         }
         reconcileWorkingTimers(sessions: backend.sessions)
         notifications.reconcile(

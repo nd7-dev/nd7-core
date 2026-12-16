@@ -159,6 +159,10 @@ public final class PaneLayoutView: NSView {
                 : 0.16 * animationStyle.durationMultiplier)
 
         for (block, card) in cards where panes[block] == nil {
+            if !card.findBar.isHidden || !card.findBar.currentQuery.isEmpty {
+                card.findBar.isHidden = true
+                self.panes[block]?.clearSearch()
+            }
             let wasVisible = !card.isHidden && card.frame.width > 1 && card.frame.height > 1
             cards[block] = nil
             if shouldAnimate && wasVisible {
@@ -335,13 +339,13 @@ public final class PaneLayoutView: NSView {
     }
 
     /// Gives one pane the focus and takes it from the rest.
-    public func focus(_ block: BlockID) {
+    public func focus(_ block: BlockID, makeFirstResponder: Bool = true) {
         focusedBlock = block
         for (id, pane) in panes {
             pane.setFocus(id == block, windowActive: isWindowFocused)
         }
         updateFocusAppearance()
-        if isWindowFocused, let pane = panes[block] {
+        if makeFirstResponder, isWindowFocused, let pane = panes[block] {
             window?.makeFirstResponder(pane.view)
         }
     }
