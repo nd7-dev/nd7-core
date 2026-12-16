@@ -120,6 +120,7 @@ public final class LocalNd7Backend: Nd7Backend {
             $0.layout = $0.layout.splitting(block, with: spawned.id, axis: axis)
             $0.blocks[spawned.id] = spawned
             $0.focusedBlock = spawned.id
+            $0.zoomedBlock = nil
         }
 
         record(.apiCall, [

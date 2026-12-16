@@ -136,6 +136,20 @@ struct LocalBackendTests {
         #expect(backend.sessions[0].windows[0].zoomedBlock == nil)
     }
 
+    @Test func splittingAZoomedPaneClearsZoom() throws {
+        let (backend, window) = backendWithOneBlock()
+        let first = window.layout.leaves[0]
+
+        backend.toggleZoom(in: window.id)
+        #expect(backend.sessions[0].windows[0].zoomedBlock == first)
+
+        let second = try #require(backend.splitBlock(first, axis: .horizontal))
+        let updated = backend.sessions[0].windows[0]
+        #expect(updated.zoomedBlock == nil)
+        #expect(updated.focusedBlock == second)
+        #expect(updated.layout.leaves == [first, second])
+    }
+
     @Test func movesADividerWithinItsLimits() {
         let (backend, window) = backendWithOneBlock()
         backend.splitBlock(window.layout.leaves[0], axis: .horizontal)
