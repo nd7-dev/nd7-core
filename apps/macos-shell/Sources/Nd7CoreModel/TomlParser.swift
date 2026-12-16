@@ -72,7 +72,7 @@ public struct TomlParser {
     }
 
     private init(_ source: String) {
-        self.chars = Array(source)
+        self.chars = Array(source.replacingOccurrences(of: "\r\n", with: "\n"))
     }
 
     private var isAtEnd: Bool { index >= chars.count }

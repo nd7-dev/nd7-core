@@ -96,6 +96,38 @@ struct AimConfigTests {
         #expect(meta["count"] == .int(2))
     }
 
+    @Test func parsesTomlWithCRLFLineEndings() throws {
+        let crlf = [
+            "# Windows-edited config",
+            "[font]",
+            "family = \"JetBrains Mono\" # comment",
+            "size = 15.5",
+            "",
+            "[sandbox.policy]",
+            "allow_write_paths = [",
+            "  \"/tmp/a\", # inline",
+            "  \"/tmp/b\",",
+            "]",
+            "allow_network = true",
+            "",
+        ].joined(separator: "\r\n")
+
+        let parsed = try TomlParser.parse(crlf)
+        let font = try #require(parsed["font"]?.tableValue)
+        #expect(font["family"] == .string("JetBrains Mono"))
+        #expect(font["size"] == .double(15.5))
+
+        let sandbox = try #require(parsed["sandbox"]?.tableValue)
+        let policy = try #require(sandbox["policy"]?.tableValue)
+        #expect(policy["allow_write_paths"] == .array([.string("/tmp/a"), .string("/tmp/b")]))
+        #expect(policy["allow_network"] == .bool(true))
+
+        let configResult = AimConfig.parse(crlf)
+        #expect(configResult.succeeded)
+        #expect(configResult.warnings.isEmpty)
+        #expect(configResult.config.font.size == 15.5)
+    }
+
     @Test func parsesFullAimConfigAndReportsUnknownKeysNonFatally() {
         let toml = """
         [font]
