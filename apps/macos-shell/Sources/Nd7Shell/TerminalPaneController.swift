@@ -247,7 +247,13 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
 
         var lastProgressToastAt = Date.distantPast
         let toastCallback = onToast
-        let firstName = items.first?.filename ?? "file"
+        let firstName: String = {
+            guard let first = items.first else { return "file" }
+            if case .imageData = first.source {
+                return "image"
+            }
+            return first.filename
+        }()
         let fileCount = items.count
 
         if fileCount > 1 {

@@ -3447,10 +3447,6 @@ private final class DaemonUpdateBannerView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.masksToBounds = false
-        layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowRadius = 14
-        layer?.shadowOffset = CGSize(width: 0, height: -4)
 
         iconView.image = NSImage(
             systemSymbolName: "arrow.triangle.2.circlepath.circle.fill",
@@ -3494,6 +3490,8 @@ private final class DaemonUpdateBannerView: NSView {
             stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
 
+        glass.style = .regular
+        glass.tintColor = nil
         glass.cornerRadius = 16
         glass.contentView = container
         glass.translatesAutoresizingMaskIntoConstraints = false
@@ -3527,8 +3525,8 @@ private final class DaemonUpdateBannerView: NSView {
     }
 
     func applyTheme(_ theme: AppTheme) {
-        glass.tintColor = theme.sidebarBackgroundNSColor.withAlphaComponent(theme.isDark ? 0.36 : 0.56)
-        layer?.shadowOpacity = theme.isDark ? 0.34 : 0.14
+        glass.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        glass.tintColor = nil
         messageLabel.textColor = theme.foregroundNSColor.withAlphaComponent(0.90)
         dismissButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.55)
     }

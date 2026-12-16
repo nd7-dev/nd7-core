@@ -1350,12 +1350,10 @@ private final class PaneLoadingOverlayView: NSView {
             stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
 
-        pillGlass.cornerRadius = 16
+        pillGlass.style = .regular
+        pillGlass.tintColor = nil
+        pillGlass.cornerRadius = 15
         pillGlass.contentView = container
-        pillGlass.wantsLayer = true
-        pillGlass.layer?.shadowColor = NSColor.black.cgColor
-        pillGlass.layer?.shadowRadius = 14
-        pillGlass.layer?.shadowOffset = CGSize(width: 0, height: -4)
         pillGlass.translatesAutoresizingMaskIntoConstraints = false
         addSubview(pillGlass)
 
@@ -1377,9 +1375,9 @@ private final class PaneLoadingOverlayView: NSView {
 
     func applyTheme(_ theme: AppTheme) {
         activeTheme = theme
-        pillGlass.tintColor = theme.sidebarBackgroundNSColor.withAlphaComponent(theme.isDark ? 0.36 : 0.56)
-        pillGlass.layer?.shadowOpacity = theme.isDark ? 0.34 : 0.14
-        label.textColor = theme.foregroundNSColor.withAlphaComponent(0.84)
+        pillGlass.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        pillGlass.tintColor = nil
+        label.textColor = theme.foregroundNSColor.withAlphaComponent(0.86)
     }
 
     func setPending(_ isPending: Bool, hostName: String?, animated: Bool) {

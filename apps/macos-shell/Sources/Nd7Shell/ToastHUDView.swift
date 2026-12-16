@@ -10,15 +10,12 @@ final class ToastHUDView: NSView {
     private let label = NSTextField(labelWithString: "")
     private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
     private var lastSymbol: String = ""
+    private var lastMessage: String = ""
     private var dismissTask: Task<Void, Never>?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.masksToBounds = false
-        layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowRadius = 14
-        layer?.shadowOffset = CGSize(width: 0, height: -4)
         alphaValue = 0
         isHidden = true
 
@@ -30,8 +27,8 @@ final class ToastHUDView: NSView {
         let stack = NSStackView(views: [iconView, label])
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 7
-        stack.edgeInsets = NSEdgeInsets(top: 7, left: 13, bottom: 7, right: 14)
+        stack.spacing = 6.5
+        stack.edgeInsets = NSEdgeInsets(top: 6.5, left: 12, bottom: 6.5, right: 14)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let container = NSView()
@@ -43,7 +40,11 @@ final class ToastHUDView: NSView {
             stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
 
-        glass.cornerRadius = 16
+        // Standard macOS 26 Liquid Glass: untinted `.regular` style lets the
+        // system render native refraction, specular rim, and elevation shadow.
+        glass.style = .regular
+        glass.tintColor = nil
+        glass.cornerRadius = 15
         glass.contentView = container
         glass.translatesAutoresizingMaskIntoConstraints = false
         addSubview(glass)
@@ -66,17 +67,33 @@ final class ToastHUDView: NSView {
 
     func applyTheme(_ theme: AppTheme) {
         activeTheme = theme
-        label.textColor = theme.foregroundNSColor.withAlphaComponent(0.90)
-        // Subtle neutral tint lets native macOS 26 Liquid Glass refraction and
-        // specular rim stay crisp across both dark and light themes.
-        glass.tintColor = theme.sidebarBackgroundNSColor.withAlphaComponent(theme.isDark ? 0.36 : 0.56)
-        layer?.shadowOpacity = theme.isDark ? 0.34 : 0.14
+        glass.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        glass.tintColor = nil
+        applyAttributedMessage(lastMessage)
         applyIconTint(for: lastSymbol)
+    }
+
+    private func applyAttributedMessage(_ message: String) {
+        let fg = activeTheme.foregroundNSColor
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        let attributed = NSMutableAttributedString(
+            string: message,
+            attributes: [.font: font, .foregroundColor: fg.withAlphaComponent(0.90)]
+        )
+        if let arrowRange = message.range(of: " → ") {
+            let nsRange = NSRange(arrowRange.lowerBound..<message.endIndex, in: message)
+            attributed.addAttribute(
+                .foregroundColor,
+                value: fg.withAlphaComponent(0.52),
+                range: nsRange
+            )
+        }
+        label.attributedStringValue = attributed
     }
 
     private func applyIconTint(for symbol: String) {
         if symbol.contains("checkmark") {
-            iconView.contentTintColor = NSColor(srgbRed: 0.20, green: 0.78, blue: 0.38, alpha: 1.0)
+            iconView.contentTintColor = NSColor(srgbRed: 0.22, green: 0.80, blue: 0.42, alpha: 1.0)
         } else if symbol.contains("exclamationmark") || symbol.contains("xmark") {
             iconView.contentTintColor = NSColor(srgbRed: 0.95, green: 0.68, blue: 0.24, alpha: 1.0)
         } else if symbol.contains("arrow.up") {
@@ -89,12 +106,13 @@ final class ToastHUDView: NSView {
     func show(symbol: String, message: String, duration: TimeInterval = 1.8) {
         dismissTask?.cancel()
         lastSymbol = symbol
+        lastMessage = message
         iconView.image = NSImage(
             systemSymbolName: symbol,
             accessibilityDescription: message
         )?.withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
         applyIconTint(for: symbol)
-        label.stringValue = message
+        applyAttributedMessage(message)
 
         let wasHidden = isHidden || alphaValue < 0.05
         isHidden = false
