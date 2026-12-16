@@ -1,7 +1,8 @@
 //! Synchronous blocking Unix-socket client for `aimd` control and data planes.
 
 use std::{
-    fmt, io,
+    fmt, fs,
+    io::{self, Read},
     os::unix::{io::AsRawFd, net::UnixStream},
     path::Path,
     time::Duration,
@@ -9,6 +10,7 @@ use std::{
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     control::{
@@ -16,12 +18,17 @@ use crate::{
         write_control_frame,
     },
     data::{
+        DEFAULT_MAX_UPLOAD_BYTES, FRAME_FILE_CHUNK, FRAME_FILE_CHUNK_ZSTD, FRAME_FILE_END,
         FRAME_INPUT, FRAME_PTY_OUTPUT, FRAME_PTY_OUTPUT_ZSTD, FRAME_RESIZE, FRAME_VT_SNAPSHOT,
-        FRAME_VT_SNAPSHOT_ZSTD, FRAME_VT_VIEWPORT_ZSTD, MAX_DATA_FRAME_BYTES, ResizePayload,
-        decompress_frame_payload, read_data_frame, write_data_frame,
+        FRAME_VT_SNAPSHOT_ZSTD, FRAME_VT_VIEWPORT_ZSTD, MAX_DATA_FRAME_BYTES, MAX_FILE_CHUNK_BYTES,
+        ResizePayload, compress_frame_payload, decompress_frame_payload, read_data_frame,
+        should_compress_upload_filename, write_data_frame,
     },
     id::BlockId,
-    methods::{DataAttachParams, DataAttachResult},
+    methods::{
+        DataAttachParams, DataAttachResult, FileUploadCompleteResult, FileUploadParams,
+        FileUploadReadyResult,
+    },
 };
 
 /// Errors produced by [`ControlClient`] or [`DataClient`].
@@ -336,4 +343,122 @@ impl DataClient {
         let payload = resize.encode();
         write_data_frame(&mut self.stream, FRAME_RESIZE, &payload)
     }
+}
+
+/// Streams a local file to `aimd` (or a remote Aim Roam host when `host` is
+/// `Some`) over `file.upload` binary chunk frames (`0x09`/`0x0A`/`0x0B`),
+/// verifying exact byte count and SHA-256 end-to-end.
+pub fn upload_file(
+    socket_path: &Path,
+    token: Option<String>,
+    host: Option<String>,
+    file_path: &Path,
+    block: Option<BlockId>,
+) -> Result<FileUploadCompleteResult, ClientError> {
+    let resolved = fs::canonicalize(file_path).map_err(ClientError::Io)?;
+    let meta = fs::metadata(&resolved).map_err(ClientError::Io)?;
+    if !meta.is_file() {
+        return Err(ClientError::Rpc(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("{} is not a regular file", file_path.display()),
+        )));
+    }
+    let size = meta.len();
+    if size > DEFAULT_MAX_UPLOAD_BYTES {
+        return Err(ClientError::Rpc(RpcError::new(
+            ErrorCode::LimitExceeded,
+            format!(
+                "file size {size} bytes exceeds maximum allowed upload size ({DEFAULT_MAX_UPLOAD_BYTES} bytes)"
+            ),
+        )));
+    }
+    let filename = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("upload.bin")
+        .to_owned();
+
+    // Pass 1: streaming SHA-256 digest in O(1) memory.
+    let mut hasher = Sha256::new();
+    {
+        let mut f = fs::File::open(&resolved).map_err(ClientError::Io)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(ClientError::Io)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut sha256 = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha256, "{b:02x}");
+    }
+
+    // Pass 2: stream over dedicated Unix socket upgraded via `file.upload`.
+    let mut stream = connect_unix(socket_path)?;
+    let req = Request {
+        id: 1,
+        method: "file.upload".to_owned(),
+        params: serde_json::to_value(FileUploadParams {
+            filename: filename.clone(),
+            size,
+            sha256: sha256.clone(),
+            block,
+        })
+        .map_err(|e| ClientError::Io(io::Error::other(e)))?,
+        token,
+        host,
+    };
+    write_control_frame(&mut stream, &req).map_err(ClientError::Io)?;
+
+    let ready_resp: Response = read_control_frame(&mut stream).map_err(ClientError::Io)?;
+    if let Some(err) = ready_resp.error {
+        return if err.code == ErrorCode::PermissionDenied {
+            Err(ClientError::PermissionDenied(err.message))
+        } else {
+            Err(ClientError::Rpc(err))
+        };
+    }
+    let ready: FileUploadReadyResult =
+        serde_json::from_value(ready_resp.result.unwrap_or(Value::Null))
+            .map_err(|e| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+
+    let chunk_size = ready.max_chunk_bytes.clamp(4096, MAX_FILE_CHUNK_BYTES);
+    let try_zstd = ready.accepts_zstd && should_compress_upload_filename(&filename);
+
+    let mut f = fs::File::open(&resolved).map_err(ClientError::Io)?;
+    let mut buf = vec![0u8; chunk_size];
+    loop {
+        let n = f.read(&mut buf).map_err(ClientError::Io)?;
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..n];
+        if try_zstd
+            && slice.len() >= 1024
+            && let Ok(compressed) = compress_frame_payload(slice)
+            && compressed.len() < slice.len()
+        {
+            write_data_frame(&mut stream, FRAME_FILE_CHUNK_ZSTD, &compressed)
+                .map_err(ClientError::Io)?;
+        } else {
+            write_data_frame(&mut stream, FRAME_FILE_CHUNK, slice).map_err(ClientError::Io)?;
+        }
+    }
+    write_data_frame(&mut stream, FRAME_FILE_END, &[]).map_err(ClientError::Io)?;
+
+    let final_resp: Response = read_control_frame(&mut stream).map_err(ClientError::Io)?;
+    if let Some(err) = final_resp.error {
+        return if err.code == ErrorCode::PermissionDenied {
+            Err(ClientError::PermissionDenied(err.message))
+        } else {
+            Err(ClientError::Rpc(err))
+        };
+    }
+    serde_json::from_value(final_resp.result.unwrap_or(Value::Null))
+        .map_err(|e| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
 }

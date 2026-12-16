@@ -29,6 +29,7 @@ multiplexer commands:
   send [--submit] [TEXT]     send text (and optional Enter atomically) to a block
   send-key KEY...            send named terminal keys to a block
   capture [OPTS]             capture a block's scrollback and screen (--format text|vt|unwrapped, --trim)
+  upload [OPTS] FILE...      upload local file(s) to the target host's staging dir (--paste)
   wait [--for DUR] [TARGET]  wait for a block to exit and return its exit code
   kill SESSION...            destroy one or more sessions (resolves all targets first)
   events [-s S] [--all]      stream monotonic server events (--json emits flushed NDJSON)
@@ -70,6 +71,7 @@ fn main() -> ExitCode {
         Some("send") => mux::cmd_send(args),
         Some("send-key") => mux::cmd_send_key(args),
         Some("capture") => mux::cmd_capture(args),
+        Some("upload") => mux::cmd_upload(args),
         Some("wait") => mux::cmd_wait(args),
         Some("kill") => mux::cmd_kill(args),
         Some("events") => mux::cmd_events(args),

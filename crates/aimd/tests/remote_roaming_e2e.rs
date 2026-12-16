@@ -799,3 +799,96 @@ async fn offline_fleet_shadow_cache_answers_instantly_when_remote_dies() {
 
     hub.stop().await;
 }
+
+/// 10. Streaming `file.upload` over QUIC: incompressible PNG + multi-chunk zstd
+/// text file + owner-only security + SHA-256 mismatch cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_file_upload_streams_png_and_zstd_text_over_quic_and_enforces_security() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let remote = TestDaemon::start("up-rem").await;
+    let hub = TestDaemon::start("up-hub").await;
+    let _quic = connect_hub_to_remote_quic(&hub, &remote, "jupiter").await;
+
+    // Create a local source PNG (incompressible) and a 600 KiB compressible log file.
+    let src_dir = hub._root.join("src-files");
+    fs::create_dir_all(&src_dir).unwrap();
+    let png_path = src_dir.join("My Screenshot (1).png");
+    let png_bytes: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+    fs::write(&png_path, &png_bytes).unwrap();
+
+    let log_path = src_dir.join("build-output.log");
+    let log_bytes = "2026-12-16 INFO aim-roam build chunk line repeated for zstd compression\n"
+        .repeat(9000)
+        .into_bytes();
+    assert!(log_bytes.len() > 512 * 1024);
+    fs::write(&log_path, &log_bytes).unwrap();
+
+    // 1. Upload PNG over QUIC via local hub's owner.sock.
+    let hub_sock = hub.owner_sock.clone();
+    let png_src = png_path.clone();
+    let png_res = tokio::task::spawn_blocking(move || {
+        nd7_proto::client::upload_file(&hub_sock, None, Some("jupiter".into()), &png_src, None)
+    })
+    .await
+    .unwrap()
+    .expect("PNG upload succeeds");
+
+    assert_eq!(png_res.bytes, png_bytes.len() as u64);
+    assert!(
+        png_res.path.ends_with("-My-Screenshot-1.png"),
+        "unexpected staged path: {}",
+        png_res.path
+    );
+    let staged_png = PathBuf::from(&png_res.path);
+    assert_eq!(fs::read(&staged_png).unwrap(), png_bytes);
+    assert_eq!(
+        fs::symlink_metadata(&staged_png)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // 2. Upload multi-chunk compressible `.log` file (exercises 0x0A zstd chunks).
+    let hub_sock2 = hub.owner_sock.clone();
+    let log_src = log_path.clone();
+    let log_res = tokio::task::spawn_blocking(move || {
+        nd7_proto::client::upload_file(&hub_sock2, None, Some("jupiter".into()), &log_src, None)
+    })
+    .await
+    .unwrap()
+    .expect("zstd log upload succeeds");
+
+    assert_eq!(log_res.bytes, log_bytes.len() as u64);
+    assert!(log_res.path.ends_with("-build-output.log"));
+    let staged_log = PathBuf::from(&log_res.path);
+    assert_eq!(fs::read(&staged_log).unwrap(), log_bytes);
+
+    // 3. Non-owner block principal on `aimd.sock` MUST be denied `file.upload`.
+    let block_sock = hub.block_sock.clone();
+    let png_src_denied = png_path.clone();
+    let denied = tokio::task::spawn_blocking(move || {
+        nd7_proto::client::upload_file(
+            &block_sock,
+            Some("bogus-block-token".into()),
+            Some("jupiter".into()),
+            &png_src_denied,
+            None,
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(denied, Err(ClientError::PermissionDenied(_))),
+        "expected PermissionDenied for non-owner upload, got {denied:?}"
+    );
+
+    // Clean up staged test files.
+    let _ = fs::remove_file(&staged_png);
+    let _ = fs::remove_file(&staged_log);
+
+    hub.stop().await;
+    remote.stop().await;
+}

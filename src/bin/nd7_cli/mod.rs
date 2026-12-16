@@ -2974,6 +2974,136 @@ pub fn cmd_swap(mut args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+fn shell_escape_posix(path: &str) -> String {
+    if path.is_empty() {
+        return "''".to_owned();
+    }
+    let mut out = String::with_capacity(path.len() + 8);
+    for ch in path.chars() {
+        if " \t\n\r\"'\\$`!&*?()[]{};<>|#^".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// `aim [@HOST] upload [--paste] [-s S] [-w W] [-b B] [--json] FILE...`
+pub fn cmd_upload(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut paste = false;
+    let mut session_arg: Option<String> = None;
+    let mut window_arg: Option<String> = None;
+    let mut block_arg: Option<String> = None;
+    let mut json_mode = false;
+    let mut files: Vec<PathBuf> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: aim [@HOST] upload [--paste] [-s SESSION] [-w WINDOW] [-b BLOCK] [--json] <FILE...>\n\n\
+                     Stream local file(s) to the target host's private staging directory (/tmp/aim-paste-<uid>)\n\
+                     with SHA-256 verification. Pass --paste to inject the shell-escaped remote path(s) into a block."
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--paste" => paste = true,
+            "-s" | "--session" => match args.next() {
+                Some(s) => session_arg = Some(s),
+                None => return emit_error("upload", "-s requires a target", 2, json_mode),
+            },
+            "-w" | "--window" => match args.next() {
+                Some(w) => window_arg = Some(w),
+                None => return emit_error("upload", "-w requires a target", 2, json_mode),
+            },
+            "-b" | "--block" => match args.next() {
+                Some(b) => block_arg = Some(b),
+                None => return emit_error("upload", "-b requires a target", 2, json_mode),
+            },
+            "--json" => json_mode = true,
+            "--" => {
+                files.extend(args.map(PathBuf::from));
+                break;
+            }
+            s if s.starts_with('-') => {
+                return emit_error("upload", &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            pos => files.push(PathBuf::from(pos)),
+        }
+    }
+
+    if files.is_empty() {
+        return emit_error("upload", "at least one FILE is required", 2, json_mode);
+    }
+
+    // Ensure local daemon is running and resolve target block if `--paste` or `-b/-s/-w` is passed.
+    let mut client = match connect_client(true) {
+        Ok(c) => c,
+        Err(e) => return emit_client_error("upload", &e, json_mode),
+    };
+    let target_block =
+        if paste || block_arg.is_some() || session_arg.is_some() || window_arg.is_some() {
+            match resolve_target(
+                &mut client,
+                session_arg.as_deref(),
+                window_arg.as_deref(),
+                block_arg.as_deref(),
+            ) {
+                Ok(t) => Some(t.block.id),
+                Err(e) => return emit_target_error("upload", &e, json_mode),
+            }
+        } else {
+            None
+        };
+
+    let (sock, token, _) = match socket_and_token() {
+        Ok(v) => v,
+        Err(msg) => return emit_error("upload", &msg, 1, json_mode),
+    };
+    let remote_host = remote_cli::active_rpc_host();
+
+    let mut results = Vec::with_capacity(files.len());
+    for file in &files {
+        match nd7_proto::client::upload_file(
+            &sock,
+            token.clone(),
+            remote_host.clone(),
+            file,
+            target_block,
+        ) {
+            Ok(res) => results.push(res),
+            Err(e) => return emit_client_error("upload", &e, json_mode),
+        }
+    }
+
+    if paste && let Some(block_id) = target_block {
+        let escaped = results
+            .iter()
+            .map(|r| shell_escape_posix(&r.path))
+            .collect::<Vec<_>>()
+            .join(" ")
+            + " ";
+        if let Err(e) = client.call::<_, BlockInputResult>(
+            "block.input",
+            &BlockInputParams {
+                block: block_id,
+                parts: vec![InputPart::Paste { text: escaped }],
+            },
+        ) {
+            return emit_client_error("upload", &e, json_mode);
+        }
+    }
+
+    if json_mode {
+        print_json(&results)
+    } else {
+        for r in &results {
+            println!("{}", r.path);
+        }
+        ExitCode::SUCCESS
+    }
+}
+
 /// `nd7 grant add|remove|list ...` (owner only).
 pub fn cmd_grant(mut args: impl Iterator<Item = String>) -> ExitCode {
     match args.next().as_deref() {
