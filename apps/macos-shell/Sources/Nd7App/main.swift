@@ -68,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let benchMode: BenchMode?
     private var settings: AppSettings?
     private var updater: AimUpdater?
+    private var backend: (any Nd7Backend)?
     private var daemonBackend: Nd7dBackend?
     private var controller: MainWindowController?
     private var benchRunner: BenchRunner?
@@ -107,7 +108,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let backend = makeBackend(settings: settings)
-        let initialWindowID = resolveInitialWindow(in: backend, settings: settings)
+        self.backend = backend
+
+        let updater = AimUpdater()
+        self.updater = updater
+
+        openMainWindow(presentOnboardingIfNeeded: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard benchMode == nil else { return true }
+        if !flag || controller == nil {
+            openMainWindow(presentOnboardingIfNeeded: false)
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
+        controller = nil
+        // Flush any debounced UI settings changes to ~/.config/aim/config.toml.
+        settings?.persistConfigNow()
+        // Disconnect cleanly from aimd WITHOUT killing the daemon or its panes.
+        daemonBackend?.disconnect()
+        daemonBackend = nil
+        backend = nil
+        settings?.stopWatchingConfig()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        settings?.quitOnLastWindowClose ?? true
+    }
+
+    private func openMainWindow(presentOnboardingIfNeeded: Bool) {
+        guard let settings, let backend, let updater else { return }
+
+        if let existing = controller {
+            if existing.window?.isMiniaturized == true {
+                existing.window?.deminiaturize(nil)
+            }
+            existing.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        guard let initialWindowID = MainWindowController.resolveInitialWindow(
+            in: backend,
+            lastActiveWindowID: settings.lastActiveWindowID
+        ) else {
+            fputs("aim: could not resolve or create an initial window\n", stderr)
+            return
+        }
 
         let scrollbackBytes = UInt(max(1024, settings.config.terminal.scrollbackLines) * 1024)
         let factory = Nd7RenderSurfaceFactory(
@@ -120,9 +175,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             suppressFeedAnswerback: backend is Nd7dBackend
         )
 
-        let updater = AimUpdater()
-        self.updater = updater
-
         let controller = MainWindowController(
             backend: backend,
             showing: initialWindowID,
@@ -131,11 +183,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updater: updater
         )
         self.controller = controller
-        controller.window?.setFrameAutosaveName("AimMainWindow")
+        if let window = controller.window {
+            window.setFrameAutosaveName("AimMainWindow")
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSWindow.willCloseNotification,
+                object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleMainWindowWillClose(_:)),
+                name: NSWindow.willCloseNotification,
+                object: window
+            )
+        }
         controller.showWindow(nil)
 
-        if OnboardingState.shouldPresentOnLaunch(isLocalOrDemo: forceLocal) {
-            controller.openOnboardingAction(nil)
+        if presentOnboardingIfNeeded {
+            let forceLocal = arguments.contains("--local") || arguments.contains("--seed-demo")
+            if OnboardingState.shouldPresentOnLaunch(isLocalOrDemo: forceLocal) {
+                controller.openOnboardingAction(nil)
+            }
         }
 
         // When launched via `swift run` outside `Aim.app`, nothing else brings
@@ -143,17 +211,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        // Flush any debounced UI settings changes to ~/.config/aim/config.toml.
-        settings?.persistConfigNow()
-        // Disconnect cleanly from aimd WITHOUT killing the daemon or its panes.
-        daemonBackend?.disconnect()
-        daemonBackend = nil
-        settings?.stopWatchingConfig()
-    }
-
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        settings?.quitOnLastWindowClose ?? true
+    @objc private func handleMainWindowWillClose(_ notification: Notification) {
+        guard let closedWindow = notification.object as? NSWindow else { return }
+        if controller?.window === closedWindow {
+            controller = nil
+        }
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSWindow.willCloseNotification,
+            object: closedWindow
+        )
     }
 
     private func makeBackend(settings: AppSettings) -> any Nd7Backend {
@@ -184,32 +251,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             local.seedSampleWorkspace()
         }
         return local
-    }
-
-    private func resolveInitialWindow(
-        in backend: any Nd7Backend,
-        settings: AppSettings
-    ) -> WindowID {
-        if let savedRaw = settings.lastActiveWindowID,
-           !savedRaw.isEmpty,
-           let savedWin = backend.sessions
-               .flatMap(\.windows)
-               .first(where: { $0.id.rawValue == savedRaw })
-        {
-            return savedWin.id
-        }
-        if let existing = backend.sessions.first?.windows.first {
-            return existing.id
-        }
-        let session = backend.createSession(
-            label: "Session 1",
-            workingDirectory: NSHomeDirectory(),
-            program: .shell
-        )
-        if let firstWindow = backend.sessions.first(where: { $0.id == session })?.windows.first {
-            return firstWindow.id
-        }
-        return backend.sessions[0].windows[0].id
     }
 }
 

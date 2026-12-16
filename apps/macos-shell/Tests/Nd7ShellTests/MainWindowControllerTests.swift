@@ -415,4 +415,71 @@ struct MainWindowControllerTests {
         )
         #expect(fallback?.id == winID)
     }
+
+    @Test func resolveInitialWindowScansAllSessionsAndHandlesCreationFailureSafely() {
+        let block = Block(id: BlockID(), label: "zsh", workingDirectory: "/tmp", program: .shell)
+        let secondSessionWin = Window(
+            id: WindowID(),
+            label: "Work",
+            layout: .leaf(block.id),
+            blocks: [block.id: block],
+            focusedBlock: block.id
+        )
+        let emptySession = Session(id: SessionID(), label: "Empty", windows: [])
+        let populatedSession = Session(id: SessionID(), label: "Session 2", windows: [secondSessionWin])
+
+        // When the first session has no windows, scans later sessions without creating a new session.
+        var createCount = 0
+        let foundExisting = MainWindowController.resolveInitialWindow(
+            sessions: { [emptySession, populatedSession] },
+            lastActiveWindowID: nil,
+            createDefaultSession: {
+                createCount += 1
+                return SessionID()
+            }
+        )
+        #expect(foundExisting == secondSessionWin.id)
+        #expect(createCount == 0)
+
+        // Prefers matching lastActiveWindowID across sessions.
+        let foundSaved = MainWindowController.resolveInitialWindow(
+            sessions: { [emptySession, populatedSession] },
+            lastActiveWindowID: secondSessionWin.id.rawValue,
+            createDefaultSession: {
+                createCount += 1
+                return SessionID()
+            }
+        )
+        #expect(foundSaved == secondSessionWin.id)
+        #expect(createCount == 0)
+
+        // When empty and session creation succeeds, returns the newly created window.
+        var dynamicSessions: [Session] = []
+        let createdWinID = WindowID()
+        let createdSessionID = SessionID()
+        let created = MainWindowController.resolveInitialWindow(
+            sessions: { dynamicSessions },
+            lastActiveWindowID: nil,
+            createDefaultSession: {
+                let win = Window(
+                    id: createdWinID,
+                    label: "Shell",
+                    layout: .leaf(block.id),
+                    blocks: [block.id: block],
+                    focusedBlock: block.id
+                )
+                dynamicSessions = [Session(id: createdSessionID, label: "Session 1", windows: [win])]
+                return createdSessionID
+            }
+        )
+        #expect(created == createdWinID)
+
+        // When empty and session creation fails (sessions stays empty), returns nil without trapping.
+        let failed = MainWindowController.resolveInitialWindow(
+            sessions: { [] },
+            lastActiveWindowID: nil,
+            createDefaultSession: { SessionID() }
+        )
+        #expect(failed == nil)
+    }
 }

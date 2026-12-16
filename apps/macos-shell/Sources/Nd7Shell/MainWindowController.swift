@@ -294,6 +294,55 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         return "Session \(number)"
     }
 
+    /// Resolves which workspace window should open initially, preferring
+    /// `lastActiveWindowID` if still present, then the first existing window
+    /// across all sessions, and finally creating a default session if none
+    /// exist. Returns `nil` instead of trapping if session creation yields no
+    /// windows.
+    public static func resolveInitialWindow(
+        in backend: any Nd7Backend,
+        lastActiveWindowID: String?,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> WindowID? {
+        resolveInitialWindow(
+            sessions: { backend.sessions },
+            lastActiveWindowID: lastActiveWindowID,
+            createDefaultSession: {
+                backend.createSession(
+                    label: "Session 1",
+                    workingDirectory: homeDirectory,
+                    program: .shell
+                )
+            }
+        )
+    }
+
+    public static func resolveInitialWindow(
+        sessions: () -> [Session],
+        lastActiveWindowID: String?,
+        createDefaultSession: () -> SessionID
+    ) -> WindowID? {
+        let currentSessions = sessions()
+        if let savedRaw = lastActiveWindowID,
+           !savedRaw.isEmpty,
+           let savedWin = currentSessions
+               .lazy
+               .flatMap(\.windows)
+               .first(where: { $0.id.rawValue == savedRaw })
+        {
+            return savedWin.id
+        }
+        if let existing = currentSessions.lazy.flatMap(\.windows).first {
+            return existing.id
+        }
+        let createdSessionID = createDefaultSession()
+        let updatedSessions = sessions()
+        if let firstWindow = updatedSessions.first(where: { $0.id == createdSessionID })?.windows.first {
+            return firstWindow.id
+        }
+        return updatedSessions.lazy.flatMap(\.windows).first?.id
+    }
+
     public func windowWillClose(_ notification: Notification) {
         statsMonitor.stop()
         registry.closeAll()
