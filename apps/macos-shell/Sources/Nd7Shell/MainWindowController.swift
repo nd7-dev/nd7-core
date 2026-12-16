@@ -321,6 +321,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         updateBaseTintMask()
         paneLayout.setWindowFocused(true)
         notifications.markWindowViewed(shown.id, in: backend.sessions)
+        syncSidebarBadges()
     }
 
     public func windowDidResignKey(_ notification: Notification) {
@@ -3054,7 +3055,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func dismissDaemonUpdateBanner() {
         if let daemon = backend as? Nd7dBackend,
-           let bundled = Nd7dLocator.bundledDaemonVersion()
+           let bundled = Nd7dLocator.liveBundledDaemonVersion()
         {
             dismissedDaemonUpdatePair = "\(daemon.serverVersion.version)->\(bundled)"
         }
@@ -3285,8 +3286,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func newSessionOnHost(_ hostName: String) {
-        let existingCount = backend.sessions.filter { $0.host == hostName }.count
-        let label = "Session \(existingCount + 1)"
+        let taken = backend.sessions.filter { $0.host == hostName }.map(\.label)
+        let label = Self.nextSessionLabel(taken: taken)
         pendingPaneTransition = .newSession
         let sessionID = backend.createSession(
             onHost: hostName,
@@ -3367,7 +3368,10 @@ public func sidebarOrderedWindows(
     let remoteByHost = Dictionary(grouping: sessions.filter(\.isRemote)) { $0.host ?? "" }
     var seenHosts = Set<String>()
     for host in remoteHosts {
-        guard let hostSessions = remoteByHost[host.name], !hostSessions.isEmpty else { continue }
+        guard !seenHosts.contains(host.name),
+              let hostSessions = remoteByHost[host.name],
+              !hostSessions.isEmpty
+        else { continue }
         seenHosts.insert(host.name)
         for session in hostSessions {
             ordered.append(contentsOf: session.windows)
@@ -3397,7 +3401,7 @@ public func fallbackWindowAfterClose(
         return existing
     }
     guard !currentWindows.isEmpty else { return nil }
-    let byID = Dictionary(uniqueKeysWithValues: currentWindows.map { ($0.id, $0) })
+    let byID = Dictionary(currentWindows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     if let oldIndex = previousOrder.firstIndex(of: shownID) {
         if oldIndex > 0 {
             for idx in stride(from: oldIndex - 1, through: 0, by: -1) {

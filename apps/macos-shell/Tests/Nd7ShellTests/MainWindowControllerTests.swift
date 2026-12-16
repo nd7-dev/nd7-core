@@ -367,4 +367,52 @@ struct MainWindowControllerTests {
         shell.controller.show(shell.windows[1].id)
         #expect(surface.clearSearchCount == 1)
     }
+
+    @Test func windowDidBecomeKeyClearsUnreadSidebarBadgeImmediately() throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let window = try #require(shell.controller.window)
+        let activeWindowID = shell.windows[0].id
+        let activeBlock = shell.block(inWindow: 0)
+
+        // Simulate an unread notification arriving while unfocused.
+        shell.controller.notifications.markWindowUnread(activeWindowID, in: shell.backend.sessions)
+        shell.controller.sidebarState.unreadWindowIDs = shell.controller.notifications.unreadWindowIDs(
+            in: shell.backend.sessions
+        )
+        #expect(shell.controller.sidebarState.unreadWindowIDs.contains(activeWindowID))
+
+        shell.controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+        #expect(!shell.controller.sidebarState.unreadWindowIDs.contains(activeWindowID))
+        _ = activeBlock
+    }
+
+    @Test func sidebarOrderedWindowsAndFallbackSurviveDuplicateHostNamesAndWindowIDs() {
+        let winID = WindowID()
+        let block = Block(id: BlockID(), label: "zsh", workingDirectory: "/tmp", program: .shell)
+        let win = Window(
+            id: winID,
+            label: "Remote",
+            layout: .leaf(block.id),
+            blocks: [block.id: block],
+            focusedBlock: block.id
+        )
+        let remoteSession = Session(id: SessionID(), label: "Session 1", windows: [win], host: "gpu-1")
+        let hostA = RemoteHostInfo(name: "gpu-1", sshTarget: "u@gpu-1", state: .connected)
+        let hostDup = RemoteHostInfo(name: "gpu-1", sshTarget: "u@gpu-1", state: .connected)
+
+        // Duplicate host entries in `remoteHosts` must not duplicate windows.
+        let ordered = sidebarOrderedWindows(sessions: [remoteSession], remoteHosts: [hostA, hostDup])
+        #expect(ordered.count == 1)
+        #expect(ordered[0].id == winID)
+
+        // Duplicate window IDs passed directly to `fallbackWindowAfterClose` must not trap.
+        let closedID = WindowID()
+        let fallback = fallbackWindowAfterClose(
+            shownID: closedID,
+            previousOrder: [winID, closedID],
+            currentWindows: [win, win]
+        )
+        #expect(fallback?.id == winID)
+    }
 }
