@@ -2,7 +2,7 @@ import SwiftUI
 import Testing
 
 import Nd7CoreModel
-import Nd7Shell
+@testable import Nd7Shell
 
 /// The pure parts of the sidebar: the icon a program gets and the name a new
 /// session gets.
@@ -213,5 +213,117 @@ struct SidebarTests {
         // Live session draft reorder.
         #expect(SidebarDragMath.moveSessionInDraft(s2.id, toIndex: 0, in: &draft))
         #expect(draft.map(\.id) == [s2.id, s1.id])
+    }
+
+    @MainActor
+    @Test func draggedWindowCrossesConsecutiveFoldedSessionsUpwardAndDownward() {
+        func makeWindow(_ label: String) -> Nd7CoreModel.Window {
+            let b = Block(label: label, workingDirectory: "/tmp")
+            return Nd7CoreModel.Window(label: label, layout: .leaf(b.id), blocks: [b.id: b], focusedBlock: b.id)
+        }
+
+        let wA = makeWindow("WA")
+        let wB = makeWindow("WB")
+        let wC = makeWindow("WC")
+        let wD = makeWindow("WD")
+        let sA = Session(label: "A", windows: [wA])
+        let sB = Session(label: "B", windows: [wB])
+        let sC = Session(label: "C", windows: [wC])
+        let sD = Session(label: "D", windows: [wD])
+        let folded: Set<SessionID> = [sB.id, sC.id]
+
+        let controller = SidebarLiveDragController()
+        controller.activeItem = .window(wD.id)
+        controller.draftSessions = [sA, sB, sC, sD]
+        controller.rowFrames = [
+            "session:\(sA.id.rawValue)": CGRect(x: 6, y: 10, width: 200, height: 24),
+            "window:\(wA.id.rawValue)": CGRect(x: 6, y: 36, width: 200, height: 30),
+            "session:\(sB.id.rawValue)": CGRect(x: 6, y: 68, width: 200, height: 24),
+            "session:\(sC.id.rawValue)": CGRect(x: 6, y: 94, width: 200, height: 24),
+            "session:\(sD.id.rawValue)": CGRect(x: 6, y: 120, width: 200, height: 24),
+            "window:\(wD.id.rawValue)": CGRect(x: 6, y: 146, width: 200, height: 30),
+        ]
+
+        // Dragging wD upward past both folded headers (B and C) appends into A.
+        controller.updateWindowReorder(
+            windowID: wD.id,
+            cardMidY: 60, // above sB.minY - 2 (66)
+            isSessionFolded: { folded.contains($0) },
+            unfoldSession: { _ in },
+            animation: nil
+        )
+        #expect(controller.draftSessions?[0].windows.map(\.id) == [wA.id, wD.id])
+        #expect(controller.draftSessions?[3].windows.isEmpty == true)
+
+        // Symmetrically dragging wD downward from A past both folded headers (B and C) prepends into D.
+        controller.rowFrames["window:\(wD.id.rawValue)"] = CGRect(x: 6, y: 68, width: 200, height: 30)
+        controller.rowFrames["session:\(sB.id.rawValue)"] = CGRect(x: 6, y: 100, width: 200, height: 24)
+        controller.rowFrames["session:\(sC.id.rawValue)"] = CGRect(x: 6, y: 126, width: 200, height: 24)
+        controller.rowFrames["session:\(sD.id.rawValue)"] = CGRect(x: 6, y: 152, width: 200, height: 24)
+        controller.updateWindowReorder(
+            windowID: wD.id,
+            cardMidY: 160, // below sC.maxY + 2 (152)
+            isSessionFolded: { folded.contains($0) },
+            unfoldSession: { _ in },
+            animation: nil
+        )
+        #expect(controller.draftSessions?[0].windows.map(\.id) == [wA.id])
+        #expect(controller.draftSessions?[3].windows.map(\.id) == [wD.id])
+        controller.resetImmediately()
+    }
+
+    @MainActor
+    @Test func quickDropOntoFoldedSessionUpdatesDraftAndSettlesNearTargetHeader() {
+        func makeWindow(_ label: String) -> Nd7CoreModel.Window {
+            let b = Block(label: label, workingDirectory: "/tmp")
+            return Nd7CoreModel.Window(label: label, layout: .leaf(b.id), blocks: [b.id: b], focusedBlock: b.id)
+        }
+
+        let w1 = makeWindow("W1")
+        let w2 = makeWindow("W2")
+        let s1 = Session(label: "Source", windows: [w1])
+        let s2 = Session(label: "Folded", windows: [w2])
+
+        let controller = SidebarLiveDragController()
+        controller.containerHeight = 600
+        controller.activeItem = .window(w1.id)
+        controller.draftSessions = [s1, s2]
+        controller.hoveredFoldedSession = s2.id
+        controller.liftedPreview = LiftedDragPreviewModel(
+            payload: .window(w1.id),
+            label: "W1",
+            program: .shell,
+            windowCount: 0,
+            isSelected: false,
+            width: 200,
+            height: 30
+        )
+        // Source slot is far above (y=36) while folded target header is down at y=200.
+        controller.rowFrames = [
+            "session:\(s1.id.rawValue)": CGRect(x: 6, y: 10, width: 200, height: 24),
+            "window:\(w1.id.rawValue)": CGRect(x: 6, y: 36, width: 200, height: 30),
+            "session:\(s2.id.rawValue)": CGRect(x: 6, y: 200, width: 200, height: 24),
+        ]
+
+        var unfolded: [SessionID] = []
+        var committed: (WindowID, SessionID, Int?)?
+        controller.endDrag(
+            isSessionFolded: { $0 == s2.id },
+            unfoldSession: { unfolded.append($0) },
+            commitSessionMove: { _, _ in },
+            commitWindowMove: { wid, sid, idx in committed = (wid, sid, idx) },
+            animation: nil
+        )
+
+        #expect(unfolded == [s2.id])
+        #expect(committed?.0 == w1.id)
+        #expect(committed?.1 == s2.id)
+        #expect(committed?.2 == 1)
+        // Draft was updated immediately before settling so the window doesn't snap back to source.
+        #expect(controller.draftSessions?[0].windows.isEmpty == true)
+        #expect(controller.draftSessions?[1].windows.map(\.id) == [w2.id, w1.id])
+        // Settle target is below folded target header (y > 224), NOT back at stale source y=51.
+        #expect(controller.liftedCenterY > 224)
+        controller.resetImmediately()
     }
 }

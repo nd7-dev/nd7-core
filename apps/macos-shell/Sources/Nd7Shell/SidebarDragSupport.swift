@@ -293,10 +293,13 @@ final class SidebarLiveDragController {
         animation: Animation?
     ) {
         cancelAutoUnfold()
-        guard let item = activeItem, let draft = draftSessions, !isSettling else {
+        guard let item = activeItem, var draft = draftSessions, !isSettling else {
             resetImmediately()
             return
         }
+
+        var foldedLandingCenter: CGPoint?
+        var draftMutatedForFoldedDrop = false
 
         // Commit the single authoritative move to the backend now (optimistic
         // mutation matches `draft` 1:1 so there is zero visual jump when settling).
@@ -312,8 +315,21 @@ final class SidebarLiveDragController {
             if let foldedTarget = hoveredFoldedSession,
                let dstSession = draft.first(where: { $0.id == foldedTarget })
             {
-                unfoldSession(foldedTarget)
                 let appendIndex = dstSession.windows.count
+                if SidebarDragMath.moveWindowInDraft(
+                    wid, toSession: foldedTarget, atIndex: appendIndex, in: &draft
+                ) {
+                    draftMutatedForFoldedDrop = true
+                    rowFrames.removeValue(forKey: item.rowID)
+                }
+                if let headerFrame = rowFrames["session:\(foldedTarget.rawValue)"] {
+                    let rowHeight = liftedPreview?.height ?? 30
+                    let targetY = clampCenterY(
+                        headerFrame.maxY + 2 + CGFloat(appendIndex) * (rowHeight + 2) + rowHeight / 2
+                    )
+                    foldedLandingCenter = CGPoint(x: headerFrame.midX, y: targetY)
+                }
+                unfoldSession(foldedTarget)
                 commitWindowMove(wid, foldedTarget, appendIndex)
             } else if let finalS = draft.firstIndex(where: { s in s.windows.contains { $0.id == wid } }),
                       let finalW = draft[finalS].windows.firstIndex(where: { $0.id == wid })
@@ -328,14 +344,18 @@ final class SidebarLiveDragController {
         }
 
         hoveredFoldedSession = nil
-        let landingFrame = rowFrames[item.rowID]
+        let landingCenter: CGPoint? = foldedLandingCenter
+            ?? rowFrames[item.rowID].map { CGPoint(x: $0.midX, y: $0.midY) }
         let settleAnim = animation ?? .spring(response: 0.20, dampingFraction: 0.86)
 
         withAnimation(settleAnim) {
+            if draftMutatedForFoldedDrop {
+                draftSessions = draft
+            }
             isSettling = true
-            if let landingFrame {
-                liftedCenterY = landingFrame.midY
-                liftedCenterX = landingFrame.midX
+            if let landingCenter {
+                liftedCenterY = landingCenter.y
+                liftedCenterX = landingCenter.x
             }
         }
 
@@ -463,7 +483,7 @@ final class SidebarLiveDragController {
         }
     }
 
-    private func updateWindowReorder(
+    func updateWindowReorder(
         windowID: WindowID,
         cardMidY: CGFloat,
         isSessionFolded: (SessionID) -> Bool,
@@ -508,10 +528,18 @@ final class SidebarLiveDragController {
                         return
                     }
                 case let .sessionHeader(curSession):
-                    // Crossing upward past our own session's header into the previous expanded session.
+                    // Crossing upward past our own session's header into the previous expanded session,
+                    // skipping over any consecutive folded sessions the card has already crossed past.
                     if let curS = draft.firstIndex(where: { $0.id == curSession.id }), curS > 0 {
-                        let aboveSession = draft[curS - 1]
-                        if !isSessionFolded(aboveSession.id) {
+                        var candidateIdx = curS - 1
+                        while candidateIdx >= 0 && isSessionFolded(draft[candidateIdx].id) {
+                            guard let foldedFrame = rowFrames["session:\(draft[candidateIdx].id.rawValue)"],
+                                  cardMidY < foldedFrame.minY - 2
+                            else { break }
+                            candidateIdx -= 1
+                        }
+                        if candidateIdx >= 0 && !isSessionFolded(draft[candidateIdx].id) {
+                            let aboveSession = draft[candidateIdx]
                             let appendIdx = aboveSession.windows.count
                             if SidebarDragMath.moveWindowInDraft(
                                 windowID, toSession: aboveSession.id, atIndex: appendIdx, in: &draft
@@ -544,12 +572,22 @@ final class SidebarLiveDragController {
                         }
                     }
                 case let .sessionHeader(nextSession):
-                    if !isSessionFolded(nextSession.id) {
-                        if SidebarDragMath.moveWindowInDraft(
-                            windowID, toSession: nextSession.id, atIndex: 0, in: &draft
-                        ) {
-                            applyDraft(draft, animation: animation)
-                            return
+                    if let startS = draft.firstIndex(where: { $0.id == nextSession.id }) {
+                        var candidateIdx = startS
+                        while candidateIdx < draft.count && isSessionFolded(draft[candidateIdx].id) {
+                            guard let foldedFrame = rowFrames["session:\(draft[candidateIdx].id.rawValue)"],
+                                  cardMidY > foldedFrame.maxY + 2
+                            else { break }
+                            candidateIdx += 1
+                        }
+                        if candidateIdx < draft.count && !isSessionFolded(draft[candidateIdx].id) {
+                            let belowSession = draft[candidateIdx]
+                            if SidebarDragMath.moveWindowInDraft(
+                                windowID, toSession: belowSession.id, atIndex: 0, in: &draft
+                            ) {
+                                applyDraft(draft, animation: animation)
+                                return
+                            }
                         }
                     }
                 }
