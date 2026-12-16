@@ -332,4 +332,56 @@ struct QuickActionsTests {
         let initialsHits = filterQuickActions(catalog, query: "rcw")
         #expect(initialsHits.first?.id == "windows.rename")
     }
+
+    @Test func focusableTextFieldSubmitsOnOptionReturnAndLineBreak() {
+        var text = "claude"
+        var submitCount = 0
+        let representable = FocusableTextField(
+            text: .init(get: { text }, set: { text = $0 }),
+            placeholder: "",
+            font: .systemFont(ofSize: 14),
+            textColor: .white,
+            onSubmit: { submitCount += 1 },
+            onEscape: {}
+        )
+        let coordinator = representable.makeCoordinator()
+        let field = NSTextField()
+        let textView = NSTextView()
+
+        let selectors: [Selector] = [
+            #selector(NSResponder.insertNewline(_:)),
+            #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)),
+            #selector(NSResponder.insertLineBreak(_:)),
+        ]
+        for (idx, selector) in selectors.enumerated() {
+            let handled = coordinator.control(field, textView: textView, doCommandBy: selector)
+            #expect(handled)
+            #expect(submitCount == idx + 1)
+        }
+    }
+
+    @Test func focusableTextFieldUpdatesActiveFieldEditorColorsOnThemeChange() throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 60),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let field = FocusableTextField.HostingTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.isEditable = true
+        field.isSelectable = true
+        field.stringValue = "# ivory"
+        field.textColor = NSColor(srgbRed: 0.95, green: 0.95, blue: 0.95, alpha: 1.0)
+        window.contentView?.addSubview(field)
+        window.makeFirstResponder(field)
+
+        let editor = try #require(field.currentEditor() as? NSTextView)
+        let lightThemeForeground = NSColor(srgbRed: 0.1, green: 0.12, blue: 0.15, alpha: 0.95)
+        FocusableTextField.applyTextColor(lightThemeForeground, to: field)
+
+        #expect(field.textColor == lightThemeForeground)
+        #expect(editor.textColor == lightThemeForeground)
+        #expect(editor.insertionPointColor == lightThemeForeground)
+        #expect((editor.typingAttributes[.foregroundColor] as? NSColor) == lightThemeForeground)
+    }
 }

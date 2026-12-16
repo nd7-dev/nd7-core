@@ -117,7 +117,9 @@ struct FocusableTextField: NSViewRepresentable {
                 guard parent.interceptArrows, let onMoveDown = parent.onMoveDown else { return false }
                 onMoveDown()
                 return true
-            case #selector(NSResponder.insertNewline(_:)):
+            case #selector(NSResponder.insertNewline(_:)),
+                 #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)),
+                 #selector(NSResponder.insertLineBreak(_:)):
                 didComplete = true
                 parent.onSubmit()
                 return true
@@ -166,6 +168,7 @@ struct FocusableTextField: NSViewRepresentable {
             }
             if let editor = field.currentEditor() {
                 hasEverFocused = true
+                FocusableTextField.applyTextColor(parent.textColor, to: field)
                 if selectAll {
                     if gainedFocus || forceSelection {
                         editor.selectAll(nil)
@@ -230,11 +233,28 @@ struct FocusableTextField: NSViewRepresentable {
         if field.font != font {
             field.font = font
         }
-        field.textColor = textColor
+        Self.applyTextColor(textColor, to: field)
 
         if context.coordinator.lastHandledFocusToken != focusToken {
             context.coordinator.lastHandledFocusToken = focusToken
             context.coordinator.claimFocus(on: field, selectAll: selectAllOnFocus)
+        }
+    }
+
+    @MainActor
+    static func applyTextColor(_ color: NSColor, to field: NSTextField) {
+        field.textColor = color
+        guard let editor = field.currentEditor() as? NSTextView else { return }
+        if editor.textColor != color {
+            editor.textColor = color
+        }
+        if (editor.typingAttributes[.foregroundColor] as? NSColor) != color {
+            var typingAttrs = editor.typingAttributes
+            typingAttrs[.foregroundColor] = color
+            editor.typingAttributes = typingAttrs
+        }
+        if editor.insertionPointColor != color {
+            editor.insertionPointColor = color
         }
     }
 }
