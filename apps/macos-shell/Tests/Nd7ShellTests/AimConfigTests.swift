@@ -294,6 +294,57 @@ struct AimConfigTests {
         #expect(reloadCount >= 1)
     }
 
+    @Test func watcherTriggersOnInPlaceEditsAndAfterAtomicReplacement() async throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let configURL = dir.appendingPathComponent("config.toml")
+        try "[font]\nsize = 13\n".write(to: configURL, atomically: true, encoding: .utf8)
+
+        var reloadCount = 0
+        let watcher = AimConfigWatcher(configURL: configURL, debounceInterval: 0.04) {
+            reloadCount += 1
+        }
+        watcher.start()
+        defer { watcher.stop() }
+        try await Task.sleep(for: .milliseconds(30))
+
+        // In-place write without renaming (like `nano` or `echo >>`).
+        let handle = try FileHandle(forWritingTo: configURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("line_height = 1.2\n".utf8))
+        try handle.close()
+
+        let deadline1 = Date().addingTimeInterval(5)
+        while Date() < deadline1, reloadCount == 0 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(reloadCount >= 1)
+
+        // Atomic rename replacement followed by another in-place edit on the new inode.
+        let countAfterFirst = reloadCount
+        let tempURL = dir.appendingPathComponent("config.toml.tmp")
+        try "[font]\nsize = 16\n".write(to: tempURL, atomically: false, encoding: .utf8)
+        _ = try FileManager.default.replaceItemAt(configURL, withItemAt: tempURL)
+
+        let deadline2 = Date().addingTimeInterval(5)
+        while Date() < deadline2, reloadCount == countAfterFirst {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(reloadCount > countAfterFirst)
+
+        let countAfterReplace = reloadCount
+        let handle2 = try FileHandle(forWritingTo: configURL)
+        try handle2.seekToEnd()
+        try handle2.write(contentsOf: Data("# appended after replace\n".utf8))
+        try handle2.close()
+
+        let deadline3 = Date().addingTimeInterval(5)
+        while Date() < deadline3, reloadCount == countAfterReplace {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(reloadCount > countAfterReplace)
+    }
+
     @Test func updatingTOMLPreservesCommentsInlineCommentsAndCustomOverrides() {
         let initial = """
         # My custom Aim config
