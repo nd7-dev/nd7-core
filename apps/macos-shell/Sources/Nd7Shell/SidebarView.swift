@@ -749,34 +749,40 @@ struct SidebarView: View {
                                         .font(.system(size: 12.5, weight: .medium))
                                         .foregroundStyle(theme.foregroundColor.opacity(0.86))
                                     Spacer(minLength: 0)
-                                    if hasAnyRemoteHosts && (localHostHovered || localFolded) {
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 9, weight: .semibold))
-                                            .foregroundStyle(theme.foregroundColor.opacity(0.42))
-                                            .rotationEffect(.degrees(localFolded ? 0 : 90))
-                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(theme.foregroundColor.opacity(0.42))
+                                        .rotationEffect(.degrees(localFolded ? 0 : 90))
+                                        .frame(width: 14, height: 18)
+                                        .opacity(hasAnyRemoteHosts && (localHostHovered || localFolded) ? 1 : 0)
                                 }
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
 
-                            if localHostHovered || localSessions.isEmpty {
-                                Button {
-                                    settings.setHostFolded("__local__", folded: false)
-                                    newSession()
-                                } label: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(theme.foregroundColor.opacity(0.62))
-                                        .frame(width: 20, height: 20)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help("New local session on This Mac (⇧⌘N)")
+                            let showLocalPlus = localHostHovered || localSessions.isEmpty
+                            Button {
+                                settings.setHostFolded("__local__", folded: false)
+                                newSession()
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(theme.foregroundColor.opacity(0.68))
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .opacity(showLocalPlus ? 1 : 0)
+                            .allowsHitTesting(showLocalPlus)
+                            .help("New local session on This Mac (⇧⌘N)")
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(localHostHovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
                         .onHover { localHostHovered = $0 }
 
                         if !localFolded && localSessions.isEmpty && activeFilter.isEmpty {
