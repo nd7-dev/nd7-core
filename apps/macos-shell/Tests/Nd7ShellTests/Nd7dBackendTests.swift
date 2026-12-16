@@ -468,6 +468,91 @@ struct Nd7dIntegrationTests {
         #expect(parts.contains("/usr/local/bin"))
     }
 
+    @Test func liveDaemonRestartPreservesSessionsAndReattachesDataStreams() async throws {
+        let daemonBin = Nd7dLocator.findDaemonBinary(
+            currentDirectoryURL: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+        )
+        let resolvedBin = try #require(
+            daemonBin,
+            "aimd binary not found; build with `cargo build -p aimd --bin aimd`"
+        )
+
+        let suffix = String(UUID().uuidString.prefix(8)).lowercased()
+        let runDir = URL(fileURLWithPath: "/tmp/nd7rst-\(suffix)", isDirectory: true)
+        let stateDir = URL(fileURLWithPath: "/tmp/nd7rst-st-\(suffix)", isDirectory: true)
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        let env = ProcessInfo.processInfo.environment.merging([
+            "AIMD_BIN": resolvedBin.path,
+            "ND7_STATE_DIR": stateDir.path,
+        ]) { _, new in new }
+        defer {
+            Nd7dLocator.stopDaemon(runDir: runDir, discardSnapshot: true)
+            try? FileManager.default.removeItem(at: runDir)
+            try? FileManager.default.removeItem(at: stateDir)
+        }
+
+        let initialVer = try Nd7dLocator.ensureDaemonRunning(
+            runDir: runDir,
+            timeoutSeconds: 5.0,
+            environment: env
+        )
+        let backend = try Nd7dBackend(runDir: runDir, shellPath: "/bin/sh", autostart: false)
+        defer { backend.disconnect() }
+
+        let sessionID = backend.createSession(
+            label: "Persist-Live",
+            workingDirectory: "/tmp",
+            program: .shell
+        )
+        let blockID = try #require(backend.sessions.first?.windows.first?.layout.leaves.first)
+
+        var streamOutput = ""
+        let sub = backend.subscribeToOutput(of: blockID) { data in
+            streamOutput += String(decoding: data, as: UTF8.self)
+        }
+        defer { sub.cancel() }
+
+        backend.resizeBlock(blockID, to: GridSize(columns: 100, rows: 30))
+        backend.sendInput(Data("echo BEFORE_LIVE_RESTART\n".utf8), to: blockID)
+        try await waitUntil(timeoutSeconds: 5.0) {
+            streamOutput.contains("BEFORE_LIVE_RESTART")
+        }
+        #expect(streamOutput.contains("BEFORE_LIVE_RESTART"))
+
+        let snap = try backend.saveSnapshotNow()
+        #expect(snap.sessions == 1)
+        #expect(snap.blocks == 1)
+        #expect(snap.vtBytes > 0)
+
+        // Clear captured buffer so we prove the post-restart reattach replays pre-restart scrollback
+        // AND streams brand-new PTY output on the exact same subscription!
+        streamOutput = ""
+        let restartedVer = try await backend.restartDaemon(discardSnapshot: false, environment: env)
+        #expect(restartedVer.pid != initialVer.pid)
+        #expect(backend.serverVersion.pid == restartedVer.pid)
+
+        try await waitUntil(timeoutSeconds: 5.0) {
+            backend.sessions.first?.id == sessionID
+                && streamOutput.contains("BEFORE_LIVE_RESTART")
+        }
+        #expect(backend.sessions.first?.id == sessionID)
+        #expect(backend.sessions.first?.windows.first?.layout.leaves.first == blockID)
+        #expect(streamOutput.contains("BEFORE_LIVE_RESTART"))
+        #expect(!streamOutput.contains("Session restored"))
+
+        backend.sendInput(Data("echo AFTER_LIVE_RESTART\n".utf8), to: blockID)
+        try await waitUntil(timeoutSeconds: 5.0) {
+            streamOutput.contains("AFTER_LIVE_RESTART")
+        }
+        #expect(streamOutput.contains("AFTER_LIVE_RESTART"))
+    }
+
     private func waitUntil(
         timeoutSeconds: Double,
         condition: @escaping @MainActor () -> Bool

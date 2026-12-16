@@ -271,6 +271,65 @@ public enum Nd7dLocator {
         return try? client.call("server.version", params: Nd7dEmptyParams())
     }
 
+    /// Returns the bundled Aim / `aimd` short version string from `Info.plist`, if present.
+    public static func bundledDaemonVersion(bundle: Bundle = .main) -> String? {
+        guard let raw = bundle.infoDictionary?["CFBundleShortVersionString"] as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Waits briefly for `<runDir>/owner.sock` to be unlinked after `server.stop`.
+    public static func waitForSocketRemoval(socketPath: String, timeoutSeconds: Double = 3.0) {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if !FileManager.default.fileExists(atPath: socketPath) {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+    }
+
+    /// Gracefully stops the running `aimd` for `runDir` (flushing a session snapshot
+    /// unless `discardSnapshot` is `true`), waits for sockets to unlink, and boots
+    /// out its launchd job so the next start launches cleanly.
+    public static func stopDaemon(
+        runDir: URL,
+        discardSnapshot: Bool = false,
+        timeoutSeconds: Double = 3.0
+    ) {
+        let sockPath = ownerSocketURL(runDir: runDir).path
+        if let client = try? Nd7dControlClient(socketPath: sockPath) {
+            let _: Nd7dServerStopResult? = try? client.call(
+                "server.stop",
+                params: Nd7dServerStopParams(discard: discardSnapshot)
+            )
+            client.close()
+            waitForSocketRemoval(socketPath: sockPath, timeoutSeconds: timeoutSeconds)
+        }
+        bootoutDaemonJob(runDir: runDir)
+    }
+
+    /// Gracefully stops any running `aimd` for `runDir` (saving sessions unless
+    /// `discardSnapshot` is `true`) and starts a fresh `aimd` instance.
+    @discardableResult
+    public static func restartDaemon(
+        runDir: URL,
+        discardSnapshot: Bool = false,
+        timeoutSeconds: Double = 5.0,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        executableURL: URL? = Bundle.main.executableURL
+    ) throws -> Nd7dServerVersionResult {
+        stopDaemon(runDir: runDir, discardSnapshot: discardSnapshot)
+        return try ensureDaemonRunning(
+            runDir: runDir,
+            timeoutSeconds: timeoutSeconds,
+            environment: environment,
+            executableURL: executableURL
+        )
+    }
+
     /// Resolves the enclosing `Aim.app` bundle URL from either `Aim.app` itself
     /// or its nested helper `Aim.app/Contents/Helpers/Aim Menu Bar.app`.
     public static func enclosingAimAppBundle(from url: URL) -> URL? {

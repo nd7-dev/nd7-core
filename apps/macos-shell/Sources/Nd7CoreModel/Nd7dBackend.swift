@@ -35,7 +35,7 @@ public final class Nd7dBackend: Nd7Backend {
 
     public let runDir: URL
     public let socketPath: String
-    public let serverVersion: Nd7dServerVersionResult
+    public private(set) var serverVersion: Nd7dServerVersionResult
 
     @ObservationIgnored private let controlClient: Nd7dControlClient
     @ObservationIgnored private var eventStream: Nd7dEventStream?
@@ -182,6 +182,123 @@ public final class Nd7dBackend: Nd7Backend {
         dataStreams.removeAll()
         listeners.removeAll()
         controlClient.close()
+    }
+
+    /// Triggers an immediate session snapshot (`server.snapshot`) on the running local `aimd`.
+    @discardableResult
+    public func saveSnapshotNow() throws -> Nd7dServerSnapshotResult {
+        try Self.callEphemeral(
+            socketPath: socketPath,
+            method: "server.snapshot",
+            params: Nd7dEmptyParams(),
+            host: nil
+        )
+    }
+
+    /// Gracefully restarts the local `aimd` daemon (preserving sessions, layouts,
+    /// working directories, scrollback, and resumable agents unless `discardSnapshot`
+    /// is `true`), reconnects the live event stream, refreshes sessions, and
+    /// immediately reattaches every visible pane's data stream.
+    @discardableResult
+    public func restartDaemon(
+        discardSnapshot: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async throws -> Nd7dServerVersionResult {
+        let dir = runDir
+        let sockPath = socketPath
+        let queue = refreshQueue
+
+        // Cancel pending reconnect timers before stopping so they don't race the restart.
+        eventReconnectTask?.cancel()
+        eventReconnectTask = nil
+        eventStream?.stop()
+        eventStream = nil
+
+        let newVersion: Nd7dServerVersionResult = try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                do {
+                    let version = try Nd7dLocator.restartDaemon(
+                        runDir: dir,
+                        discardSnapshot: discardSnapshot,
+                        environment: environment
+                    )
+                    cont.resume(returning: version)
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+
+        guard !disconnected else { return newVersion }
+        self.serverVersion = newVersion
+        self.eventReconnectAttempt = 0
+        self.connectEventStreamNow(socketPath: sockPath)
+        self.refreshAllSessionsAsync(reattachDataStreams: true)
+        self.refreshPendingPermissionsAsync()
+        return newVersion
+    }
+
+    private func connectEventStreamNow(socketPath path: String) {
+        guard !disconnected, eventStream == nil else { return }
+        eventReconnectTask?.cancel()
+        eventReconnectTask = nil
+        let queue = refreshQueue
+        queue.async { [weak self] in
+            do {
+                let stream = try Nd7dEventStream(
+                    socketPath: path,
+                    onEvent: { [weak self] event in
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                self?.handleEvent(event)
+                            }
+                        }
+                    },
+                    onDisconnect: { [weak self] in
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                self?.handleEventStreamDisconnect()
+                            }
+                        }
+                    }
+                )
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else {
+                            stream.stop()
+                            return
+                        }
+                        if self.disconnected {
+                            stream.stop()
+                            return
+                        }
+                        self.eventStream = stream
+                        self.eventReconnectAttempt = 0
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.scheduleEventStreamReconnect()
+                    }
+                }
+            }
+        }
+    }
+
+    private func reattachMissingDataStreams() {
+        guard !disconnected else { return }
+        let activeListenerBlocks = Set(listeners.map(\.block))
+        for block in activeListenerBlocks {
+            guard hostForBlock(block) == nil,
+                  place(ofBlock: block) != nil,
+                  dataStreams[block] == nil,
+                  !connectingDataStreams.contains(block)
+            else { continue }
+            dataReconnectTasks.removeValue(forKey: block)?.cancel()
+            dataReconnectAttempts[block] = 0
+            ensureDataStream(for: block)
+        }
     }
 
     // MARK: - Structural RPCs (`Nd7Backend`)
@@ -1516,6 +1633,7 @@ public final class Nd7dBackend: Nd7Backend {
                             }
                         }
                     )
+                    let latestVersion = Nd7dLocator.probeVersion(socketPath: path)
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self else {
@@ -1526,9 +1644,12 @@ public final class Nd7dBackend: Nd7Backend {
                                 stream.stop()
                                 return
                             }
+                            if let latestVersion {
+                                self.serverVersion = latestVersion
+                            }
                             self.eventStream = stream
                             self.eventReconnectAttempt = 0
-                            self.refreshAllSessionsAsync()
+                            self.refreshAllSessionsAsync(reattachDataStreams: true)
                             self.refreshPendingPermissionsAsync()
                         }
                     }
@@ -2059,7 +2180,10 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
-    private func refreshAllSessionsAsync(host: String? = nil) {
+    private func refreshAllSessionsAsync(
+        host: String? = nil,
+        reattachDataStreams: Bool = false
+    ) {
         let sockPath = socketPath
         let client = controlClient
         let queue = host != nil ? remoteRpcQueue : refreshQueue
@@ -2105,6 +2229,9 @@ public final class Nd7dBackend: Nd7Backend {
                     if host == nil {
                         let remotes = self.sessions.filter { $0.host != nil }
                         self.sessions = refreshed + remotes
+                        if reattachDataStreams {
+                            self.reattachMissingDataStreams()
+                        }
                     } else {
                         let others = self.sessions.filter { $0.host != host }
                         let pendingForHost = self.sessions.filter {

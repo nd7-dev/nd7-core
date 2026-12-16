@@ -604,4 +604,45 @@ struct AimConfigTests {
         #expect(reparsed.config.sandbox == parsed.config.sandbox)
         #expect(reparsed.config.launchers == parsed.config.launchers)
     }
+
+    @Test func sessionPersistenceConfigParsesValidatesAndRoundTrips() {
+        let defaults = AimConfig()
+        #expect(defaults.session.restore)
+        #expect(defaults.session.restoreScrollback)
+        #expect(defaults.session.restoreAgents)
+        #expect(defaults.session.checkpointIntervalSeconds == 30)
+
+        let toml = """
+        [session]
+        restore = false
+        restore_scrollback = false
+        restore_agents = false
+        checkpoint_interval_seconds = 90
+        """
+        let parsed = AimConfig.parse(toml)
+        #expect(parsed.succeeded)
+        #expect(parsed.warnings.isEmpty)
+        #expect(!parsed.config.session.restore)
+        #expect(!parsed.config.session.restoreScrollback)
+        #expect(!parsed.config.session.restoreAgents)
+        #expect(parsed.config.session.checkpointIntervalSeconds == 90)
+
+        let updated = AimConfig.updatingTOML(AimConfig.defaultTemplate, with: parsed.config)
+        let reparsed = AimConfig.parse(updated)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(reparsed.config.session == parsed.config.session)
+
+        let invalid = """
+        [session]
+        restore = "yes"
+        checkpoint_interval_seconds = 1
+        unknown_key = true
+        """
+        let bad = AimConfig.parse(invalid)
+        #expect(bad.succeeded)
+        #expect(bad.warnings.count == 3)
+        #expect(bad.config.session.restore == true)
+        #expect(bad.config.session.checkpointIntervalSeconds == 30)
+    }
 }

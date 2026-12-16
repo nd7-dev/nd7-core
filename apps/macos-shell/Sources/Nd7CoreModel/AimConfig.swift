@@ -235,6 +235,35 @@ public struct AimConfig: Equatable, Sendable {
         }
     }
 
+    public struct Session: Equatable, Sendable {
+        public static let minCheckpointIntervalSeconds: Int = 5
+        public static let maxCheckpointIntervalSeconds: Int = 600
+        public static let defaultCheckpointIntervalSeconds: Int = 30
+
+        public var restore: Bool
+        public var restoreScrollback: Bool
+        public var restoreAgents: Bool
+        public var checkpointIntervalSeconds: Int
+
+        public init(
+            restore: Bool = true,
+            restoreScrollback: Bool = true,
+            restoreAgents: Bool = true,
+            checkpointIntervalSeconds: Int = defaultCheckpointIntervalSeconds
+        ) {
+            self.restore = restore
+            self.restoreScrollback = restoreScrollback
+            self.restoreAgents = restoreAgents
+            self.checkpointIntervalSeconds = Self.clampCheckpointIntervalSeconds(
+                checkpointIntervalSeconds
+            )
+        }
+
+        public static func clampCheckpointIntervalSeconds(_ value: Int) -> Int {
+            min(maxCheckpointIntervalSeconds, max(minCheckpointIntervalSeconds, value))
+        }
+    }
+
     public struct Keybindings: Equatable, Sendable {
         public struct CommandSpec: Identifiable, Equatable, Hashable, Sendable {
             public let id: String
@@ -712,6 +741,7 @@ public struct AimConfig: Equatable, Sendable {
     public var window: Window
     public var terminal: Terminal
     public var stats: Stats
+    public var session: Session
     public var notifications: Notifications
     public var menuBar: MenuBar
     public var sandbox: Sandbox
@@ -724,6 +754,7 @@ public struct AimConfig: Equatable, Sendable {
         window: Window = Window(),
         terminal: Terminal = Terminal(),
         stats: Stats = Stats(),
+        session: Session = Session(),
         notifications: Notifications = Notifications(),
         menuBar: MenuBar = MenuBar(),
         sandbox: Sandbox = Sandbox(),
@@ -735,6 +766,7 @@ public struct AimConfig: Equatable, Sendable {
         self.window = window
         self.terminal = terminal
         self.stats = stats
+        self.session = session
         self.notifications = notifications
         self.menuBar = menuBar
         self.sandbox = sandbox
@@ -862,8 +894,8 @@ extension AimConfig {
         var config = AimConfig()
         var warnings: [String] = []
         let knownSections: Set<String> = [
-            "font", "colors", "window", "terminal", "stats", "notifications", "menu_bar",
-            "sandbox", "launchers", "keybindings",
+            "font", "colors", "window", "terminal", "stats", "session", "notifications",
+            "menu_bar", "sandbox", "launchers", "keybindings",
         ]
 
         for (key, value) in document.sorted(by: { $0.key < $1.key }) {
@@ -886,6 +918,8 @@ extension AimConfig {
                 applyTerminal(table, to: &config.terminal, warnings: &warnings)
             case "stats":
                 applyStats(table, to: &config.stats, warnings: &warnings)
+            case "session":
+                applySession(table, to: &config.session, warnings: &warnings)
             case "notifications":
                 applyNotifications(table, to: &config.notifications, warnings: &warnings)
             case "menu_bar":
@@ -985,6 +1019,18 @@ extension AimConfig {
                 "stats",
                 "interval_seconds",
                 formatTOMLDouble(Stats.clampInterval(config.stats.intervalSeconds), places: 1)
+            ),
+            ("session", "restore", config.session.restore ? "true" : "false"),
+            (
+                "session",
+                "restore_scrollback",
+                config.session.restoreScrollback ? "true" : "false"
+            ),
+            ("session", "restore_agents", config.session.restoreAgents ? "true" : "false"),
+            (
+                "session",
+                "checkpoint_interval_seconds",
+                "\(Session.clampCheckpointIntervalSeconds(config.session.checkpointIntervalSeconds))"
             ),
             ("notifications", "enabled", config.notifications.enabled ? "true" : "false"),
             ("notifications", "sound", config.notifications.sound ? "true" : "false"),
@@ -1359,6 +1405,16 @@ extension AimConfig {
     disk = true
     # Polling interval in seconds (0.5..30.0):
     interval_seconds = 2.0
+
+    [session]
+    # Chrome-style automatic session persistence across aimd restarts, upgrades, and reboots:
+    restore = true
+    # Restore terminal scrollback history silently into reopened panes:
+    restore_scrollback = true
+    # Automatically resume coding agents (Claude, Codex, Gemini, OpenCode, Antigravity):
+    restore_agents = true
+    # Background dirty-scrollback checkpoint interval in seconds (5..600):
+    checkpoint_interval_seconds = 30
 
     [notifications]
     # Native macOS notifications for agent status (Claude/Codex/etc.) and OSC 9/777:
@@ -1762,6 +1818,46 @@ extension AimConfig {
                 }
             default:
                 warnings.append("aim config: unknown key 'stats.\(key)' ignored")
+            }
+        }
+    }
+
+    private static func applySession(
+        _ table: [String: TomlValue], to session: inout Session, warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            switch key {
+            case "restore":
+                if let b = value.boolValue {
+                    session.restore = b
+                } else {
+                    warnings.append("aim config: session.restore must be a boolean")
+                }
+            case "restore_scrollback":
+                if let b = value.boolValue {
+                    session.restoreScrollback = b
+                } else {
+                    warnings.append("aim config: session.restore_scrollback must be a boolean")
+                }
+            case "restore_agents":
+                if let b = value.boolValue {
+                    session.restoreAgents = b
+                } else {
+                    warnings.append("aim config: session.restore_agents must be a boolean")
+                }
+            case "checkpoint_interval_seconds":
+                if let i = value.intValue,
+                   i >= Session.minCheckpointIntervalSeconds,
+                   i <= Session.maxCheckpointIntervalSeconds
+                {
+                    session.checkpointIntervalSeconds = i
+                } else {
+                    warnings.append(
+                        "aim config: session.checkpoint_interval_seconds must be an integer between \(Session.minCheckpointIntervalSeconds) and \(Session.maxCheckpointIntervalSeconds)"
+                    )
+                }
+            default:
+                warnings.append("aim config: unknown key 'session.\(key)' ignored")
             }
         }
     }

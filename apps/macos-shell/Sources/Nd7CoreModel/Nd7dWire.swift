@@ -405,6 +405,34 @@ public struct Nd7dServerVersionResult: Decodable, Equatable, Sendable {
     }
 }
 
+public struct Nd7dServerStopParams: Encodable, Equatable, Sendable {
+    public let discard: Bool
+
+    public init(discard: Bool = false) {
+        self.discard = discard
+    }
+}
+
+public struct Nd7dServerStopResult: Decodable, Equatable, Sendable {
+    public let stopping: Bool
+}
+
+public struct Nd7dServerSnapshotResult: Decodable, Equatable, Sendable {
+    public let sessions: Int
+    public let windows: Int
+    public let blocks: Int
+    public let vtBytes: Int
+    public let path: String
+
+    enum CodingKeys: String, CodingKey {
+        case sessions
+        case windows
+        case blocks
+        case vtBytes = "vt_bytes"
+        case path
+    }
+}
+
 public struct Nd7dSessionSummary: Decodable, Equatable, Sendable {
     public let id: String
     public let label: String?
