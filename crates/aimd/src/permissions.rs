@@ -419,6 +419,10 @@ impl Drop for TempUnlinkGuard {
 }
 
 fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_private_opts(path, bytes, true)
+}
+
+fn write_atomic_private_opts(path: &Path, bytes: &[u8], fsync: bool) -> io::Result<()> {
     use std::io::Write;
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -441,17 +445,20 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)?;
     f.write_all(bytes)?;
-    f.sync_all()?;
+    if fsync {
+        f.sync_all()?;
+    }
     drop(f);
     fs::rename(&tmp, path)?;
     guard.disarm();
     Ok(())
 }
 
-pub(crate) fn write_block_policy_files(
+/// Pre-writes `<run_dir>/blocks/<block_id>/policy.sb` and `<run_dir>/once/<block_id>/.lock`
+/// BEFORE the child PTY process is spawned so the child never races ahead of policy creation.
+pub(crate) fn write_block_policy_before_spawn(
     run_dir: &Path,
     block_id: BlockId,
-    pid: u32,
     policy: &BlockCommandPolicy,
 ) -> io::Result<String> {
     let blocks_dir = run_dir.join("blocks");
@@ -475,12 +482,19 @@ pub(crate) fn write_block_policy_files(
 
     let rendered = policy.render();
     let hash = profile_hash(&rendered);
-    write_atomic_private(&block_dir.join("policy.sb"), rendered.as_bytes())?;
-    write_atomic_private(
+    write_atomic_private_opts(&block_dir.join("policy.sb"), rendered.as_bytes(), false)?;
+    Ok(hash)
+}
+
+/// Atomically writes the ephemeral `<run_dir>/blocks/by-pid/<pid>` marker.
+pub(crate) fn write_pid_marker(run_dir: &Path, block_id: BlockId, pid: u32) -> io::Result<()> {
+    let by_pid_dir = run_dir.join("blocks").join("by-pid");
+    ensure_private_dir(&by_pid_dir)?;
+    write_atomic_private_opts(
         &by_pid_dir.join(pid.to_string()),
         format!("{block_id}\n").as_bytes(),
-    )?;
-    Ok(hash)
+        false,
+    )
 }
 
 pub(crate) fn update_block_policy_file(

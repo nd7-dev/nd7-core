@@ -2,7 +2,7 @@
 //! blocks, F4 capability grants, creator ownership, and audit log integration.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -39,8 +39,8 @@ use crate::{
     audit::AuditLog,
     peer::ProcessIdentity,
     permissions::{
-        ConsumedOnceBlockGrant, PermissionStore, now_ms, remove_pid_marker,
-        write_block_policy_files,
+        ConsumedOnceBlockGrant, PermissionStore, cleanup_block_policy_files, now_ms,
+        remove_pid_marker, write_block_policy_before_spawn, write_pid_marker,
     },
     pty::{
         BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, MAX_COLS, MAX_ROWS,
@@ -50,7 +50,7 @@ use crate::{
     snapshot::{
         PersistedBlock, PersistedSession, PersistedState, PersistedWindow, RestorePolicy,
         SNAPSHOT_SCHEMA_VERSION, SaveStats, SnapshotStore, build_agent_resume_argv,
-        filter_safe_env,
+        filter_safe_env, sanitize_persisted_state,
     },
     tree,
 };
@@ -59,6 +59,8 @@ use crate::{
 pub const MAX_SESSIONS: usize = 64;
 pub const MAX_WINDOWS_PER_SESSION: usize = 64;
 pub const MAX_BLOCKS_PER_WINDOW: usize = 64;
+/// Global live block cap across all sessions.
+pub const MAX_TOTAL_BLOCKS: usize = 512;
 /// Maximum byte length returned by `block.capture` (keeps JSON-RPC envelope
 /// safely below `MAX_CONTROL_FRAME_BYTES`).
 pub const MAX_CAPTURE_BYTES: usize = 12 * 1024 * 1024;
@@ -258,6 +260,7 @@ pub struct ServerState {
     saved_vt_seqs: Mutex<HashMap<BlockId, u64>>,
     pub(crate) inner: Mutex<InnerState>,
     next_seq: AtomicU64,
+    next_runtime_gen: AtomicU64,
     event_tx: broadcast::Sender<EventFrame>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -409,6 +412,38 @@ impl InnerState {
         }
         self.grants
             .retain(|(target, grantee), _| !removed.contains(target) && !removed.contains(grantee));
+    }
+
+    fn total_blocks(&self) -> usize {
+        self.sessions
+            .iter()
+            .flat_map(|s| s.windows.iter())
+            .map(|w| w.blocks.len())
+            .sum()
+    }
+
+    /// Prunes entries from `self.creators` that are no longer reachable as any
+    /// live block or as an ancestor of any live block, keeping transitive
+    /// creator ancestry intact while preventing unbounded map growth.
+    fn prune_dead_creators(&mut self) {
+        let mut reachable: HashSet<BlockId> = HashSet::new();
+        for s in &self.sessions {
+            for w in &s.windows {
+                for &bid in w.blocks.keys() {
+                    let mut cur = bid;
+                    for _ in 0..256 {
+                        if !reachable.insert(cur) {
+                            break;
+                        }
+                        match self.creators.get(&cur) {
+                            Some(Some(parent)) if *parent != cur => cur = *parent,
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+        self.creators.retain(|bid, _| reachable.contains(bid));
     }
 }
 
@@ -673,6 +708,7 @@ impl ServerState {
             saved_vt_seqs: Mutex::new(HashMap::new()),
             inner: Mutex::new(InnerState::default()),
             next_seq: AtomicU64::new(1),
+            next_runtime_gen: AtomicU64::new(1),
             event_tx,
             shutdown_tx,
         })
@@ -854,9 +890,19 @@ impl ServerState {
         if !policy.restore {
             return RestoreSummary::default();
         }
-        let Some(persisted) = self.snapshot_store.load() else {
+        let Some(raw_persisted) = self.snapshot_store.load() else {
             return RestoreSummary::default();
         };
+
+        // Pre-validate and sanitize structure, split ratios, global ID uniqueness,
+        // terminal dimensions, ghost blocks, and global caps before spawning anything.
+        let persisted = sanitize_persisted_state(
+            raw_persisted,
+            MAX_SESSIONS,
+            MAX_WINDOWS_PER_SESSION,
+            MAX_BLOCKS_PER_WINDOW,
+            MAX_TOTAL_BLOCKS,
+        );
 
         let path_env = std::env::var("PATH").ok();
         let mut summary = RestoreSummary::default();
@@ -864,13 +910,21 @@ impl ServerState {
         let mut restored_tokens: HashMap<String, (BlockId, ProcessIdentity)> = HashMap::new();
         let mut restored_creators: HashMap<BlockId, Option<BlockId>> = HashMap::new();
 
-        for ps in persisted.sessions.into_iter().take(MAX_SESSIONS) {
+        for ps in persisted.sessions {
             let mut restored_windows: Vec<WindowEntry> = Vec::new();
-            for pw in ps.windows.into_iter().take(MAX_WINDOWS_PER_SESSION) {
+            let mut sess_tokens: HashMap<String, (BlockId, ProcessIdentity)> = HashMap::new();
+            let mut sess_creators: HashMap<BlockId, Option<BlockId>> = HashMap::new();
+            let mut sess_blocks = 0usize;
+            let mut sess_resumed = 0usize;
+
+            for pw in ps.windows {
                 let mut valid_layout = Some(pw.layout);
                 let mut blocks: HashMap<BlockId, BlockEntry> = HashMap::new();
+                let mut win_tokens: HashMap<String, (BlockId, ProcessIdentity)> = HashMap::new();
+                let mut win_creators: HashMap<BlockId, Option<BlockId>> = HashMap::new();
+                let mut win_resumed = 0usize;
 
-                for pb in pw.blocks.into_iter().take(MAX_BLOCKS_PER_WINDOW) {
+                for pb in pw.blocks {
                     let cwd_path = PathBuf::from(&pb.cwd);
                     let resolved_cwd = if cwd_path.is_dir() {
                         pb.cwd.clone()
@@ -917,8 +971,8 @@ impl ServerState {
                     match spawn_res {
                         Ok(runtime) => {
                             let proc_id = runtime.process_identity();
-                            restored_tokens.insert(token.clone(), (pb.id, proc_id));
-                            restored_creators.insert(pb.id, None);
+                            win_tokens.insert(token.clone(), (pb.id, proc_id));
+                            win_creators.insert(pb.id, None);
                             blocks.insert(
                                 pb.id,
                                 BlockEntry {
@@ -941,9 +995,8 @@ impl ServerState {
                                     completion_seq: 0,
                                 },
                             );
-                            summary.blocks += 1;
                             if resumed_agent {
-                                summary.resumed_agents += 1;
+                                win_resumed += 1;
                             }
                         }
                         Err(e) => {
@@ -971,6 +1024,11 @@ impl ServerState {
                     valid_layout = acc;
                 }
                 let Some(final_layout) = valid_layout else {
+                    // Clean up any spawned blocks from rejected window without committing tokens/summary.
+                    for (bid, entry) in blocks {
+                        cleanup_block_policy_files(&self.run_dir, bid, Some(entry.runtime.pid()));
+                        entry.runtime.terminate();
+                    }
                     continue;
                 };
                 if blocks.is_empty() {
@@ -983,6 +1041,10 @@ impl ServerState {
                     tree::first_leaf(&final_layout)
                 };
                 let zoomed_block = pw.zoomed_block.filter(|z| blocks.contains_key(z));
+                sess_blocks += blocks.len();
+                sess_resumed += win_resumed;
+                sess_tokens.extend(win_tokens);
+                sess_creators.extend(win_creators);
                 restored_windows.push(WindowEntry {
                     id: pw.id,
                     label: pw.label,
@@ -991,7 +1053,6 @@ impl ServerState {
                     zoomed_block,
                     blocks,
                 });
-                summary.windows += 1;
             }
 
             if restored_windows.is_empty() {
@@ -1002,6 +1063,12 @@ impl ServerState {
             } else {
                 restored_windows[0].id
             };
+            summary.windows += restored_windows.len();
+            summary.blocks += sess_blocks;
+            summary.resumed_agents += sess_resumed;
+            summary.sessions += 1;
+            restored_tokens.extend(sess_tokens);
+            restored_creators.extend(sess_creators);
             restored_sessions.push(SessionEntry {
                 id: ps.id,
                 label: ps.label,
@@ -1009,7 +1076,6 @@ impl ServerState {
                 active_window,
                 windows: restored_windows,
             });
-            summary.sessions += 1;
         }
 
         if !restored_sessions.is_empty() {
@@ -1132,6 +1198,7 @@ impl ServerState {
             }
             inner.tokens.clear();
             inner.grants.clear();
+            inner.creators.clear();
             (rts, bids)
         };
         self.cleanup_permissions_for_blocks(&cleaned);
@@ -1161,8 +1228,10 @@ impl ServerState {
         let sandbox_policy = resolve_sandbox_overrides(opts.sandbox_policy, &self.home);
         let initial_grants = sandbox_policy.allow_write_paths.clone();
 
+        let runtime_gen = self.next_runtime_gen.fetch_add(1, Ordering::Relaxed);
         let spec = SpawnSpec {
             block_id: opts.block_id,
+            runtime_gen,
             argv: opts.argv.unwrap_or_default(),
             cwd: cwd_path.clone(),
             cols: opts.cols.unwrap_or(DEFAULT_COLS),
@@ -1184,9 +1253,29 @@ impl ServerState {
         let weak = Arc::downgrade(self);
         let on_exit = Box::new(move |bid: BlockId, exit_code: Option<i32>| {
             if let Some(state) = weak.upgrade() {
-                let session_id = state.find_session_of_block(bid);
-                let pid = state.find_pid_of_block(bid);
-                state.cleanup_permissions_for_blocks(&[(bid, pid)]);
+                // Only clean up and emit `block.exited` if this exact runtime
+                // generation is still the active runtime for `bid` (prevents a
+                // stale pre-respawn exit from wiping the respawned runtime's
+                // PID/policy markers or emitting a spurious exit event).
+                let active = {
+                    let inner = state.inner.lock().expect("state lock poisoned");
+                    let mut match_info = None;
+                    'outer: for s in &inner.sessions {
+                        for w in &s.windows {
+                            if let Some(b) = w.blocks.get(&bid) {
+                                if b.runtime.runtime_gen() == runtime_gen {
+                                    match_info = Some((s.id, b.runtime.pid()));
+                                }
+                                break 'outer;
+                            }
+                        }
+                    }
+                    match_info
+                };
+                let Some((session_id, pid)) = active else {
+                    return;
+                };
+                state.cleanup_permissions_for_blocks(&[(bid, Some(pid))]);
                 state.emit_event(
                     "block.exited",
                     json!({
@@ -1207,20 +1296,39 @@ impl ServerState {
             },
         );
 
-        let runtime = BlockRuntime::spawn(spec, on_exit, on_status).map_err(|e| {
-            RpcError::new(ErrorCode::Internal, format!("failed to spawn block: {e}"))
-        })?;
-
-        if runtime.sandboxed {
+        let will_sandbox = !opts.no_sandbox && cfg!(target_os = "macos");
+        if will_sandbox {
             let cmd_policy = self.block_command_policy_for(&cwd_path, initial_grants);
             if let Err(e) =
-                write_block_policy_files(&self.run_dir, opts.block_id, runtime.pid(), &cmd_policy)
+                write_block_policy_before_spawn(&self.run_dir, opts.block_id, &cmd_policy)
             {
                 eprintln!(
                     "aimd: failed to write command policy for {}: {e}",
                     opts.block_id
                 );
             }
+        }
+
+        let runtime = match BlockRuntime::spawn(spec, on_exit, on_status) {
+            Ok(rt) => rt,
+            Err(e) => {
+                if will_sandbox {
+                    cleanup_block_policy_files(&self.run_dir, opts.block_id, None);
+                }
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    format!("failed to spawn block: {e}"),
+                ));
+            }
+        };
+
+        if runtime.sandboxed
+            && let Err(e) = write_pid_marker(&self.run_dir, opts.block_id, runtime.pid())
+        {
+            eprintln!(
+                "aimd: failed to write PID marker for {}: {e}",
+                opts.block_id
+            );
         }
 
         self.audit.record_spawn(
@@ -1233,28 +1341,6 @@ impl ServerState {
         );
 
         Ok(Arc::new(runtime))
-    }
-
-    fn find_session_of_block(&self, block_id: BlockId) -> Option<SessionId> {
-        let inner = self.inner.lock().expect("state lock poisoned");
-        for s in &inner.sessions {
-            if s.contains_block(block_id) {
-                return Some(s.id);
-            }
-        }
-        None
-    }
-
-    fn find_pid_of_block(&self, block_id: BlockId) -> Option<u32> {
-        let inner = self.inner.lock().expect("state lock poisoned");
-        for s in &inner.sessions {
-            for w in &s.windows {
-                if let Some(b) = w.blocks.get(&block_id) {
-                    return Some(b.runtime.pid());
-                }
-            }
-        }
-        None
     }
 
     pub fn session_create(
@@ -1273,6 +1359,12 @@ impl ServerState {
                 return Err(RpcError::new(
                     ErrorCode::LimitExceeded,
                     format!("maximum of {MAX_SESSIONS} sessions reached"),
+                ));
+            }
+            if inner.total_blocks() >= MAX_TOTAL_BLOCKS {
+                return Err(RpcError::new(
+                    ErrorCode::LimitExceeded,
+                    format!("maximum of {MAX_TOTAL_BLOCKS} total blocks reached"),
                 ));
             }
             match principal {
@@ -1320,6 +1412,7 @@ impl ServerState {
         })?;
         let proc_id = runtime.process_identity();
 
+        let spawned_pid = runtime.pid();
         let block_entry = BlockEntry {
             id: block_id,
             label: None,
@@ -1355,18 +1448,35 @@ impl ServerState {
         };
         let view = session.view();
 
-        {
+        let commit_err: Option<(SessionEntry, RpcError)> = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             if inner.sessions.len() >= MAX_SESSIONS {
-                drop(session);
-                return Err(RpcError::new(
-                    ErrorCode::LimitExceeded,
-                    format!("maximum of {MAX_SESSIONS} sessions reached"),
-                ));
+                Some((
+                    session,
+                    RpcError::new(
+                        ErrorCode::LimitExceeded,
+                        format!("maximum of {MAX_SESSIONS} sessions reached"),
+                    ),
+                ))
+            } else if inner.total_blocks() >= MAX_TOTAL_BLOCKS {
+                Some((
+                    session,
+                    RpcError::new(
+                        ErrorCode::LimitExceeded,
+                        format!("maximum of {MAX_TOTAL_BLOCKS} total blocks reached"),
+                    ),
+                ))
+            } else {
+                inner.tokens.insert(token, (block_id, proc_id));
+                inner.creators.insert(block_id, creator);
+                inner.sessions.push(session);
+                None
             }
-            inner.tokens.insert(token, (block_id, proc_id));
-            inner.creators.insert(block_id, creator);
-            inner.sessions.push(session);
+        };
+        if let Some((rejected_session, err)) = commit_err {
+            cleanup_block_policy_files(&self.run_dir, block_id, Some(spawned_pid));
+            drop(rejected_session);
+            return Err(err);
         }
 
         self.emit_event(
@@ -1455,6 +1565,7 @@ impl ServerState {
                 }
             }
             inner.cleanup_grants_for_blocks(&block_ids);
+            inner.prune_dead_creators();
             (rts, bids)
         };
 
@@ -1625,6 +1736,12 @@ impl ServerState {
                     format!("maximum of {MAX_WINDOWS_PER_SESSION} windows per session reached"),
                 ));
             }
+            if inner.total_blocks() >= MAX_TOTAL_BLOCKS {
+                return Err(RpcError::new(
+                    ErrorCode::LimitExceeded,
+                    format!("maximum of {MAX_TOTAL_BLOCKS} total blocks reached"),
+                ));
+            }
             match principal {
                 Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
                 _ => None,
@@ -1669,57 +1786,81 @@ impl ServerState {
         })?;
         let proc_id = runtime.process_identity();
 
-        let view = {
+        let commit_res: Result<SessionView, (Arc<BlockRuntime>, RpcError)> = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
-            let Some(session) = inner.sessions.iter_mut().find(|s| s.id == params.session) else {
-                runtime.terminate();
-                return Err(RpcError::new(
-                    ErrorCode::NotFound,
-                    format!("session not found: {}", params.session),
-                ));
-            };
-            if session.windows.len() >= MAX_WINDOWS_PER_SESSION {
-                runtime.terminate();
-                return Err(RpcError::new(
-                    ErrorCode::LimitExceeded,
-                    format!("maximum of {MAX_WINDOWS_PER_SESSION} windows per session reached"),
-                ));
-            }
-            let mut blocks = HashMap::new();
-            blocks.insert(
-                block_id,
-                BlockEntry {
-                    id: block_id,
-                    label: None,
-                    creator,
-                    token: token.clone(),
+            if inner.total_blocks() >= MAX_TOTAL_BLOCKS {
+                Err((
                     runtime,
-                    sandbox_policy: saved_policy,
-                    explicit_no_sandbox,
-                    safe_env,
-                    attention_state: AgentAttentionState::Unknown,
-                    agent_name: None,
-                    agent_session_id: None,
-                    state_change_seq: 0,
-                    completion_seq: 0,
-                },
-            );
-            session.windows.push(WindowEntry {
-                id: window_id,
-                label,
-                layout: LayoutNode::Leaf { block: block_id },
-                focused_block: block_id,
-                zoomed_block: None,
-                blocks,
-            });
-            if params.focus {
-                session.active_window = window_id;
+                    RpcError::new(
+                        ErrorCode::LimitExceeded,
+                        format!("maximum of {MAX_TOTAL_BLOCKS} total blocks reached"),
+                    ),
+                ))
+            } else {
+                match inner.sessions.iter_mut().find(|s| s.id == params.session) {
+                    None => Err((
+                        runtime,
+                        RpcError::new(
+                            ErrorCode::NotFound,
+                            format!("session not found: {}", params.session),
+                        ),
+                    )),
+                    Some(session) if session.windows.len() >= MAX_WINDOWS_PER_SESSION => Err((
+                        runtime,
+                        RpcError::new(
+                            ErrorCode::LimitExceeded,
+                            format!(
+                                "maximum of {MAX_WINDOWS_PER_SESSION} windows per session reached"
+                            ),
+                        ),
+                    )),
+                    Some(session) => {
+                        let mut blocks = HashMap::new();
+                        blocks.insert(
+                            block_id,
+                            BlockEntry {
+                                id: block_id,
+                                label: None,
+                                creator,
+                                token: token.clone(),
+                                runtime,
+                                sandbox_policy: saved_policy,
+                                explicit_no_sandbox,
+                                safe_env,
+                                attention_state: AgentAttentionState::Unknown,
+                                agent_name: None,
+                                agent_session_id: None,
+                                state_change_seq: 0,
+                                completion_seq: 0,
+                            },
+                        );
+                        session.windows.push(WindowEntry {
+                            id: window_id,
+                            label,
+                            layout: LayoutNode::Leaf { block: block_id },
+                            focused_block: block_id,
+                            zoomed_block: None,
+                            blocks,
+                        });
+                        if params.focus {
+                            session.active_window = window_id;
+                        }
+                        session.revision += 1;
+                        let view = session.view();
+                        inner.tokens.insert(token, (block_id, proc_id));
+                        inner.creators.insert(block_id, creator);
+                        Ok(view)
+                    }
+                }
             }
-            session.revision += 1;
-            let view = session.view();
-            inner.tokens.insert(token, (block_id, proc_id));
-            inner.creators.insert(block_id, creator);
-            view
+        };
+        let view = match commit_res {
+            Ok(v) => v,
+            Err((rt, err)) => {
+                cleanup_block_policy_files(&self.run_dir, block_id, Some(rt.pid()));
+                rt.terminate();
+                return Err(err);
+            }
         };
 
         self.emit_event(
@@ -1758,6 +1899,12 @@ impl ServerState {
         // Verify target block exists, caller has `lifecycle` on it, and limit holds.
         let (default_cwd, consumed_grant, caller_policy) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
+            if inner.total_blocks() >= MAX_TOTAL_BLOCKS {
+                return Err(RpcError::new(
+                    ErrorCode::LimitExceeded,
+                    format!("maximum of {MAX_TOTAL_BLOCKS} total blocks reached"),
+                ));
+            }
             let mut found = None;
             for s in &inner.sessions {
                 for w in &s.windows {
@@ -1835,77 +1982,108 @@ impl ServerState {
         })?;
         let proc_id = runtime.process_identity();
 
-        let (view, window_id) = {
+        let commit_res: Result<(SessionView, WindowId), (Arc<BlockRuntime>, RpcError)> = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
-            let mut target_loc = None;
-            'outer: for (si, s) in inner.sessions.iter().enumerate() {
-                for (wi, w) in s.windows.iter().enumerate() {
-                    if w.blocks.contains_key(&params.block) {
-                        target_loc = Some((si, wi));
-                        break 'outer;
+            if inner.total_blocks() >= MAX_TOTAL_BLOCKS {
+                Err((
+                    runtime,
+                    RpcError::new(
+                        ErrorCode::LimitExceeded,
+                        format!("maximum of {MAX_TOTAL_BLOCKS} total blocks reached"),
+                    ),
+                ))
+            } else {
+                let mut target_loc = None;
+                'outer: for (si, s) in inner.sessions.iter().enumerate() {
+                    for (wi, w) in s.windows.iter().enumerate() {
+                        if w.blocks.contains_key(&params.block) {
+                            target_loc = Some((si, wi));
+                            break 'outer;
+                        }
+                    }
+                }
+                match target_loc {
+                    None => Err((
+                        runtime,
+                        RpcError::new(
+                            ErrorCode::NotFound,
+                            format!("block not found: {}", params.block),
+                        ),
+                    )),
+                    Some((si, wi))
+                        if inner.sessions[si].windows[wi].blocks.len() >= MAX_BLOCKS_PER_WINDOW =>
+                    {
+                        Err((
+                            runtime,
+                            RpcError::new(
+                                ErrorCode::LimitExceeded,
+                                format!(
+                                    "maximum of {MAX_BLOCKS_PER_WINDOW} blocks per window reached"
+                                ),
+                            ),
+                        ))
+                    }
+                    Some((si, wi)) => {
+                        let session = &mut inner.sessions[si];
+                        let window = &mut session.windows[wi];
+                        let inserted = tree::split_block(
+                            &mut window.layout,
+                            params.block,
+                            params.direction,
+                            ratio,
+                            split_id,
+                            new_block_id,
+                        );
+                        if !inserted {
+                            Err((
+                                runtime,
+                                RpcError::new(
+                                    ErrorCode::Internal,
+                                    "target block absent from layout tree",
+                                ),
+                            ))
+                        } else {
+                            window.blocks.insert(
+                                new_block_id,
+                                BlockEntry {
+                                    id: new_block_id,
+                                    label,
+                                    creator,
+                                    token: token.clone(),
+                                    runtime,
+                                    sandbox_policy: saved_policy,
+                                    explicit_no_sandbox,
+                                    safe_env,
+                                    attention_state: AgentAttentionState::Unknown,
+                                    agent_name: None,
+                                    agent_session_id: None,
+                                    state_change_seq: 0,
+                                    completion_seq: 0,
+                                },
+                            );
+                            window.zoomed_block = None;
+                            if params.focus {
+                                window.focused_block = new_block_id;
+                                session.active_window = window.id;
+                            }
+                            let wid = window.id;
+                            session.revision += 1;
+                            let view = session.view();
+                            inner.tokens.insert(token, (new_block_id, proc_id));
+                            inner.creators.insert(new_block_id, creator);
+                            Ok((view, wid))
+                        }
                     }
                 }
             }
-            let Some((si, wi)) = target_loc else {
-                runtime.terminate();
-                return Err(RpcError::new(
-                    ErrorCode::NotFound,
-                    format!("block not found: {}", params.block),
-                ));
-            };
-            if inner.sessions[si].windows[wi].blocks.len() >= MAX_BLOCKS_PER_WINDOW {
-                runtime.terminate();
-                return Err(RpcError::new(
-                    ErrorCode::LimitExceeded,
-                    format!("maximum of {MAX_BLOCKS_PER_WINDOW} blocks per window reached"),
-                ));
+        };
+        let (view, window_id) = match commit_res {
+            Ok(pair) => pair,
+            Err((rt, err)) => {
+                cleanup_block_policy_files(&self.run_dir, new_block_id, Some(rt.pid()));
+                rt.terminate();
+                return Err(err);
             }
-            let session = &mut inner.sessions[si];
-            let window = &mut session.windows[wi];
-            let inserted = tree::split_block(
-                &mut window.layout,
-                params.block,
-                params.direction,
-                ratio,
-                split_id,
-                new_block_id,
-            );
-            if !inserted {
-                runtime.terminate();
-                return Err(RpcError::new(
-                    ErrorCode::Internal,
-                    "target block absent from layout tree",
-                ));
-            }
-            window.blocks.insert(
-                new_block_id,
-                BlockEntry {
-                    id: new_block_id,
-                    label,
-                    creator,
-                    token: token.clone(),
-                    runtime,
-                    sandbox_policy: saved_policy,
-                    explicit_no_sandbox,
-                    safe_env,
-                    attention_state: AgentAttentionState::Unknown,
-                    agent_name: None,
-                    agent_session_id: None,
-                    state_change_seq: 0,
-                    completion_seq: 0,
-                },
-            );
-            window.zoomed_block = None;
-            if params.focus {
-                window.focused_block = new_block_id;
-                session.active_window = window.id;
-            }
-            let wid = window.id;
-            session.revision += 1;
-            let view = session.view();
-            inner.tokens.insert(token, (new_block_id, proc_id));
-            inner.creators.insert(new_block_id, creator);
-            (view, wid)
         };
 
         self.emit_event(
@@ -1977,6 +2155,7 @@ impl ServerState {
 
             if inner.sessions[si].windows.is_empty() {
                 inner.sessions.remove(si);
+                inner.prune_dead_creators();
                 (
                     rts,
                     bids,
@@ -1986,6 +2165,7 @@ impl ServerState {
                     },
                 )
             } else {
+                inner.prune_dead_creators();
                 let session = &mut inner.sessions[si];
                 if session.active_window == window_id {
                     let next_idx = wi.min(session.windows.len() - 1);
@@ -2063,7 +2243,7 @@ impl ServerState {
         window_id: Option<WindowId>,
         direction: FocusDirection,
     ) -> Result<SessionView, RpcError> {
-        let view = {
+        let (view, changed) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let si = inner
                 .sessions
@@ -2088,21 +2268,30 @@ impl ServerState {
                 })?;
             let focused = inner.sessions[si].windows[wi].focused_block;
             inner.require_capability(principal, focused, Capability::Lifecycle)?;
-            let session = &mut inner.sessions[si];
-            let window = &mut session.windows[wi];
-            if let Some(next) =
-                tree::focus_direction(&window.layout, window.focused_block, direction)
-            {
-                window.focused_block = next;
+            let next = tree::focus_direction(
+                &inner.sessions[si].windows[wi].layout,
+                focused,
+                direction,
+            );
+            let changed = if let Some(next_id) = next {
+                inner.require_capability(principal, next_id, Capability::Lifecycle)?;
+                let session = &mut inner.sessions[si];
+                let window = &mut session.windows[wi];
+                window.focused_block = next_id;
                 window.zoomed_block = None;
                 session.revision += 1;
-            }
-            session.view()
+                true
+            } else {
+                false
+            };
+            (inner.sessions[si].view(), changed)
         };
-        self.emit_event(
-            "session.updated",
-            json!({ "session": view.id, "revision": view.revision }),
-        );
+        if changed {
+            self.emit_event(
+                "session.updated",
+                json!({ "session": view.id, "revision": view.revision }),
+            );
+        }
         Ok(view)
     }
 
@@ -2445,6 +2634,7 @@ impl ServerState {
                 .expect("block verified present");
             inner.tokens.remove(&entry.token);
             inner.cleanup_grants_for_blocks(&[block_id]);
+            inner.prune_dead_creators();
 
             let old_layout = std::mem::replace(
                 &mut inner.sessions[si].windows[wi].layout,
@@ -2774,7 +2964,10 @@ impl ServerState {
         })?;
         let new_proc_id = new_rt.process_identity();
 
-        let (old_rt, session_id, rev, view) = {
+        let commit_res: Result<
+            (Arc<BlockRuntime>, SessionId, u64, BlockView),
+            (Arc<BlockRuntime>, bool, RpcError),
+        > = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let mut found = None;
             'outer: for (si, s) in inner.sessions.iter().enumerate() {
@@ -2785,31 +2978,54 @@ impl ServerState {
                     }
                 }
             }
-            let Some((si, wi)) = found else {
-                new_rt.terminate();
-                return Err(RpcError::new(
-                    ErrorCode::NotFound,
-                    format!("block not found: {}", params.block),
-                ));
-            };
-            let session = &mut inner.sessions[si];
-            let block = session.windows[wi]
-                .blocks
-                .get_mut(&params.block)
-                .expect("block present");
-            let old = std::mem::replace(&mut block.runtime, new_rt);
-            block.sandbox_policy = saved_policy;
-            block.explicit_no_sandbox = explicit_no_sandbox;
-            block.safe_env = safe_env;
-            block.attention_state = AgentAttentionState::Unknown;
-            block.agent_name = None;
-            block.agent_session_id = None;
-            let view = block.view();
-            session.revision += 1;
-            let sid = session.id;
-            let rev = session.revision;
-            inner.tokens.insert(token, (params.block, new_proc_id));
-            (old, sid, rev, view)
+            match found {
+                None => Err((
+                    new_rt,
+                    true,
+                    RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("block not found: {}", params.block),
+                    ),
+                )),
+                Some((si, wi)) => {
+                    if let Err(err) =
+                        inner.require_capability(principal, params.block, Capability::Lifecycle)
+                    {
+                        Err((new_rt, false, err))
+                    } else {
+                        let session = &mut inner.sessions[si];
+                        let block = session.windows[wi]
+                            .blocks
+                            .get_mut(&params.block)
+                            .expect("block present");
+                        let old = std::mem::replace(&mut block.runtime, new_rt);
+                        block.sandbox_policy = saved_policy;
+                        block.explicit_no_sandbox = explicit_no_sandbox;
+                        block.safe_env = safe_env;
+                        block.attention_state = AgentAttentionState::Unknown;
+                        block.agent_name = None;
+                        block.agent_session_id = None;
+                        let view = block.view();
+                        session.revision += 1;
+                        let sid = session.id;
+                        let rev = session.revision;
+                        inner.tokens.insert(token, (params.block, new_proc_id));
+                        Ok((old, sid, rev, view))
+                    }
+                }
+            }
+        };
+        let (old_rt, session_id, rev, view) = match commit_res {
+            Ok(v) => v,
+            Err((rt, block_gone, err)) => {
+                if block_gone {
+                    cleanup_block_policy_files(&self.run_dir, params.block, Some(rt.pid()));
+                } else {
+                    remove_pid_marker(&self.run_dir, rt.pid());
+                }
+                rt.terminate();
+                return Err(err);
+            }
         };
 
         remove_pid_marker(&self.run_dir, old_rt.pid());

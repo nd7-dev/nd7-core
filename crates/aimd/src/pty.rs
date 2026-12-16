@@ -204,6 +204,7 @@ pub struct ExitState {
 /// Parameters for spawning a block's root process inside a PTY.
 pub struct SpawnSpec {
     pub block_id: BlockId,
+    pub runtime_gen: u64,
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub cols: u16,
@@ -237,6 +238,7 @@ pub struct BlockRuntime {
     master_write: Mutex<File>,
     master_fd: RawFd,
     pid: u32,
+    runtime_gen: u64,
     process_id: ProcessIdentity,
     terminal: Arc<Mutex<TerminalState>>,
     title: Arc<Mutex<Option<String>>>,
@@ -467,6 +469,7 @@ impl BlockRuntime {
             master_write: Mutex::new(master_write_file),
             master_fd: master_raw,
             pid,
+            runtime_gen: spec.runtime_gen,
             process_id,
             terminal,
             title,
@@ -487,6 +490,10 @@ impl BlockRuntime {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub fn runtime_gen(&self) -> u64 {
+        self.runtime_gen
     }
 
     pub fn process_identity(&self) -> ProcessIdentity {
@@ -1263,6 +1270,7 @@ mod tests {
 
         let spec = SpawnSpec {
             block_id: BlockId::new_v7(),
+            runtime_gen: 1,
             argv: vec![
                 "/nowhere/claude".to_owned(),
                 "-p".to_owned(),

@@ -20,6 +20,10 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use nd7_proto::{
@@ -42,6 +46,10 @@ pub const MAX_CHECKPOINT_INTERVAL_SECS: u64 = 300;
 pub const MAX_SNAPSHOT_VT_RAW_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum compressed `.vt.zst` file size accepted per block (512 KiB).
 pub const MAX_SNAPSHOT_VT_COMPRESSED_BYTES: usize = 512 * 1024;
+/// Maximum `state.json` / `state.json.bak` file size loaded on restore (16 MiB).
+pub const MAX_SNAPSHOT_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Explicitly allowlisted non-secret launcher configuration environment variables
 /// preserved across daemon restarts (never API keys, tokens, or `ND7_*` vars).
@@ -225,6 +233,7 @@ pub struct SaveStats {
 #[derive(Debug, Clone)]
 pub struct SnapshotStore {
     root_dir: PathBuf,
+    save_lock: Arc<Mutex<()>>,
 }
 
 impl SnapshotStore {
@@ -233,6 +242,7 @@ impl SnapshotStore {
         let hash = run_dir_hash(run_dir);
         Self {
             root_dir: state_dir.join("snapshots").join(hash),
+            save_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -263,6 +273,10 @@ impl SnapshotStore {
         state: &PersistedState,
         vt_updates: &[(BlockId, Vec<u8>)],
     ) -> io::Result<SaveStats> {
+        let _guard = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         ensure_private_dir(&self.root_dir)?;
         let vt_dir = self.vt_dir();
         ensure_private_dir(&vt_dir)?;
@@ -311,11 +325,26 @@ impl SnapshotStore {
             }
         }
 
-        // 3. Rotate previous valid `state.json` to `state.json.bak` and atomically write new `state.json`.
+        // 3. Rotate previous valid `state.json` to `state.json.bak` atomically (0600)
+        //    and atomically write new `state.json`.
         let state_path = self.state_path();
-        if state_path.exists() {
-            let _ = fs::copy(&state_path, self.backup_path());
-            let _ = fs::set_permissions(self.backup_path(), fs::Permissions::from_mode(0o600));
+        if let Ok(mut prev_file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&state_path)
+            && let Ok(meta) = prev_file.metadata()
+            && meta.is_file()
+            && meta.len() <= MAX_SNAPSHOT_JSON_BYTES
+        {
+            let mut prev_bytes = Vec::new();
+            if (&mut prev_file)
+                .take(MAX_SNAPSHOT_JSON_BYTES + 1)
+                .read_to_end(&mut prev_bytes)
+                .is_ok()
+                && prev_bytes.len() as u64 <= MAX_SNAPSHOT_JSON_BYTES
+            {
+                let _ = atomic_write_private(&self.backup_path(), &prev_bytes, false);
+            }
         }
         let json_bytes = serde_json::to_vec_pretty(state)
             .map_err(|e| io::Error::other(format!("serialize snapshot failed: {e}")))?;
@@ -354,8 +383,21 @@ impl SnapshotStore {
                 );
                 continue;
             }
+            if meta.len() > MAX_SNAPSHOT_JSON_BYTES {
+                eprintln!(
+                    "aimd: ignoring oversized snapshot {} ({} > {MAX_SNAPSHOT_JSON_BYTES} bytes)",
+                    path.display(),
+                    meta.len()
+                );
+                continue;
+            }
             let mut bytes = Vec::new();
-            if file.read_to_end(&mut bytes).is_err() {
+            if (&mut file)
+                .take(MAX_SNAPSHOT_JSON_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() as u64 > MAX_SNAPSHOT_JSON_BYTES
+            {
                 continue;
             }
             match serde_json::from_slice::<PersistedState>(&bytes) {
@@ -417,6 +459,139 @@ pub fn run_dir_hash(run_dir: &Path) -> String {
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+/// Sanitizes a deserialized [`PersistedState`] before restoration:
+/// - Enforces session/window/block/global block limits.
+/// - Deduplicates `SessionId`, `WindowId`, and `BlockId` globally.
+/// - Clamps all split ratios in every layout tree via `tree::sanitize_layout`.
+/// - Drops any ghost `PersistedBlock` not referenced by the validated layout,
+///   and prunes any layout leaf missing a corresponding `PersistedBlock`.
+/// - Clamps terminal dimensions, strips NUL/control chars from sandbox policy paths,
+///   and filters environment variables to the safe allowlist.
+pub fn sanitize_persisted_state(
+    persisted: PersistedState,
+    max_sessions: usize,
+    max_windows_per_session: usize,
+    max_blocks_per_window: usize,
+    max_total_blocks: usize,
+) -> PersistedState {
+    let mut seen_sessions: HashSet<SessionId> = HashSet::new();
+    let mut seen_windows: HashSet<WindowId> = HashSet::new();
+    let mut seen_blocks: HashSet<BlockId> = HashSet::new();
+    let mut total_blocks = 0usize;
+    let mut clean_sessions = Vec::new();
+
+    for ps in persisted.sessions {
+        if clean_sessions.len() >= max_sessions || total_blocks >= max_total_blocks {
+            break;
+        }
+        if !seen_sessions.insert(ps.id) {
+            continue;
+        }
+        let mut clean_windows = Vec::new();
+        for pw in ps.windows {
+            if clean_windows.len() >= max_windows_per_session || total_blocks >= max_total_blocks {
+                break;
+            }
+            if !seen_windows.insert(pw.id) {
+                continue;
+            }
+            let Some(mut layout) = crate::tree::sanitize_layout(pw.layout, &mut seen_blocks) else {
+                continue;
+            };
+            let referenced: HashSet<BlockId> =
+                crate::tree::leaf_ids(&layout).into_iter().collect();
+
+            // Keep only blocks referenced in the validated layout, respecting caps.
+            let mut kept_blocks: Vec<PersistedBlock> = Vec::new();
+            let mut kept_ids: HashSet<BlockId> = HashSet::new();
+            for mut pb in pw.blocks {
+                if kept_blocks.len() >= max_blocks_per_window || total_blocks >= max_total_blocks {
+                    break;
+                }
+                if !referenced.contains(&pb.id) || !kept_ids.insert(pb.id) {
+                    continue;
+                }
+                let (cols, rows) = crate::pty::clamp_terminal_dims(pb.cols, pb.rows);
+                pb.cols = cols;
+                pb.rows = rows;
+                pb.safe_env = filter_safe_env(&pb.safe_env);
+                pb.sandbox_policy = pb.sandbox_policy.map(|sp| SandboxPolicySpec {
+                    allow_write_paths: sp
+                        .allow_write_paths
+                        .into_iter()
+                        .filter(|p| !p.contains('\0') && !p.chars().any(|c| c.is_control()))
+                        .collect(),
+                    deny_write_paths: sp
+                        .deny_write_paths
+                        .into_iter()
+                        .filter(|p| !p.contains('\0') && !p.chars().any(|c| c.is_control()))
+                        .collect(),
+                    allow_network: sp.allow_network,
+                    allow_keychain: sp.allow_keychain,
+                    allow_ssh_agent: sp.allow_ssh_agent,
+                });
+                kept_blocks.push(pb);
+                total_blocks += 1;
+            }
+
+            // Prune any layout leaves that had no matching PersistedBlock (or hit cap).
+            let leaves = crate::tree::leaf_ids(&layout);
+            let mut acc = Some(layout);
+            for leaf in leaves {
+                if !kept_ids.contains(&leaf)
+                    && let Some(cur) = acc.take()
+                {
+                    let (next, _, _) = crate::tree::remove_block(cur, leaf);
+                    acc = next;
+                }
+            }
+            layout = match acc {
+                Some(l) if !kept_blocks.is_empty() => l,
+                _ => continue,
+            };
+
+            let focused_block = if kept_ids.contains(&pw.focused_block) {
+                pw.focused_block
+            } else {
+                crate::tree::first_leaf(&layout)
+            };
+            let zoomed_block = pw.zoomed_block.filter(|z| kept_ids.contains(z));
+
+            clean_windows.push(PersistedWindow {
+                id: pw.id,
+                label: pw.label,
+                layout,
+                focused_block,
+                zoomed_block,
+                blocks: kept_blocks,
+            });
+        }
+
+        if clean_windows.is_empty() {
+            continue;
+        }
+        let active_window = if clean_windows.iter().any(|w| w.id == ps.active_window) {
+            ps.active_window
+        } else {
+            clean_windows[0].id
+        };
+        clean_sessions.push(PersistedSession {
+            id: ps.id,
+            label: ps.label,
+            active_window,
+            windows: clean_windows,
+        });
+    }
+
+    PersistedState {
+        version: persisted.version,
+        saved_at_ms: persisted.saved_at_ms,
+        daemon_version: persisted.daemon_version,
+        clean_shutdown: persisted.clean_shutdown,
+        sessions: clean_sessions,
+    }
 }
 
 /// Filters a block's launch environment down to the explicit non-secret allowlist.
@@ -522,6 +697,16 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
+struct UnlinkOnDrop(Option<PathBuf>);
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 fn atomic_write_private(path: &Path, data: &[u8], fsync: bool) -> io::Result<()> {
     let parent = path
         .parent()
@@ -530,13 +715,15 @@ fn atomic_write_private(path: &Path, data: &[u8], fsync: bool) -> io::Result<()>
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("snapshot");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let seq = SNAPSHOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(&tmp_path)?;
+    let mut cleanup = UnlinkOnDrop(Some(tmp_path.clone()));
     file.write_all(data)?;
     if fsync {
         file.sync_all()?;
@@ -544,6 +731,10 @@ fn atomic_write_private(path: &Path, data: &[u8], fsync: bool) -> io::Result<()>
     drop(file);
     fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp_path, path)?;
+    cleanup.0 = None;
+    if fsync && let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 

@@ -1,5 +1,7 @@
 //! Pure binary split-tree layout operations and invariants.
 
+use std::collections::HashSet;
+
 use nd7_proto::{
     id::{BlockId, SplitId},
     layout::{FocusDirection, LayoutNode, SplitDirection, SplitSide},
@@ -11,6 +13,53 @@ pub const MIN_RATIO: f64 = 0.1;
 pub const MAX_RATIO: f64 = 0.9;
 /// Default split ratio when omitted.
 pub const DEFAULT_RATIO: f64 = 0.5;
+
+/// Recursively validates and sanitizes a deserialized [`LayoutNode`]:
+/// - Clamps every split ratio into `[MIN_RATIO, MAX_RATIO]` (replacing `NaN`/infinite
+///   values with [`DEFAULT_RATIO`]).
+/// - Deduplicates leaf [`BlockId`]s globally against `seen_blocks`, collapsing
+///   any parent split whose duplicate child is pruned.
+///
+/// Returns `None` if all leaves in `node` were duplicates.
+pub fn sanitize_layout(
+    mut node: LayoutNode,
+    seen_blocks: &mut HashSet<BlockId>,
+) -> Option<LayoutNode> {
+    match &mut node {
+        LayoutNode::Leaf { block } => {
+            if seen_blocks.insert(*block) {
+                Some(node)
+            } else {
+                None
+            }
+        }
+        LayoutNode::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } => {
+            *ratio = clamp_ratio(*ratio).unwrap_or(DEFAULT_RATIO);
+            let placeholder_id = first_leaf(first);
+            let placeholder = || LayoutNode::Leaf {
+                block: placeholder_id,
+            };
+            let f_in = std::mem::replace(first.as_mut(), placeholder());
+            let s_in = std::mem::replace(second.as_mut(), placeholder());
+            let f_out = sanitize_layout(f_in, seen_blocks);
+            let s_out = sanitize_layout(s_in, seen_blocks);
+            match (f_out, s_out) {
+                (Some(f), Some(s)) => {
+                    *first.as_mut() = f;
+                    *second.as_mut() = s;
+                    Some(node)
+                }
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
+        }
+    }
+}
 
 /// Validates and clamps a split ratio into `[MIN_RATIO, MAX_RATIO]`.
 pub fn clamp_ratio(ratio: f64) -> Result<f64, String> {
