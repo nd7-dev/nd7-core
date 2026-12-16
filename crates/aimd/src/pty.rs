@@ -194,6 +194,8 @@ pub struct SpawnSpec {
     pub token: String,
     pub nd7_bin: PathBuf,
     pub nd7_exec_bin: Option<PathBuf>,
+    /// Optional pre-hydrated VT scrollback fed into the terminal before PTY output arrives.
+    pub initial_vt: Option<Vec<u8>>,
 }
 
 /// Callback invoked when the block's root process exits (after PTY output has drained).
@@ -329,7 +331,12 @@ impl BlockRuntime {
         let master_read_fd = dup_cloexec(master_raw)?;
         let master_write_file = File::from(master_fd);
 
-        let term = new_daemon_terminal(cols, rows);
+        let mut term = new_daemon_terminal(cols, rows);
+        if let Some(ref initial_vt) = spec.initial_vt
+            && !initial_vt.is_empty()
+        {
+            term.feed(initial_vt);
+        }
         let terminal = Arc::new(Mutex::new(TerminalState {
             terminal: term,
             output_seq: 0,
@@ -609,6 +616,35 @@ impl BlockRuntime {
     /// Generates a full `0x04` VT replay snapshot for newly attached clients.
     pub fn snapshot_vt(&self) -> Vec<u8> {
         self.snapshot_vt_with_seq().0
+    }
+
+    /// Returns the monotonic PTY output sequence number (used by the session
+    /// checkpointer to skip re-saving idle blocks).
+    pub fn output_seq(&self) -> u64 {
+        self.terminal
+            .lock()
+            .expect("terminal lock poisoned")
+            .output_seq
+    }
+
+    /// Exports styled scrollback + visible screen as VT bytes suitable for
+    /// silent pre-hydration after a daemon restart (omits volatile input/mouse/
+    /// alt-screen modes so restored shells start clean).
+    pub fn export_primary_vt_for_snapshot(&self) -> (Vec<u8>, u64) {
+        let state = self.terminal.lock().expect("terminal lock poisoned");
+        let opts = FormatterOptions {
+            emit: Format::Vt,
+            unwrap: false,
+            trim: true,
+            selection: None,
+            extras: extras::STYLE | extras::HYPERLINK,
+            ..FormatterOptions::default()
+        };
+        let mut bytes = format_terminal(&state.terminal, &opts);
+        if !bytes.is_empty() {
+            bytes.extend_from_slice(b"\x1b[0m\r\n");
+        }
+        (bytes, state.output_seq)
     }
 
     /// Terminates the block's process group cleanly (`SIGTERM`, then `SIGKILL` if needed).
@@ -1099,6 +1135,7 @@ mod tests {
             token: "00".repeat(32),
             nd7_bin: dir.join("nd7"),
             nd7_exec_bin: None,
+            initial_vt: None,
         };
         let (prog, args, _) = resolve_spawn_argv(&spec).unwrap();
         assert_eq!(prog, "/nowhere/claude");

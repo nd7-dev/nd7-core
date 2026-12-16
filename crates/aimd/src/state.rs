@@ -638,6 +638,7 @@ impl ServerState {
             token: opts.token,
             nd7_bin: self.nd7_bin.clone(),
             nd7_exec_bin: self.nd7_exec_bin.clone(),
+            initial_vt: None,
         };
 
         let weak = Arc::downgrade(self);
