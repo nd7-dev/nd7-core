@@ -384,4 +384,63 @@ struct QuickActionsTests {
         #expect(editor.insertionPointColor == lightThemeForeground)
         #expect((editor.typingAttributes[.foregroundColor] as? NSColor) == lightThemeForeground)
     }
+
+    @Test func commandPaletteRestoresThemePreviewOnShortcutDismissAndKeepsCommittedTheme() async throws {
+        let (controller, backend, settings) = makeController()
+        defer { stop(controller, backend) }
+        settings.animationStyle = .none
+        let originalThemeID = settings.themeID
+        let targetTheme = try #require(
+            ThemeCatalog.all.first(where: { $0.id == "ivory-gallery" && $0.id != originalThemeID })
+                ?? ThemeCatalog.all.first(where: { $0.id != originalThemeID })
+        )
+        let window = try #require(controller.window)
+        window.makeKeyAndOrderFront(nil)
+
+        func findHostingTextField(in view: NSView) -> NSTextField? {
+            if let tf = view as? NSTextField,
+               String(describing: type(of: tf)) == "HostingTextField" {
+                return tf
+            }
+            for sub in view.subviews {
+                if let found = findHostingTextField(in: sub) { return found }
+            }
+            return nil
+        }
+
+        // 1. Open palette, preview target theme, then dismiss via shortcut toggle (bypassing Escape).
+        controller.toggleSwitcherAction(nil)
+        try? await Task.sleep(for: .milliseconds(200))
+        let contentView = try #require(window.contentView)
+        let field = try #require(findHostingTextField(in: contentView))
+        let editor = try #require(field.currentEditor() as? NSTextView)
+
+        for ch in "# \(targetTheme.id)" {
+            editor.insertText(String(ch), replacementRange: editor.selectedRange())
+        }
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(settings.themeID == targetTheme.id)
+
+        // Dismiss via ⌘P toggle — `.onDisappear` must restore the original theme.
+        controller.toggleSwitcherAction(nil)
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(!controller.isSwitcherVisible)
+        #expect(settings.themeID == originalThemeID)
+
+        // 2. Re-open, preview target theme, and commit with Return — theme must persist after disappear.
+        controller.toggleSwitcherAction(nil)
+        try? await Task.sleep(for: .milliseconds(200))
+        let field2 = try #require(findHostingTextField(in: contentView))
+        let editor2 = try #require(field2.currentEditor() as? NSTextView)
+        for ch in "# \(targetTheme.id)" {
+            editor2.insertText(String(ch), replacementRange: editor2.selectedRange())
+        }
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(settings.themeID == targetTheme.id)
+
+        editor2.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(!controller.isSwitcherVisible)
+        #expect(settings.themeID == targetTheme.id)
+    }
 }

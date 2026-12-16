@@ -323,6 +323,9 @@ struct CommandPaletteOverlay: View {
             focusToken += 1
             syncThemePreviewForMode()
         }
+        .onDisappear {
+            restoreThemePreviewIfNeeded()
+        }
         .onChange(of: rawQuery) { _, _ in
             selectedIndex = 0
             syncThemePreviewForMode()
@@ -765,12 +768,15 @@ struct CommandPaletteOverlay: View {
     }
 
     private func themeRow(preset: AppTheme, isSelected: Bool) -> some View {
-        HStack(spacing: 10) {
+        let swatches = [
+            preset.background,
+            preset.foreground,
+            preset.cursor,
+            preset.ansi.count > 4 ? preset.ansi[4] : preset.cursor,
+        ]
+        return HStack(spacing: 10) {
             HStack(spacing: 2) {
-                ForEach(
-                    [preset.background, preset.foreground, preset.cursor, preset.ansi.count > 4 ? preset.ansi[4] : preset.cursor],
-                    id: \.self
-                ) { hex in
+                ForEach(Array(swatches.enumerated()), id: \.offset) { _, hex in
                     RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                         .fill(Color(nsColor: parseHexColor(hex) ?? .gray))
                         .frame(width: 9, height: 16)
