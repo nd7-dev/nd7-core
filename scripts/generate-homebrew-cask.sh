@@ -42,8 +42,7 @@ cask "aim" do
   version "$VERSION"
   sha256 "$SHA256"
 
-  url "https://github.com/nd7-dev/aim/releases/download/v#{version}/Aim-#{version}-arm64.dmg",
-      verified: "github.com/nd7-dev/aim/"
+  url "https://github.com/nd7-dev/aim/releases/download/v#{version}/Aim-#{version}-arm64.dmg"
   name "Aim"
   desc "Native Metal macOS workspace for running AI coding agents"
   homepage "https://nd7.dev/aim"
@@ -55,7 +54,7 @@ cask "aim" do
 
   auto_updates true
   depends_on arch: :arm64
-  depends_on macos: ">= :tahoe"
+  depends_on macos: :tahoe
 
   app "Aim.app"
   binary "#{appdir}/Aim.app/Contents/Resources/bin/aim"
