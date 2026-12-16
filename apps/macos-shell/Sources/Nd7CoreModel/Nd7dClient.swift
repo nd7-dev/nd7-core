@@ -9,9 +9,11 @@ import Foundation
 public final class Nd7dControlClient: @unchecked Sendable {
     public let socketPath: String
 
-    private let lock = NSLock()
+    private let rpcLock = NSLock()
+    private let fdLock = NSLock()
     private var fd: Int32
     private var closed = false
+    private var activeIOUsers = 0
     private var nextID: UInt64 = 1
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -29,39 +31,62 @@ public final class Nd7dControlClient: @unchecked Sendable {
     ///
     /// Automatically recovers once from a stale/broken Unix socket (`eof`,
     /// `EPIPE`, `ECONNRESET`, `ENOTCONN`, `EBADF`) by reconnecting transparently.
+    /// Any other framing or transport error drops the socket before rethrowing so
+    /// subsequent calls never read desynchronized bytes.
     public func call<Params: Encodable, Result: Decodable>(
         _ method: String,
         params: Params,
         host: String? = nil
     ) throws -> Result {
-        try lock.withLock {
-            guard !closed else { throw Nd7dWireError.eof }
-            if fd < 0 {
+        try rpcLock.withLock {
+            let (isClosed, currentFD) = fdLock.withLock { (closed, fd) }
+            guard !isClosed else { throw Nd7dWireError.eof }
+            if currentFD < 0 {
                 try reconnectLocked()
             }
             do {
                 return try sendAndReceiveLocked(method, params: params, host: host)
             } catch where Self.isReconnectableTransportError(error) {
                 dropSocketLocked()
-                guard !closed else { throw error }
+                guard !fdLock.withLock({ closed }) else { throw error }
                 try reconnectLocked()
                 return try sendAndReceiveLocked(method, params: params, host: host)
+            } catch {
+                if Self.shouldDropSocketOnError(error) {
+                    dropSocketLocked()
+                }
+                throw error
             }
         }
     }
 
     /// Closes the underlying socket without affecting `nd7d` or any session.
+    /// Never blocks waiting for an in-flight RPC: wakes any blocked `read`/`write`
+    /// immediately via `shutdown(SHUT_RDWR)` and defers `Darwin.close(fd)` until
+    /// the in-flight I/O finishes.
     public func close() {
-        lock.withLock {
+        let (fdToShutdown, fdToClose): (Int32, Int32) = fdLock.withLock {
             closed = true
-            dropSocketLocked()
+            guard fd >= 0 else { return (-1, -1) }
+            let handle = fd
+            if activeIOUsers > 0 {
+                return (handle, -1)
+            }
+            fd = -1
+            return (handle, handle)
+        }
+        if fdToShutdown >= 0 {
+            Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        }
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
         }
     }
 
     /// Simulates an unexpected transport drop (closing the underlying fd without
     /// permanently marking the client closed) for unit tests.
     func dropConnectionForTesting() {
-        lock.withLock {
+        rpcLock.withLock {
             dropSocketLocked()
         }
     }
@@ -75,9 +100,20 @@ public final class Nd7dControlClient: @unchecked Sendable {
         nextID += 1
         let request = Nd7dRpcRequest(id: reqID, method: method, params: params, host: host)
         let payload = try encoder.encode(request)
-        try Nd7dWire.writeControlFrame(fd: fd, payload: payload)
 
-        let responseBytes = try Nd7dWire.readControlFrame(fd: fd)
+        guard let activeFD = beginIOUser() else {
+            throw Nd7dWireError.eof
+        }
+        let responseBytes: Data
+        do {
+            try Nd7dWire.writeControlFrame(fd: activeFD, payload: payload)
+            responseBytes = try Nd7dWire.readControlFrame(fd: activeFD)
+        } catch {
+            endIOUser()
+            throw error
+        }
+        endIOUser()
+
         let response = try decoder.decode(Nd7dRpcResponse<Result>.self, from: responseBytes)
         if let err = response.error {
             throw Nd7dWireError.rpcError(code: err.code, message: err.message)
@@ -88,17 +124,55 @@ public final class Nd7dControlClient: @unchecked Sendable {
         return result
     }
 
+    private func beginIOUser() -> Int32? {
+        fdLock.withLock {
+            guard !closed, fd >= 0 else { return nil }
+            activeIOUsers += 1
+            return fd
+        }
+    }
+
+    private func endIOUser() {
+        let fdToClose: Int32 = fdLock.withLock {
+            activeIOUsers -= 1
+            if closed, activeIOUsers == 0, fd >= 0 {
+                let handle = fd
+                fd = -1
+                return handle
+            }
+            return -1
+        }
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
+        }
+    }
+
     private func reconnectLocked() throws {
         dropSocketLocked()
-        fd = try Nd7dWire.connectUnixSocket(path: socketPath)
+        let newFD = try Nd7dWire.connectUnixSocket(path: socketPath)
+        let installed: Bool = fdLock.withLock {
+            guard !closed else { return false }
+            fd = newFD
+            return true
+        }
+        if !installed {
+            Darwin.shutdown(newFD, SHUT_RDWR)
+            Darwin.close(newFD)
+            throw Nd7dWireError.eof
+        }
     }
 
     private func dropSocketLocked() {
-        guard fd >= 0 else { return }
-        let handle = fd
-        fd = -1
-        Darwin.shutdown(handle, SHUT_RDWR)
-        Darwin.close(handle)
+        let handle: Int32 = fdLock.withLock {
+            guard fd >= 0, activeIOUsers == 0 else { return -1 }
+            let current = fd
+            fd = -1
+            return current
+        }
+        if handle >= 0 {
+            Darwin.shutdown(handle, SHUT_RDWR)
+            Darwin.close(handle)
+        }
     }
 
     private static func isReconnectableTransportError(_ error: Error) -> Bool {
@@ -111,6 +185,13 @@ public final class Nd7dControlClient: @unchecked Sendable {
         default:
             return false
         }
+    }
+
+    private static func shouldDropSocketOnError(_ error: Error) -> Bool {
+        if case Nd7dWireError.rpcError = error {
+            return false
+        }
+        return true
     }
 }
 

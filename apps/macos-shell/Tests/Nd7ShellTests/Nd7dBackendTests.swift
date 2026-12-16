@@ -348,6 +348,86 @@ struct Nd7dWireTests {
         #expect(version.pid == 4242)
     }
 
+    @Test func controlClientCloseUnblocksInFlightRPCAndFramingErrorDropsDesyncedSocket() throws {
+        let sockPath = "/tmp/nd7-r3b12-\(String(UUID().uuidString.prefix(8)).lowercased()).sock"
+        unlink(sockPath)
+        defer { unlink(sockPath) }
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { Darwin.close(listenFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+        }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(listenFD, 8) == 0)
+
+        let holdRelease = DispatchSemaphore(value: 0)
+        let serverThread = Thread {
+            // Connection 1 (framing error test): reply with an oversize frame header (> 16 MiB).
+            let c1 = Darwin.accept(listenFD, nil, nil)
+            if c1 >= 0 {
+                defer { Darwin.close(c1) }
+                _ = try? Nd7dWire.readControlFrame(fd: c1)
+                var bogusLenBE = UInt32(Nd7dWire.maxControlFrameBytes + 100).bigEndian
+                let header = withUnsafeBytes(of: &bogusLenBE) { Data($0) }
+                try? Nd7dWire.writeAll(fd: c1, data: header)
+            }
+            // Connection 2 (recovery after framing error): valid server.version response.
+            let c2 = Darwin.accept(listenFD, nil, nil)
+            if c2 >= 0 {
+                defer { Darwin.close(c2) }
+                _ = try? Nd7dWire.readControlFrame(fd: c2)
+                let reply = #"{"id":2,"result":{"version":"0.1.0-clean","protocol_version":1,"pid":777}}"#
+                try? Nd7dWire.writeControlFrame(fd: c2, payload: Data(reply.utf8))
+            }
+            // Connection 3 (close while RPC is blocked): read request and stall without replying.
+            let c3 = Darwin.accept(listenFD, nil, nil)
+            if c3 >= 0 {
+                defer { Darwin.close(c3) }
+                _ = try? Nd7dWire.readControlFrame(fd: c3)
+                _ = holdRelease.wait(timeout: .now() + 5)
+            }
+        }
+        serverThread.start()
+
+        // Part 1: framing error drops desynchronized socket so next call reconnects cleanly.
+        let client = try Nd7dControlClient(socketPath: sockPath)
+        defer { client.close() }
+        #expect(throws: Nd7dWireError.frameTooLarge(Nd7dWire.maxControlFrameBytes + 100)) {
+            let _: Nd7dServerVersionResult = try client.call("server.version", params: Nd7dEmptyParams())
+        }
+        let recovered: Nd7dServerVersionResult = try client.call("server.version", params: Nd7dEmptyParams())
+        #expect(recovered.version == "0.1.0-clean")
+        #expect(recovered.pid == 777)
+
+        // Part 2: close() while an RPC is blocked does NOT block waiting on rpcLock and wakes the RPC.
+        let stalledClient = try Nd7dControlClient(socketPath: sockPath)
+        let rpcDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let _: Nd7dServerVersionResult? = try? stalledClient.call("server.version", params: Nd7dEmptyParams())
+            rpcDone.signal()
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+
+        let closeStart = Date()
+        stalledClient.close()
+        let closeElapsed = Date().timeIntervalSince(closeStart)
+        #expect(closeElapsed < 0.2)
+        #expect(rpcDone.wait(timeout: .now() + 2) == .success)
+        holdRelease.signal()
+    }
+
     @Test func classifiesInteractiveShellArgvAndAutoCloseExitPolicy() {
         // Interactive shells vs one-shot command wrappers / direct launchers.
         #expect(BlockProcessInfo.isInteractiveShellArgv(["/bin/zsh", "-l"]))
