@@ -3356,8 +3356,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func removeRemoteHost(_ hostName: String) {
+        let wasAdHoc = backend.remoteHosts.first(where: { $0.name == hostName })?.adHoc ?? false
         backend.removeRemoteHost(hostName)
-        showToast(symbol: "trash", message: "Removed host \(hostName)")
+        showToast(
+            symbol: wasAdHoc ? "eye.slash" : "trash",
+            message: wasAdHoc ? "Hidden host \(hostName)" : "Removed host \(hostName)"
+        )
     }
 
     private func newSessionOnHost(_ hostName: String) {
@@ -3378,7 +3382,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func presentConnectRemoteHostSheet() {
         backend.refreshRemoteHosts()
         let sheetWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 360),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -3396,11 +3400,49 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                     }
                     self?.connectRemoteHost(hostName)
                 },
-                onAddAndConnect: { [weak self, weak sheetWindow] name, target, autoconnect in
+                onEditExisting: { [weak self, weak sheetWindow] hostInfo in
                     if let sheetWindow {
                         self?.host.endSheet(sheetWindow)
                     }
-                    self?.addAndConnectRemoteHost(name: name, sshTarget: target, autoconnect: autoconnect)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.presentEditRemoteHostSheet(for: hostInfo)
+                        }
+                    }
+                },
+                onSubmitCustom: { [weak self, weak sheetWindow] input, connectAfterSave, finish in
+                    guard let self else {
+                        finish("Window unavailable")
+                        return
+                    }
+                    self.settings.setHostFolded(input.name, folded: false)
+                    self.backend.addRemoteHost(
+                        name: input.name,
+                        sshTarget: input.sshTarget,
+                        autoconnect: input.autoconnect,
+                        quicHost: input.quicHost,
+                        quicPort: input.quicPort,
+                        tags: input.tags
+                    ) { [weak self, weak sheetWindow] result in
+                        guard let self else {
+                            finish("Window unavailable")
+                            return
+                        }
+                        switch result {
+                        case .success:
+                            finish(nil)
+                            if let sheetWindow {
+                                self.host.endSheet(sheetWindow)
+                            }
+                            if connectAfterSave {
+                                self.connectRemoteHost(input.name)
+                            } else {
+                                self.showToast(symbol: "network", message: "Saved host \(input.name)")
+                            }
+                        case let .failure(error):
+                            finish(error.localizedDescription)
+                        }
+                    }
                 },
                 onCancel: { [weak self, weak sheetWindow] in
                     if let sheetWindow {
@@ -3413,21 +3455,70 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         host.beginSheet(sheetWindow)
     }
 
-    private func addAndConnectRemoteHost(name: String, sshTarget: String, autoconnect: Bool) {
-        showToast(symbol: "network", message: "Adding & connecting \(name)…")
-        settings.setHostFolded(name, folded: false)
-        backend.addRemoteHost(name: name, sshTarget: sshTarget, autoconnect: autoconnect) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success:
-                self.connectRemoteHost(name)
-            case let .failure(error):
-                self.showToast(
-                    symbol: "exclamationmark.triangle",
-                    message: "Add \(name) failed: \(error.localizedDescription)"
-                )
-            }
-        }
+    private func presentEditRemoteHostSheet(for hostInfo: RemoteHostInfo) {
+        let sheetWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 320),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        sheetWindow.title = "Edit Remote Host"
+        let appearanceName: NSAppearance.Name = settings.theme.isDark ? .darkAqua : .aqua
+        sheetWindow.appearance = NSAppearance(named: appearanceName)
+        let controller = NSHostingController(
+            rootView: EditRemoteHostSheet(
+                host: hostInfo,
+                theme: settings.theme,
+                onSave: { [weak self, weak sheetWindow] input, connectAfterSave, finish in
+                    guard let self else {
+                        finish("Window unavailable")
+                        return
+                    }
+                    self.settings.setHostFolded(input.name, folded: false)
+                    self.backend.updateRemoteHost(
+                        originalName: hostInfo.name,
+                        name: input.name,
+                        sshTarget: input.sshTarget,
+                        autoconnect: input.autoconnect,
+                        quicHost: input.quicHost,
+                        quicPort: input.quicPort,
+                        tags: input.tags
+                    ) { [weak self, weak sheetWindow] result in
+                        guard let self else {
+                            finish("Window unavailable")
+                            return
+                        }
+                        switch result {
+                        case .success:
+                            finish(nil)
+                            if let sheetWindow {
+                                self.host.endSheet(sheetWindow)
+                            }
+                            if connectAfterSave {
+                                self.connectRemoteHost(input.name)
+                            } else {
+                                self.showToast(symbol: "network", message: "Updated host \(input.name)")
+                            }
+                        case let .failure(error):
+                            finish(error.localizedDescription)
+                        }
+                    }
+                },
+                onRemove: { [weak self, weak sheetWindow] in
+                    if let sheetWindow {
+                        self?.host.endSheet(sheetWindow)
+                    }
+                    self?.removeRemoteHost(hostInfo.name)
+                },
+                onCancel: { [weak self, weak sheetWindow] in
+                    if let sheetWindow {
+                        self?.host.endSheet(sheetWindow)
+                    }
+                }
+            )
+        )
+        sheetWindow.contentViewController = controller
+        host.beginSheet(sheetWindow)
     }
 }
 
