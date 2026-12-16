@@ -2193,6 +2193,8 @@ private struct ActivityInboxRow: View {
                             Text(elapsedText)
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                                 .foregroundStyle(theme.cursorColor.opacity(0.9))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         Image(systemName: "ellipsis")
                             .font(.system(size: 11, weight: .semibold))
@@ -2237,6 +2239,23 @@ private struct ActivityInboxRow: View {
 }
 
 // MARK: - Remote Host Sidebar Views
+
+enum RemoteHostPrimaryAction: Equatable {
+    case connect
+    case newSession
+    case none
+
+    static func forState(_ state: RemoteHostConnectionState) -> Self {
+        switch state {
+        case .disconnected, .authFailed, .unknown:
+            return .connect
+        case .connected:
+            return .newSession
+        case .connecting, .reconnecting:
+            return .none
+        }
+    }
+}
 
 private struct RemoteHostHeaderRow: View {
     let host: RemoteHostInfo
@@ -2315,23 +2334,36 @@ private struct RemoteHostHeaderRow: View {
 
             Spacer(minLength: 4)
 
-            if hovered {
+            ZStack(alignment: .trailing) {
+                statusPill
+                    .opacity(hovered ? 0 : 1)
+                    .allowsHitTesting(!hovered)
+
                 HStack(spacing: 2) {
-                    Button {
-                        if host.state == .disconnected {
-                            onConnect()
-                        } else {
-                            onNewSession()
+                    switch RemoteHostPrimaryAction.forState(host.state) {
+                    case .connect:
+                        Button(action: onConnect) {
+                            Image(systemName: "bolt.horizontal")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(theme.foregroundColor.opacity(0.70))
+                                .frame(width: 18, height: 18)
+                                .contentShape(Rectangle())
                         }
-                    } label: {
-                        Image(systemName: host.state == .disconnected ? "bolt.horizontal" : "plus")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(theme.foregroundColor.opacity(0.70))
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .help(host.state == .authFailed ? "Retry Connect \(host.name)" : "Connect \(host.name)")
+                    case .newSession:
+                        Button(action: onNewSession) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(theme.foregroundColor.opacity(0.70))
+                                .frame(width: 18, height: 18)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("New Session on \(host.name)")
+                    case .none:
+                        EmptyView()
                     }
-                    .buttonStyle(.plain)
-                    .help(host.state == .disconnected ? "Connect \(host.name)" : "New Session on \(host.name)")
 
                     Menu {
                         hostMenuItems
@@ -2346,9 +2378,10 @@ private struct RemoteHostHeaderRow: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                 }
-            } else {
-                statusPill
+                .opacity(hovered ? 1 : 0)
+                .allowsHitTesting(hovered)
             }
+            .frame(minHeight: 18, maxHeight: 18, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
@@ -2356,77 +2389,84 @@ private struct RemoteHostHeaderRow: View {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
         )
+        .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .contextMenu {
             hostMenuItems
         }
     }
 
-    @ViewBuilder
     private var statusPill: some View {
-        switch host.state {
-        case .connected:
-            let accent = host.transport == .sshMux
-                ? Color.indigo
-                : Color(nsColor: PaneHeaderView.remoteAccentColor)
-            HStack(spacing: 2.5) {
-                Image(systemName: host.transportSymbolName)
-                    .font(.system(size: 8.5, weight: .semibold))
-                if let rtt = host.rttMs {
-                    Text("\(rtt)ms")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+        Group {
+            switch host.state {
+            case .connected:
+                let accent = host.transport == .sshMux
+                    ? Color.indigo
+                    : Color(nsColor: PaneHeaderView.remoteAccentColor)
+                HStack(spacing: 2.5) {
+                    Image(systemName: host.transportSymbolName)
+                        .font(.system(size: 8.5, weight: .semibold))
+                    if let rtt = host.rttMs {
+                        Text("\(rtt)ms")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    }
                 }
-            }
-            .foregroundStyle(accent.opacity(0.92))
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1.5)
-            .background(
-                Capsule()
-                    .fill(accent.opacity(0.14))
-            )
-        case .connecting, .reconnecting:
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(Color(red: 0.95, green: 0.68, blue: 0.24))
-                    .frame(width: 5, height: 5)
-                Text(host.state == .connecting ? "Connecting" : "Reconnecting")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(theme.foregroundColor.opacity(0.62))
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                Capsule()
-                    .fill(theme.foregroundColor.opacity(0.06))
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(theme.foregroundColor.opacity(0.10), lineWidth: 0.5)
-                    )
-            )
-        case .authFailed:
-            Text("auth")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(Color.red)
+                .foregroundStyle(accent.opacity(0.92))
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1.5)
                 .background(
                     Capsule()
-                        .fill(Color.red.opacity(0.15))
+                        .fill(accent.opacity(0.14))
                 )
-        case .disconnected, .unknown:
-            Text("offline")
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(theme.foregroundColor.opacity(0.38))
+            case .connecting, .reconnecting:
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color(red: 0.95, green: 0.68, blue: 0.24))
+                        .frame(width: 5, height: 5)
+                    Text(host.state == .connecting ? "Connecting" : "Reconnecting")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.62))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    Capsule()
+                        .fill(theme.foregroundColor.opacity(0.06))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(theme.foregroundColor.opacity(0.10), lineWidth: 0.5)
+                        )
+                )
+            case .authFailed:
+                Text("auth")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.red)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule()
+                            .fill(Color.red.opacity(0.15))
+                    )
+            case .disconnected, .unknown:
+                Text("offline")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.38))
+            }
         }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
     private var hostMenuItems: some View {
-        if host.state == .disconnected || host.state == .authFailed || host.state == .unknown {
+        switch RemoteHostPrimaryAction.forState(host.state) {
+        case .connect:
             Button("Connect \(host.name)") { onConnect() }
-        } else {
+        case .newSession:
             Button("New Session on \(host.name)") { onNewSession() }
             Button("Probe / Migrate Connection") { onProbe() }
+            Button("Disconnect \(host.name)") { onDisconnect() }
+        case .none:
             Button("Disconnect \(host.name)") { onDisconnect() }
         }
         Divider()

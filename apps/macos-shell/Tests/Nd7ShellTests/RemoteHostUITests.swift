@@ -2,7 +2,7 @@ import Foundation
 import Testing
 
 import Nd7CoreModel
-import Nd7Shell
+@testable import Nd7Shell
 
 struct RemoteHostUITests {
     private let macLabHost = RemoteHostInfo(
@@ -307,5 +307,14 @@ struct RemoteHostUITests {
             currentWindows: ordered.filter { $0.id != local1.id }
         )
         #expect(afterCloseFirst?.id == local2.id)
+    }
+
+    @Test func remoteHostHeaderPrimaryActionMatchesConnectionState() {
+        #expect(RemoteHostPrimaryAction.forState(.disconnected) == .connect)
+        #expect(RemoteHostPrimaryAction.forState(.authFailed) == .connect)
+        #expect(RemoteHostPrimaryAction.forState(.unknown) == .connect)
+        #expect(RemoteHostPrimaryAction.forState(.connected) == .newSession)
+        #expect(RemoteHostPrimaryAction.forState(.connecting) == .none)
+        #expect(RemoteHostPrimaryAction.forState(.reconnecting) == .none)
     }
 }
