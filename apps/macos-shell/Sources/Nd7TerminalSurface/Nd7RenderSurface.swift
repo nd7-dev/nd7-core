@@ -298,6 +298,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Translucent highlight border shown while dragging files/images from
     /// Finder or external apps over this terminal surface.
     private let dropHighlightLayer = CALayer()
+    /// Centered pill shown over remote panes during drag-and-drop ("Upload to <host>").
+    private let dropRemotePill = NSTextField(labelWithString: "")
 
     public init(
         frame frameRect: NSRect,
@@ -1075,8 +1077,32 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Sends the clipboard's content to the terminal, bracketed when the
     /// program running in it asked for that. Supports Finder file copies
     /// (shell-escaped paths), plain text, and raw clipboard images (saved to
-    /// `/tmp/aim-paste/` as PNGs so sandboxed agents can read them).
+    /// `/tmp/aim-paste/` locally, or streamed to remote Aim Roam hosts).
     @objc public func paste(_ sender: Any?) {
+        if delegate?.surfaceRemoteHostLabel(self) != nil {
+            guard let payload = TerminalPasteResolver.resolvePastePayload(
+                from: pasteboard,
+                imageDirectory: pastedImageDirectory,
+                preferImageOverText: false
+            ) else { return }
+            switch payload {
+            case let .text(text):
+                pasteResolvedText(text)
+            case let .files(items):
+                if delegate?.surface(self, didRequestFileTransfer: items) == true {
+                    return
+                }
+                // Fallback if delegate declined remote transfer.
+                if let text = TerminalPasteResolver.resolvePasteText(
+                    from: pasteboard,
+                    imageDirectory: pastedImageDirectory
+                ) {
+                    pasteResolvedText(text)
+                }
+            }
+            return
+        }
+
         guard let text = TerminalPasteResolver.resolvePasteText(
             from: pasteboard,
             imageDirectory: pastedImageDirectory
@@ -1101,26 +1127,79 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         dropHighlightLayer.isHidden = true
         dropHighlightLayer.zPosition = 100
         metalLayer.addSublayer(dropHighlightLayer)
+
+        dropRemotePill.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        dropRemotePill.textColor = .white
+        dropRemotePill.alignment = .center
+        dropRemotePill.drawsBackground = false
+        dropRemotePill.wantsLayer = true
+        dropRemotePill.layer?.cornerRadius = 12
+        dropRemotePill.layer?.backgroundColor = NSColor.systemCyan.withAlphaComponent(0.88).cgColor
+        dropRemotePill.isHidden = true
     }
 
-    private func setDropHighlighted(_ highlighted: Bool) {
+    private func layoutDropRemotePill() {
+        guard !dropRemotePill.isHidden else { return }
+        let textSize = dropRemotePill.intrinsicContentSize
+        let width = min(bounds.width - 24, textSize.width + 24)
+        let height = textSize.height + 10
+        dropRemotePill.frame = NSRect(
+            x: ((bounds.width - width) * 0.5).rounded(),
+            y: ((bounds.height - height) * 0.5).rounded(),
+            width: max(0, width),
+            height: height
+        )
+    }
+
+    private func setDropHighlighted(_ highlighted: Bool, pasteboard: NSPasteboard? = nil) {
+        let remoteHost = highlighted ? delegate?.surfaceRemoteHostLabel(self) : nil
+        let fileCount = pasteboard.map(TerminalPasteResolver.fileDropCount(from:)) ?? 0
+        let optionHeld = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        let showRemoteUpload = highlighted && remoteHost != nil && fileCount > 0 && !optionHeld
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         dropHighlightLayer.frame = bounds.insetBy(dx: 2, dy: 2)
+        if showRemoteUpload {
+            dropHighlightLayer.borderColor = NSColor.systemCyan.withAlphaComponent(0.90).cgColor
+            dropHighlightLayer.backgroundColor = NSColor.systemCyan.withAlphaComponent(0.12).cgColor
+        } else {
+            dropHighlightLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+            dropHighlightLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
+        }
         dropHighlightLayer.isHidden = !highlighted
         CATransaction.commit()
+
+        if showRemoteUpload, let host = remoteHost {
+            if dropRemotePill.superview == nil {
+                addSubview(dropRemotePill)
+            }
+            dropRemotePill.stringValue = fileCount > 1
+                ? "Upload \(fileCount) files to \(host)"
+                : "Upload to \(host)"
+            dropRemotePill.isHidden = false
+            layoutDropRemotePill()
+        } else {
+            dropRemotePill.isHidden = true
+            dropRemotePill.removeFromSuperview()
+        }
     }
 
     public override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
         guard TerminalPasteResolver.canAcceptDrop(from: sender.draggingPasteboard) else {
             return []
         }
-        setDropHighlighted(true)
+        setDropHighlighted(true, pasteboard: sender.draggingPasteboard)
         return .copy
     }
 
     public override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        TerminalPasteResolver.canAcceptDrop(from: sender.draggingPasteboard) ? .copy : []
+        guard TerminalPasteResolver.canAcceptDrop(from: sender.draggingPasteboard) else {
+            setDropHighlighted(false)
+            return []
+        }
+        setDropHighlighted(true, pasteboard: sender.draggingPasteboard)
+        return .copy
     }
 
     public override func draggingExited(_ sender: (any NSDraggingInfo)?) {
@@ -1133,6 +1212,25 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         setDropHighlighted(false)
+        let optionHeld = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        if !optionHeld, delegate?.surfaceRemoteHostLabel(self) != nil {
+            guard let payload = TerminalPasteResolver.resolvePastePayload(
+                from: sender.draggingPasteboard,
+                imageDirectory: pastedImageDirectory,
+                preferImageOverText: true
+            ) else { return false }
+            delegate?.surfaceDidReceiveClick(self)
+            switch payload {
+            case let .text(text):
+                pasteResolvedText(text)
+                return true
+            case let .files(items):
+                if delegate?.surface(self, didRequestFileTransfer: items) == true {
+                    return true
+                }
+            }
+        }
+
         guard let text = TerminalPasteResolver.resolvePasteText(
             from: sender.draggingPasteboard,
             imageDirectory: pastedImageDirectory,
@@ -1158,6 +1256,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             CATransaction.setDisableActions(true)
             dropHighlightLayer.frame = bounds.insetBy(dx: 2, dy: 2)
             CATransaction.commit()
+            layoutDropRemotePill()
         }
         resizeToBounds()
     }

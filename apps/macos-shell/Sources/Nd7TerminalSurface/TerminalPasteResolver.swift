@@ -16,6 +16,33 @@ import UniformTypeIdentifiers
 ///    coding agents (Claude Code, Antigravity, Codex, Gemini, OpenCode) and
 ///    shells can inspect them directly.
 /// 4. **Non-file URLs** fall back to `url.absoluteString`.
+/// One dropped or pasted file/image item captured synchronously from an
+/// `NSPasteboard` so asynchronous remote uploads never lose AppKit read grants.
+public struct StagedDropItem: Equatable, Sendable {
+    public enum Source: Equatable, Sendable {
+        /// A local file URL. When `isEphemeralCopy` is `true`, the file was
+        /// snapshotted into a temp directory during `performDragOperation` and
+        /// should be deleted after upload completes.
+        case fileURL(URL, isEphemeralCopy: Bool)
+        /// Raw PNG image bytes captured directly from clipboard/drag pasteboard.
+        case imageData(Data)
+    }
+
+    public let filename: String
+    public let source: Source
+
+    public init(filename: String, source: Source) {
+        self.filename = filename
+        self.source = source
+    }
+}
+
+/// Structured result of inspecting an `NSPasteboard` for terminal paste or drop.
+public enum TerminalPastePayload: Equatable, Sendable {
+    case text(String)
+    case files([StagedDropItem])
+}
+
 @MainActor
 public enum TerminalPasteResolver {
     /// Default directory for materialized clipboard images. Lives under `/tmp`
@@ -101,6 +128,80 @@ public enum TerminalPasteResolver {
             return true
         }
         return false
+    }
+
+    /// Counts file/image items on `pasteboard` (for drag-over pill badges like
+    /// `"Upload 3 files to jupiter"`). Returns `0` for plain text drags.
+    public static func fileDropCount(from pasteboard: NSPasteboard) -> Int {
+        if let urls = readFileURLs(from: pasteboard), !urls.isEmpty {
+            return urls.count
+        }
+        if hasImageData(in: pasteboard) {
+            return 1
+        }
+        return 0
+    }
+
+    /// Resolves `pasteboard` into a structured payload distinguishing plain text
+    /// (always pasted synchronously) from file/image items (which remote panes
+    /// upload asynchronously over Aim Roam).
+    ///
+    /// Ephemeral macOS drop files (`NSIRD_screencaptureui_*`, QuickLook temp
+    /// items) are snapshotted synchronously here while AppKit holds the drop
+    /// read grant; raw clipboard images are captured as in-memory PNG `Data`.
+    public static func resolvePastePayload(
+        from pasteboard: NSPasteboard,
+        imageDirectory: URL = defaultImageDirectory,
+        preferImageOverText: Bool = false
+    ) -> TerminalPastePayload? {
+        if let fileURLs = readFileURLs(from: pasteboard) {
+            let items: [StagedDropItem] = fileURLs.compactMap { url in
+                guard url.isFileURL, !url.path.isEmpty else { return nil }
+                let originalName = url.lastPathComponent.isEmpty ? "upload.bin" : url.lastPathComponent
+                if isEphemeralStagingFile(url),
+                   let copied = copyEphemeralFile(url, into: imageDirectory)
+                {
+                    return StagedDropItem(
+                        filename: originalName,
+                        source: .fileURL(copied, isEphemeralCopy: true)
+                    )
+                }
+                return StagedDropItem(
+                    filename: originalName,
+                    source: .fileURL(url, isEphemeralCopy: false)
+                )
+            }
+            if !items.isEmpty {
+                return .files(items)
+            }
+        }
+
+        if preferImageOverText,
+           let pngData = extractPNGData(from: pasteboard),
+           !pngData.isEmpty
+        {
+            return .files([
+                StagedDropItem(filename: makeImageFilename(), source: .imageData(pngData)),
+            ])
+        }
+
+        if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            return .text(text)
+        }
+
+        if let pngData = extractPNGData(from: pasteboard), !pngData.isEmpty {
+            return .files([
+                StagedDropItem(filename: makeImageFilename(), source: .imageData(pngData)),
+            ])
+        }
+
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
+           let first = urls.first
+        {
+            return .text(first.absoluteString)
+        }
+
+        return nil
     }
 
     /// Resolves `pasteboard` into the exact UTF-8 string to hand to

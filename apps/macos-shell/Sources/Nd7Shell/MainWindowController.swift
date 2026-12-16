@@ -227,6 +227,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 NSSound.beep()
             }
         }
+        registry.onToast = { [weak self] symbol, message in
+            self?.showToast(symbol: symbol, message: message)
+        }
     }
 
     @available(*, unavailable)

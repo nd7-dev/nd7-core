@@ -17,6 +17,9 @@ public final class PaneRegistry {
     /// Fires when any pane rings the terminal bell (`BEL`, `\x07`).
     public var onBell: ((BlockID) -> Void)?
 
+    /// Fires when any pane emits a HUD toast (e.g. remote file upload progress/result).
+    public var onToast: ((String, String) -> Void)?
+
     private let backend: any Nd7Backend
     private let factory: any TerminalSurfaceFactory
     private var appearance: TerminalAppearance?
@@ -35,6 +38,9 @@ public final class PaneRegistry {
         }
         pane.onBell = { [weak self] blockID in
             self?.onBell?(blockID)
+        }
+        pane.onToast = { [weak self] symbol, message in
+            self?.onToast?(symbol, message)
         }
         if let appearance {
             pane.applyAppearance(appearance)

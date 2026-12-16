@@ -38,6 +38,9 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     /// Called when the user right-clicks (or `Shift+Right-Clicks` in mouse-reporting apps) inside this pane.
     public var onContextMenuRequest: ((NSPoint, String?, Bool) -> NSMenu?)?
 
+    /// Called when the pane wants to show a brief HUD toast (e.g. remote file upload progress/status).
+    public var onToast: ((String, String) -> Void)?
+
     public var hasActiveSelection: Bool { surface.hasActiveSelection }
     public var scrollLinesAboveBottom: Int { surface.scrollLinesAboveBottom }
 
@@ -216,5 +219,68 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
         isFilePath: Bool
     ) -> NSMenu? {
         onContextMenuRequest?(point, linkTarget, isFilePath)
+    }
+
+    public func surfaceRemoteHostLabel(_ surface: any TerminalSurface) -> String? {
+        backend.hostName(forBlock: block)
+    }
+
+    public func surface(
+        _ surface: any TerminalSurface,
+        didRequestFileTransfer items: [StagedDropItem]
+    ) -> Bool {
+        guard !items.isEmpty, let host = backend.hostName(forBlock: block) else {
+            return false
+        }
+
+        let uploadItems: [RemoteUploadItem] = items.map { item in
+            switch item.source {
+            case let .fileURL(url, isEphemeralCopy):
+                RemoteUploadItem(
+                    filename: item.filename,
+                    source: .fileURL(url, deleteAfterUpload: isEphemeralCopy)
+                )
+            case let .imageData(data):
+                RemoteUploadItem(filename: item.filename, source: .data(data))
+            }
+        }
+
+        var lastProgressToastAt = Date.distantPast
+        let toastCallback = onToast
+        let firstName = items.first?.filename ?? "file"
+        let fileCount = items.count
+
+        if fileCount > 1 {
+            toastCallback?("arrow.up.circle", "Uploading \(fileCount) files → \(host)…")
+        }
+
+        backend.uploadFiles(
+            uploadItems,
+            toBlock: block,
+            onProgress: { progress in
+                // Show live progress toast for files >= 1 MiB, throttled to ~4 Hz.
+                guard progress.totalBytes >= 1_048_576 else { return }
+                let now = Date()
+                guard now.timeIntervalSince(lastProgressToastAt) >= 0.25 else { return }
+                lastProgressToastAt = now
+                let pct = Int((progress.fraction * 100.0).rounded())
+                toastCallback?(
+                    "arrow.up.circle",
+                    "Uploading \(progress.filename) → \(host) (\(pct)%)"
+                )
+            },
+            completion: { result in
+                switch result {
+                case let .success(paths):
+                    let label = paths.count == 1
+                        ? "Uploaded \(firstName) → \(host)"
+                        : "Uploaded \(paths.count) files → \(host)"
+                    toastCallback?("checkmark.circle", label)
+                case let .failure(error):
+                    toastCallback?("exclamationmark.triangle", error.localizedDescription)
+                }
+            }
+        )
+        return true
     }
 }

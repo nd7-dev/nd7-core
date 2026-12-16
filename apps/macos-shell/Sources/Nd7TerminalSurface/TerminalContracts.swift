@@ -215,6 +215,14 @@ public protocol TerminalSurfaceDelegate: AnyObject {
         linkTarget: String?,
         isFilePath: Bool
     ) -> NSMenu?
+
+    /// Remote host alias owning this surface's block, or `nil` when local (`This Mac`).
+    func surfaceRemoteHostLabel(_ surface: any TerminalSurface) -> String?
+
+    /// Invoked when the user drops or pastes file(s)/clipboard image(s) onto a remote
+    /// surface. Returns `true` when the delegate takes ownership of uploading and
+    /// injecting the remote paths asynchronously; `false` falls back to local paste.
+    func surface(_ surface: any TerminalSurface, didRequestFileTransfer items: [StagedDropItem]) -> Bool
 }
 
 public extension TerminalSurfaceDelegate {
@@ -232,6 +240,10 @@ public extension TerminalSurfaceDelegate {
         linkTarget: String?,
         isFilePath: Bool
     ) -> NSMenu? { nil }
+    func surfaceRemoteHostLabel(_ surface: any TerminalSurface) -> String? { nil }
+    func surface(_ surface: any TerminalSurface, didRequestFileTransfer items: [StagedDropItem]) -> Bool {
+        false
+    }
 }
 
 /// One live terminal view, drawn by whichever engine the app was built with.
