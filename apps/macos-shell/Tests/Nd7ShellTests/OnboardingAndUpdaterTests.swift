@@ -1,0 +1,160 @@
+import AppKit
+import Foundation
+import Testing
+
+import Nd7CoreModel
+@testable import Nd7Shell
+
+@Suite("Onboarding & Sparkle Updater")
+@MainActor
+struct OnboardingAndUpdaterTests {
+    private func makeTempDir(_ name: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aim-onboarding-\(name)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func makeExecutable(at url: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\nexit 0\n".write(to: url, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    @Test("Agent scanner detects installed agents and distinguishes wired vs unwired")
+    func agentScannerDetectsWiredAndUnwired() throws {
+        let root = try makeTempDir("scan")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let binDir = root.appendingPathComponent("bin", isDirectory: true)
+        try makeExecutable(at: binDir.appendingPathComponent("claude"))
+        try makeExecutable(at: binDir.appendingPathComponent("codex"))
+
+        // Wire claude hooks + MCP.
+        let claudeSettings = root.appendingPathComponent(".claude/settings.json")
+        try FileManager.default.createDirectory(
+            at: claudeSettings.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try #"{"hooks":{"PreToolUse":[{"command":"nd7 hook-prefix"}]},"mcpServers":{"nd7":{"command":"nd7","args":["mcp"]}}}"#
+            .write(to: claudeSettings, atomically: true, encoding: .utf8)
+
+        // Leave codex unwired.
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent(".codex"),
+            withIntermediateDirectories: true
+        )
+
+        let scanned = OnboardingEnvironmentScanner.scanAgents(
+            homeDirectory: root,
+            searchPaths: [binDir.path]
+        )
+
+        let claude = try #require(scanned.first { $0.id == "claude" })
+        #expect(claude.isDetected)
+        #expect(claude.hooksWired)
+        #expect(claude.mcpWired)
+        #expect(claude.isConnected)
+
+        let codex = try #require(scanned.first { $0.id == "codex" })
+        #expect(codex.isDetected)
+        #expect(!codex.hooksWired)
+        #expect(!codex.mcpWired)
+        #expect(!codex.isConnected)
+
+        let gemini = try #require(scanned.first { $0.id == "gemini" })
+        #expect(!gemini.isDetected)
+        #expect(!gemini.isConnected)
+    }
+
+    @Test("CLI symlink installer links bundled aim and nd7 into ~/.local/bin")
+    func installCLISymlinksCreatesExecutableLinks() throws {
+        let root = try makeTempDir("cli")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fakeBundle = root.appendingPathComponent("Aim.app", isDirectory: true)
+        let bundledAim = fakeBundle.appendingPathComponent("Contents/Resources/bin/aim")
+        let bundledNd7 = fakeBundle.appendingPathComponent("Contents/MacOS/nd7")
+        try makeExecutable(at: bundledAim)
+        try makeExecutable(at: bundledNd7)
+
+        let linked = try OnboardingEnvironmentScanner.installCLISymlinks(
+            bundledAimPath: bundledAim.path,
+            bundledNd7Path: bundledNd7.path,
+            homeDirectory: root
+        )
+        #expect(linked == ["aim", "nd7"])
+
+        let localBin = root.appendingPathComponent(".local/bin", isDirectory: true)
+        let cliStatus = OnboardingEnvironmentScanner.scanCLI(
+            bundleURL: fakeBundle,
+            homeDirectory: root,
+            searchPaths: [localBin.path]
+        )
+        #expect(cliStatus.aimInstalled)
+        #expect(cliStatus.nd7Installed)
+        #expect(cliStatus.isReady)
+    }
+
+    @Test("First-run launch predicate honors completion flag and test/skip guards")
+    func shouldPresentOnLaunchGuards() {
+        let suiteName = "aim-onboarding-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Clean production environment should show onboarding once.
+        #expect(OnboardingState.shouldPresentOnLaunch(defaults: defaults, environment: [:], isLocalOrDemo: false))
+        // Local/demo or explicit skip suppresses onboarding.
+        #expect(!OnboardingState.shouldPresentOnLaunch(defaults: defaults, environment: [:], isLocalOrDemo: true))
+        #expect(!OnboardingState.shouldPresentOnLaunch(defaults: defaults, environment: ["AIM_SKIP_ONBOARDING": "1"], isLocalOrDemo: false))
+        #expect(!OnboardingState.shouldPresentOnLaunch(defaults: defaults, environment: ["XCTestConfigurationFilePath": "/tmp/x"], isLocalOrDemo: false))
+
+        // Completing onboarding suppresses future launches.
+        OnboardingState.markCompleted(defaults: defaults)
+        #expect(!OnboardingState.shouldPresentOnLaunch(defaults: defaults, environment: [:], isLocalOrDemo: false))
+    }
+
+    @Test("Sparkle updater stays safely inert during tests and unpackaged dev runs")
+    func sparkleUpdaterStaysInertInTests() {
+        #expect(!AimUpdater.shouldActivateSparkle(bundle: .main, environment: ["AIM_DISABLE_UPDATES": "1"]))
+        #expect(!AimUpdater.shouldActivateSparkle(bundle: .main, environment: ["XCTestConfigurationFilePath": "/tmp/x"]))
+
+        let updater = AimUpdater(bundle: .main, environment: ["AIM_DISABLE_UPDATES": "1"])
+        #expect(!updater.isAvailable)
+        #expect(!updater.canCheckForUpdates)
+    }
+
+    @Test("MainMenu exposes Check for Updates and Welcome & Setup items")
+    func mainMenuIncludesUpdatesAndOnboarding() {
+        let menu = buildMainMenu()
+        let appSubmenu = menu.items.first?.submenu
+        let titles = appSubmenu?.items.map(\.title) ?? []
+        #expect(titles.contains("Check for Updates…"))
+        #expect(titles.contains("Welcome & Setup…"))
+    }
+
+    @Test("OnboardingWindowController loads featured themes and updates live settings")
+    func onboardingControllerMutatesSettings() throws {
+        let root = try makeTempDir("window")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "aim-onboarding-settings-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(
+            defaults: defaults,
+            configURL: root.appendingPathComponent("config.toml"),
+            watchConfig: false
+        )
+        let state = OnboardingState(homeDirectory: root, bundleURL: root)
+        let controller = OnboardingWindowController(settings: settings, updater: nil, state: state)
+
+        #expect(controller.window != nil)
+        #expect(!state.featuredThemes.isEmpty)
+        settings.themeID = "nightowl"
+        #expect(settings.theme.id == "nightowl")
+        controller.close()
+    }
+}

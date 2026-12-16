@@ -2,6 +2,7 @@
 //! `send-key`, `capture`, `wait`, `kill`, `events`, `block`, `api`, `server`)
 //! using `nd7-proto`'s blocking Unix-socket client (ADR-0003: zero `tokio`).
 
+pub mod doctor;
 pub mod mcp;
 pub mod target;
 

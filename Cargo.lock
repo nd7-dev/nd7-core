@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "aimd"
-version = "0.1.0-canary.5"
+version = "0.1.0-canary.6"
 dependencies = [
  "base64",
  "bytes",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "nd7-core"
-version = "0.1.0-canary.5"
+version = "0.1.0-canary.6"
 dependencies = [
  "base64",
  "blake3",
@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "nd7-proto"
-version = "0.1.0-canary.5"
+version = "0.1.0-canary.6"
 dependencies = [
  "schemars",
  "serde",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "nd7-render"
-version = "0.1.0-canary.5"
+version = "0.1.0-canary.6"
 dependencies = [
  "bytemuck",
  "cbindgen",

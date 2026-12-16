@@ -78,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let arguments: [String]
     private let benchMode: BenchMode?
     private var settings: AppSettings?
+    private var updater: AimUpdater?
     private var daemonBackend: Nd7dBackend?
     private var controller: MainWindowController?
     private var benchRunner: BenchRunner?
@@ -130,14 +131,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             suppressFeedAnswerback: backend is Nd7dBackend
         )
 
+        let updater = AimUpdater()
+        self.updater = updater
+
         let controller = MainWindowController(
             backend: backend,
             showing: initialWindowID,
             factory: factory,
-            settings: settings
+            settings: settings,
+            updater: updater
         )
         self.controller = controller
         controller.showWindow(nil)
+
+        if OnboardingState.shouldPresentOnLaunch(isLocalOrDemo: forceLocal) {
+            controller.openOnboardingAction(nil)
+        }
 
         // When launched via `swift run` outside `Aim.app`, nothing else brings
         // the window to the front.

@@ -8,6 +8,9 @@ let package = Package(
         .executable(name: "Nd7App", targets: ["Nd7App"]),
         .executable(name: "AimMenuBar", targets: ["AimMenuBar"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.7.0"),
+    ],
     targets: [
         // Built by scripts/build-macos-xcframework.sh, outside the package.
         .binaryTarget(
@@ -29,12 +32,21 @@ let package = Package(
         .target(name: "Nd7CoreModel"),
         .target(
             name: "Nd7Shell",
-            dependencies: ["Nd7TerminalSurface", "Nd7CoreModel"],
+            dependencies: [
+                "Nd7TerminalSurface",
+                "Nd7CoreModel",
+                .product(name: "Sparkle", package: "Sparkle"),
+            ],
             resources: [.process("Resources")]
         ),
         .executableTarget(
             name: "Nd7App",
-            dependencies: ["Nd7Shell", "Nd7TerminalSurface", "Nd7CoreModel"]
+            dependencies: ["Nd7Shell", "Nd7TerminalSurface", "Nd7CoreModel"],
+            linkerSettings: [
+                .unsafeFlags([
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
+                ]),
+            ]
         ),
         .executableTarget(
             name: "AimMenuBar",

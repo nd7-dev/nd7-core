@@ -56,7 +56,8 @@ commands:
   allow <path>               let the running session write under <path>, from the next
                              command on; --session <pid> picks one when several run
   deny <path>                take that grant back
-  mcp                        run the stdio MCP server for interactive permission requests";
+  mcp                        run the stdio MCP server for interactive permission requests
+  doctor [--json] [--strict] check aimd, sockets, sandbox, CLI PATH, config, and agent wiring";
 
 /// What a clean verify does and does not prove. Printed with every success so
 /// nobody reads it as more than it is.
@@ -161,6 +162,7 @@ fn main() -> ExitCode {
             }
         },
         Some("mcp") => mux::mcp::cmd_mcp(args),
+        Some("doctor") => mux::doctor::cmd_doctor(args),
         Some("-V" | "--version") => {
             println!("nd7 {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

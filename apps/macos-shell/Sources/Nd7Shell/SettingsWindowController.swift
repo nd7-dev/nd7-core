@@ -55,7 +55,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
 
     var searchKeywords: String {
         switch self {
-        case .general: "general exit close shell process reset defaults"
+        case .general: "general exit close shell process reset defaults updates sparkle check version onboarding welcome setup doctor"
         case .interface: "interface sidebar busy dots headers spacing chrome stats htop cpu ram memory heat temperature disk"
         case .themes: "themes colors palette dark light rex appearance"
         case .terminal: "terminal font typography size cursor block underline bar blink"
@@ -91,7 +91,9 @@ public final class SettingsWindowController: NSWindowController {
 
     public init(
         settings: AppSettings,
-        onSendTestNotification: (@MainActor () -> Void)? = nil
+        updater: AimUpdater? = nil,
+        onSendTestNotification: (@MainActor () -> Void)? = nil,
+        onOpenOnboarding: (@MainActor () -> Void)? = nil
     ) {
         self.settings = settings
         let window = NSWindow(
@@ -111,8 +113,10 @@ public final class SettingsWindowController: NSWindowController {
 
         let root = SettingsRootView(
             settings: settings,
+            updater: updater,
             navigation: navigation,
-            onSendTestNotification: onSendTestNotification
+            onSendTestNotification: onSendTestNotification,
+            onOpenOnboarding: onOpenOnboarding
         )
         let hosting = NSHostingController(rootView: root)
         hosting.sizingOptions = []
@@ -146,8 +150,10 @@ public final class SettingsWindowController: NSWindowController {
 
 private struct SettingsRootView: View {
     @Bindable var settings: AppSettings
+    let updater: AimUpdater?
     @Bindable var navigation: SettingsNavigation
     let onSendTestNotification: (@MainActor () -> Void)?
+    let onOpenOnboarding: (@MainActor () -> Void)?
     @State private var searchQuery = ""
 
     private var visibleSections: [SettingsSection] {
@@ -197,7 +203,11 @@ private struct SettingsRootView: View {
 
                     switch navigation.section {
                     case .general:
-                        GeneralSettingsPane(settings: settings)
+                        GeneralSettingsPane(
+                            settings: settings,
+                            updater: updater,
+                            onOpenOnboarding: onOpenOnboarding
+                        )
                     case .interface:
                         InterfaceSettingsPane(settings: settings)
                     case .themes:
@@ -232,8 +242,59 @@ private struct SettingsRootView: View {
 
 private struct GeneralSettingsPane: View {
     @Bindable var settings: AppSettings
+    let updater: AimUpdater?
+    let onOpenOnboarding: (@MainActor () -> Void)?
 
     var body: some View {
+        SettingsCard(title: "Updates & Setup") {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(AimBrand.productName) \(updater?.currentVersionDisplay ?? AimUpdater.formatVersion())")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Signed updates delivered via Sparkle from nd7.dev/aim/appcast.xml.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Check for Updates…") {
+                    updater?.checkForUpdates()
+                }
+                .disabled(updater == nil)
+            }
+
+            if let updater {
+                Divider().opacity(0.25)
+                SettingsToggleRow(
+                    title: "Automatically check for updates",
+                    subtitle: "Periodically check for new signed Aim releases in the background.",
+                    isOn: Binding(
+                        get: { updater.automaticallyChecksForUpdates },
+                        set: { updater.automaticallyChecksForUpdates = $0 }
+                    )
+                )
+            }
+
+            if let onOpenOnboarding {
+                Divider().opacity(0.25)
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Guided Welcome & Agent Setup")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("Re-run agent auto-detection, 1-click CLI & MCP wiring, and appearance setup.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Open Setup…") {
+                        onOpenOnboarding()
+                    }
+                }
+            }
+        }
+
         SettingsCard(title: "Configuration File") {
             HStack(alignment: .center, spacing: 10) {
                 AimMarkView(size: 20, darkMode: settings.theme.isDark)

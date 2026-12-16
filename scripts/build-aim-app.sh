@@ -64,9 +64,22 @@ test -x "$ND7_BIN" || { echo "Missing nd7 binary at $ND7_BIN" >&2; exit 1; }
 test -x "$ND7_EXEC_BIN" || { echo "Missing nd7-exec binary at $ND7_EXEC_BIN" >&2; exit 1; }
 
 rm -rf "$OUT_APP"
-mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources/bin"
+mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Frameworks" "$OUT_APP/Contents/Resources/bin"
 MENUBAR_APP="$OUT_APP/Contents/Helpers/Aim Menu Bar.app"
 mkdir -p "$MENUBAR_APP/Contents/MacOS" "$MENUBAR_APP/Contents/Resources"
+
+SPARKLE_SRC=""
+for candidate in \
+    "$BIN_DIR/Sparkle.framework" \
+    "$PKG_DIR/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+do
+    if [[ -d "$candidate" ]]; then
+        SPARKLE_SRC="$candidate"
+        break
+    fi
+done
+test -n "$SPARKLE_SRC" || { echo "Missing Sparkle.framework in $BIN_DIR or $PKG_DIR/.build/artifacts" >&2; exit 1; }
+ditto "$SPARKLE_SRC" "$OUT_APP/Contents/Frameworks/Sparkle.framework"
 
 cp "$EXECUTABLE" "$OUT_APP/Contents/MacOS/Aim"
 cp "$AIMD_BIN" "$OUT_APP/Contents/MacOS/aimd"
@@ -110,9 +123,9 @@ cat > "$MENUBAR_APP/Contents/Info.plist" <<'MENUBAR_PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0-canary.5</string>
+    <string>0.1.0-canary.6</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
@@ -149,14 +162,20 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0-canary.5</string>
+    <string>0.1.0-canary.6</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>SUFeedURL</key>
+    <string>https://nd7.dev/aim/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>3i2jGx2pnZDwp19v1DrDLAiWHdXEsCR+LmhkN071PFA=</string>
+    <key>SUEnableAutomaticChecks</key>
     <true/>
 </dict>
 </plist>
@@ -169,11 +188,18 @@ if [[ "$SIGN_IDENTITY" == "-" ]]; then
     echo "Built $OUT_APP (ad-hoc signed; bundled aim + aimd + nd7 + nd7-exec + Aim Menu Bar.app)"
 else
     # Apple notarization requires explicit inside-out signing of every nested
-    # binary and helper bundle with Hardened Runtime and a secure timestamp.
+    # framework, XPC service, binary, and helper bundle with Hardened Runtime
+    # and a secure timestamp.
     SIGN_ARGS=(--force --options runtime --timestamp --sign "$SIGN_IDENTITY")
     if [[ -n "$KEYCHAIN" ]]; then
         SIGN_ARGS+=(--keychain "$KEYCHAIN")
     fi
+    SPARKLE_FW="$OUT_APP/Contents/Frameworks/Sparkle.framework"
+    codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/XPCServices/Downloader.xpc"
+    codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/XPCServices/Installer.xpc"
+    codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Updater.app"
+    codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Autoupdate"
+    codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW"
     codesign "${SIGN_ARGS[@]}" "$OUT_APP/Contents/MacOS/aimd"
     codesign "${SIGN_ARGS[@]}" "$OUT_APP/Contents/MacOS/nd7"
     codesign "${SIGN_ARGS[@]}" "$OUT_APP/Contents/MacOS/nd7-exec"
@@ -183,5 +209,5 @@ else
     codesign "${SIGN_ARGS[@]}" --entitlements "$ENTITLEMENTS" "$OUT_APP/Contents/MacOS/Aim"
     codesign "${SIGN_ARGS[@]}" --entitlements "$ENTITLEMENTS" "$OUT_APP"
     codesign --verify --deep --strict --verbose=2 "$OUT_APP"
-    echo "Built $OUT_APP (Developer ID signed with Hardened Runtime: $SIGN_IDENTITY)"
+    echo "Built $OUT_APP (Developer ID signed with Hardened Runtime + Sparkle 2: $SIGN_IDENTITY)"
 fi

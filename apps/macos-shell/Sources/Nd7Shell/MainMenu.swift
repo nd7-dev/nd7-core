@@ -142,6 +142,16 @@ public func buildMainMenu(keybindings: AimConfig.Keybindings = .init()) -> NSMen
         action: #selector(MainWindowController.showAboutAction(_:)),
         keyEquivalent: ""
     )
+    appMenu.addItem(
+        withTitle: "Check for Updates…",
+        action: #selector(MainWindowController.checkForUpdatesAction(_:)),
+        keyEquivalent: ""
+    )
+    appMenu.addItem(
+        withTitle: "Welcome & Setup…",
+        action: #selector(MainWindowController.openOnboardingAction(_:)),
+        keyEquivalent: ""
+    )
     appMenu.addItem(.separator())
     addItem(
         to: appMenu,

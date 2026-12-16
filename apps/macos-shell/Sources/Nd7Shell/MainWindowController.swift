@@ -79,7 +79,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var paneLeadingConstraint: NSLayoutConstraint?
     private var commandPaletteView: NSView?
     private var commandPaletteInitialPrefix: String = ""
+    private let updater: AimUpdater?
     private var settingsController: SettingsWindowController?
+    private var onboardingController: OnboardingWindowController?
     private var railWidth: CGFloat
     private var isRailCollapsed: Bool
     private var lastAppliedKeybindings: AimConfig.Keybindings?
@@ -116,12 +118,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         showing window: WindowID,
         factory: any TerminalSurfaceFactory,
         settings: AppSettings = AppSettings(),
-        notificationCenter: AimNotificationCenter? = nil
+        notificationCenter: AimNotificationCenter? = nil,
+        updater: AimUpdater? = nil
     ) {
         self.backend = backend
         self.factory = factory
         self.settings = settings
         self.notifications = notificationCenter ?? AimNotificationCenter(settings: settings)
+        self.updater = updater
         self.registry = PaneRegistry(backend: backend, factory: factory)
         self.shown = ShownWindow(id: window)
         self.mruWindowOrder = [window]
@@ -933,14 +937,39 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         settings.ensureConfigFileExists()
         let controller = settingsController ?? SettingsWindowController(
             settings: settings,
+            updater: updater,
             onSendTestNotification: { [weak self] in
                 self?.notifications.sendTestNotification()
+            },
+            onOpenOnboarding: { [weak self] in
+                self?.openOnboardingAction(nil)
             }
         )
         settingsController = controller
         if let section {
             controller.selectSection(section)
         }
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Triggers a Sparkle update check (or opens GitHub Releases in dev builds).
+    @objc public func checkForUpdatesAction(_ sender: Any?) {
+        if let updater {
+            updater.checkForUpdates()
+        } else if let url = URL(string: "https://github.com/nd7-dev/aim/releases") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Opens the 3-step guided Welcome & Agent Setup wizard.
+    @objc public func openOnboardingAction(_ sender: Any?) {
+        let controller = onboardingController ?? OnboardingWindowController(
+            settings: settings,
+            updater: updater
+        )
+        onboardingController = controller
+        controller.state.refreshScan()
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
     }
@@ -968,7 +997,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         )
         let shortVersion =
             Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "0.1.0-canary.4"
+            ?? "0.1.0-canary.6"
         var options: [NSApplication.AboutPanelOptionKey: Any] = [
             .applicationName: AimBrand.productName,
             .applicationVersion: shortVersion,
@@ -1916,6 +1945,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 isDestructive: true
             ),
             QuickActionItem(
+                id: "settings.check_updates",
+                title: "Check for Updates…",
+                category: .settings,
+                symbol: "arrow.triangle.2.circlepath",
+                keywords: "update upgrade sparkle version appcast"
+            ),
+            QuickActionItem(
+                id: "settings.onboarding",
+                title: "Welcome & Agent Setup…",
+                category: .settings,
+                symbol: "sparkles",
+                keywords: "welcome onboarding setup wizard connect agents install cli doctor"
+            ),
+            QuickActionItem(
                 id: "settings.about",
                 title: "About \(AimBrand.productName)",
                 category: .settings,
@@ -2161,6 +2204,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "settings.open_config": openConfigFileAction(nil)
         case "settings.reload_config": reloadConfigAction(nil)
         case "settings.reset_defaults": settings.resetToDefaults()
+        case "settings.check_updates": checkForUpdatesAction(nil)
+        case "settings.onboarding": openOnboardingAction(nil)
         case "settings.about": showAboutAction(nil)
         case "settings.quit": NSApp.terminate(nil)
 

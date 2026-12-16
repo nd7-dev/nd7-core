@@ -30,7 +30,8 @@ multiplexer commands:
   approve <req-id> [OPTS]    approve a pending permission request (--once|--ttl|--session)
   deny <req-id> [OPTS]       deny a pending permission request
   api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
-  server <start|stop|status> manage the background aimd daemon";
+  server <start|stop|status> manage the background aimd daemon
+  doctor [--json] [--strict] check aimd, sockets, sandbox, CLI PATH, config, and agent wiring";
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
@@ -55,6 +56,7 @@ fn main() -> ExitCode {
         Some("deny") => mux::cmd_deny(args),
         Some("api") => mux::cmd_api(args),
         Some("server") => mux::cmd_server(args),
+        Some("doctor") => mux::doctor::cmd_doctor(args),
         Some("-V" | "--version") => {
             println!("aim {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
