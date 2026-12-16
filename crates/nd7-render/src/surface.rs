@@ -20,9 +20,12 @@ use nd7term::size_report::Size as SizeReportSize;
 use nd7term::{Config, Mode, RenderDirty, RenderState, Rgb, ScreenId, ScrollViewport, Terminal};
 
 use crate::context::RenderContext;
+use crate::cursor_anim::{CursorAnimConfig, CursorAnimContext, CursorAnimator};
 use crate::font::{CellMetrics, FontEngine};
 use crate::gpu::GpuRenderer;
-use crate::scene::{CursorCell, HighlightSpan, HoverUnderline, Scene, cursor_cell};
+use crate::scene::{
+    CursorCell, CursorRenderMode, HighlightSpan, HoverUnderline, Scene, cursor_cell,
+};
 
 /// Default modern dark terminal colors (overridable by OSC 10/11/12).
 const DEFAULT_BG: Rgb = Rgb::new(0x11, 0x13, 0x18);
@@ -269,6 +272,7 @@ pub struct Surface {
     terminal: Terminal,
     render_state: RenderState,
     scene: Scene,
+    cursor_animator: CursorAnimator,
     gpu: Option<GpuRenderer>,
     host: Box<dyn SurfaceHost>,
     mouse_encoder: MouseEncoder,
@@ -429,6 +433,7 @@ impl Surface {
             terminal: term,
             render_state: RenderState::new(),
             scene,
+            cursor_animator: CursorAnimator::default(),
             gpu,
             host,
             mouse_encoder,
@@ -625,6 +630,41 @@ impl Surface {
         }
     }
 
+    /// Configure smooth GPU cursor movement animation.
+    pub fn set_cursor_animation(&mut self, config: CursorAnimConfig) {
+        if self.cursor_animator.set_config(config) {
+            if !self.cursor_animator.is_enabled() {
+                self.scene.cursor_quads.clear();
+            }
+            self.force_redraw = true;
+        }
+    }
+
+    /// Return the active smooth cursor animation configuration.
+    #[inline]
+    pub fn cursor_animation(&self) -> CursorAnimConfig {
+        self.cursor_animator.config()
+    }
+
+    /// Returns `true` while a smooth cursor animation is in flight and needs
+    /// further display-link frames until it settles.
+    #[inline]
+    pub fn is_cursor_animating(&self) -> bool {
+        self.cursor_animator.is_animating()
+    }
+
+    fn cursor_anim_context(&self) -> CursorAnimContext {
+        CursorAnimContext {
+            screen: self.terminal.active_screen(),
+            scroll_above_bottom: self.scroll_lines_above_bottom(),
+            focused: self.focused,
+            cell_width_px: self.metrics.width_px,
+            cell_height_px: self.metrics.height_px,
+            padding_px: self.padding_px,
+            stroke_px: self.metrics.scale_factor.max(1.0).round(),
+        }
+    }
+
     fn apply_grid_resize(&mut self) -> CellGridSize {
         let grid = compute_grid_size(self.width_px, self.height_px, self.padding_px, self.metrics);
         let size = SizeReportSize {
@@ -645,23 +685,76 @@ impl Surface {
             &mut effects,
         );
         self.sync_mouse_encoder_geometry();
+        self.cursor_animator.reset_snap();
         self.force_redraw = true;
         grid
     }
 
-    /// Render a frame if dirty (or if `force` is true). Returns `true` if a frame was rendered.
+    /// Render a frame if dirty (or if `force` is true, or if a smooth cursor
+    /// animation is in flight). Returns `true` if a frame was rendered.
     pub fn render(&mut self, force: bool) -> Result<bool, String> {
         if self.render_held && !force {
             return Ok(false);
         }
         self.render_state.update(&mut self.terminal);
-        let dirty = self.render_state.dirty() != RenderDirty::False || self.force_redraw || force;
-        if !dirty {
+        let grid_dirty =
+            self.render_state.dirty() != RenderDirty::False || self.force_redraw || force;
+        let anim_enabled = self.cursor_animator.is_enabled();
+
+        if !grid_dirty && (!anim_enabled || !self.cursor_animator.is_animating()) {
             return Ok(false);
         }
 
         let t0 = Instant::now();
-        let atlas_glyphs = {
+        let atlas_glyphs = if anim_enabled && !grid_dirty {
+            // Animation-only fast path: advance the cursor spring without rebuilding
+            // terminal rows unless block-cursor glyph inversion just flipped.
+            let prev_covered = self.cursor_animator.target_cell_covered();
+            let advanced = self.cursor_animator.advance(t0);
+            if !advanced && !self.cursor_animator.is_animating() {
+                return Ok(false);
+            }
+            let now_covered = self.cursor_animator.target_cell_covered();
+            self.cursor_animator
+                .emit_quads(&mut self.scene.cursor_quads);
+
+            let mut atlas = self
+                .context
+                .atlas()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if prev_covered != now_covered {
+                let mut fonts = self.fonts.lock().unwrap_or_else(|e| e.into_inner());
+                fonts.sync_atlas(&atlas);
+                let _ = self.scene.build_with_cursor_mode(
+                    &self.render_state,
+                    &mut fonts,
+                    &mut atlas,
+                    self.focused,
+                    self.padding_px,
+                    CursorRenderMode::External {
+                        invert_block_cursor: now_covered,
+                    },
+                );
+                let highlights = self.visible_search_highlights();
+                self.scene.apply_overlays(
+                    &highlights,
+                    self.hover_link,
+                    self.metrics,
+                    self.padding_px,
+                );
+            }
+            let t1 = Instant::now();
+            self.stats.last_build_us = (t1 - t0).as_micros() as u64;
+
+            if let Some(gpu) = &mut self.gpu {
+                gpu.render(&self.scene, &mut atlas)?;
+            }
+            let t2 = Instant::now();
+            self.stats.last_gpu_us = (t2 - t1).as_micros() as u64;
+            atlas.len() as u32
+        } else {
+            let anim_ctx = anim_enabled.then(|| self.cursor_anim_context());
             let mut fonts = self.fonts.lock().unwrap_or_else(|e| e.into_inner());
             let mut atlas = self
                 .context
@@ -669,13 +762,46 @@ impl Surface {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             fonts.sync_atlas(&atlas);
-            self.scene.build(
-                &self.render_state,
-                &mut fonts,
-                &mut atlas,
-                self.focused,
-                self.padding_px,
-            );
+
+            if let Some(ctx) = anim_ctx {
+                let initial_invert = self.cursor_animator.target_cell_covered();
+                let target = self.scene.build_with_cursor_mode(
+                    &self.render_state,
+                    &mut fonts,
+                    &mut atlas,
+                    self.focused,
+                    self.padding_px,
+                    CursorRenderMode::External {
+                        invert_block_cursor: initial_invert,
+                    },
+                );
+                self.cursor_animator.sync_target(target, ctx, t0);
+                let now_invert = self.cursor_animator.target_cell_covered();
+                if now_invert != initial_invert {
+                    // Only the 1 cursor row changes its `block_cursor_col` cache key.
+                    let _ = self.scene.build_with_cursor_mode(
+                        &self.render_state,
+                        &mut fonts,
+                        &mut atlas,
+                        self.focused,
+                        self.padding_px,
+                        CursorRenderMode::External {
+                            invert_block_cursor: now_invert,
+                        },
+                    );
+                }
+                self.cursor_animator
+                    .emit_quads(&mut self.scene.cursor_quads);
+            } else {
+                self.scene.build(
+                    &self.render_state,
+                    &mut fonts,
+                    &mut atlas,
+                    self.focused,
+                    self.padding_px,
+                );
+            }
+
             let highlights = self.visible_search_highlights();
             self.scene
                 .apply_overlays(&highlights, self.hover_link, self.metrics, self.padding_px);
@@ -695,7 +821,7 @@ impl Surface {
         self.force_redraw = false;
 
         self.stats.frames_rendered += 1;
-        self.stats.rects_drawn = self.scene.rects.len() as u32;
+        self.stats.rects_drawn = (self.scene.rects.len() + self.scene.cursor_quads.len()) as u32;
         self.stats.glyphs_drawn = self.scene.glyphs.len() as u32;
         self.stats.atlas_glyphs = atlas_glyphs;
         Ok(true)
@@ -894,6 +1020,7 @@ impl Surface {
         self.terminal.scroll_viewport(ScrollViewport::Delta(
             isize::try_from(delta_lines).unwrap_or(0),
         ));
+        self.cursor_animator.reset_snap();
         self.force_redraw = true;
         true
     }
@@ -955,6 +1082,7 @@ impl Surface {
     /// Snap the viewport back to the bottom of scrollback.
     pub fn scroll_to_bottom(&mut self) {
         self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        self.cursor_animator.reset_snap();
         self.force_redraw = true;
     }
 
@@ -1771,5 +1899,66 @@ mod tests {
         assert_eq!(surface.scroll_lines_above_bottom(), 0);
         surface.search_clear();
         assert_eq!(surface.search_step(true).total, 0);
+    }
+
+    #[test]
+    fn smooth_cursor_animates_across_frames_and_settles_cleanly() {
+        use crate::cursor_anim::CursorAnimStyle;
+
+        let mut surface = Surface::new_headless(
+            SurfaceConfig {
+                width_px: 480,
+                height_px: 160,
+                scale_factor: 2.0,
+                ..SurfaceConfig::default()
+            },
+            Box::new(NullHost),
+        );
+        surface.set_cursor_animation(CursorAnimConfig {
+            style: CursorAnimStyle::Smear,
+            duration_ms: 80.0,
+            trail_length: 0.6,
+            animate_typing: true,
+        });
+
+        // Initial render snaps cleanly to col 20.
+        surface.feed(b"echo hello world foo");
+        assert!(surface.render(true).expect("initial render"));
+        assert!(!surface.is_cursor_animating());
+        let before_jump = surface.readback();
+
+        // Simulate Option+Backspace jumping back to col 5.
+        surface.feed(b"\x1b[1;6H\x1b[K");
+        assert!(surface.render(false).expect("jump render"));
+        assert!(
+            surface.is_cursor_animating(),
+            "multi-cell jump should start smooth cursor animation"
+        );
+
+        // Advance time slightly and verify an animation-only render runs and changes pixels.
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        assert!(surface.render(false).expect("mid-flight animation render"));
+        let mid_flight = surface.readback();
+        if let (Some(a), Some(b)) = (&before_jump, &mid_flight) {
+            assert_ne!(
+                a.2, b.2,
+                "mid-flight frame should differ from pre-jump frame"
+            );
+        }
+
+        // Let the animation finish and settle cleanly.
+        for _ in 0..20 {
+            if !surface.is_cursor_animating() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            let _ = surface.render(false).expect("settle step");
+        }
+        assert!(
+            !surface.is_cursor_animating(),
+            "cursor animation should settle cleanly"
+        );
+        // Once settled with no dirty terminal output, render(false) is a no-op.
+        assert!(!surface.render(false).expect("idle render"));
     }
 }

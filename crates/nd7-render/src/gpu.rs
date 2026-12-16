@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use bytemuck::{Pod, Zeroable};
 
 use crate::atlas::{GlyphAtlas, TextureAtlas};
+use crate::cursor_anim::CursorQuadInstance;
 use crate::scene::{GlyphInstance, RectInstance, Scene};
 
 #[repr(C)]
@@ -189,6 +190,12 @@ struct SharedGpuAtlas {
     bind_group: wgpu::BindGroup,
 }
 
+struct FormatPipelines {
+    rect: wgpu::RenderPipeline,
+    cursor: wgpu::RenderPipeline,
+    glyph: wgpu::RenderPipeline,
+}
+
 /// Shared `wgpu` GPU context reused across multiple terminal panes:
 /// one `Instance`, `Adapter`, `Device`, `Queue`, compiled WGSL shader & render
 /// pipelines (cached per surface format), and one shared dual-atlas texture pair.
@@ -201,7 +208,7 @@ pub struct GpuContext {
     globals_bgl: wgpu::BindGroupLayout,
     atlas_bgl: wgpu::BindGroupLayout,
     atlas_sampler: wgpu::Sampler,
-    pipelines: Mutex<HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::RenderPipeline)>>,
+    pipelines: Mutex<HashMap<wgpu::TextureFormat, FormatPipelines>>,
     gpu_atlas: Mutex<SharedGpuAtlas>,
     timestamps_enabled: bool,
 }
@@ -378,10 +385,14 @@ impl GpuContext {
     fn pipelines_for_format(
         &self,
         format: wgpu::TextureFormat,
-    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    ) -> (
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+    ) {
         let mut cache = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((rp, gp)) = cache.get(&format) {
-            return (rp.clone(), gp.clone());
+        if let Some(p) = cache.get(&format) {
+            return (p.rect.clone(), p.cursor.clone(), p.glyph.clone());
         }
 
         let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
@@ -415,6 +426,44 @@ impl GpuContext {
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
                     entry_point: Some("fs_rect"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
+        let cursor_pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("nd7-cursor-pipeline"),
+                layout: Some(&rect_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some("vs_cursor"),
+                    compilation_options: Default::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<CursorQuadInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x2,
+                            1 => Float32x2,
+                            2 => Float32x2,
+                            3 => Float32x2,
+                            4 => Float32x4,
+                        ],
+                    }],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some("fs_cursor"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
@@ -475,8 +524,15 @@ impl GpuContext {
                 cache: None,
             });
 
-        cache.insert(format, (rect_pipeline.clone(), glyph_pipeline.clone()));
-        (rect_pipeline, glyph_pipeline)
+        cache.insert(
+            format,
+            FormatPipelines {
+                rect: rect_pipeline.clone(),
+                cursor: cursor_pipeline.clone(),
+                glyph: glyph_pipeline.clone(),
+            },
+        );
+        (rect_pipeline, cursor_pipeline, glyph_pipeline)
     }
 
     fn sync_atlas(&self, atlas: &mut GlyphAtlas) -> wgpu::BindGroup {
@@ -522,9 +578,12 @@ pub struct GpuRenderer {
     globals_buf: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     rect_pipeline: wgpu::RenderPipeline,
+    cursor_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
     rect_buf: wgpu::Buffer,
     rect_cap: usize,
+    cursor_buf: wgpu::Buffer,
+    cursor_cap: usize,
     glyph_buf: wgpu::Buffer,
     glyph_cap: usize,
     timestamps: Option<Timestamps>,
@@ -721,7 +780,7 @@ impl GpuRenderer {
             }],
         });
 
-        let (rect_pipeline, glyph_pipeline) = shared.pipelines_for_format(format);
+        let (rect_pipeline, cursor_pipeline, glyph_pipeline) = shared.pipelines_for_format(format);
 
         // Start instance buffers compact so many idle or small panes stay lean;
         // `render()` grows them exponentially on demand.
@@ -729,6 +788,14 @@ impl GpuRenderer {
         let rect_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nd7-rect-instances"),
             size: (rect_cap * std::mem::size_of::<RectInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let cursor_cap = 8usize;
+        let cursor_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nd7-cursor-instances"),
+            size: (cursor_cap * std::mem::size_of::<CursorQuadInstance>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -754,9 +821,12 @@ impl GpuRenderer {
             globals_buf,
             globals_bind_group,
             rect_pipeline,
+            cursor_pipeline,
             glyph_pipeline,
             rect_buf,
             rect_cap,
+            cursor_buf,
+            cursor_cap,
             glyph_buf,
             glyph_cap,
             timestamps,
@@ -826,6 +896,23 @@ impl GpuRenderer {
             self.shared
                 .queue
                 .write_buffer(&self.rect_buf, 0, bytemuck::cast_slice(&scene.rects));
+        }
+
+        if scene.cursor_quads.len() > self.cursor_cap {
+            self.cursor_cap = scene.cursor_quads.len().next_power_of_two();
+            self.cursor_buf = self.shared.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nd7-cursor-instances"),
+                size: (self.cursor_cap * std::mem::size_of::<CursorQuadInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !scene.cursor_quads.is_empty() {
+            self.shared.queue.write_buffer(
+                &self.cursor_buf,
+                0,
+                bytemuck::cast_slice(&scene.cursor_quads),
+            );
         }
 
         if scene.glyphs.len() > self.glyph_cap {
@@ -1027,6 +1114,13 @@ impl GpuRenderer {
             pass.set_bind_group(0, &self.globals_bind_group, &[]);
             pass.set_vertex_buffer(0, self.rect_buf.slice(..));
             pass.draw(0..6, 0..(scene.rects.len() as u32));
+        }
+
+        if !scene.cursor_quads.is_empty() {
+            pass.set_pipeline(&self.cursor_pipeline);
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.cursor_buf.slice(..));
+            pass.draw(0..6, 0..(scene.cursor_quads.len() as u32));
         }
 
         if !scene.glyphs.is_empty() {

@@ -12,6 +12,7 @@ use nd7term::render::{RenderCursorStyle, RenderCursorViewport, RenderDirty};
 use nd7term::{RenderState, Rgb};
 
 use crate::atlas::{AtlasKind, CachedGlyph, GlyphAtlas};
+use crate::cursor_anim::{CursorQuadInstance, CursorTarget};
 use crate::font::{CellMetrics, FontEngine, FontStyle};
 use crate::layout::{
     LayoutEngine, RowBidiMap, RowLayout, paragraph_bounds, row_bidi_map, row_is_fast_ltr,
@@ -155,6 +156,17 @@ struct RowMeta {
     glyph_range: std::ops::Range<usize>,
 }
 
+/// Controls whether [`Scene`] emits static cursor rects into `rects` or leaves
+/// cursor rendering to [`Scene::cursor_quads`] driven by [`crate::cursor_anim::CursorAnimator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorRenderMode {
+    /// Emit static cursor rectangles in `Scene::rects` (default, pixel-identical to legacy path).
+    Static,
+    /// Omit static cursor rectangles; cursor geometry is supplied externally in `Scene::cursor_quads`.
+    /// `invert_block_cursor` controls whether the target block-cursor cell inverts its glyph color.
+    External { invert_block_cursor: bool },
+}
+
 /// Reusable CPU-side scene buffers ready for upload to `wgpu`.
 pub struct Scene {
     /// Linear premultiplied RGBA clear color (default terminal background * opacity).
@@ -165,6 +177,8 @@ pub struct Scene {
     /// ASCII operator runs when supported by the primary font face.
     ligatures: bool,
     pub rects: Vec<RectInstance>,
+    /// Animated cursor / smear / comet quads rendered in Pass 1b (between rects and glyphs).
+    pub cursor_quads: Vec<CursorQuadInstance>,
     pub glyphs: Vec<GlyphInstance>,
     /// Previous frame's flat buffers, swapped in on partial updates so clean rows
     /// copy directly from contiguous slices without per-row heap vectors or double
@@ -186,7 +200,14 @@ pub struct Scene {
     cache_translucent: bool,
     cache_ligatures: bool,
     cache_assembled: bool,
-    cache_cursor: (Option<RenderCursorViewport>, RenderCursorStyle, Rgb),
+    cache_cursor: (
+        Option<RenderCursorViewport>,
+        RenderCursorStyle,
+        Rgb,
+        CursorRenderMode,
+    ),
+    /// Resolved visual cursor target from the most recent `build*` call.
+    last_cursor_target: Option<CursorTarget>,
     /// Length of `self.rects` right after `build()` completes (before ephemeral
     /// search/hover-link overlay rects are appended).
     base_rects_len: usize,
@@ -205,6 +226,7 @@ impl Scene {
             background_opacity: 1.0,
             ligatures: true,
             rects: Vec::with_capacity(256),
+            cursor_quads: Vec::with_capacity(4),
             glyphs: Vec::with_capacity(2048),
             prev_rects: Vec::new(),
             prev_glyphs: Vec::new(),
@@ -222,7 +244,13 @@ impl Scene {
             cache_translucent: false,
             cache_ligatures: false,
             cache_assembled: false,
-            cache_cursor: (None, RenderCursorStyle::Block, Rgb::new(0, 0, 0)),
+            cache_cursor: (
+                None,
+                RenderCursorStyle::Block,
+                Rgb::new(0, 0, 0),
+                CursorRenderMode::Static,
+            ),
+            last_cursor_target: None,
             base_rects_len: 0,
         }
     }
@@ -268,7 +296,7 @@ impl Scene {
     }
 
     /// Rebuild `rects` and `glyphs` from `state` using `fonts` and `atlas`,
-    /// reusing cached primitives for clean rows.
+    /// reusing cached primitives for clean rows (static cursor mode).
     pub fn build(
         &mut self,
         state: &RenderState,
@@ -277,6 +305,27 @@ impl Scene {
         focused: bool,
         padding: (f32, f32),
     ) {
+        let _ = self.build_with_cursor_mode(
+            state,
+            fonts,
+            atlas,
+            focused,
+            padding,
+            CursorRenderMode::Static,
+        );
+    }
+
+    /// Rebuild `rects` and `glyphs` from `state` with explicit [`CursorRenderMode`],
+    /// returning the resolved visual [`CursorTarget`] (or `None` when hidden/offscreen).
+    pub fn build_with_cursor_mode(
+        &mut self,
+        state: &RenderState,
+        fonts: &mut FontEngine,
+        atlas: &mut GlyphAtlas,
+        focused: bool,
+        padding: (f32, f32),
+        cursor_mode: CursorRenderMode,
+    ) -> Option<CursorTarget> {
         let colors = state.colors();
         let default_bg = colors.background;
         let default_fg = colors.foreground;
@@ -299,9 +348,11 @@ impl Scene {
         let all_rows = state.row_data();
         if overscan_above >= all_rows.len() {
             self.rects.clear();
+            self.cursor_quads.clear();
             self.glyphs.clear();
             self.cache_assembled = false;
-            return;
+            self.last_cursor_target = None;
+            return None;
         }
         let rows = &all_rows[overscan_above..(overscan_above + vp_rows).min(all_rows.len())];
 
@@ -358,8 +409,14 @@ impl Scene {
         }
 
         let resolved_cursor = cursor_vp.and_then(|cv| resolve_cursor_span(rows, cv, vp_cols));
+        let invert_block_cursor = match cursor_mode {
+            CursorRenderMode::Static => true,
+            CursorRenderMode::External {
+                invert_block_cursor,
+            } => invert_block_cursor,
+        };
         let wanted_block_col = |r: usize| -> Option<u16> {
-            if effective_cursor_style == RenderCursorStyle::Block {
+            if invert_block_cursor && effective_cursor_style == RenderCursorStyle::Block {
                 resolved_cursor
                     .filter(|&(row, _, _)| row == r)
                     .map(|(_, head_col, _)| head_col)
@@ -368,7 +425,7 @@ impl Scene {
             }
         };
 
-        let cur_key = (cursor_vp, effective_cursor_style, cursor_rgb);
+        let cur_key = (cursor_vp, effective_cursor_style, cursor_rgb, cursor_mode);
 
         // O(rows) early exit when zero rows changed and cursor is unchanged.
         // Checked BEFORE `row_is_fast_ltr` so unchanged ASCII screens do zero cell scanning.
@@ -384,7 +441,10 @@ impl Scene {
             });
             if !any_row_changed && self.cache_cursor == cur_key {
                 self.rects.truncate(self.base_rects_len);
-                return;
+                if matches!(cursor_mode, CursorRenderMode::Static) {
+                    self.cursor_quads.clear();
+                }
+                return self.last_cursor_target;
             }
         }
 
@@ -504,7 +564,8 @@ impl Scene {
                         rm.glyph_range = g0..self.glyphs.len();
                     }
                 } else {
-                    let block_cursor_row_col = if effective_cursor_style == RenderCursorStyle::Block
+                    let block_cursor_row_col = if invert_block_cursor
+                        && effective_cursor_style == RenderCursorStyle::Block
                     {
                         resolved_cursor.map(|(r, head_col, _)| (r, head_col))
                     } else {
@@ -575,7 +636,7 @@ impl Scene {
         // 4. Cursor geometry (drawn after cell backgrounds; block cursor sits behind glyphs
         // because rects render in Pass 1 and glyphs render in Pass 2). Uses the already-built
         // `row_layouts[row].bidi` so we do not re-run UAX #9 bidi for the cursor row.
-        if let Some((row, head_col, wide)) = resolved_cursor {
+        let cursor_target = resolved_cursor.map(|(row, head_col, wide)| {
             let bidi = &self.row_layouts[row].bidi;
             let vis_col = if wide {
                 bidi.logical_to_visual(head_col)
@@ -583,30 +644,67 @@ impl Scene {
             } else {
                 bidi.logical_to_visual(head_col)
             };
-            let x = padding.0 + f32::from(vis_col) * cw;
-            let y = padding.1 + (row as f32) * ch;
-            let w = cw * if wide { 2.0 } else { 1.0 };
+            let cell_x = padding.0 + f32::from(vis_col) * cw;
+            let cell_y = padding.1 + (row as f32) * ch;
+            let span_w = cw * if wide { 2.0 } else { 1.0 };
             let col_lin = rgb_to_linear(cursor_rgb, 1.0);
             let stroke = metrics.scale_factor.max(1.0).round();
+            let (sx, sy, sw, sh) = CursorTarget::shape_rect(
+                cell_x,
+                cell_y,
+                span_w,
+                cw,
+                ch,
+                stroke,
+                effective_cursor_style,
+            );
+            CursorTarget {
+                col: vis_col,
+                row: row as u16,
+                x: sx,
+                y: sy,
+                w: sw,
+                h: sh,
+                style: effective_cursor_style,
+                color: col_lin,
+            }
+        });
 
-            match effective_cursor_style {
-                RenderCursorStyle::Block => {
-                    push_rect(&mut self.rects, x, y, w, ch, col_lin);
-                }
-                RenderCursorStyle::Bar => {
-                    push_rect(&mut self.rects, x, y, (stroke * 2.0).min(cw), ch, col_lin);
-                }
-                RenderCursorStyle::Underline => {
-                    let h = (stroke * 2.0).min(ch);
-                    push_rect(&mut self.rects, x, y + ch - h, w, h, col_lin);
-                }
-                RenderCursorStyle::BlockHollow => {
-                    push_rect(&mut self.rects, x, y, w, stroke, col_lin);
-                    push_rect(&mut self.rects, x, y + ch - stroke, w, stroke, col_lin);
-                    push_rect(&mut self.rects, x, y, stroke, ch, col_lin);
-                    push_rect(&mut self.rects, x + w - stroke, y, stroke, ch, col_lin);
+        match cursor_mode {
+            CursorRenderMode::Static => {
+                self.cursor_quads.clear();
+                if let Some(t) = cursor_target {
+                    let stroke = metrics.scale_factor.max(1.0).round();
+                    match t.style {
+                        RenderCursorStyle::Block
+                        | RenderCursorStyle::Bar
+                        | RenderCursorStyle::Underline => {
+                            push_rect(&mut self.rects, t.x, t.y, t.w, t.h, t.color);
+                        }
+                        RenderCursorStyle::BlockHollow => {
+                            push_rect(&mut self.rects, t.x, t.y, t.w, stroke, t.color);
+                            push_rect(
+                                &mut self.rects,
+                                t.x,
+                                t.y + t.h - stroke,
+                                t.w,
+                                stroke,
+                                t.color,
+                            );
+                            push_rect(&mut self.rects, t.x, t.y, stroke, t.h, t.color);
+                            push_rect(
+                                &mut self.rects,
+                                t.x + t.w - stroke,
+                                t.y,
+                                stroke,
+                                t.h,
+                                t.color,
+                            );
+                        }
+                    }
                 }
             }
+            CursorRenderMode::External { .. } => {}
         }
 
         self.cache_state_ptr = state_ptr;
@@ -621,7 +719,9 @@ impl Scene {
         self.cache_ligatures = active_ligatures;
         self.cache_assembled = true;
         self.cache_cursor = cur_key;
+        self.last_cursor_target = cursor_target;
         self.base_rects_len = self.rects.len();
+        cursor_target
     }
 
     /// Replaces ephemeral overlay rects (search match highlights and hovered
