@@ -305,7 +305,7 @@ fn spawn_raw(path: &str, program: &str, args: impl Iterator<Item = String>) -> R
     let home = param(nd7_core::session::home()?)?;
     let params = [("PROJ", &*proj), ("TMP", &*tmp), ("HOME", &*home)];
     Ok(
-        nd7_core::sandbox::spawn_with_profile(&profile, program, &params)
+        nd7_core::sandbox::spawn_with_profile(&profile, program, &params)?
             .args(args)
             .status()?,
     )
@@ -358,7 +358,7 @@ fn spawn(program: &str, args: impl Iterator<Item = String>) -> Result<ExitStatus
         hooks_note(agent, &policy.home, &nd7)
     );
 
-    let mut cmd = nd7_core::sandbox::spawn_with_profile(&policy.render_floor(), program, &[]);
+    let mut cmd = nd7_core::sandbox::spawn_with_profile(&policy.render_floor(), program, &[])?;
     // The hook nd7 installs runs for every session the agent starts, so it
     // needs to know which of them are nd7's.
     cmd.env("ND7_SESSION", std::process::id().to_string());

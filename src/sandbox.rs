@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -59,17 +60,40 @@ const MAX_PARAMS: usize = 8;
 /// exec, so `program` and everything it spawns run inside it. `params` fill
 /// the profile's `(param "NAME")` references.
 ///
-/// # Panics
-///
-/// If more than `MAX_PARAMS` parameters are given, or if any string contains
-/// an interior NULL.
-pub fn spawn_with_profile(profile: &str, program: &str, params: &[(&str, &str)]) -> Command {
-    assert!(params.len() <= MAX_PARAMS);
-    let profile = CString::new(profile).unwrap();
-    let owned: Vec<CString> = params
-        .iter()
-        .flat_map(|(k, v)| [CString::new(*k).unwrap(), CString::new(*v).unwrap()])
-        .collect();
+/// Returns `InvalidInput` if more than `MAX_PARAMS` parameters are given or if
+/// any string contains an interior NUL byte.
+pub fn spawn_with_profile(
+    profile: &str,
+    program: &str,
+    params: &[(&str, &str)],
+) -> io::Result<Command> {
+    if params.len() > MAX_PARAMS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("too many sandbox parameters ({} > {MAX_PARAMS})", params.len()),
+        ));
+    }
+    let profile = CString::new(profile).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sandbox profile contains interior NUL byte: {e}"),
+        )
+    })?;
+    let mut owned = Vec::with_capacity(params.len() * 2);
+    for (k, v) in params {
+        owned.push(CString::new(*k).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("sandbox parameter key contains interior NUL byte: {e}"),
+            )
+        })?);
+        owned.push(CString::new(*v).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("sandbox parameter value contains interior NUL byte: {e}"),
+            )
+        })?);
+    }
 
     let mut cmd = Command::new(program);
     unsafe {
@@ -80,14 +104,36 @@ pub fn spawn_with_profile(profile: &str, program: &str, params: &[(&str, &str)])
             for (slot, s) in ptrs.iter_mut().zip(&owned) {
                 *slot = s.as_ptr();
             }
-            apply(&profile, &ptrs).map_err(std::io::Error::other)
+            apply(&profile, &ptrs).map_err(io::Error::other)
         });
     }
-    cmd
+    Ok(cmd)
 }
 
 /// Applies `profile` to the calling process. Irreversible.
 pub fn apply_to_self(profile: &str) -> Result<(), String> {
     let profile = CString::new(profile).map_err(|e| e.to_string())?;
     apply(&profile, &[std::ptr::null()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_with_profile_rejects_nul_bytes_without_panicking() {
+        let err = spawn_with_profile("(version 1)\0(allow default)", "/usr/bin/true", &[])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = spawn_with_profile("(version 1)", "/usr/bin/true", &[("K\0", "V")]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = spawn_with_profile("(version 1)", "/usr/bin/true", &[("K", "V\0")]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let too_many = vec![("K", "V"); MAX_PARAMS + 1];
+        let err = spawn_with_profile("(version 1)", "/usr/bin/true", &too_many).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }

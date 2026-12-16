@@ -44,6 +44,21 @@ pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 pub const DEFAULT_COLS: u16 = 80;
 /// Default initial PTY height.
 pub const DEFAULT_ROWS: u16 = 24;
+/// Maximum allowed terminal width in columns (prevents grid OOM).
+pub const MAX_COLS: u16 = 1024;
+/// Maximum allowed terminal height in rows (prevents grid OOM).
+pub const MAX_ROWS: u16 = 512;
+/// Maximum allowed total cells (`cols * rows <= 262_144`, prevents grid OOM).
+pub const MAX_TERMINAL_CELLS: u32 = 262_144;
+
+/// Clamps `(cols, rows)` into `1..=MAX_COLS`, `1..=MAX_ROWS` and ensures
+/// `u32::from(cols) * u32::from(rows) <= MAX_TERMINAL_CELLS`.
+pub fn clamp_terminal_dims(cols: u16, rows: u16) -> (u16, u16) {
+    let cols = cols.clamp(1, MAX_COLS);
+    let max_rows_for_cols = (MAX_TERMINAL_CELLS / u32::from(cols)).min(u32::from(MAX_ROWS)) as u16;
+    let rows = rows.clamp(1, max_rows_for_cols.max(1));
+    (cols, rows)
+}
 /// PTY read buffer size tuned for batched streaming with minimal syscalls.
 const PTY_READ_BUF_BYTES: usize = 64 * 1024;
 /// Broadcast channel capacity (number of batched chunks per attached subscriber).
@@ -189,6 +204,7 @@ pub struct SpawnSpec {
     pub env: BTreeMap<String, String>,
     pub home: PathBuf,
     pub run_dir: PathBuf,
+    pub state_dir: PathBuf,
     pub owner_sock: PathBuf,
     pub block_sock: PathBuf,
     pub token: String,
@@ -233,8 +249,7 @@ impl BlockRuntime {
         on_exit: OnExitCallback,
         on_status: OnStatusCallback,
     ) -> io::Result<Self> {
-        let cols = spec.cols.max(1);
-        let rows = spec.rows.max(1);
+        let (cols, rows) = clamp_terminal_dims(spec.cols, spec.rows);
 
         let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
         let stdin_fd = dup_inheritable(slave_fd.as_raw_fd())?;
@@ -510,8 +525,7 @@ impl BlockRuntime {
 
     /// Resizes both the kernel PTY (`TIOCSWINSZ`) and `nd7term::Terminal`.
     pub fn resize(&self, cols: u16, rows: u16, cell_px: Option<(u32, u32)>) -> io::Result<()> {
-        let cols = cols.max(1);
-        let rows = rows.max(1);
+        let (cols, rows) = clamp_terminal_dims(cols, rows);
         let (xpixel, ypixel) = match cell_px {
             Some((cw, ch)) => (
                 (u32::from(cols).saturating_mul(cw)).min(u32::from(u16::MAX)) as u16,
@@ -969,6 +983,8 @@ fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, bool, 
     let nd7_dir = nd7_core::policy::canonical_or_join(&spec.home.join(".nd7"));
     let owner_sock = nd7_core::policy::canonical_or_join(&spec.owner_sock);
     let run_dir = nd7_core::policy::canonical_or_join(&spec.run_dir);
+    let state_dir = nd7_core::policy::canonical_or_join(&spec.state_dir);
+    let aim_config_dir = nd7_core::policy::canonical_or_join(&spec.home.join(".config/aim"));
     let nd7_exec = spec
         .nd7_exec_bin
         .as_deref()
@@ -977,12 +993,14 @@ fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, bool, 
         &nd7_dir,
         &owner_sock,
         &run_dir,
+        &state_dir,
+        &aim_config_dir,
         nd7_exec.as_deref(),
         &spec.sandbox_policy,
     );
     let hash = nd7_core::policy::profile_hash(&profile);
     Ok((
-        nd7_core::sandbox::spawn_with_profile(&profile, program, &[]),
+        nd7_core::sandbox::spawn_with_profile(&profile, program, &[])?,
         true,
         hash,
     ))
@@ -1130,6 +1148,7 @@ mod tests {
             env: BTreeMap::new(),
             home: dir.clone(),
             run_dir: dir.clone(),
+            state_dir: dir.clone(),
             owner_sock: dir.join("owner.sock"),
             block_sock: dir.join("aimd.sock"),
             token: "00".repeat(32),

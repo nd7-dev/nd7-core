@@ -292,12 +292,16 @@ pub fn render_block_profile_for_daemon(
     nd7_dir: &Path,
     owner_sock: &Path,
     run_dir: &Path,
+    state_dir: &Path,
+    aim_config_dir: &Path,
     nd7_exec: Option<&Path>,
 ) -> String {
     render_block_profile_with_overrides(
         nd7_dir,
         owner_sock,
         run_dir,
+        state_dir,
+        aim_config_dir,
         nd7_exec,
         &SandboxPolicyOverrides::default(),
     )
@@ -305,12 +309,15 @@ pub fn render_block_profile_for_daemon(
 
 /// Renders the Seatbelt profile for a sandboxed `aimd` block with optional
 /// user-configured policy overrides. The immutable denies (`owner.sock`,
-/// `~/.nd7`, `run_dir/blocks`, `run_dir/once`) are always emitted last so no
-/// user override can weaken the daemon control boundary.
+/// `~/.nd7`, `state_dir`, `~/.config/aim`, `run_dir/blocks`, `run_dir/once`,
+/// and daemon audit/snapshot/vault reads) are always emitted last so no user
+/// override can weaken the daemon control boundary.
 pub fn render_block_profile_with_overrides(
     nd7_dir: &Path,
     owner_sock: &Path,
     run_dir: &Path,
+    state_dir: &Path,
+    aim_config_dir: &Path,
     nd7_exec: Option<&Path>,
     overrides: &SandboxPolicyOverrides,
 ) -> String {
@@ -340,19 +347,26 @@ pub fn render_block_profile_with_overrides(
         "(deny network-outbound (literal {}))\n",
         sbpl_string(owner_sock)
     ));
-    if run_dir.starts_with(nd7_dir) {
-        out.push_str(&format!(
-            "(deny {WRITE_OPS} (subpath {}))\n",
-            sbpl_string(nd7_dir)
-        ));
-    } else {
-        out.push_str(&format!(
-            "(deny {WRITE_OPS} (subpath {}) (subpath {}) (subpath {}))\n",
-            sbpl_string(nd7_dir),
-            sbpl_string(&run_dir.join("blocks")),
-            sbpl_string(&run_dir.join("once")),
-        ));
+    let mut immutable_write_denies: Vec<PathBuf> = vec![
+        nd7_dir.to_path_buf(),
+        state_dir.to_path_buf(),
+        aim_config_dir.to_path_buf(),
+    ];
+    if !run_dir.starts_with(nd7_dir) {
+        immutable_write_denies.push(run_dir.join("blocks"));
+        immutable_write_denies.push(run_dir.join("once"));
     }
+    out.push_str(&format!("(deny {WRITE_OPS}"));
+    for p in &immutable_write_denies {
+        out.push_str(&format!(" (subpath {})", sbpl_string(p)));
+    }
+    out.push_str(")\n");
+    out.push_str(&format!(
+        "(deny file-read* file-read-data file-read-metadata file-read-xattr (subpath {vault}) (subpath {snapshots}) (require-all (subpath {sessions}) (regex #\"/aimd-[^/]+(/|$)\")))\n",
+        vault = sbpl_string(&state_dir.join("vault")),
+        snapshots = sbpl_string(&state_dir.join("snapshots")),
+        sessions = sbpl_string(&state_dir.join("sessions")),
+    ));
     out
 }
 
@@ -414,10 +428,11 @@ impl BlockCommandPolicy {
             ));
         }
         out.push_str(&format!(
-            "(deny {WRITE_OPS} (subpath {ssh}) (subpath {aws}) (subpath {gnupg}))\n",
+            "(deny {WRITE_OPS} (subpath {ssh}) (subpath {aws}) (subpath {gnupg}) (subpath {aim_cfg}))\n",
             ssh = sbpl_string(&self.home.join(".ssh")),
             aws = sbpl_string(&self.home.join(".aws")),
             gnupg = sbpl_string(&self.home.join(".gnupg")),
+            aim_cfg = sbpl_string(&self.home.join(".config/aim")),
         ));
         out.push_str(&base.deny_agent_config());
         out
@@ -537,6 +552,10 @@ pub fn immutable_floor_denial(
         (
             &home.join(".nd7"),
             "~/.nd7 is protected by the immutable floor",
+        ),
+        (
+            &home.join(".config/aim"),
+            "~/.config/aim is protected by the immutable floor",
         ),
         (
             &default_state,
@@ -912,7 +931,7 @@ mod tests {
         // Ancestor of home (e.g. `root`) must also be denied!
         assert!(immutable_floor_denial(&root, &home, &state, &run_dir).is_some());
 
-        // BlockCommandPolicy must explicitly deny writes to ~/.ssh, ~/.aws, and ~/.gnupg.
+        // BlockCommandPolicy must explicitly deny writes to ~/.ssh, ~/.aws, ~/.gnupg, and ~/.config/aim.
         let bcp = BlockCommandPolicy {
             project: root.join("workspace"),
             home: home.clone(),
@@ -925,10 +944,11 @@ mod tests {
         };
         let rendered = bcp.render();
         assert!(rendered.contains(&format!(
-            "(deny {WRITE_OPS} (subpath {}) (subpath {}) (subpath {}))",
+            "(deny {WRITE_OPS} (subpath {}) (subpath {}) (subpath {}) (subpath {}))",
             sbpl_string(&home.join(".ssh")),
             sbpl_string(&home.join(".aws")),
             sbpl_string(&home.join(".gnupg")),
+            sbpl_string(&home.join(".config/aim")),
         )));
 
         // Symlink resolving to ~/.claude/settings.json is also denied.
@@ -951,6 +971,8 @@ mod tests {
         let nd7_dir = PathBuf::from("/Users/tester/.nd7");
         let run_dir = nd7_dir.join("run");
         let owner_sock = run_dir.join("owner.sock");
+        let state_dir = PathBuf::from("/Users/tester/.local/state/nd7");
+        let aim_config_dir = PathBuf::from("/Users/tester/.config/aim");
         let overrides = SandboxPolicyOverrides {
             allow_write_paths: vec![PathBuf::from("/Users/tester/scratch")],
             deny_write_paths: vec![PathBuf::from("/Users/tester/.aws")],
@@ -958,16 +980,30 @@ mod tests {
             allow_keychain: false,
             allow_ssh_agent: false,
         };
-        let profile =
-            render_block_profile_with_overrides(&nd7_dir, &owner_sock, &run_dir, None, &overrides);
+        let profile = render_block_profile_with_overrides(
+            &nd7_dir,
+            &owner_sock,
+            &run_dir,
+            &state_dir,
+            &aim_config_dir,
+            None,
+            &overrides,
+        );
         assert!(profile.contains("(deny network-outbound (remote ip))"));
         assert!(profile.contains("Library/Keychains"));
         assert!(profile.contains("/Users/tester/.aws"));
+        assert!(profile.contains("/Users/tester/.local/state/nd7"));
+        assert!(profile.contains("/Users/tester/.config/aim"));
+        assert!(profile.contains("aimd-[^/]+"));
         // Immutable floor denies must come AFTER user overrides (Seatbelt last-match-wins).
         let custom_pos = profile.find("/Users/tester/.aws").unwrap();
         let nd7_deny_pos = profile.find("/Users/tester/.nd7").unwrap();
+        let state_deny_pos = profile.find("/Users/tester/.local/state/nd7").unwrap();
+        let aim_cfg_deny_pos = profile.find("/Users/tester/.config/aim").unwrap();
         let owner_sock_pos = profile.find("owner.sock").unwrap();
         assert!(nd7_deny_pos > custom_pos);
+        assert!(state_deny_pos > custom_pos);
+        assert!(aim_cfg_deny_pos > custom_pos);
         assert!(owner_sock_pos > custom_pos);
     }
 
@@ -997,6 +1033,7 @@ mod tests {
         /// program can still start, or this fails.
         fn compiles(profile: &str) {
             let status = crate::sandbox::spawn_with_profile(profile, "/usr/bin/true", &[])
+                .expect("valid profile CString")
                 .status()
                 .unwrap_or_else(|e| panic!("{e}\n{profile}"));
             assert!(status.success(), "{profile}");
@@ -1006,6 +1043,7 @@ mod tests {
         /// than part of the script, so awkward paths stay data.
         fn write_probe(profile: &str, target: &Path) -> Output {
             crate::sandbox::spawn_with_profile(profile, "/bin/sh", &[])
+                .expect("valid profile CString")
                 .args(["-c", r#"echo x > "$1""#, "_", &target.to_string_lossy()])
                 .output()
                 .unwrap()
@@ -1015,6 +1053,7 @@ mod tests {
         /// for the same reason as in [`write_probe`].
         fn read_probe(profile: &str, target: &Path) -> Output {
             crate::sandbox::spawn_with_profile(profile, "/bin/sh", &[])
+                .expect("valid profile CString")
                 .args(["-c", r#"cat "$1""#, "_", &target.to_string_lossy()])
                 .output()
                 .unwrap()
@@ -1069,6 +1108,7 @@ mod tests {
         /// Whether `nc -U path` connects under `profile`.
         fn connects(profile: &str, path: &Path) -> bool {
             crate::sandbox::spawn_with_profile(profile, "/usr/bin/nc", &[])
+                .expect("valid profile CString")
                 .arg("-U")
                 .arg(path)
                 .stdin(Stdio::null())
@@ -1288,6 +1328,7 @@ mod tests {
             assert_denied(&profile, &root.join(".nd7/probe"));
             assert_denied(&profile, &run_dir.join("probe"));
             let unlink = crate::sandbox::spawn_with_profile(&profile, "/bin/sh", &[])
+                .expect("valid profile CString")
                 .args(["-c", r#"rm "$1""#, "_", &existing.to_string_lossy()])
                 .output()
                 .unwrap();
@@ -1298,6 +1339,7 @@ mod tests {
             assert!(!connects(&profile, &owner_sock));
             assert!(connects(&profile, &block_sock));
             let grandchild = crate::sandbox::spawn_with_profile(&profile, "/bin/sh", &[])
+                .expect("valid profile CString")
                 .args([
                     "-c",
                     r#"/bin/sh -c '/usr/bin/nc -U "$1" </dev/null' _ "$1""#,

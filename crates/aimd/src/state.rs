@@ -42,7 +42,10 @@ use crate::{
         ConsumedOnceBlockGrant, PermissionStore, now_ms, remove_pid_marker,
         write_block_policy_files,
     },
-    pty::{BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, SpawnSpec},
+    pty::{
+        BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, MAX_COLS, MAX_ROWS,
+        MAX_TERMINAL_CELLS, SpawnSpec, clamp_terminal_dims,
+    },
     remote::{RemoteHub, quic::QuicServerManager},
     snapshot::{
         PersistedBlock, PersistedSession, PersistedState, PersistedWindow, RestorePolicy,
@@ -88,6 +91,8 @@ struct BlockEntry {
     runtime: Arc<BlockRuntime>,
     /// Original owner-supplied sandbox policy overrides (persisted for session restore).
     sandbox_policy: Option<SandboxPolicySpec>,
+    /// True only when the owner explicitly created/respawned this block with `--no-sandbox`.
+    explicit_no_sandbox: bool,
     /// Allowlisted non-secret launcher env vars (e.g. `CLAUDE_CONFIG_DIR`) for restore.
     safe_env: BTreeMap<String, String>,
     attention_state: AgentAttentionState,
@@ -296,6 +301,17 @@ impl InnerState {
         None
     }
 
+    fn find_block_sandbox_policy(&self, block_id: BlockId) -> Option<SandboxPolicySpec> {
+        for s in &self.sessions {
+            for w in &s.windows {
+                if let Some(b) = w.blocks.get(&block_id) {
+                    return b.sandbox_policy.clone();
+                }
+            }
+        }
+        None
+    }
+
     fn has_capability(&self, principal: Principal, target: BlockId, cap: Capability) -> bool {
         match principal {
             Principal::Owner => true,
@@ -438,6 +454,144 @@ fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
+fn is_safe_policy_path(raw: &str) -> bool {
+    !raw.contains('\0') && !raw.chars().any(|c| c.is_control())
+}
+
+fn validate_sandbox_policy_paths(policy: &Option<SandboxPolicySpec>) -> Result<(), RpcError> {
+    let Some(spec) = policy else {
+        return Ok(());
+    };
+    for p in spec
+        .allow_write_paths
+        .iter()
+        .chain(spec.deny_write_paths.iter())
+    {
+        if !is_safe_policy_path(p) {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "sandbox_policy paths must not contain NUL or control characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_sandbox_policy_spec(spec: SandboxPolicySpec) -> SandboxPolicySpec {
+    SandboxPolicySpec {
+        allow_write_paths: spec
+            .allow_write_paths
+            .into_iter()
+            .filter(|p| is_safe_policy_path(p))
+            .collect(),
+        deny_write_paths: spec
+            .deny_write_paths
+            .into_iter()
+            .filter(|p| is_safe_policy_path(p))
+            .collect(),
+        allow_network: spec.allow_network,
+        allow_keychain: spec.allow_keychain,
+        allow_ssh_agent: spec.allow_ssh_agent,
+    }
+}
+
+/// Monotonically intersects/tightens `base` with `requested` so a sandboxed
+/// block spawning or respawning a child can never widen network, keychain,
+/// ssh-agent, or write access beyond its own effective policy.
+pub(crate) fn tighten_sandbox_policy(
+    base: Option<SandboxPolicySpec>,
+    requested: Option<SandboxPolicySpec>,
+    home: &Path,
+) -> Option<SandboxPolicySpec> {
+    match (base, requested) {
+        (None, None) => None,
+        (Some(b), None) => Some(sanitize_sandbox_policy_spec(b)),
+        (base_opt, Some(req)) => {
+            let b = base_opt.map(sanitize_sandbox_policy_spec).unwrap_or_default();
+            let req = sanitize_sandbox_policy_spec(req);
+            let allow_network =
+                Some(b.allow_network.unwrap_or(true) && req.allow_network.unwrap_or(true));
+            let allow_keychain =
+                Some(b.allow_keychain.unwrap_or(true) && req.allow_keychain.unwrap_or(true));
+            let allow_ssh_agent =
+                Some(b.allow_ssh_agent.unwrap_or(true) && req.allow_ssh_agent.unwrap_or(true));
+
+            let mut deny_seen = BTreeSet::new();
+            let mut deny_write_paths = Vec::new();
+            for p in b.deny_write_paths.into_iter().chain(req.deny_write_paths) {
+                let trimmed = p.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let canon = nd7_core::policy::canonical_or_join(&expand_tilde(trimmed, home));
+                if deny_seen.insert(canon.clone()) {
+                    deny_write_paths.push(canon.to_string_lossy().into_owned());
+                }
+            }
+
+            let base_allowed: Vec<PathBuf> = b
+                .allow_write_paths
+                .iter()
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .map(|p| nd7_core::policy::canonical_or_join(&expand_tilde(p, home)))
+                .collect();
+            let mut allow_seen = BTreeSet::new();
+            let mut allow_write_paths = Vec::new();
+            for p in &req.allow_write_paths {
+                let trimmed = p.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let canon = nd7_core::policy::canonical_or_join(&expand_tilde(trimmed, home));
+                if base_allowed.iter().any(|allowed| canon.starts_with(allowed))
+                    && allow_seen.insert(canon.clone())
+                {
+                    allow_write_paths.push(canon.to_string_lossy().into_owned());
+                }
+            }
+
+            Some(SandboxPolicySpec {
+                allow_write_paths,
+                deny_write_paths,
+                allow_network,
+                allow_keychain,
+                allow_ssh_agent,
+            })
+        }
+    }
+}
+
+fn validate_terminal_dims(cols: Option<u16>, rows: Option<u16>) -> Result<(), RpcError> {
+    if let Some(c) = cols
+        && c > MAX_COLS
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("cols {c} exceeds maximum allowed width ({MAX_COLS})"),
+        ));
+    }
+    if let Some(r) = rows
+        && r > MAX_ROWS
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("rows {r} exceeds maximum allowed height ({MAX_ROWS})"),
+        ));
+    }
+    let eff_cols = cols.unwrap_or(DEFAULT_COLS).max(1);
+    let eff_rows = rows.unwrap_or(DEFAULT_ROWS).max(1);
+    if u32::from(eff_cols).saturating_mul(u32::from(eff_rows)) > MAX_TERMINAL_CELLS {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "terminal grid {eff_cols}x{eff_rows} exceeds maximum allowed cells ({MAX_TERMINAL_CELLS})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_sandbox_overrides(
     spec: Option<nd7_proto::methods::SandboxPolicySpec>,
     home: &Path,
@@ -449,6 +603,7 @@ fn resolve_sandbox_overrides(
         allow_write_paths: spec
             .allow_write_paths
             .iter()
+            .filter(|p| is_safe_policy_path(p))
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .map(|p| nd7_core::policy::canonical_or_join(&expand_tilde(p, home)))
@@ -456,6 +611,7 @@ fn resolve_sandbox_overrides(
         deny_write_paths: spec
             .deny_write_paths
             .iter()
+            .filter(|p| is_safe_policy_path(p))
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .map(|p| nd7_core::policy::canonical_or_join(&expand_tilde(p, home)))
@@ -470,13 +626,13 @@ fn check_sandbox_policy(
     principal: Principal,
     policy: &Option<nd7_proto::methods::SandboxPolicySpec>,
 ) -> Result<(), RpcError> {
-    if policy.is_some() && principal != Principal::Owner {
+    if matches!(principal, Principal::ApproveDelegate(_)) {
         return Err(RpcError::new(
             ErrorCode::PermissionDenied,
-            "sandbox_policy overrides are restricted to the owner principal",
+            "approve delegate cannot specify sandbox_policy",
         ));
     }
-    Ok(())
+    validate_sandbox_policy_paths(policy)
 }
 
 impl ServerState {
@@ -593,6 +749,7 @@ impl ServerState {
                             cols,
                             rows,
                             sandboxed: b.runtime.sandboxed,
+                            explicit_no_sandbox: b.explicit_no_sandbox,
                             sandbox_policy: b.sandbox_policy.clone(),
                             safe_env: b.safe_env.clone(),
                             agent_name: b.agent_name.clone(),
@@ -737,15 +894,18 @@ impl ServerState {
 
                     let token = generate_token();
                     let safe_env = filter_safe_env(&pb.safe_env);
+                    let (cols, rows) = clamp_terminal_dims(pb.cols, pb.rows);
+                    let sanitized_policy = pb.sandbox_policy.map(sanitize_sandbox_policy_spec);
+                    let explicit_no_sandbox = !pb.sandboxed && pb.explicit_no_sandbox;
                     let spawn_res = self.spawn_block_runtime(SpawnOpts {
                         block_id: pb.id,
                         creator: None,
                         argv: resume_argv,
                         cwd: Some(resolved_cwd),
-                        cols: Some(pb.cols.max(1)),
-                        rows: Some(pb.rows.max(1)),
-                        no_sandbox: !pb.sandboxed,
-                        sandbox_policy: pb.sandbox_policy.clone(),
+                        cols: Some(cols),
+                        rows: Some(rows),
+                        no_sandbox: explicit_no_sandbox,
+                        sandbox_policy: sanitized_policy.clone(),
                         env: safe_env.clone(),
                         token: token.clone(),
                         initial_vt,
@@ -764,7 +924,8 @@ impl ServerState {
                                     creator: None,
                                     token,
                                     runtime,
-                                    sandbox_policy: pb.sandbox_policy,
+                                    sandbox_policy: sanitized_policy,
+                                    explicit_no_sandbox,
                                     safe_env,
                                     attention_state: AgentAttentionState::Unknown,
                                     agent_name: if resumed_agent { pb.agent_name } else { None },
@@ -1007,6 +1168,7 @@ impl ServerState {
             env: opts.env,
             home: self.home.clone(),
             run_dir: self.run_dir.clone(),
+            state_dir: self.state_dir.clone(),
             owner_sock: self.owner_sock.clone(),
             block_sock: self.block_sock.clone(),
             token: opts.token,
@@ -1098,9 +1260,10 @@ impl ServerState {
     ) -> Result<SessionCreateResult, RpcError> {
         check_no_sandbox(principal, params.no_sandbox)?;
         check_sandbox_policy(principal, &params.sandbox_policy)?;
+        validate_terminal_dims(params.cols, params.rows)?;
         let label = normalize_label(params.label)?;
 
-        {
+        let caller_policy = {
             let inner = self.inner.lock().expect("state lock poisoned");
             if inner.sessions.len() >= MAX_SESSIONS {
                 return Err(RpcError::new(
@@ -1108,7 +1271,11 @@ impl ServerState {
                     format!("maximum of {MAX_SESSIONS} sessions reached"),
                 ));
             }
-        }
+            match principal {
+                Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
+                _ => None,
+            }
+        };
 
         let session_id = SessionId::new_v7();
         let window_id = WindowId::new_v7();
@@ -1125,7 +1292,14 @@ impl ServerState {
             }
         };
 
-        let saved_policy = params.sandbox_policy.clone();
+        let effective_policy = match principal {
+            Principal::Block(_) => {
+                tighten_sandbox_policy(caller_policy, params.sandbox_policy, &self.home)
+            }
+            _ => params.sandbox_policy,
+        };
+        let saved_policy = effective_policy.clone();
+        let explicit_no_sandbox = principal == Principal::Owner && params.no_sandbox;
         let safe_env = filter_safe_env(&params.env);
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id,
@@ -1135,7 +1309,7 @@ impl ServerState {
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
-            sandbox_policy: params.sandbox_policy,
+            sandbox_policy: effective_policy,
             env: params.env,
             token: token.clone(),
             initial_vt: None,
@@ -1149,6 +1323,7 @@ impl ServerState {
             token: token.clone(),
             runtime,
             sandbox_policy: saved_policy,
+            explicit_no_sandbox,
             safe_env,
             attention_state: AgentAttentionState::Unknown,
             agent_name: None,
@@ -1408,9 +1583,10 @@ impl ServerState {
     ) -> Result<SessionNewWindowResult, RpcError> {
         check_no_sandbox(principal, params.no_sandbox)?;
         check_sandbox_policy(principal, &params.sandbox_policy)?;
+        validate_terminal_dims(params.cols, params.rows)?;
         let label = normalize_label(params.label)?;
 
-        {
+        let caller_policy = {
             let inner = self.inner.lock().expect("state lock poisoned");
             let session = inner
                 .sessions
@@ -1445,7 +1621,11 @@ impl ServerState {
                     format!("maximum of {MAX_WINDOWS_PER_SESSION} windows per session reached"),
                 ));
             }
-        }
+            match principal {
+                Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
+                _ => None,
+            }
+        };
 
         let window_id = WindowId::new_v7();
         let block_id = BlockId::new_v7();
@@ -1461,7 +1641,14 @@ impl ServerState {
             }
         };
 
-        let saved_policy = params.sandbox_policy.clone();
+        let effective_policy = match principal {
+            Principal::Block(_) => {
+                tighten_sandbox_policy(caller_policy, params.sandbox_policy, &self.home)
+            }
+            _ => params.sandbox_policy,
+        };
+        let saved_policy = effective_policy.clone();
+        let explicit_no_sandbox = principal == Principal::Owner && params.no_sandbox;
         let safe_env = filter_safe_env(&params.env);
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id,
@@ -1471,7 +1658,7 @@ impl ServerState {
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
-            sandbox_policy: params.sandbox_policy,
+            sandbox_policy: effective_policy,
             env: params.env,
             token: token.clone(),
             initial_vt: None,
@@ -1504,6 +1691,7 @@ impl ServerState {
                     token: token.clone(),
                     runtime,
                     sandbox_policy: saved_policy,
+                    explicit_no_sandbox,
                     safe_env,
                     attention_state: AgentAttentionState::Unknown,
                     agent_name: None,
@@ -1554,6 +1742,7 @@ impl ServerState {
     ) -> Result<SessionNewSplitResult, RpcError> {
         check_no_sandbox(principal, params.no_sandbox)?;
         check_sandbox_policy(principal, &params.sandbox_policy)?;
+        validate_terminal_dims(params.cols, params.rows)?;
         let label = normalize_label(params.label)?;
         let ratio = match params.ratio {
             Some(r) => {
@@ -1563,7 +1752,7 @@ impl ServerState {
         };
 
         // Verify target block exists, caller has `lifecycle` on it, and limit holds.
-        let (default_cwd, consumed_grant) = {
+        let (default_cwd, consumed_grant, caller_policy) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let mut found = None;
             for s in &inner.sessions {
@@ -1593,7 +1782,11 @@ impl ServerState {
                 params.block,
                 Capability::Lifecycle,
             )?;
-            (cwd, consumed)
+            let caller_policy = match principal {
+                Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
+                _ => None,
+            };
+            (cwd, consumed, caller_policy)
         };
         if let Some(consumed) = consumed_grant {
             self.record_consumed_block_grant(consumed);
@@ -1614,7 +1807,14 @@ impl ServerState {
         };
         let cwd = params.cwd.or(Some(default_cwd));
 
-        let saved_policy = params.sandbox_policy.clone();
+        let effective_policy = match principal {
+            Principal::Block(_) => {
+                tighten_sandbox_policy(caller_policy, params.sandbox_policy, &self.home)
+            }
+            _ => params.sandbox_policy,
+        };
+        let saved_policy = effective_policy.clone();
+        let explicit_no_sandbox = principal == Principal::Owner && params.no_sandbox;
         let safe_env = filter_safe_env(&params.env);
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id: new_block_id,
@@ -1624,7 +1824,7 @@ impl ServerState {
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
-            sandbox_policy: params.sandbox_policy,
+            sandbox_policy: effective_policy,
             env: params.env,
             token: token.clone(),
             initial_vt: None,
@@ -1682,6 +1882,7 @@ impl ServerState {
                     token: token.clone(),
                     runtime,
                     sandbox_policy: saved_policy,
+                    explicit_no_sandbox,
                     safe_env,
                     attention_state: AgentAttentionState::Unknown,
                     agent_name: None,
@@ -2450,7 +2651,17 @@ impl ServerState {
         check_no_sandbox(principal, requested_no_sandbox)?;
         check_sandbox_policy(principal, &params.sandbox_policy)?;
 
-        let (prev_argv, prev_cwd, cols, rows, prev_sandboxed, token, creator) = {
+        let (
+            prev_argv,
+            prev_cwd,
+            cols,
+            rows,
+            prev_sandboxed,
+            prev_policy,
+            caller_policy,
+            token,
+            creator,
+        ) = {
             let inner = self.inner.lock().expect("state lock poisoned");
             let mut info = None;
             'outer: for s in &inner.sessions {
@@ -2458,12 +2669,18 @@ impl ServerState {
                     if let Some(b) = w.blocks.get(&params.block) {
                         inner.require_capability(principal, params.block, Capability::Lifecycle)?;
                         let (c, r) = b.runtime.dims();
+                        let caller_pol = match principal {
+                            Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
+                            _ => None,
+                        };
                         info = Some((
                             b.runtime.argv.clone(),
                             b.runtime.cwd.to_string_lossy().into_owned(),
                             c,
                             r,
                             b.runtime.sandboxed,
+                            b.sandbox_policy.clone(),
+                            caller_pol,
                             b.token.clone(),
                             b.creator,
                         ));
@@ -2487,7 +2704,21 @@ impl ServerState {
         let argv = params.argv.or(Some(prev_argv));
         let cwd = params.cwd.or(Some(prev_cwd));
 
-        let saved_policy = params.sandbox_policy.clone();
+        let effective_policy = match principal {
+            Principal::Block(_) => {
+                let base = tighten_sandbox_policy(caller_policy, prev_policy, &self.home);
+                tighten_sandbox_policy(base, params.sandbox_policy, &self.home)
+            }
+            Principal::Owner => params.sandbox_policy.or(prev_policy),
+            Principal::ApproveDelegate(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "approve delegate cannot respawn blocks",
+                ));
+            }
+        };
+        let saved_policy = effective_policy.clone();
+        let explicit_no_sandbox = principal == Principal::Owner && effective_no_sandbox;
         let safe_env = filter_safe_env(&params.env);
         let new_rt = self.spawn_block_runtime(SpawnOpts {
             block_id: params.block,
@@ -2497,7 +2728,7 @@ impl ServerState {
             cols: Some(cols),
             rows: Some(rows),
             no_sandbox: effective_no_sandbox,
-            sandbox_policy: params.sandbox_policy,
+            sandbox_policy: effective_policy,
             env: params.env,
             token: token.clone(),
             initial_vt: None,
@@ -2529,6 +2760,7 @@ impl ServerState {
                 .expect("block present");
             let old = std::mem::replace(&mut block.runtime, new_rt);
             block.sandbox_policy = saved_policy;
+            block.explicit_no_sandbox = explicit_no_sandbox;
             block.safe_env = safe_env;
             block.attention_state = AgentAttentionState::Unknown;
             block.agent_name = None;
@@ -2937,5 +3169,73 @@ mod tests {
         assert!(!inner.has_capability(Principal::Block(parent), sibling, Capability::Input));
         // Child does NOT inherit parent's grants (no-widening).
         assert!(!inner.has_capability(Principal::Block(child), sibling, Capability::Read));
+    }
+
+    #[test]
+    fn tighten_sandbox_policy_is_strictly_monotonic() {
+        let home = PathBuf::from("/Users/tester");
+        let caller = SandboxPolicySpec {
+            allow_write_paths: vec!["/tmp/allowed".to_owned()],
+            deny_write_paths: vec!["/tmp/secret".to_owned()],
+            allow_network: Some(false),
+            allow_keychain: Some(true),
+            allow_ssh_agent: Some(false),
+        };
+        // Attempting to widen network/ssh_agent or add /etc to allow_write_paths fails to widen.
+        let widening_req = SandboxPolicySpec {
+            allow_write_paths: vec!["/tmp/allowed/sub".to_owned(), "/etc".to_owned()],
+            deny_write_paths: vec!["/tmp/extra-deny".to_owned()],
+            allow_network: Some(true),
+            allow_keychain: Some(false),
+            allow_ssh_agent: Some(true),
+        };
+        let eff = tighten_sandbox_policy(Some(caller.clone()), Some(widening_req), &home).unwrap();
+        assert_eq!(eff.allow_network, Some(false));
+        assert_eq!(eff.allow_keychain, Some(false));
+        assert_eq!(eff.allow_ssh_agent, Some(false));
+        assert!(eff.deny_write_paths.iter().any(|p| p.ends_with("/secret")));
+        assert!(eff.deny_write_paths.iter().any(|p| p.ends_with("/extra-deny")));
+        assert!(eff.allow_write_paths.iter().any(|p| p.ends_with("/allowed/sub")));
+        assert!(!eff.allow_write_paths.iter().any(|p| p.contains("/etc")));
+
+        // `None` requested inherits caller policy verbatim.
+        let inherited = tighten_sandbox_policy(Some(caller), None, &home).unwrap();
+        assert_eq!(inherited.allow_network, Some(false));
+        assert_eq!(inherited.allow_ssh_agent, Some(false));
+    }
+
+    #[test]
+    fn validate_terminal_dims_and_policy_nul_reject_bad_inputs() {
+        assert!(validate_terminal_dims(Some(80), Some(24)).is_ok());
+        assert!(validate_terminal_dims(Some(MAX_COLS), Some(256)).is_ok());
+        assert_eq!(
+            validate_terminal_dims(Some(MAX_COLS + 1), Some(24))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParams
+        );
+        assert_eq!(
+            validate_terminal_dims(Some(80), Some(MAX_ROWS + 1))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParams
+        );
+        assert_eq!(
+            validate_terminal_dims(Some(1024), Some(512))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParams
+        );
+
+        let nul_policy = Some(SandboxPolicySpec {
+            deny_write_paths: vec!["/tmp/a\0b".to_owned()],
+            ..Default::default()
+        });
+        assert_eq!(
+            check_sandbox_policy(Principal::Owner, &nul_policy)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParams
+        );
     }
 }

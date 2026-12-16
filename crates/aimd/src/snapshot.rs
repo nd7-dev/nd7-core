@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -190,6 +190,11 @@ pub struct PersistedBlock {
     pub cols: u16,
     pub rows: u16,
     pub sandboxed: bool,
+    /// Explicitly records that the owner intentionally created this block with
+    /// `--no-sandbox` so restore never silently downgrades confinement when a
+    /// snapshot omits or tampers with `sandboxed`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub explicit_no_sandbox: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_policy: Option<SandboxPolicySpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -200,6 +205,10 @@ pub struct PersistedBlock {
     pub agent_session_id: Option<String>,
     #[serde(default)]
     pub has_vt: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Summary returned after writing a snapshot to disk.
@@ -322,12 +331,33 @@ impl SnapshotStore {
     }
 
     /// Loads `state.json`, automatically falling back to `state.json.bak` if
-    /// `state.json` is missing or corrupted.
+    /// `state.json` is missing or corrupted. Verifies via `O_NOFOLLOW` + `fstat`
+    /// that the snapshot file is a regular file owned by the current UID.
     pub fn load(&self) -> Option<PersistedState> {
+        let expected_uid = crate::peer::current_uid();
         for path in [self.state_path(), self.backup_path()] {
-            let Ok(bytes) = fs::read(&path) else {
+            let Ok(mut file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            else {
                 continue;
             };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.uid() != expected_uid {
+                eprintln!(
+                    "aimd: refusing untrusted snapshot {} (not a regular file owned by uid {})",
+                    path.display(),
+                    expected_uid
+                );
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if file.read_to_end(&mut bytes).is_err() {
+                continue;
+            }
             match serde_json::from_slice::<PersistedState>(&bytes) {
                 Ok(parsed) if parsed.version == SNAPSHOT_SCHEMA_VERSION => return Some(parsed),
                 Ok(parsed) => {
@@ -560,6 +590,7 @@ mod tests {
                         cols: 100,
                         rows: 32,
                         sandboxed: true,
+                        explicit_no_sandbox: false,
                         sandbox_policy: None,
                         safe_env: BTreeMap::from([(
                             "CLAUDE_CONFIG_DIR".to_owned(),
