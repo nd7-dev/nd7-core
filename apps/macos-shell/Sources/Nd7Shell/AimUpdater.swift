@@ -91,7 +91,7 @@ public final class AimUpdater {
     public static func formatVersion(bundle: Bundle = .main) -> String {
         let short =
             bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "0.1.0-canary.8"
+            ?? "0.1.0-canary.9"
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         if let build, !build.isEmpty {
             return "\(short) (\(build))"
