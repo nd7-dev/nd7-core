@@ -271,6 +271,24 @@ struct Nd7dWireTests {
         let mbEnv = try #require(mbPlist["EnvironmentVariables"] as? [String: String])
         #expect(mbEnv["AIM_APP_BUNDLE_PATH"] == appBundle.path)
         #expect(mbEnv["ND7_RUN_DIR"] == runDir.path)
+
+        let runningPrint = """
+        gui/501/dev.nd7.aim.menubar = {
+            active count = 1
+            state = running
+            pid = 4219
+        }
+        """
+        let exitedPrint = """
+        gui/501/dev.nd7.aim.menubar = {
+            active count = 0
+            state = not running
+            last exit code = 0
+        }
+        """
+        #expect(AimMenuBarLauncher.isLaunchctlServiceRunning(runningPrint))
+        #expect(!AimMenuBarLauncher.isLaunchctlServiceRunning(exitedPrint))
+        #expect(!AimMenuBarLauncher.isLaunchctlServiceRunning(""))
     }
 
     @Test func controlClientTransparentlyReconnectsAfterSocketDrop() throws {

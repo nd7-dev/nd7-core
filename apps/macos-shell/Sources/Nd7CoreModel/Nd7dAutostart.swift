@@ -562,6 +562,24 @@ public enum Nd7dLocator {
         }
     }
 
+    static func runLaunchctlCapturingOutput(_ arguments: [String]) -> (status: Int32, stdout: String) {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let output = String(data: data, encoding: .utf8) ?? ""
+            return (process.terminationStatus, output)
+        } catch {
+            return (-1, "")
+        }
+    }
+
     private static func spawnDetached(
         daemonURL: URL,
         runDir: URL,
@@ -739,8 +757,27 @@ public enum AimMenuBarLauncher {
         }
     }
 
-    /// Bootstraps `AimMenuBar` via `launchctl` if not already loaded, or restarts it
-    /// when `Aim.app` has upgraded to a newer bundled version or different path.
+    /// Parses `launchctl print gui/<uid>/<label>` output to determine whether the
+    /// service currently has an active running process.
+    public static func isLaunchctlServiceRunning(_ printOutput: String) -> Bool {
+        for rawLine in printOutput.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces).lowercased()
+            if key == "state", value == "running" {
+                return true
+            }
+            if key == "pid", let pid = Int(value), pid > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Bootstraps `AimMenuBar` via `launchctl` if not already loaded, revives it
+    /// via `launchctl kickstart` when loaded but exited, or restarts it when
+    /// `Aim.app` has upgraded to a newer bundled version or different path.
     public static func startIfNeeded(
         runDir: URL,
         executableURL: URL? = Bundle.main.executableURL,
@@ -749,20 +786,26 @@ public enum AimMenuBarLauncher {
         guard let helperURL = findHelperBinary(executableURL: executableURL) else { return }
         let label = launchdLabel(for: runDir)
         let uid = getuid()
+        let target = "gui/\(uid)/\(label)"
         let currentVersion = Nd7dLocator.liveBundledDaemonVersion(executableURL: executableURL)
         let existingPlistURL = Nd7dLocator.launchdPlistDirectory()
             .appendingPathComponent("\(label).plist")
 
-        // If already running under launchd AND its plist matches the current helper
-        // path & version, avoid disturbing it. Otherwise bootout & relaunch so
+        // If already loaded under launchd AND its plist matches the current helper
+        // path & version, kickstart it only if it is not currently running (e.g.
+        // exited/crashed with KeepAlive=false). Otherwise bootout & relaunch so
         // upgrades never leave a stale AimMenuBar version running.
-        if Nd7dLocator.runLaunchctl(["print", "gui/\(uid)/\(label)"]) == 0,
+        let printResult = Nd7dLocator.runLaunchctlCapturingOutput(["print", target])
+        if printResult.status == 0,
            installedLaunchdPlistMatches(
                at: existingPlistURL,
                expectedHelperPath: helperURL.path,
                expectedVersion: currentVersion
            )
         {
+            if !isLaunchctlServiceRunning(printResult.stdout) {
+                _ = Nd7dLocator.runLaunchctl(["kickstart", target])
+            }
             return
         }
 
