@@ -248,6 +248,13 @@ public protocol Nd7Backend: AnyObject {
     /// Disconnects a remote host cleanly without stopping its remote `aimd`.
     func disconnectRemoteHost(_ host: String)
 
+    /// Disconnects any active transport for `host` and connects again sequentially
+    /// so updated SSH/QUIC target settings take effect cleanly without racing.
+    func reconnectRemoteHost(
+        _ host: String,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
+    )
+
     /// Triggers an immediate path probe / Tier-1 QUIC socket migration on `host`.
     func probeRemoteHost(
         _ host: String,
@@ -370,6 +377,13 @@ public extension Nd7Backend {
         completion?(.failure(Nd7dWireError.invalidData("remote hosts unavailable on local backend")))
     }
     func disconnectRemoteHost(_ host: String) {}
+    func reconnectRemoteHost(
+        _ host: String,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        disconnectRemoteHost(host)
+        connectRemoteHost(host, completion: completion)
+    }
     func probeRemoteHost(
         _ host: String,
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil

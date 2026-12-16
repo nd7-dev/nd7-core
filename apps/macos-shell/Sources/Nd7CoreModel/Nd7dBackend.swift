@@ -2361,6 +2361,84 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
+    public func reconnectRemoteHost(
+        _ host: String,
+        completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        guard !disconnected else {
+            completion?(.failure(Nd7dWireError.eof))
+            return
+        }
+        remoteHostsRefreshSeq &+= 1
+        teardownRemoteHost(host)
+        let hostGen = remoteHostGeneration[host] ?? 0
+        if let idx = remoteHosts.firstIndex(where: { $0.name == host }) {
+            let cur = remoteHosts[idx]
+            remoteHosts[idx] = RemoteHostInfo(
+                name: cur.name,
+                sshTarget: cur.sshTarget,
+                state: .connecting,
+                transport: .none,
+                rttMs: nil,
+                lastSeenMs: cur.lastSeenMs,
+                reconnectCount: cur.reconnectCount,
+                sessionCount: 0,
+                blockCount: 0,
+                attention: cur.attention,
+                serverVersion: cur.serverVersion,
+                os: cur.os,
+                arch: cur.arch,
+                sandboxBackend: cur.sandboxBackend,
+                lingerEnabled: cur.lingerEnabled,
+                lastError: nil,
+                autoconnect: cur.autoconnect,
+                adHoc: cur.adHoc,
+                tags: cur.tags,
+                quicPort: cur.quicPort,
+                quicHost: cur.quicHost
+            )
+        }
+        struct Params: Encodable { let host: String }
+        let sock = socketPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let connClient = try Nd7dControlClient(socketPath: sock)
+                defer { connClient.close() }
+                let _: Nd7dHostStatusView? = try? connClient.call(
+                    "host.disconnect", params: Params(host: host)
+                )
+                let view: Nd7dHostStatusView = try connClient.call(
+                    "host.connect", params: Params(host: host)
+                )
+                let model = view.toModel()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self,
+                              !self.disconnected,
+                              (self.remoteHostGeneration[host] ?? 0) == hostGen
+                        else {
+                            completion?(.failure(Nd7dWireError.eof))
+                            return
+                        }
+                        self.remoteHostsRefreshSeq &+= 1
+                        self.upsertRemoteHost(model)
+                        self.ensureRemoteEventStream(for: model.name)
+                        self.refreshAllSessionsAsync(host: model.name)
+                        self.refreshRemoteHosts()
+                        completion?(.success(model))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.refreshRemoteHosts()
+                        completion?(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
     public func probeRemoteHost(
         _ host: String,
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil

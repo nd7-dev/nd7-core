@@ -3336,6 +3336,28 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         showToast(symbol: "wifi.slash", message: "Disconnected \(hostName)")
     }
 
+    private func reconnectRemoteHost(_ hostName: String) {
+        showToast(symbol: "arrow.triangle.2.circlepath", message: "Reconnecting to \(hostName)…")
+        settings.setHostFolded(hostName, folded: false)
+        backend.reconnectRemoteHost(hostName) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(info):
+                let transport = info.transportDisplayName
+                let rtt = info.rttMs.map { " · \($0)ms" } ?? ""
+                self.showToast(
+                    symbol: info.transportSymbolName,
+                    message: "Connected to \(info.name) (\(transport)\(rtt))"
+                )
+            case let .failure(error):
+                self.showToast(
+                    symbol: "exclamationmark.triangle",
+                    message: "Reconnect \(hostName) failed: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
     private func probeRemoteHost(_ hostName: String) {
         showToast(symbol: "arrow.triangle.2.circlepath", message: "Probing \(hostName)…")
         backend.probeRemoteHost(hostName) { [weak self] result in
@@ -3403,6 +3425,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         sheetWindow.title = "Connect Remote Host"
         let appearanceName: NSAppearance.Name = settings.theme.isDark ? .darkAqua : .aqua
         sheetWindow.appearance = NSAppearance(named: appearanceName)
+        var pendingEditHost: RemoteHostInfo?
         let controller = NSHostingController(
             rootView: ConnectRemoteHostSheet(
                 hosts: backend.remoteHosts,
@@ -3414,13 +3437,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                     self?.connectRemoteHost(hostName)
                 },
                 onEditExisting: { [weak self, weak sheetWindow] hostInfo in
+                    pendingEditHost = hostInfo
                     if let sheetWindow {
                         self?.host.endSheet(sheetWindow)
-                    }
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            self?.presentEditRemoteHostSheet(for: hostInfo)
-                        }
                     }
                 },
                 onSubmitCustom: { [weak self, weak sheetWindow] input, connectAfterSave, finish in
@@ -3465,7 +3484,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             )
         )
         sheetWindow.contentViewController = controller
-        host.beginSheet(sheetWindow)
+        host.beginSheet(sheetWindow) { [weak self] _ in
+            guard let self, let editHost = pendingEditHost else { return }
+            pendingEditHost = nil
+            self.presentEditRemoteHostSheet(for: editHost)
+        }
     }
 
     private func presentEditRemoteHostSheet(for hostInfo: RemoteHostInfo) {
@@ -3478,11 +3501,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         sheetWindow.title = "Edit Remote Host"
         let appearanceName: NSAppearance.Name = settings.theme.isDark ? .darkAqua : .aqua
         sheetWindow.appearance = NSAppearance(named: appearanceName)
+        let existingHostNames = Set(backend.remoteHosts.map(\.name))
         let controller = NSHostingController(
             rootView: EditRemoteHostSheet(
                 host: hostInfo,
+                existingHostNames: existingHostNames,
                 theme: settings.theme,
-                onSave: { [weak self, weak sheetWindow] input, connectAfterSave, finish in
+                onSave: { [weak self, weak sheetWindow] input, postSaveAction, finish in
                     guard let self else {
                         finish("Window unavailable")
                         return
@@ -3507,9 +3532,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                             if let sheetWindow {
                                 self.host.endSheet(sheetWindow)
                             }
-                            if connectAfterSave {
+                            switch postSaveAction {
+                            case .connect:
                                 self.connectRemoteHost(input.name)
-                            } else {
+                            case .reconnect:
+                                self.reconnectRemoteHost(input.name)
+                            case .none:
                                 self.showToast(symbol: "network", message: "Updated host \(input.name)")
                             }
                         case let .failure(error):

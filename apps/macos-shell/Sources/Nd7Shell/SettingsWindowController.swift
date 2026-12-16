@@ -2511,6 +2511,7 @@ struct RemoteHostsSettingsPane: View {
                         Text(host.name)
                             .font(.system(size: 13, weight: .semibold))
                             .lineLimit(1)
+                            .truncationMode(.tail)
 
                         SettingsHostBadge(
                             text: host.adHoc ? "SSH Config" : "Saved",
@@ -2582,7 +2583,7 @@ struct RemoteHostsSettingsPane: View {
                         .controlSize(.small)
                     }
 
-                    Button(isExpanded ? "Done" : "Edit") {
+                    Button(isExpanded ? "Cancel" : "Edit") {
                         if isExpanded {
                             collapseEditor(for: host.name)
                         } else {
@@ -2625,7 +2626,19 @@ struct RemoteHostsSettingsPane: View {
             }
         )
         let currentDraft = draftBinding.wrappedValue
-        let validation = currentDraft.validated()
+        let existingHostNames = Set(backend.remoteHosts.map(\.name))
+        let validation = currentDraft.validated(
+            existingHostNames: existingHostNames,
+            originalAlias: host.name
+        )
+        let editButtons = currentDraft.editButtons(for: host)
+        let defaultPostSaveAction: RemoteHostPostSaveAction = {
+            switch editButtons {
+            case .saveAndConnect: .connect
+            case .saveOnly: .none
+            case .saveOrReconnect, .saveAndReconnectOnly: .reconnect
+            }
+        }()
         let inlineError: String? = {
             if let rpc = editErrors[host.name], !rpc.isEmpty { return rpc }
             if case let .failure(err) = validation { return err.message }
@@ -2651,7 +2664,7 @@ struct RemoteHostsSettingsPane: View {
                         for: host,
                         draft: currentDraft,
                         backend: backend,
-                        connectAfterSave: host.state != .connected
+                        postSaveAction: defaultPostSaveAction
                     )
                 }
             )
@@ -2674,15 +2687,43 @@ struct RemoteHostsSettingsPane: View {
                         .controlSize(.small)
                 }
 
-                Button("Save") {
-                    submitEdit(for: host, draft: currentDraft, backend: backend, connectAfterSave: false)
-                }
-                .controlSize(.small)
-                .disabled(!canSave)
+                switch editButtons {
+                case .saveOnly:
+                    Button("Save") {
+                        submitEdit(for: host, draft: currentDraft, backend: backend, postSaveAction: .none)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+                case .saveAndReconnectOnly:
+                    Button("Save & Reconnect") {
+                        submitEdit(for: host, draft: currentDraft, backend: backend, postSaveAction: .reconnect)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+                case .saveOrReconnect:
+                    Button("Save") {
+                        submitEdit(for: host, draft: currentDraft, backend: backend, postSaveAction: .none)
+                    }
+                    .controlSize(.small)
+                    .disabled(!canSave)
 
-                if host.state != .connected {
+                    Button("Save & Reconnect") {
+                        submitEdit(for: host, draft: currentDraft, backend: backend, postSaveAction: .reconnect)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+                case .saveAndConnect:
+                    Button("Save") {
+                        submitEdit(for: host, draft: currentDraft, backend: backend, postSaveAction: .none)
+                    }
+                    .controlSize(.small)
+                    .disabled(!canSave)
+
                     Button("Save & Connect") {
-                        submitEdit(for: host, draft: currentDraft, backend: backend, connectAfterSave: true)
+                        submitEdit(for: host, draft: currentDraft, backend: backend, postSaveAction: .connect)
                     }
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
@@ -2734,9 +2775,15 @@ struct RemoteHostsSettingsPane: View {
         for host: RemoteHostInfo,
         draft: RemoteHostFormDraft,
         backend: any Nd7Backend,
-        connectAfterSave: Bool
+        postSaveAction: RemoteHostPostSaveAction
     ) {
-        guard !savingHostNames.contains(host.name), case let .success(input) = draft.validated() else { return }
+        let existingHostNames = Set(backend.remoteHosts.map(\.name))
+        guard !savingHostNames.contains(host.name),
+              case let .success(input) = draft.validated(
+                  existingHostNames: existingHostNames,
+                  originalAlias: host.name
+              )
+        else { return }
         editErrors.removeValue(forKey: host.name)
         savingHostNames.insert(host.name)
         let originalName = host.name
@@ -2753,8 +2800,13 @@ struct RemoteHostsSettingsPane: View {
             switch result {
             case .success:
                 collapseEditor(for: originalName)
-                if connectAfterSave {
+                switch postSaveAction {
+                case .connect:
                     backend.connectRemoteHost(input.name, completion: nil)
+                case .reconnect:
+                    backend.reconnectRemoteHost(input.name, completion: nil)
+                case .none:
+                    break
                 }
             case let .failure(error):
                 editErrors[originalName] = error.localizedDescription
@@ -2918,6 +2970,8 @@ private struct SettingsHostBadge: View {
                     ? .system(size: 10, weight: .medium, design: .monospaced)
                     : .system(size: 10, weight: .semibold)
             )
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(tint)
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)

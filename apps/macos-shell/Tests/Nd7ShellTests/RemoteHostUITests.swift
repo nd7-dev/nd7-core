@@ -402,6 +402,86 @@ struct RemoteHostUITests {
                 Issue.record("Expected invalid quicPort '\(badPort)' to fail validation")
             }
         }
+
+        // QUIC host validation accepts IPv4, IPv6, bracketed IPv6, and DNS hostnames; rejects ports/schemes/paths.
+        for goodQuicHost in ["100.64.0.10", "::1", "[2001:db8::1]", "gpu1.tailnet.ts.net"] {
+            let valid = try RemoteHostFormDraft(alias: "valid", quicHost: goodQuicHost).validated().get()
+            #expect(valid.quicHost == goodQuicHost)
+        }
+        for badQuicHost in ["gpu1:4433", "100.64.0.10:4433", "[::1]:4433", "quic://gpu1", "gpu1/path", "gpu 1"] {
+            let result = RemoteHostFormDraft(alias: "valid", quicHost: badQuicHost).validated()
+            if case .success = result {
+                Issue.record("Expected invalid quicHost '\(badQuicHost)' to fail validation")
+            }
+        }
+
+        // Rename collision detection rejects another existing alias while permitting originalAlias or unused names.
+        let existingNames: Set<String> = ["gpu-eu", "prod"]
+        switch RemoteHostFormDraft(alias: "prod", sshTarget: "ubuntu@gpu-eu").validated(
+            existingHostNames: existingNames,
+            originalAlias: "gpu-eu"
+        ) {
+        case .success:
+            Issue.record("Expected rename collision with 'prod' to fail")
+        case let .failure(err):
+            #expect(err.message == "Host `prod` already exists")
+        }
+        _ = try RemoteHostFormDraft(alias: "gpu-eu", sshTarget: "ubuntu@gpu-eu").validated(
+            existingHostNames: existingNames,
+            originalAlias: "gpu-eu"
+        ).get()
+        _ = try RemoteHostFormDraft(alias: "gpu-us", sshTarget: "ubuntu@gpu-eu").validated(
+            existingHostNames: existingNames,
+            originalAlias: "gpu-eu"
+        ).get()
+    }
+
+    @Test func editButtonsReflectConnectionStateAndTargetChanges() {
+        let connected = RemoteHostInfo(
+            name: "gpu1",
+            sshTarget: "ubuntu@gpu1",
+            state: .connected,
+            transport: .quic,
+            autoconnect: false,
+            adHoc: false,
+            tags: ["gpu"],
+            quicPort: 4433,
+            quicHost: "100.64.0.10"
+        )
+        let disconnected = RemoteHostInfo(
+            name: "gpu1",
+            sshTarget: "ubuntu@gpu1",
+            state: .disconnected,
+            transport: .none,
+            autoconnect: false,
+            adHoc: false
+        )
+
+        #expect(RemoteHostFormDraft(host: disconnected).editButtons(for: disconnected) == .saveAndConnect)
+
+        // Metadata-only edits on a connected host keep `Save` without forcing reconnect.
+        var metaOnly = RemoteHostFormDraft(host: connected)
+        metaOnly.autoconnect = true
+        metaOnly.tagsText = "gpu, prod"
+        #expect(metaOnly.editButtons(for: connected) == .saveOnly)
+
+        // Changing sshTarget, quicHost, or quicPort offers `Save` + `Save & Reconnect`.
+        var changedTarget = RemoteHostFormDraft(host: connected)
+        changedTarget.sshTarget = "ubuntu@gpu1-new"
+        #expect(changedTarget.editButtons(for: connected) == .saveOrReconnect)
+
+        var changedQuicHost = RemoteHostFormDraft(host: connected)
+        changedQuicHost.quicHost = "100.64.0.99"
+        #expect(changedQuicHost.editButtons(for: connected) == .saveOrReconnect)
+
+        var changedQuicPort = RemoteHostFormDraft(host: connected)
+        changedQuicPort.quicPortText = "4444"
+        #expect(changedQuicPort.editButtons(for: connected) == .saveOrReconnect)
+
+        // Renaming a connected host requires `Save & Reconnect` since the old alias is removed.
+        var renamed = RemoteHostFormDraft(host: connected)
+        renamed.alias = "gpu-primary"
+        #expect(renamed.editButtons(for: connected) == .saveAndReconnectOnly)
     }
 
     @Test func settingsHostsSortingMetadataAndHostsFileCreation() throws {

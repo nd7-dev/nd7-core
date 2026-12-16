@@ -2,6 +2,25 @@ import SwiftUI
 
 import Nd7CoreModel
 
+/// Post-save connection behavior triggered after saving an edited remote host.
+enum RemoteHostPostSaveAction: Equatable, Sendable {
+    case none
+    case connect
+    case reconnect
+}
+
+/// Primary/secondary button configuration for editing an existing remote host.
+enum RemoteHostEditButtons: Equatable, Sendable {
+    /// Non-connected host: secondary `Save` + primary `Save & Connect`.
+    case saveAndConnect
+    /// Connected host, metadata-only edit: primary `Save`.
+    case saveOnly
+    /// Connected host, target changed (same alias): secondary `Save` + primary `Save & Reconnect`.
+    case saveOrReconnect
+    /// Connected host, alias renamed: primary `Save & Reconnect` (old alias is removed).
+    case saveAndReconnectOnly
+}
+
 /// Validated remote host fields ready to send to `Nd7Backend.addRemoteHost` /
 /// `Nd7Backend.updateRemoteHost`.
 struct ValidatedRemoteHostInput: Equatable, Sendable {
@@ -63,14 +82,44 @@ struct RemoteHostFormDraft: Equatable, Sendable {
             || !tagsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Determines which save / reconnect buttons should appear when editing `host`.
+    func editButtons(for host: RemoteHostInfo) -> RemoteHostEditButtons {
+        guard host.state == .connected else {
+            return .saveAndConnect
+        }
+        let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedAlias != host.name {
+            return .saveAndReconnectOnly
+        }
+        let trimmedTarget = sshTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTarget = trimmedTarget.isEmpty ? trimmedAlias : trimmedTarget
+        let normalizedTarget = (try? AimHostsConfig.validateSSHTarget(resolvedTarget).get()) ?? resolvedTarget
+        let trimmedQuicHost = quicHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedQuicHost: String? = trimmedQuicHost.isEmpty ? nil : trimmedQuicHost
+        let trimmedQuicPort = quicPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedQuicPort: UInt16? = trimmedQuicPort.isEmpty ? nil : UInt16(trimmedQuicPort)
+        let targetChanged = normalizedTarget != host.sshTarget
+            || normalizedQuicHost != host.quicHost
+            || normalizedQuicPort != host.quicPort
+        return targetChanged ? .saveOrReconnect : .saveOnly
+    }
+
     /// Validates and normalizes all fields, returning a clear inline error message on failure.
-    func validated() -> Result<ValidatedRemoteHostInput, AimHostValidationError> {
+    func validated(
+        existingHostNames: Set<String> = [],
+        originalAlias: String? = nil
+    ) -> Result<ValidatedRemoteHostInput, AimHostValidationError> {
         let validAlias: String
         switch AimHostsConfig.validateHostAlias(alias) {
         case let .success(v):
             validAlias = v
         case let .failure(err):
             return .failure(err)
+        }
+
+        let trimmedOriginal = originalAlias?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if validAlias != trimmedOriginal && existingHostNames.contains(validAlias) {
+            return .failure(AimHostValidationError("Host `\(validAlias)` already exists"))
         }
 
         let rawTarget = sshTarget.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -84,7 +133,17 @@ struct RemoteHostFormDraft: Equatable, Sendable {
         }
 
         let trimmedQuicHost = quicHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedQuicHost = trimmedQuicHost.isEmpty ? nil : trimmedQuicHost
+        let resolvedQuicHost: String?
+        if trimmedQuicHost.isEmpty {
+            resolvedQuicHost = nil
+        } else {
+            switch AimHostsConfig.validateQuicHost(trimmedQuicHost) {
+            case let .success(v):
+                resolvedQuicHost = v
+            case let .failure(err):
+                return .failure(err)
+            }
+        }
 
         let trimmedPort = quicPortText.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedQuicPort: UInt16?
@@ -205,11 +264,18 @@ struct ConnectRemoteHostSheet: View {
                             ForEach(hosts) { host in
                                 ConnectHostCandidateRow(
                                     host: host,
-                                    onConnect: { onConnectExisting(host.name) },
+                                    onConnect: {
+                                        guard !isSubmitting else { return }
+                                        onConnectExisting(host.name)
+                                    },
                                     onEdit: onEditExisting.map { handler in
-                                        { handler(host) }
+                                        {
+                                            guard !isSubmitting else { return }
+                                            handler(host)
+                                        }
                                     }
                                 )
+                                .disabled(isSubmitting)
                             }
                         }
                     }
@@ -295,8 +361,9 @@ struct ConnectRemoteHostSheet: View {
 /// Sheet for editing any existing saved or `~/.ssh/config`-discovered remote host.
 struct EditRemoteHostSheet: View {
     let host: RemoteHostInfo
+    let existingHostNames: Set<String>
     let theme: AppTheme
-    let onSave: (ValidatedRemoteHostInput, Bool, @escaping @MainActor (String?) -> Void) -> Void
+    let onSave: (ValidatedRemoteHostInput, RemoteHostPostSaveAction, @escaping @MainActor (String?) -> Void) -> Void
     let onRemove: () -> Void
     let onCancel: () -> Void
 
@@ -307,12 +374,14 @@ struct EditRemoteHostSheet: View {
 
     init(
         host: RemoteHostInfo,
+        existingHostNames: Set<String> = [],
         theme: AppTheme,
-        onSave: @escaping (ValidatedRemoteHostInput, Bool, @escaping @MainActor (String?) -> Void) -> Void,
+        onSave: @escaping (ValidatedRemoteHostInput, RemoteHostPostSaveAction, @escaping @MainActor (String?) -> Void) -> Void,
         onRemove: @escaping () -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.host = host
+        self.existingHostNames = existingHostNames
         self.theme = theme
         self.onSave = onSave
         self.onRemove = onRemove
@@ -323,7 +392,19 @@ struct EditRemoteHostSheet: View {
     }
 
     private var validationResult: Result<ValidatedRemoteHostInput, AimHostValidationError> {
-        draft.validated()
+        draft.validated(existingHostNames: existingHostNames, originalAlias: host.name)
+    }
+
+    private var editButtons: RemoteHostEditButtons {
+        draft.editButtons(for: host)
+    }
+
+    private var defaultPostSaveAction: RemoteHostPostSaveAction {
+        switch editButtons {
+        case .saveAndConnect: .connect
+        case .saveOnly: .none
+        case .saveOrReconnect, .saveAndReconnectOnly: .reconnect
+        }
     }
 
     private var inlineError: String? {
@@ -376,13 +457,13 @@ struct EditRemoteHostSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 RemoteHostPrimaryFields(
                     draft: $draft,
-                    onSubmit: { submit(connectAfterSave: host.state != .connected) }
+                    onSubmit: { submit(postSaveAction: defaultPostSaveAction) }
                 )
 
                 RemoteHostAdvancedDisclosure(
                     draft: $draft,
                     isExpanded: $showAdvanced,
-                    onSubmit: { submit(connectAfterSave: host.state != .connected) }
+                    onSubmit: { submit(postSaveAction: defaultPostSaveAction) }
                 )
 
                 if let error = inlineError {
@@ -405,20 +486,38 @@ struct EditRemoteHostSheet: View {
                     .keyboardShortcut(.cancelAction)
                     .disabled(isSaving)
 
-                if host.state == .connected {
+                switch editButtons {
+                case .saveOnly:
                     Button("Save") {
-                        submit(connectAfterSave: false)
+                        submit(postSaveAction: .none)
                     }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
-                } else {
+                case .saveAndReconnectOnly:
+                    Button("Save & Reconnect") {
+                        submit(postSaveAction: .reconnect)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
+                case .saveOrReconnect:
                     Button("Save") {
-                        submit(connectAfterSave: false)
+                        submit(postSaveAction: .none)
+                    }
+                    .disabled(!canSave)
+
+                    Button("Save & Reconnect") {
+                        submit(postSaveAction: .reconnect)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
+                case .saveAndConnect:
+                    Button("Save") {
+                        submit(postSaveAction: .none)
                     }
                     .disabled(!canSave)
 
                     Button("Save & Connect") {
-                        submit(connectAfterSave: true)
+                        submit(postSaveAction: .connect)
                     }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
@@ -436,11 +535,11 @@ struct EditRemoteHostSheet: View {
         .preferredColorScheme(theme.isDark ? .dark : .light)
     }
 
-    private func submit(connectAfterSave: Bool) {
+    private func submit(postSaveAction: RemoteHostPostSaveAction) {
         guard !isSaving, case let .success(input) = validationResult else { return }
         rpcError = nil
         isSaving = true
-        onSave(input, connectAfterSave) { errorMessage in
+        onSave(input, postSaveAction) { errorMessage in
             isSaving = false
             rpcError = errorMessage
         }
@@ -610,6 +709,8 @@ private struct ConnectHostCandidateRow: View {
                         HStack(spacing: 6) {
                             Text(host.name)
                                 .font(.system(size: 12.5, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                             Circle()
                                 .fill(statusColor)
                                 .frame(width: 6, height: 6)
@@ -627,6 +728,8 @@ private struct ConnectHostCandidateRow: View {
                             ?? host.transportDisplayName
                         Text(badgeText)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(Color(nsColor: PaneHeaderView.remoteAccentColor))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
@@ -637,6 +740,8 @@ private struct ConnectHostCandidateRow: View {
                     } else {
                         Text(ConnectRemoteHostSheet.actionLabel(for: host.state))
                             .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(Color(nsColor: PaneHeaderView.remoteAccentColor))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
