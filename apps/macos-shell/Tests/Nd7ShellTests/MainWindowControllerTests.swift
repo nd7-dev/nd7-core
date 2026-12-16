@@ -222,7 +222,8 @@ struct MainWindowControllerTests {
         let settingsWC = SettingsWindowController(settings: settings)
         let onboardingWC = OnboardingWindowController(
             settings: settings,
-            state: OnboardingState(homeDirectory: tempDir, bundleURL: tempDir)
+            state: OnboardingState(homeDirectory: tempDir, bundleURL: tempDir),
+            defaults: defaults
         )
         #expect(settingsWC.responds(to: #selector(MainWindowController.closePaneAction(_:))))
         #expect(onboardingWC.responds(to: #selector(MainWindowController.closePaneAction(_:))))

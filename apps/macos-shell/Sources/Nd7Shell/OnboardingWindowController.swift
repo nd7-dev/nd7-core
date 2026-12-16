@@ -296,8 +296,8 @@ public enum OnboardingEnvironmentScanner {
         process.standardError = pipe
         do {
             try process.run()
-            process.waitUntilExit()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
             let text = String(data: data, encoding: .utf8) ?? ""
             return (process.terminationStatus, text.trimmingCharacters(in: .whitespacesAndNewlines))
         } catch {
@@ -357,9 +357,9 @@ public final class OnboardingState {
         "aim-dark",
         "aim-light",
         "nightowl",
-        "tokyo-night",
-        "catppuccin-mocha",
-        "dracula",
+        "ink-meridian",
+        "cobalt-foundry",
+        "alpine-milk",
     ]
 
     public var step: Step = .connect
@@ -509,20 +509,24 @@ public final class OnboardingState {
 
 /// Dedicated window controller presenting Aim's 3-step guided first-run setup.
 @MainActor
-public final class OnboardingWindowController: NSWindowController {
+public final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     private let settings: AppSettings
     private let updater: AimUpdater?
+    private let defaults: UserDefaults
     public let state: OnboardingState
     private let onFinished: (@MainActor () -> Void)?
+    private var didFinish = false
 
     public init(
         settings: AppSettings,
         updater: AimUpdater? = nil,
         state: OnboardingState? = nil,
+        defaults: UserDefaults = .standard,
         onFinished: (@MainActor () -> Void)? = nil
     ) {
         self.settings = settings
         self.updater = updater
+        self.defaults = defaults
         self.state = state ?? OnboardingState()
         self.onFinished = onFinished
 
@@ -540,6 +544,7 @@ public final class OnboardingWindowController: NSWindowController {
         window.center()
 
         super.init(window: window)
+        window.delegate = self
 
         let root = OnboardingRootView(
             state: self.state,
@@ -562,10 +567,20 @@ public final class OnboardingWindowController: NSWindowController {
     }
 
     public func finishOnboarding() {
-        OnboardingState.markCompleted()
+        completeOnboardingIfNeeded()
+        close()
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        completeOnboardingIfNeeded()
+    }
+
+    private func completeOnboardingIfNeeded() {
+        guard !didFinish else { return }
+        didFinish = true
+        OnboardingState.markCompleted(defaults: defaults)
         settings.ensureConfigFileExists()
         settings.persistConfigNow()
-        close()
         onFinished?()
     }
 
@@ -592,6 +607,8 @@ private struct OnboardingRootView: View {
     @Bindable var settings: AppSettings
     let updater: AimUpdater?
     let onFinish: () -> Void
+
+    private let monospaceFamilies = AppSettings.availableMonospaceFamilies()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -818,7 +835,7 @@ private struct OnboardingRootView: View {
                         .font(.system(size: 13))
                     Spacer()
                     Picker("Terminal font", selection: $settings.fontFamily) {
-                        ForEach(AppSettings.availableMonospaceFamilies(), id: \.self) { family in
+                        ForEach(monospaceFamilies, id: \.self) { family in
                             Text(family).tag(family)
                         }
                     }

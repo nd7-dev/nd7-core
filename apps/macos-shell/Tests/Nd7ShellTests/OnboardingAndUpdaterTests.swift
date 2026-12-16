@@ -191,12 +191,77 @@ struct OnboardingAndUpdaterTests {
             watchConfig: false
         )
         let state = OnboardingState(homeDirectory: root, bundleURL: root)
-        let controller = OnboardingWindowController(settings: settings, updater: nil, state: state)
+        let controller = OnboardingWindowController(
+            settings: settings,
+            updater: nil,
+            state: state,
+            defaults: defaults
+        )
 
         #expect(controller.window != nil)
-        #expect(!state.featuredThemes.isEmpty)
+        #expect(state.featuredThemes.count == OnboardingState.featuredThemeIDs.count)
+        #expect(state.featuredThemes.map(\.id) == OnboardingState.featuredThemeIDs)
         settings.themeID = "nightowl"
         #expect(settings.theme.id == "nightowl")
         controller.close()
+    }
+
+    @Test("Closing Onboarding window via close button marks onboarding completed once")
+    func closingOnboardingWindowMarksCompletedOnce() throws {
+        let root = try makeTempDir("close")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "aim-onboarding-close-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(
+            defaults: defaults,
+            configURL: root.appendingPathComponent("config.toml"),
+            watchConfig: false
+        )
+        let state = OnboardingState(homeDirectory: root, bundleURL: root)
+        var finishedCount = 0
+        let controller = OnboardingWindowController(
+            settings: settings,
+            updater: nil,
+            state: state,
+            defaults: defaults,
+            onFinished: {
+                finishedCount += 1
+            }
+        )
+
+        #expect(controller.window?.delegate === controller)
+        #expect(OnboardingState.shouldPresentOnLaunch(defaults: defaults, environment: [:], isLocalOrDemo: false))
+
+        // Simulate red close button closing the window.
+        controller.window?.close()
+        #expect(!OnboardingState.shouldPresentOnLaunch(defaults: defaults, environment: [:], isLocalOrDemo: false))
+        #expect(finishedCount == 1)
+
+        // Calling finishOnboarding afterwards must not double-fire onFinished.
+        controller.finishOnboarding()
+        #expect(finishedCount == 1)
+    }
+
+    @Test("runNd7Init drains large subprocess output without deadlocking")
+    func runNd7InitDrainsLargeOutputWithoutDeadlock() throws {
+        let root = try makeTempDir("large-output")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let script = root.appendingPathComponent("fake-nd7")
+        try """
+        #!/bin/sh
+        python3 -c 'print("x" * 131072)'
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let result = OnboardingEnvironmentScanner.runNd7Init(
+            nd7Path: script.path,
+            agentIDs: ["claude"]
+        )
+        #expect(result.exitCode == 0)
+        #expect(result.output.count == 131_072)
     }
 }
