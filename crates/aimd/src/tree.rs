@@ -95,72 +95,47 @@ pub fn split_block(
 /// Removes `target` from `node`, collapsing its parent `Split` into the sibling
 /// subtree. Returns `(new_root, removed, next_focus_candidate)`.
 pub fn remove_block(
-    node: LayoutNode,
+    mut node: LayoutNode,
     target: BlockId,
 ) -> (Option<LayoutNode>, bool, Option<BlockId>) {
-    match node {
-        LayoutNode::Leaf { block } if block == target => (None, true, None),
-        LayoutNode::Leaf { block } => (Some(LayoutNode::Leaf { block }), false, None),
-        LayoutNode::Split {
-            id,
-            direction,
-            ratio,
-            first,
-            second,
-        } => {
-            let (new_first, removed_first, next_first) = remove_block(*first, target);
+    let placeholder = || LayoutNode::Leaf { block: target };
+    match &mut node {
+        LayoutNode::Leaf { block } if *block == target => (None, true, None),
+        LayoutNode::Leaf { .. } => (Some(node), false, None),
+        LayoutNode::Split { first, second, .. } => {
+            let old_first = std::mem::replace(first.as_mut(), placeholder());
+            let (new_first, removed_first, next_first) = remove_block(old_first, target);
             if removed_first {
                 return match new_first {
                     None => {
-                        let focus = first_leaf(&second);
-                        (Some(*second), true, Some(focus))
+                        let kept = std::mem::replace(second.as_mut(), placeholder());
+                        let focus = first_leaf(&kept);
+                        (Some(kept), true, Some(focus))
                     }
-                    Some(f) => (
-                        Some(LayoutNode::Split {
-                            id,
-                            direction,
-                            ratio,
-                            first: Box::new(f),
-                            second,
-                        }),
-                        true,
-                        next_first,
-                    ),
+                    Some(f) => {
+                        *first.as_mut() = f;
+                        (Some(node), true, next_first)
+                    }
                 };
             }
-            let first_restored = new_first.expect("unchanged subtree must remain Some");
-            let (new_second, removed_second, next_second) = remove_block(*second, target);
+            *first.as_mut() = new_first.expect("unchanged subtree must remain Some");
+            let old_second = std::mem::replace(second.as_mut(), placeholder());
+            let (new_second, removed_second, next_second) = remove_block(old_second, target);
             if removed_second {
                 return match new_second {
                     None => {
-                        let focus = first_leaf(&first_restored);
-                        (Some(first_restored), true, Some(focus))
+                        let kept = std::mem::replace(first.as_mut(), placeholder());
+                        let focus = first_leaf(&kept);
+                        (Some(kept), true, Some(focus))
                     }
-                    Some(s) => (
-                        Some(LayoutNode::Split {
-                            id,
-                            direction,
-                            ratio,
-                            first: Box::new(first_restored),
-                            second: Box::new(s),
-                        }),
-                        true,
-                        next_second,
-                    ),
+                    Some(s) => {
+                        *second.as_mut() = s;
+                        (Some(node), true, next_second)
+                    }
                 };
             }
-            let second_restored = new_second.expect("unchanged subtree must remain Some");
-            (
-                Some(LayoutNode::Split {
-                    id,
-                    direction,
-                    ratio,
-                    first: Box::new(first_restored),
-                    second: Box::new(second_restored),
-                }),
-                false,
-                None,
-            )
+            *second.as_mut() = new_second.expect("unchanged subtree must remain Some");
+            (Some(node), false, None)
         }
     }
 }
