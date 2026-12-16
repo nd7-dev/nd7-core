@@ -1703,6 +1703,38 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 keywords: "cursor blink flash animate"
             ),
             QuickActionItem(
+                id: "typography.cursor_anim_off",
+                title: "Cursor Animation: Off",
+                category: .typography,
+                symbol: "cursorarrow",
+                badge: settings.cursorAnimation == .off ? "Active" : nil,
+                keywords: "cursor animation smooth off disable snap"
+            ),
+            QuickActionItem(
+                id: "typography.cursor_anim_glide",
+                title: "Cursor Animation: Glide",
+                category: .typography,
+                symbol: "wind",
+                badge: settings.cursorAnimation == .glide ? "Active" : nil,
+                keywords: "cursor animation smooth glide rex movement"
+            ),
+            QuickActionItem(
+                id: "typography.cursor_anim_smear",
+                title: "Cursor Animation: Smear",
+                category: .typography,
+                symbol: "scribble.variable",
+                badge: settings.cursorAnimation == .smear ? "Active" : nil,
+                keywords: "cursor animation smooth smear warp neovide stretch"
+            ),
+            QuickActionItem(
+                id: "typography.cursor_anim_comet",
+                title: "Cursor Animation: Comet",
+                category: .typography,
+                symbol: "sparkles",
+                badge: settings.cursorAnimation == .comet ? "Active" : nil,
+                keywords: "cursor animation smooth comet trail kitty ghostty"
+            ),
+            QuickActionItem(
                 id: "typography.copy_on_select",
                 title: "Toggle Copy on Select",
                 category: .typography,
@@ -2205,6 +2237,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "typography.cursor_underline": settings.cursorStyle = .underline
         case "typography.cursor_bar": settings.cursorStyle = .bar
         case "typography.cursor_blink": settings.cursorBlink.toggle()
+        case "typography.cursor_anim_off": settings.cursorAnimation = .off
+        case "typography.cursor_anim_glide": settings.cursorAnimation = .glide
+        case "typography.cursor_anim_smear": settings.cursorAnimation = .smear
+        case "typography.cursor_anim_comet": settings.cursorAnimation = .comet
         case "typography.copy_on_select": settings.copyOnSelect.toggle()
 
         case "appearance.toggle_dark_light":

@@ -58,7 +58,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .general: "general exit close shell process reset defaults updates sparkle check version onboarding welcome setup doctor"
         case .interface: "interface sidebar busy dots headers spacing chrome stats htop cpu ram memory heat temperature disk"
         case .themes: "themes colors palette dark light rex appearance"
-        case .terminal: "terminal font typography size cursor block underline bar blink"
+        case .terminal: "terminal font typography size cursor block underline bar blink smooth animation glide smear warp comet trail motion"
         case .sandbox: "sandbox seatbelt shield agents launchers claude claudep agy antigravity codex opencode gemini env policy network ssh keychain workspace"
         case .notifications: "notifications alerts sound dock badge claude agent blocked done osc 9 777"
         case .shortcuts: "shortcuts keys keybindings split zoom switcher"
@@ -732,18 +732,14 @@ private struct TerminalSettingsPane: View {
         }
 
         SettingsCard(title: "Cursor") {
-            HStack(spacing: 6) {
-                Text("~/nd7 $")
-                    .font(previewFont)
-                    .foregroundStyle(theme.foregroundColor)
-                cursorPreview(theme: theme)
-                Spacer()
-            }
-            .padding(12)
-            .background(theme.backgroundColor, in: .rect(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+            CursorAnimationPreviewStrip(
+                theme: theme,
+                previewFont: previewFont,
+                fontSize: CGFloat(min(settings.fontSize, 22)),
+                cursorStyle: settings.cursorStyle,
+                cursorAnimation: settings.cursorAnimation,
+                durationMs: settings.cursorAnimationDurationMs,
+                trailLength: settings.cursorTrailLength
             )
 
             HStack {
@@ -766,6 +762,94 @@ private struct TerminalSettingsPane: View {
                 subtitle: "Request blinking cursor mode via DECSCUSR.",
                 isOn: $settings.cursorBlink
             )
+
+            Divider().opacity(0.25)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Smooth movement")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("GPU spring animation for typing, word jumps, and Option+Backspace ([terminal] cursor_animation in config.toml).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("Smooth movement", selection: $settings.cursorAnimation) {
+                    Text("Off").tag(TerminalCursorAnimation.off)
+                    Text("Glide").tag(TerminalCursorAnimation.glide)
+                    Text("Smear").tag(TerminalCursorAnimation.smear)
+                    Text("Comet").tag(TerminalCursorAnimation.comet)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 225)
+            }
+
+            Divider().opacity(0.25)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Animation duration")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Settle time for jumps; 1-cell typing automatically scales snappy (55%).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Slider(
+                    value: $settings.cursorAnimationDurationMs,
+                    in: Double(AimConfig.Terminal.minCursorAnimationDurationMs)...Double(AimConfig.Terminal.maxCursorAnimationDurationMs),
+                    step: 10
+                )
+                .frame(width: 130)
+                .disabled(!settings.cursorAnimation.isEnabled)
+                Text("\(Int(settings.cursorAnimationDurationMs)) ms")
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 48, alignment: .trailing)
+            }
+            .opacity(settings.cursorAnimation.isEnabled ? 1.0 : 0.45)
+
+            if settings.cursorAnimation == .smear || settings.cursorAnimation == .comet {
+                Divider().opacity(0.25)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Trail stretch")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("How much the trailing edge lags behind on word jumps and deletes.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Slider(value: $settings.cursorTrailLength, in: 0.0...1.0, step: 0.05)
+                        .frame(width: 130)
+                    Text("\(Int((settings.cursorTrailLength * 100).rounded()))%")
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 48, alignment: .trailing)
+                }
+            }
+
+            Divider().opacity(0.25)
+
+            SettingsToggleRow(
+                title: "Animate while typing",
+                subtitle: "Smoothly glide on single-character typing in addition to word jumps and Option+Backspace deletes.",
+                isOn: $settings.cursorAnimateTyping
+            )
+            .disabled(!settings.cursorAnimation.isEnabled)
+            .opacity(settings.cursorAnimation.isEnabled ? 1.0 : 0.45)
+
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                Divider().opacity(0.25)
+                HStack(spacing: 6) {
+                    Image(systemName: "accessibility")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                    Text("macOS Reduce Motion is enabled in System Settings, so cursor animations are paused.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -777,31 +861,155 @@ private struct TerminalSettingsPane: View {
         return .system(size: size, design: .monospaced)
     }
 
-    @ViewBuilder
-    private func cursorPreview(theme: AppTheme) -> some View {
-        let height = CGFloat(min(settings.fontSize, 22)) * 1.15
-        switch settings.cursorStyle {
-        case .block:
-            Rectangle()
-                .fill(theme.cursorColor)
-                .frame(width: max(8, height * 0.52), height: height)
-        case .underline:
-            Rectangle()
-                .fill(theme.cursorColor)
-                .frame(width: max(8, height * 0.52), height: 2.5)
-                .offset(y: height * 0.42)
-        case .bar:
-            Rectangle()
-                .fill(theme.cursorColor)
-                .frame(width: 2.5, height: height)
-        }
-    }
-
     private func ansi(_ theme: AppTheme, _ index: Int) -> Color {
         guard index < theme.ansi.count, let color = parseHexColor(theme.ansi[index]) else {
             return theme.foregroundColor
         }
         return Color(nsColor: color)
+    }
+}
+
+/// Interactive mini-terminal cursor preview in Settings → Terminal → Cursor,
+/// simulating an Option+Left / Option+Backspace jump with the live animation mode.
+private struct CursorAnimationPreviewStrip: View {
+    let theme: AppTheme
+    let previewFont: Font
+    let fontSize: CGFloat
+    let cursorStyle: TerminalCursorStyle
+    let cursorAnimation: TerminalCursorAnimation
+    let durationMs: Double
+    let trailLength: Double
+
+    @State private var atWordStart = false
+    @State private var jumpStartDate: Date?
+    @State private var fromOffset: CGFloat = 0
+    @State private var toOffset: CGFloat = 0
+
+    private var cellWidth: CGFloat { max(7.5, fontSize * 0.60) }
+    private var cellHeight: CGFloat { max(14, fontSize * 1.15) }
+    private var endOffset: CGFloat { cellWidth * 26 }
+    private var wordOffset: CGFloat { cellWidth * 11 }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ZStack(alignment: .leading) {
+                TimelineView(.animation(minimumInterval: 1.0 / 120.0, paused: jumpStartDate == nil)) { timeline in
+                    let state = animatedGeometry(at: timeline.date)
+                    ZStack(alignment: .leading) {
+                        if let trail = state.trail {
+                            cursorShapeView(width: trail.width, height: cellHeight)
+                                .foregroundStyle(theme.cursorColor.opacity(0.36))
+                                .offset(x: trail.x)
+                        }
+                        cursorShapeView(width: state.width, height: cellHeight)
+                            .foregroundStyle(theme.cursorColor)
+                            .offset(x: state.x)
+                    }
+                    .onChange(of: timeline.date) { _, now in
+                        if let start = jumpStartDate,
+                           now.timeIntervalSince(start) >= max(0.04, durationMs / 1000.0) * 1.4
+                        {
+                            jumpStartDate = nil
+                        }
+                    }
+                }
+
+                Text("~/nd7 $ echo smooth cursor")
+                    .font(previewFont)
+                    .foregroundStyle(theme.foregroundColor)
+            }
+            Spacer()
+            Button("Test Jump") {
+                triggerJump()
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(theme.backgroundColor, in: .rect(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+        )
+        .onAppear {
+            fromOffset = endOffset
+            toOffset = endOffset
+        }
+        .onChange(of: cursorAnimation) { _, newValue in
+            if newValue.isEnabled {
+                triggerJump()
+            }
+        }
+    }
+
+    private func triggerJump() {
+        let current = atWordStart ? wordOffset : endOffset
+        atWordStart.toggle()
+        let next = atWordStart ? wordOffset : endOffset
+        fromOffset = current
+        toOffset = next
+        if cursorAnimation == .off || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            jumpStartDate = nil
+        } else {
+            jumpStartDate = Date()
+        }
+    }
+
+    private func animatedGeometry(at now: Date) -> (x: CGFloat, width: CGFloat, trail: (x: CGFloat, width: CGFloat)?) {
+        let baseW: CGFloat = cursorStyle == .bar ? 2.5 : max(8, cellWidth)
+        let targetX = atWordStart ? wordOffset : endOffset
+        guard let start = jumpStartDate,
+              cursorAnimation != .off,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        else {
+            return (targetX, baseW, nil)
+        }
+
+        let dt = max(0, now.timeIntervalSince(start))
+        let dur = max(0.02, durationMs / 1000.0)
+        let omegaBase = 6.64 / dur
+
+        func springEval(from: CGFloat, to: CGFloat, omega: Double) -> CGFloat {
+            let delta = Double(from - to)
+            let e = exp(-omega * dt)
+            return to + CGFloat(e * (delta + omega * delta * dt))
+        }
+
+        switch cursorAnimation {
+        case .off:
+            return (targetX, baseW, nil)
+        case .glide:
+            let x = springEval(from: fromOffset, to: toOffset, omega: omegaBase)
+            return (x, baseW, nil)
+        case .smear:
+            let omegaLead = omegaBase * (1.0 + 2.2 * trailLength)
+            let lead = springEval(from: fromOffset, to: toOffset, omega: omegaLead)
+            let trail = springEval(from: fromOffset, to: toOffset, omega: omegaBase)
+            let minX = min(lead, trail)
+            let maxX = max(lead, trail) + baseW
+            return (minX, max(baseW, maxX - minX), nil)
+        case .comet:
+            let omegaLead = omegaBase * (1.0 + 2.2 * trailLength)
+            let head = springEval(from: fromOffset, to: toOffset, omega: omegaLead)
+            let tail = springEval(from: fromOffset, to: toOffset, omega: omegaBase)
+            let minX = min(head, tail)
+            let maxX = max(head, tail) + baseW
+            let trailGeom = abs(head - tail) > 1.0 ? (x: minX, width: max(baseW, maxX - minX)) : nil
+            return (head, baseW, trailGeom)
+        }
+    }
+
+    @ViewBuilder
+    private func cursorShapeView(width: CGFloat, height: CGFloat) -> some View {
+        switch cursorStyle {
+        case .block:
+            Rectangle().frame(width: width, height: height)
+        case .underline:
+            Rectangle()
+                .frame(width: width, height: 2.5)
+                .offset(y: height * 0.42)
+        case .bar:
+            Rectangle().frame(width: width, height: height)
+        }
     }
 }
 

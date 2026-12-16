@@ -171,6 +171,14 @@ struct QuickActionsTests {
         let startBlink = settings.cursorBlink
         #expect(controller.runQuickAction(id: "typography.cursor_blink"))
         #expect(settings.cursorBlink == !startBlink)
+        #expect(controller.runQuickAction(id: "typography.cursor_anim_smear"))
+        #expect(settings.cursorAnimation == .smear)
+        #expect(controller.runQuickAction(id: "typography.cursor_anim_comet"))
+        #expect(settings.cursorAnimation == .comet)
+        #expect(controller.runQuickAction(id: "typography.cursor_anim_off"))
+        #expect(settings.cursorAnimation == .off)
+        #expect(controller.runQuickAction(id: "typography.cursor_anim_glide"))
+        #expect(settings.cursorAnimation == .glide)
 
         // Theme & padding
         #expect(controller.runQuickAction(id: "appearance.toggle_dark_light"))

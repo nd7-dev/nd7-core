@@ -86,10 +86,16 @@ struct SettingsAndThemeTests {
         settings.fontSize = 99
         settings.cursorStyle = .underline
         settings.cursorBlink = true
+        settings.cursorAnimation = .comet
+        settings.cursorAnimationDurationMs = 999
+        settings.cursorTrailLength = 1.8
+        settings.cursorAnimateTyping = false
         settings.showPaneHeaders = false
         settings.closeOnCleanExit = false
 
         #expect(settings.fontSize == AppSettings.maxFontSize)
+        #expect(settings.cursorAnimationDurationMs == Double(AimConfig.Terminal.maxCursorAnimationDurationMs))
+        #expect(abs(settings.cursorTrailLength - 1.0) < 0.001)
 
         let reloaded = AppSettings(defaults: defaults, configURL: configURL, watchConfig: false)
         #expect(reloaded.themeID == "alpine-milk")
@@ -97,6 +103,11 @@ struct SettingsAndThemeTests {
         #expect(reloaded.fontSize == AppSettings.maxFontSize)
         #expect(reloaded.cursorStyle == .underline)
         #expect(reloaded.cursorBlink)
+        #expect(reloaded.cursorAnimation == .comet)
+        #expect(reloaded.cursorAnimationDurationMs == Double(AimConfig.Terminal.maxCursorAnimationDurationMs))
+        #expect(abs(reloaded.cursorTrailLength - 1.0) < 0.001)
+        #expect(!reloaded.cursorAnimateTyping)
+        #expect(reloaded.terminalAppearance.cursorAnimation == .comet)
         #expect(!reloaded.showPaneHeaders)
         #expect(!reloaded.closeOnCleanExit)
 
@@ -104,6 +115,10 @@ struct SettingsAndThemeTests {
         #expect(reloaded.themeID == ThemeCatalog.defaultThemeID)
         #expect(reloaded.fontSize == AppSettings.defaultFontSize)
         #expect(reloaded.cursorStyle == .block)
+        #expect(reloaded.cursorAnimation == .glide)
+        #expect(reloaded.cursorAnimationDurationMs == Double(AimConfig.Terminal.defaultCursorAnimationDurationMs))
+        #expect(abs(reloaded.cursorTrailLength - AimConfig.Terminal.defaultCursorTrailLength) < 0.001)
+        #expect(reloaded.cursorAnimateTyping)
         #expect(reloaded.closeOnCleanExit)
     }
 
@@ -180,6 +195,7 @@ struct SettingsAndThemeTests {
     @Test func filtersSettingsSectionsByTitleAndKeyword() {
         #expect(filterSettingsSections(query: "") == SettingsSection.allCases)
         #expect(filterSettingsSections(query: "cursor") == [.terminal])
+        #expect(filterSettingsSections(query: "smear") == [.terminal])
         #expect(filterSettingsSections(query: "palette") == [.themes])
         #expect(filterSettingsSections(query: "shortcuts") == [.shortcuts])
     }
