@@ -263,6 +263,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             do {
                 let stream = try Nd7dEventStream(
                     socketPath: sock,
+                    autoStart: false,
                     onEvent: { [weak self] _ in
                         DispatchQueue.main.async {
                             MainActor.assumeIsolated {
@@ -281,13 +282,18 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 )
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard let self, !self.shuttingDown, self.eventStreamGeneration == generation else {
+                        guard let self,
+                              !self.shuttingDown,
+                              self.eventStreamGeneration == generation,
+                              !stream.hasEnded
+                        else {
                             stream.stop()
                             return
                         }
                         self.isConnectingEventStream = false
                         self.eventStream = stream
                         self.reconnectAttempt = 0
+                        stream.start()
                         self.refreshSnapshotAsync()
                     }
                 }
@@ -305,6 +311,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
 
     private func handleEventStreamDisconnect(generation: UInt64) {
         guard !shuttingDown, eventStreamGeneration == generation else { return }
+        eventStreamGeneration &+= 1
         isConnectingEventStream = false
         eventStream?.stop()
         eventStream = nil
