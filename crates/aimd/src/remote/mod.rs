@@ -47,7 +47,7 @@ use self::{
     ssh_config::{
         HostConfigEntry, default_hosts_config_path, discover_ssh_config_hosts, load_hosts_config,
         normalize_request_host, resolve_ssh_config, save_hosts_config, validate_host_alias,
-        validate_ssh_target,
+        validate_quic_host, validate_ssh_target, with_hosts_config_lock,
     },
     ssh_mux::SshMuxTransport,
     transport::{
@@ -86,6 +86,7 @@ impl HostRecord {
 pub struct RemoteHub {
     home: PathBuf,
     config_path: PathBuf,
+    config_lock: Mutex<()>,
     client_key: SigningKey,
     hosts: RwLock<BTreeMap<String, Arc<Mutex<HostRecord>>>>,
     wake_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -116,6 +117,7 @@ impl RemoteHub {
         Arc::new(Self {
             home,
             config_path,
+            config_lock: Mutex::new(()),
             client_key: SigningKey::generate(&mut OsRng),
             hosts: RwLock::new(initial),
             wake_task: Mutex::new(None),
@@ -305,35 +307,58 @@ impl RemoteHub {
             .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e))?;
         let ssh_target = validate_ssh_target(&params.ssh_target)
             .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e))?;
+        let quic_host = match params.quic_host.as_deref() {
+            Some(raw) => Some(
+                validate_quic_host(raw)
+                    .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e))?,
+            ),
+            None => None,
+        };
 
         let entry = HostConfigEntry {
             ssh_target: ssh_target.clone(),
             autoconnect: params.autoconnect,
             quic_port: params.quic_port,
-            quic_host: params.quic_host.clone(),
+            quic_host: quic_host.clone(),
             tags: params.tags.clone(),
         };
 
-        let mut cfg = load_hosts_config(&self.config_path).unwrap_or_default();
-        cfg.ignored_ssh_hosts.remove(&name);
-        cfg.hosts.insert(name.clone(), entry);
-        save_hosts_config(&self.config_path, &cfg).map_err(|e| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!("failed saving hosts.toml: {e}"),
-            )
-        })?;
+        let _cfg_guard = self.config_lock.lock().await;
+        let config_path = self.config_path.clone();
+        let name_for_cfg = name.clone();
+        tokio::task::spawn_blocking(move || {
+            with_hosts_config_lock(&config_path, || {
+                let mut cfg = load_hosts_config(&config_path).map_err(|e| {
+                    io::Error::new(e.kind(), format!("failed reading hosts.toml: {e}"))
+                })?;
+                cfg.ignored_ssh_hosts.remove(&name_for_cfg);
+                cfg.hosts.insert(name_for_cfg, entry);
+                save_hosts_config(&config_path, &cfg).map_err(|e| {
+                    io::Error::new(e.kind(), format!("failed saving hosts.toml: {e}"))
+                })
+            })
+        })
+        .await
+        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("hosts.toml task failed: {e}")))?
+        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
 
         let rec = {
             let mut map = self.hosts.write().await;
             if let Some(existing) = map.get(&name).cloned() {
                 let mut g = existing.lock().await;
+                if g.shadow.ssh_target != ssh_target
+                    || g.shadow.quic_host != quic_host
+                    || g.shadow.quic_port != params.quic_port
+                {
+                    g.resume_cred = None;
+                    g.udp_blocked_hint = false;
+                }
                 g.shadow.ssh_target = ssh_target;
                 g.shadow.autoconnect = params.autoconnect;
                 g.shadow.ad_hoc = false;
                 g.shadow.tags = params.tags;
                 g.shadow.quic_port = params.quic_port;
-                g.shadow.quic_host = params.quic_host;
+                g.shadow.quic_host = quic_host;
                 existing.clone()
             } else {
                 let shadow = ShadowHostState::new(
@@ -343,13 +368,14 @@ impl RemoteHub {
                     false,
                     params.tags,
                     params.quic_port,
-                    params.quic_host,
+                    quic_host,
                 );
                 let r = Arc::new(Mutex::new(HostRecord::new(shadow)));
                 map.insert(name, Arc::clone(&r));
                 r
             }
         };
+        drop(_cfg_guard);
         let view = rec.lock().await.shadow.to_status_view();
         Ok(view)
     }
@@ -361,23 +387,35 @@ impl RemoteHub {
         let name = validate_host_alias(&params.name)
             .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e))?;
 
-        let is_discovered_ssh = discover_ssh_config_hosts(&self.home)
-            .iter()
-            .any(|alias| alias == &name);
-
-        let mut cfg = load_hosts_config(&self.config_path).unwrap_or_default();
-        let removed_cfg = cfg.hosts.remove(&name).is_some();
-        let added_ignored = is_discovered_ssh && cfg.ignored_ssh_hosts.insert(name.clone());
-        if removed_cfg || added_ignored {
-            save_hosts_config(&self.config_path, &cfg).map_err(|e| {
-                RpcError::new(
-                    ErrorCode::Internal,
-                    format!("failed saving hosts.toml: {e}"),
-                )
-            })?;
-        }
+        let _cfg_guard = self.config_lock.lock().await;
+        let home = self.home.clone();
+        let config_path = self.config_path.clone();
+        let name_for_cfg = name.clone();
+        let (removed_cfg, added_ignored) = tokio::task::spawn_blocking(move || {
+            let is_discovered_ssh = discover_ssh_config_hosts(&home)
+                .iter()
+                .any(|alias| alias == &name_for_cfg);
+            with_hosts_config_lock(&config_path, || {
+                let mut cfg = load_hosts_config(&config_path).map_err(|e| {
+                    io::Error::new(e.kind(), format!("failed reading hosts.toml: {e}"))
+                })?;
+                let removed_cfg = cfg.hosts.remove(&name_for_cfg).is_some();
+                let added_ignored =
+                    is_discovered_ssh && cfg.ignored_ssh_hosts.insert(name_for_cfg);
+                if removed_cfg || added_ignored {
+                    save_hosts_config(&config_path, &cfg).map_err(|e| {
+                        io::Error::new(e.kind(), format!("failed saving hosts.toml: {e}"))
+                    })?;
+                }
+                Ok((removed_cfg, added_ignored))
+            })
+        })
+        .await
+        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("hosts.toml task failed: {e}")))?
+        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
 
         let removed_mem = self.hosts.write().await.remove(&name);
+        drop(_cfg_guard);
         if let Some(rec) = removed_mem {
             let mut g = rec.lock().await;
             if let Some(h) = g.event_task.take() {
@@ -449,6 +487,20 @@ impl RemoteHub {
             }
         };
 
+        let still_present = self
+            .hosts
+            .read()
+            .await
+            .get(&name)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &rec));
+        if !still_present {
+            outcome.transport.close().await;
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                format!("host `{name}` was removed while connecting"),
+            ));
+        }
+
         {
             let mut g = rec.lock().await;
             g.udp_blocked_hint = outcome.udp_blocked;
@@ -462,6 +514,29 @@ impl RemoteHub {
 
         self.install_connected_transport(&rec, &name, outcome.transport, outcome.resume_cred)
             .await;
+
+        let still_present_after_install = self
+            .hosts
+            .read()
+            .await
+            .get(&name)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &rec));
+        if !still_present_after_install {
+            let mut g = rec.lock().await;
+            if let Some(h) = g.event_task.take() {
+                h.abort();
+            }
+            if let Some(h) = g.reconnect_task.take() {
+                h.abort();
+            }
+            if let Some(t) = g.transport.take() {
+                t.close().await;
+            }
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                format!("host `{name}` was removed while connecting"),
+            ));
+        }
 
         let view = rec.lock().await.shadow.to_status_view();
         Ok(view)
@@ -1534,5 +1609,211 @@ mod tests {
             .map(|h| h.name)
             .collect();
         assert_eq!(after_restore, vec!["build-box".to_owned(), "gpu1".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn host_add_and_remove_fail_closed_on_malformed_hosts_toml() {
+        let tmp = TempDirGuard::new("malformed-toml");
+        let config_path = hosts_config_in_dir(&tmp.0);
+        let broken = "ignored_ssh_hosts = [unterminated\n[hosts.keep]\nssh_target = \"keep\"\n";
+        std::fs::write(&config_path, broken).expect("write malformed hosts.toml");
+
+        let hub = RemoteHub::new_with_config_path(tmp.0.clone(), config_path.clone());
+
+        let add_err = hub
+            .host_add(HostAddParams {
+                name: "gpu1".to_owned(),
+                ssh_target: "ubuntu@gpu1".to_owned(),
+                autoconnect: false,
+                quic_port: None,
+                quic_host: None,
+                tags: vec![],
+            })
+            .await
+            .expect_err("host_add must fail on malformed hosts.toml");
+        assert_eq!(add_err.code, ErrorCode::Internal);
+        assert!(add_err.message.contains("failed reading hosts.toml"));
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("read after failed add"),
+            broken
+        );
+
+        let remove_err = hub
+            .host_remove(HostRemoveParams {
+                name: "keep".to_owned(),
+            })
+            .await
+            .expect_err("host_remove must fail on malformed hosts.toml");
+        assert_eq!(remove_err.code, ErrorCode::Internal);
+        assert!(remove_err.message.contains("failed reading hosts.toml"));
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("read after failed remove"),
+            broken
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_host_add_serializes_without_losing_entries() {
+        let tmp = TempDirGuard::new("concurrent-add");
+        let config_path = hosts_config_in_dir(&tmp.0);
+        let hub = RemoteHub::new_with_config_path(tmp.0.clone(), config_path.clone());
+
+        let mut joins = Vec::new();
+        for i in 0..12 {
+            let hub_c = Arc::clone(&hub);
+            joins.push(tokio::spawn(async move {
+                hub_c
+                    .host_add(HostAddParams {
+                        name: format!("host-{i:02}"),
+                        ssh_target: format!("user@host-{i:02}"),
+                        autoconnect: false,
+                        quic_port: Some(4400 + i as u16),
+                        quic_host: Some(format!("100.64.0.{}", i + 1)),
+                        tags: vec![],
+                    })
+                    .await
+            }));
+        }
+        for j in joins {
+            j.await.expect("join").expect("host_add ok");
+        }
+
+        let cfg = load_hosts_config(&config_path).expect("load final hosts.toml");
+        assert_eq!(cfg.hosts.len(), 12);
+        for i in 0..12 {
+            assert!(cfg.hosts.contains_key(&format!("host-{i:02}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn host_add_clears_resume_cred_and_udp_hint_only_when_target_changes() {
+        let tmp = TempDirGuard::new("target-change");
+        let config_path = hosts_config_in_dir(&tmp.0);
+        let hub = RemoteHub::new_with_config_path(tmp.0.clone(), config_path);
+
+        hub.host_add(HostAddParams {
+            name: "gpu1".to_owned(),
+            ssh_target: "ubuntu@gpu1".to_owned(),
+            autoconnect: false,
+            quic_port: Some(4433),
+            quic_host: Some("100.64.0.1".to_owned()),
+            tags: vec!["a".to_owned()],
+        })
+        .await
+        .expect("initial add");
+
+        let dummy_cred = CachedResumeCredential {
+            remote_addr: "100.64.0.1:4433".parse().unwrap(),
+            cert_sha256: "0".repeat(64),
+            resume_token: "dGVzdA==".to_owned(),
+            expires_at: Instant::now() + Duration::from_secs(3600),
+        };
+
+        let rec = hub.hosts.read().await.get("gpu1").cloned().expect("rec");
+        {
+            let mut g = rec.lock().await;
+            g.resume_cred = Some(dummy_cred.clone());
+            g.udp_blocked_hint = true;
+        }
+
+        // Updating metadata only (autoconnect/tags) preserves cached resume_cred & udp_blocked_hint.
+        hub.host_add(HostAddParams {
+            name: "gpu1".to_owned(),
+            ssh_target: "ubuntu@gpu1".to_owned(),
+            autoconnect: true,
+            quic_port: Some(4433),
+            quic_host: Some("100.64.0.1".to_owned()),
+            tags: vec!["b".to_owned()],
+        })
+        .await
+        .expect("metadata-only update");
+        {
+            let g = rec.lock().await;
+            assert!(g.resume_cred.is_some());
+            assert!(g.udp_blocked_hint);
+        }
+
+        // Changing quic_host clears both resume_cred and udp_blocked_hint.
+        hub.host_add(HostAddParams {
+            name: "gpu1".to_owned(),
+            ssh_target: "ubuntu@gpu1".to_owned(),
+            autoconnect: true,
+            quic_port: Some(4433),
+            quic_host: Some("100.64.0.2".to_owned()),
+            tags: vec!["b".to_owned()],
+        })
+        .await
+        .expect("quic_host change");
+        {
+            let g = rec.lock().await;
+            assert!(g.resume_cred.is_none());
+            assert!(!g.udp_blocked_hint);
+        }
+
+        // Re-populate and verify quic_port change also clears both.
+        {
+            let mut g = rec.lock().await;
+            g.resume_cred = Some(dummy_cred.clone());
+            g.udp_blocked_hint = true;
+        }
+        hub.host_add(HostAddParams {
+            name: "gpu1".to_owned(),
+            ssh_target: "ubuntu@gpu1".to_owned(),
+            autoconnect: true,
+            quic_port: Some(4444),
+            quic_host: Some("100.64.0.2".to_owned()),
+            tags: vec!["b".to_owned()],
+        })
+        .await
+        .expect("quic_port change");
+        {
+            let g = rec.lock().await;
+            assert!(g.resume_cred.is_none());
+            assert!(!g.udp_blocked_hint);
+        }
+
+        // Re-populate and verify ssh_target change also clears both.
+        {
+            let mut g = rec.lock().await;
+            g.resume_cred = Some(dummy_cred);
+            g.udp_blocked_hint = true;
+        }
+        hub.host_add(HostAddParams {
+            name: "gpu1".to_owned(),
+            ssh_target: "ubuntu@gpu1-new".to_owned(),
+            autoconnect: true,
+            quic_port: Some(4444),
+            quic_host: Some("100.64.0.2".to_owned()),
+            tags: vec!["b".to_owned()],
+        })
+        .await
+        .expect("ssh_target change");
+        {
+            let g = rec.lock().await;
+            assert!(g.resume_cred.is_none());
+            assert!(!g.udp_blocked_hint);
+        }
+    }
+
+    #[tokio::test]
+    async fn host_add_rejects_invalid_quic_host() {
+        let tmp = TempDirGuard::new("invalid-quic-host");
+        let config_path = hosts_config_in_dir(&tmp.0);
+        let hub = RemoteHub::new_with_config_path(tmp.0.clone(), config_path);
+
+        for bad in ["gpu1:4433", "https://gpu1", "gpu1/path", "", "   ", "[::1]:4433"] {
+            let err = hub
+                .host_add(HostAddParams {
+                    name: "gpu1".to_owned(),
+                    ssh_target: "ubuntu@gpu1".to_owned(),
+                    autoconnect: false,
+                    quic_port: None,
+                    quic_host: Some(bad.to_owned()),
+                    tags: vec![],
+                })
+                .await
+                .expect_err("invalid quic_host must fail");
+            assert_eq!(err.code, ErrorCode::InvalidParams);
+        }
     }
 }

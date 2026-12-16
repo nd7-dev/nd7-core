@@ -3,10 +3,16 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    net::{IpAddr, Ipv6Addr},
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+    },
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -111,6 +117,78 @@ pub fn validate_host_alias(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+/// Validates a direct QUIC host override (IPv4, IPv6, bracketed `[IPv6]`, or DNS hostname).
+/// Rejects empty values, >256 bytes, whitespace/control chars, schemes (`://`), paths (`/`),
+/// and `host:port` strings (port belongs in `quic_port`).
+pub fn validate_quic_host(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("QUIC host must not be empty".to_owned());
+    }
+    if trimmed.len() > 256 {
+        return Err("QUIC host exceeds 256 bytes".to_owned());
+    }
+    if trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
+        return Err(format!(
+            "invalid QUIC host `{trimmed}`: contains whitespace or control characters"
+        ));
+    }
+    if trimmed.contains("://") || trimmed.contains('/') {
+        return Err(format!(
+            "invalid QUIC host `{trimmed}`: enter a hostname or IP address without scheme or path"
+        ));
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if inner.parse::<Ipv6Addr>().is_ok() {
+                return Ok(trimmed.to_owned());
+            }
+            return Err(format!(
+                "invalid QUIC host `{trimmed}`: invalid IPv6 address"
+            ));
+        }
+        return Err(format!(
+            "invalid QUIC host `{trimmed}`: omit port (use QUIC Port) or enter a valid IPv6 address"
+        ));
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Ok(trimmed.to_owned());
+    }
+    if trimmed.contains(':') {
+        return Err(format!(
+            "invalid QUIC host `{trimmed}`: omit port (use QUIC Port) and enter a hostname or IP address"
+        ));
+    }
+
+    let host_no_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if host_no_dot.is_empty() || host_no_dot.len() > 253 || trimmed.starts_with('.') {
+        return Err(format!("invalid QUIC host `{trimmed}`: invalid hostname"));
+    }
+    let mut last_label = "";
+    for label in host_no_dot.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!("invalid QUIC host `{trimmed}`: invalid hostname"));
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(format!("invalid QUIC host `{trimmed}`: invalid hostname"));
+        }
+        last_label = label;
+    }
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid QUIC host `{trimmed}`: invalid IP address or hostname"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Normalizes a `Request.host` target: strips optional leading `@` and `ssh://`,
 /// validates safety, and returns the canonical host lookup key.
 pub fn normalize_request_host(raw: &str) -> Result<String, String> {
@@ -207,9 +285,72 @@ pub fn load_hosts_config(path: &Path) -> io::Result<HostsConfigFile> {
     }
 }
 
-/// Atomically writes `hosts.toml` with mode `0600` inside a `0700` directory.
-pub fn save_hosts_config(path: &Path, cfg: &HostsConfigFile) -> io::Result<()> {
+/// Returns the advisory sibling lock file path for a `hosts.toml` config path
+/// (e.g. `~/.config/aim/hosts.toml` -> `~/.config/aim/hosts.toml.lock`).
+pub fn hosts_config_lock_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Executes `f` while holding an exclusive advisory `flock(LOCK_EX)` on the sibling
+/// `hosts.toml.lock` file (created mode `0600`), coordinating concurrent reads/writes
+/// between `aimd` and external writers such as `Aim.app`.
+pub fn with_hosts_config_lock<T>(
+    path: &Path,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+
+    let lock_path = hosts_config_lock_path(path);
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+
+    let fd = lock_file.as_raw_fd();
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+
+    struct FlockGuard(std::fs::File);
+    impl Drop for FlockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+    let _guard = FlockGuard(lock_file);
+
+    f()
+}
+
+/// Atomically writes `hosts.toml` with mode `0600` inside a `0700` directory using a
+/// unique per-call temp file created with `O_CREAT | O_EXCL` (`0600`) before rename.
+pub fn save_hosts_config(path: &Path, cfg: &HostsConfigFile) -> io::Result<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
         fs::DirBuilder::new()
@@ -218,10 +359,27 @@ pub fn save_hosts_config(path: &Path, cfg: &HostsConfigFile) -> io::Result<()> {
             .create(parent)?;
     }
     let body = toml::to_string_pretty(cfg).map_err(io::Error::other)?;
-    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    fs::write(&tmp, body)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, path)?;
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("toml.tmp.{}.{}", std::process::id(), counter));
+
+    let write_res: io::Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.flush()?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -386,5 +544,56 @@ tags = ["gpu", "prod"]
         assert!(serialized.contains("ignored_ssh_hosts"));
         let reparsed: HostsConfigFile = toml::from_str(&serialized).expect("reparse");
         assert_eq!(reparsed, with_ignored);
+    }
+
+    #[test]
+    fn validates_quic_host_ips_and_hostnames_and_rejects_ports_or_schemes() {
+        assert_eq!(validate_quic_host("100.64.0.10").unwrap(), "100.64.0.10");
+        assert_eq!(
+            validate_quic_host("  100.64.0.10  ").unwrap(),
+            "100.64.0.10"
+        );
+        assert_eq!(validate_quic_host("::1").unwrap(), "::1");
+        assert_eq!(
+            validate_quic_host("fd7a:115c:a1e0::1").unwrap(),
+            "fd7a:115c:a1e0::1"
+        );
+        assert_eq!(validate_quic_host("[::1]").unwrap(), "[::1]");
+        assert_eq!(
+            validate_quic_host("[2001:db8::1]").unwrap(),
+            "[2001:db8::1]"
+        );
+        assert_eq!(
+            validate_quic_host("gpu1.tailnet.ts.net").unwrap(),
+            "gpu1.tailnet.ts.net"
+        );
+        assert_eq!(validate_quic_host("localhost").unwrap(), "localhost");
+        assert_eq!(validate_quic_host("box.local.").unwrap(), "box.local.");
+
+        for bad in [
+            "",
+            "   ",
+            "gpu1:4433",
+            "100.64.0.10:4433",
+            "[::1]:4433",
+            "[not-ipv6]",
+            "[::1",
+            "quic://gpu1",
+            "https://gpu1.example.com",
+            "gpu1/path",
+            "gpu 1",
+            "gpu1\nid",
+            "-bad.host",
+            "bad-.host",
+            "a..b",
+            "999.999.999.999",
+            "user@gpu1",
+        ] {
+            assert!(
+                validate_quic_host(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+        assert!(validate_quic_host(&"a".repeat(257)).is_err());
     }
 }
