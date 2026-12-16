@@ -409,6 +409,7 @@ struct SidebarView: View {
 
     @Namespace private var selectionNamespace
     @State private var dragController = SidebarLiveDragController()
+    @GestureState private var isDragGestureActive = false
     @State private var idleSectionExpanded = false
     @State private var availableHostsExpanded = false
     @State private var localHostHovered = false
@@ -450,16 +451,26 @@ struct SidebarView: View {
         let windowIDs: [WindowID]
     }
 
-    private var displayedSessions: [Session] {
-        dragController.draftSessions ?? backend.sessions
+    private var activeFilter: String {
+        uiState.isFilterVisible
+            ? uiState.filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+    }
+
+    private var authoritativeLocalSessions: [Session] {
+        backend.sessions.filter { !$0.isRemote }
     }
 
     private var localSessions: [Session] {
-        displayedSessions.filter { !$0.isRemote }
+        dragController.draftSessions ?? authoritativeLocalSessions
     }
 
     private var remoteSessionsByHost: [String: [Session]] {
-        Dictionary(grouping: displayedSessions.filter(\.isRemote)) { $0.host ?? "" }
+        Dictionary(grouping: backend.sessions.filter(\.isRemote)) { $0.host ?? "" }
+    }
+
+    private var displayedSessions: [Session] {
+        localSessions + backend.sessions.filter(\.isRemote)
     }
 
     /// Remote hosts shown as top-level collapsible groups below `This Mac`.
@@ -702,9 +713,6 @@ struct SidebarView: View {
             // Session list directly on the back layer (transparent canvas),
             // wrapped in a named coordinate space for 120 fps Liquid Glass
             // direct-manipulation drag-and-drop with live spring reflow.
-            let activeFilter = uiState.isFilterVisible
-                ? uiState.filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-                : ""
             let filteredLocalSessions = filterSessions(localSessions, query: activeFilter)
             let localFolded = activeFilter.isEmpty && settings.isHostFolded("__local__")
             let hasAnyRemoteHosts = !prominentRemoteHosts.isEmpty || !availableRemoteHosts.isEmpty
@@ -879,12 +887,15 @@ struct SidebarView: View {
                                 }
                                 .simultaneousGesture(
                                     DragGesture(minimumDistance: 6, coordinateSpace: .named("sidebarList"))
+                                        .updating($isDragGestureActive) { _, state, _ in
+                                            state = true
+                                        }
                                         .onChanged { value in
-                                            guard editing.target == nil else { return }
+                                            guard editing.target == nil, activeFilter.isEmpty else { return }
                                             dragController.beginOrUpdateDrag(
                                                 payload: .session(session.id),
                                                 value: value,
-                                                sessions: localSessions,
+                                                sessions: authoritativeLocalSessions,
                                                 shownWindowID: shown.id,
                                                 isSessionFolded: { settings.isSessionFolded($0) },
                                                 unfoldSession: { sid in
@@ -953,12 +964,15 @@ struct SidebarView: View {
                                 }
                                 .simultaneousGesture(
                                     DragGesture(minimumDistance: 6, coordinateSpace: .named("sidebarList"))
+                                        .updating($isDragGestureActive) { _, state, _ in
+                                            state = true
+                                        }
                                         .onChanged { value in
-                                            guard editing.target == nil else { return }
+                                            guard editing.target == nil, activeFilter.isEmpty else { return }
                                             dragController.beginOrUpdateDrag(
                                                 payload: .window(window.id),
                                                 value: value,
-                                                sessions: localSessions,
+                                                sessions: authoritativeLocalSessions,
                                                 shownWindowID: shown.id,
                                                 isSessionFolded: { settings.isSessionFolded($0) },
                                                 unfoldSession: { sid in
@@ -1246,6 +1260,9 @@ struct SidebarView: View {
             } action: { height in
                 dragController.containerHeight = height
             }
+            .onDisappear {
+                dragController.resetImmediately()
+            }
             }
 
             SystemStatsFooterView(
@@ -1272,6 +1289,21 @@ struct SidebarView: View {
         }
         .background(Color.clear)
         .ignoresSafeArea(.container, edges: .top)
+        .onChange(of: isDragGestureActive) { _, active in
+            if !active && dragController.isDragging && !dragController.isSettling {
+                dragController.resetImmediately()
+            }
+        }
+        .onChange(of: uiState.mode) { _, _ in
+            if dragController.isDragging {
+                dragController.resetImmediately()
+            }
+        }
+        .onChange(of: activeFilter) { _, newFilter in
+            if !newFilter.isEmpty && dragController.isDragging {
+                dragController.resetImmediately()
+            }
+        }
     }
 }
 
