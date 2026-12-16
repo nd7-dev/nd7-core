@@ -134,7 +134,7 @@ struct SessionCrudAndFoldingTests {
             .deletingLastPathComponent()
         let resolvedBin = try #require(
             Nd7dLocator.findDaemonBinary(currentDirectoryURL: repoRoot),
-            "nd7d binary not found; build nd7d first"
+            "aimd binary not found; build aimd first"
         )
 
         let suffix = String(UUID().uuidString.prefix(8)).lowercased()
@@ -153,7 +153,7 @@ struct SessionCrudAndFoldingTests {
         _ = try Nd7dLocator.ensureDaemonRunning(
             runDir: runDir,
             timeoutSeconds: 5.0,
-            environment: ProcessInfo.processInfo.environment.merging(["ND7D_BIN": resolvedBin.path]) { _, new in new }
+            environment: ProcessInfo.processInfo.environment.merging(["AIMD_BIN": resolvedBin.path]) { _, new in new }
         )
 
         let backend = try Nd7dBackend(runDir: runDir, shellPath: "/bin/sh", autostart: false)

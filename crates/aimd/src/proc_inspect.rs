@@ -28,7 +28,10 @@ impl ForegroundSnapshot {
 
 /// Inspects the live foreground process group of `master_fd` and walks its
 /// ancestors up to (but excluding) `root_pid`.
-pub fn inspect_foreground(master_fd: RawFd, root_pid: u32) -> (Option<ProcessInfo>, Vec<ProcessInfo>) {
+pub fn inspect_foreground(
+    master_fd: RawFd,
+    root_pid: u32,
+) -> (Option<ProcessInfo>, Vec<ProcessInfo>) {
     #[cfg(target_os = "macos")]
     {
         macos::inspect_foreground_macos(master_fd, root_pid)
@@ -180,12 +183,7 @@ mod macos {
         let mut pids = vec![0i32; 64];
         let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
         let rc = unsafe {
-            libc::proc_listpids(
-                PROC_PGRP_ONLY,
-                pgrp,
-                pids.as_mut_ptr().cast(),
-                buf_bytes,
-            )
+            libc::proc_listpids(PROC_PGRP_ONLY, pgrp, pids.as_mut_ptr().cast(), buf_bytes)
         };
         if rc <= 0 {
             return Some(pgrp);
@@ -272,7 +270,8 @@ mod macos {
         if rc != size {
             return None;
         }
-        let cstr = unsafe { CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast::<libc::c_char>()) };
+        let cstr =
+            unsafe { CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast::<libc::c_char>()) };
         cstr.to_str()
             .ok()
             .filter(|s| !s.is_empty())
@@ -370,6 +369,7 @@ mod macos {
             }
         });
         let cwd = proc_cwd(pid);
+        let sandboxed = nd7_core::sandbox::is_pid_confined(pid);
 
         Some((
             ProcessInfo {
@@ -380,6 +380,7 @@ mod macos {
                 argv0,
                 script,
                 cwd,
+                sandboxed,
             },
             bsd.pbi_ppid,
         ))
@@ -410,7 +411,12 @@ mod tests {
         // Non-interpreters never expose script/arguments beyond argv0.
         let (argv0_curl, script_curl) = extract_safe_argv0_and_script(
             "curl",
-            &["curl", "-H", "Authorization: Bearer SECRET", "https://example.com"],
+            &[
+                "curl",
+                "-H",
+                "Authorization: Bearer SECRET",
+                "https://example.com",
+            ],
         );
         assert_eq!(argv0_curl.as_deref(), Some("curl"));
         assert_eq!(script_curl, None);

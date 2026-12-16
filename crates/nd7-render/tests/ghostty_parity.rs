@@ -1102,6 +1102,54 @@ fn test_nerd_font_fallback_and_family_switch(geom: Geom) -> Result<(), String> {
     Ok(())
 }
 
+fn test_programming_ligatures_and_toggle(geom: Geom) -> Result<(), String> {
+    // Render coding operator sequences (`-> != === <=`) alongside plain ASCII text
+    // using a ligature-capable font (`JetBrainsMono Nerd Font Mono` when installed)
+    // and verify that toggling `set_ligatures(false)` changes the operator pixels
+    // while leaving plain prose bit-for-bit identical.
+    let mut shot = Shot::new(geom, 24, 4, HIDE_CURSOR);
+    let _ = shot
+        .surface
+        .set_font_family(Some("JetBrainsMono Nerd Font Mono"));
+    shot.surface.set_ligatures(true);
+    shot.feed_and_render("\x1b[2J\x1b[H-> != === <=\r\nhello world 1234", true);
+    let ops_lig = shot.crop(0, 0, 14);
+    let prose_lig = shot.crop(0, 1, 16);
+
+    shot.surface.set_ligatures(false);
+    shot.rerender(true);
+    let ops_plain = shot.crop(0, 0, 14);
+    let prose_plain = shot.crop(0, 1, 16);
+
+    // Plain ASCII prose must be 100% identical with ligatures on vs off.
+    let prose_diff = differing_pixels(&prose_lig, &prose_plain, 0);
+    if prose_diff != 0 {
+        return Err(format!(
+            "plain ASCII prose differed by {prose_diff} pixels when toggling ligatures"
+        ));
+    }
+    // If JetBrains Mono is installed, operator sequences must visually ligate.
+    let has_jetbrains =
+        nd7_render::font::FontEngine::new(FONT_PT, SCALE, Some("JetBrainsMono Nerd Font Mono"))
+            .active_font_files()
+            .iter()
+            .any(|(p, _)| {
+                p.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("jetbrains")
+            });
+    if has_jetbrains {
+        let ops_diff = differing_pixels(&ops_lig, &ops_plain, 0);
+        if ops_diff == 0 {
+            return Err(
+                "JetBrains Mono is installed, but `-> != === <=` rendered identical pixels with ligatures on vs off"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tier 1: Built-in Geometric Sprites (Box, Blocks, Braille, Powerline Extra, Sextants)
 // ---------------------------------------------------------------------------
@@ -2156,6 +2204,11 @@ const CHECKS: &[Check] = &[
         name: "t1/dpi-1x-vs-2x-and-zoom",
         known_broken: false,
         run: test_dpi_1x_vs_2x_and_zoom,
+    },
+    Check {
+        name: "t1/programming-ligatures-and-toggle",
+        known_broken: false,
+        run: test_programming_ligatures_and_toggle,
     },
     // Tier 2: Differential / Metamorphic GPU Framebuffer Oracles
     Check {

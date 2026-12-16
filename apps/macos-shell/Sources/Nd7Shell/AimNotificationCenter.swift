@@ -24,6 +24,8 @@ public struct AimNotificationPayload: Equatable, Sendable {
     public let subtitle: String
     public let body: String
     public let sound: Bool
+    public let soundName: String
+    public let soundVolume: Double
     public let windowID: WindowID?
     public let blockID: BlockID?
     public let requestID: RequestID?
@@ -36,6 +38,8 @@ public struct AimNotificationPayload: Equatable, Sendable {
         subtitle: String = "",
         body: String,
         sound: Bool = true,
+        soundName: String = AimConfig.Notifications.defaultSoundName,
+        soundVolume: Double = AimConfig.Notifications.defaultSoundVolume,
         windowID: WindowID? = nil,
         blockID: BlockID? = nil,
         requestID: RequestID? = nil,
@@ -47,6 +51,8 @@ public struct AimNotificationPayload: Equatable, Sendable {
         self.subtitle = sanitizeNotificationText(subtitle, maxBytes: 120)
         self.body = sanitizeNotificationText(body, maxBytes: 512)
         self.sound = sound
+        self.soundName = soundName
+        self.soundVolume = AimConfig.Notifications.clampVolume(soundVolume)
         self.windowID = windowID
         self.blockID = blockID
         self.requestID = requestID
@@ -69,6 +75,79 @@ public extension AimNotificationSink {
     func removeDeliveredNotifications(identifiers: [String]) {}
 }
 
+/// Plays configurable macOS notification sounds (`NSSound`) at a user-controlled
+/// volume (since `UNNotificationSound` always plays at 100% of macOS Alert Volume).
+@MainActor
+public final class AimNotificationSoundPlayer {
+    public static let shared = AimNotificationSoundPlayer()
+
+    private var activeSound: NSSound?
+
+    public init() {}
+
+    /// Resolves a sound name (`"Tink"`, `"Pop"`, ..., `"default"`, `"none"`, or a
+    /// custom audio file path like `~/Sounds/chime.wav`) into a fresh `NSSound`.
+    public static func resolveSound(
+        named rawName: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> NSSound? {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower == "none" {
+            return nil
+        }
+        if lower == "default" {
+            // Fall back to a gentle built-in sound when playing with custom volume.
+            return resolveSystemSound(named: AimConfig.Notifications.defaultSoundName, homeDirectory: homeDirectory)
+        }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
+            let expanded = trimmed.hasPrefix("~/")
+                ? homeDirectory + String(trimmed.dropFirst())
+                : trimmed
+            return NSSound(contentsOfFile: expanded, byReference: true)
+        }
+        return resolveSystemSound(named: trimmed, homeDirectory: homeDirectory)
+    }
+
+    private static func resolveSystemSound(named name: String, homeDirectory: String) -> NSSound? {
+        if let named = NSSound(named: NSSound.Name(name)) {
+            return (named.copy() as? NSSound) ?? named
+        }
+        let searchDirs = [
+            "/System/Library/Sounds",
+            URL(fileURLWithPath: homeDirectory, isDirectory: true)
+                .appendingPathComponent("Library/Sounds", isDirectory: true).path,
+            "/Library/Sounds",
+        ]
+        for dir in searchDirs {
+            for ext in ["aiff", "aif", "wav", "mp3", "m4a", "caf"] {
+                let candidate = URL(fileURLWithPath: dir, isDirectory: true)
+                    .appendingPathComponent("\(name).\(ext)").path
+                if FileManager.default.isReadableFile(atPath: candidate),
+                   let sound = NSSound(contentsOfFile: candidate, byReference: true)
+                {
+                    return sound
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Plays `name` at `volume` (`0.0...1.0`), stopping any overlapping preview chime.
+    @discardableResult
+    public func play(name: String, volume: Double) -> Bool {
+        let clamped = AimConfig.Notifications.clampVolume(volume)
+        guard clamped > 0.001, let sound = Self.resolveSound(named: name) else {
+            return false
+        }
+        activeSound?.stop()
+        sound.volume = Float(clamped)
+        activeSound = sound
+        return sound.play()
+    }
+}
+
 /// Native macOS `UNUserNotificationCenter` sink (safe-guarded for `.app` bundles).
 @MainActor
 public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserNotificationCenterDelegate {
@@ -78,8 +157,10 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
     private let isBundledApp: Bool
     private var authorizationRequested = false
     private let logger = Logger(subsystem: "dev.nd7.aim", category: "notifications")
+    private let soundPlayer: AimNotificationSoundPlayer
 
-    public override init() {
+    public init(soundPlayer: AimNotificationSoundPlayer = .shared) {
+        self.soundPlayer = soundPlayer
         self.isBundledApp = Bundle.main.bundleURL.pathExtension == "app"
             && Bundle.main.bundleIdentifier != nil
         super.init()
@@ -152,8 +233,18 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
             content.subtitle = payload.subtitle
         }
         content.body = payload.body
-        if payload.sound {
+        let wantsSound = payload.sound
+            && payload.soundVolume > 0.001
+            && payload.soundName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "none"
+        let useSystemDefaultSound = wantsSound
+            && payload.soundName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "default"
+            && payload.soundVolume >= 0.99
+        if useSystemDefaultSound {
             content.sound = .default
+        } else {
+            // Leave `content.sound` nil so macOS doesn't blast its full-volume
+            // system alert; play the user's chosen sound at `soundVolume` via NSSound.
+            content.sound = nil
         }
         if let categoryIdentifier = payload.categoryIdentifier {
             content.categoryIdentifier = categoryIdentifier
@@ -183,6 +274,9 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
             if let error {
                 logger.error("Failed to deliver notification \(payload.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
+        }
+        if wantsSound && !useSystemDefaultSound {
+            soundPlayer.play(name: payload.soundName, volume: payload.soundVolume)
         }
     }
 
@@ -264,6 +358,8 @@ public final class AimNotificationCenter {
     private var lastCompletionSeq: [BlockID: UInt64] = [:]
     private var seededBlocks: Set<BlockID> = []
     private var unreadDoneBlocks: Set<BlockID> = []
+    public private(set) var mutedWindowIDs: Set<WindowID> = []
+    public private(set) var manuallyUnreadWindowIDs: Set<WindowID> = []
     private var notifiedPermissionIDs: Set<RequestID> = []
     private var pendingPermissionBlocks: Set<BlockID> = []
     private var pendingPermissionCount: Int = 0
@@ -308,6 +404,18 @@ public final class AimNotificationCenter {
         sink.requestAuthorizationIfNeeded()
     }
 
+    /// Resolves the configured sound name for a given notification kind.
+    public func resolvedSoundName(for kind: AimNotificationPayload.Kind) -> String {
+        switch kind {
+        case .blocked, .permissionRequest, .bell:
+            return settings.notificationsSoundBlocked ?? settings.notificationsSoundName
+        case .done:
+            return settings.notificationsSoundDone ?? settings.notificationsSoundName
+        case .osc, .test:
+            return settings.notificationsSoundName
+        }
+    }
+
     /// Posts a sample notification (used by Settings "Send Test Notification").
     public func sendTestNotification() {
         sink.requestAuthorizationIfNeeded()
@@ -317,14 +425,65 @@ public final class AimNotificationCenter {
                 title: AimBrand.productName,
                 subtitle: "Notifications Active",
                 body: "You will be notified when agents finish tasks, need input, or emit OSC notifications.",
-                sound: settings.notificationsSound
+                sound: settings.notificationsSound,
+                soundName: resolvedSoundName(for: .test),
+                soundVolume: settings.notificationsSoundVolume
             )
         )
+    }
+
+    /// Returns whether notifications (banners, sounds, Dock badge) are muted for `windowID`.
+    public func isWindowMuted(_ windowID: WindowID) -> Bool {
+        mutedWindowIDs.contains(windowID)
+    }
+
+    /// Toggles notification mute for `windowID` and refreshes the Dock badge.
+    /// Returns the new muted state (`true` when muted).
+    @discardableResult
+    public func toggleMute(windowID: WindowID, in sessions: [Session]) -> Bool {
+        let nowMuted: Bool
+        if mutedWindowIDs.contains(windowID) {
+            mutedWindowIDs.remove(windowID)
+            nowMuted = false
+        } else {
+            mutedWindowIDs.insert(windowID)
+            nowMuted = true
+            if let window = sessions.flatMap(\.windows).first(where: { $0.id == windowID }) {
+                let clearIDs = window.blocks.keys.map { Self.attentionNotificationID(for: $0) }
+                if !clearIDs.isEmpty {
+                    sink.removeDeliveredNotifications(identifiers: clearIDs)
+                }
+            }
+        }
+        updateDockBadge(sessions: sessions)
+        return nowMuted
+    }
+
+    /// Explicitly marks `windowID` as unread so it surfaces in the Activity Inbox
+    /// Done (Unread) section and contributes to the Dock badge until viewed again.
+    public func markWindowUnread(_ windowID: WindowID, in sessions: [Session]) {
+        manuallyUnreadWindowIDs.insert(windowID)
+        updateDockBadge(sessions: sessions)
+    }
+
+    /// Returns all window IDs that currently have unread completions or were
+    /// explicitly marked as unread.
+    public func unreadWindowIDs(in sessions: [Session]) -> Set<WindowID> {
+        var result = manuallyUnreadWindowIDs
+        for session in sessions {
+            for window in session.windows {
+                if window.blocks.keys.contains(where: { unreadDoneBlocks.contains($0) }) {
+                    result.insert(window.id)
+                }
+            }
+        }
+        return result
     }
 
     /// Marks any unread completion badge for `windowID` as read, clears stale
     /// delivered attention banners for that window, and refreshes the Dock badge.
     public func markWindowViewed(_ windowID: WindowID, in sessions: [Session]) {
+        manuallyUnreadWindowIDs.remove(windowID)
         if let window = sessions.flatMap(\.windows).first(where: { $0.id == windowID }) {
             let clearIDs = window.blocks.keys.map { Self.attentionNotificationID(for: $0) }
             if !clearIDs.isEmpty {
@@ -348,6 +507,11 @@ public final class AimNotificationCenter {
         guard settings.notificationsEnabled, settings.notificationsOnOsc else { return }
         guard !isBlockActivelyFocused || settings.notificationsWhenFocused else { return }
 
+        let context = locate(blockID: blockID, in: sessions)
+        if let windowID = context?.windowID, mutedWindowIDs.contains(windowID) {
+            return
+        }
+
         // If a generic BEL fired milliseconds earlier in the same burst (e.g.
         // `agy` sending `\x07\x1b]9;...`), silently upgrade the delivered banner
         // in-place with the richer OSC text instead of stacking a second chime.
@@ -362,7 +526,6 @@ public final class AimNotificationCenter {
             guard allowAfterCooldown(key: "\(blockID.rawValue):attention") else { return }
         }
 
-        let context = locate(blockID: blockID, in: sessions)
         let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (context?.windowLabel ?? AimBrand.productName)
             : title
@@ -379,6 +542,8 @@ public final class AimNotificationCenter {
                 subtitle: subtitle,
                 body: resolvedBody,
                 sound: upgradingBell ? false : settings.notificationsSound,
+                soundName: resolvedSoundName(for: .osc),
+                soundVolume: settings.notificationsSoundVolume,
                 windowID: context?.windowID,
                 blockID: blockID
             )
@@ -402,6 +567,9 @@ public final class AimNotificationCenter {
         }
 
         let context = locate(blockID: blockID, in: sessions)
+        if let windowID = context?.windowID, mutedWindowIDs.contains(windowID) {
+            return false
+        }
         let block = sessions
             .flatMap(\.windows)
             .compactMap { $0.blocks[blockID] }
@@ -438,6 +606,8 @@ public final class AimNotificationCenter {
                 subtitle: subtitle,
                 body: body,
                 sound: settings.notificationsSound,
+                soundName: resolvedSoundName(for: .bell),
+                soundVolume: settings.notificationsSoundVolume,
                 windowID: context?.windowID,
                 blockID: blockID
             )
@@ -454,10 +624,16 @@ public final class AimNotificationCenter {
         isAppKeyAndActive: Bool
     ) {
         var liveBlockIDs = Set<BlockID>()
+        var liveWindowIDs = Set<WindowID>()
 
         for session in sessions {
             for window in session.windows {
+                liveWindowIDs.insert(window.id)
                 let isWindowFocused = isAppKeyAndActive && activeWindowID == window.id
+                let isWindowMuted = mutedWindowIDs.contains(window.id)
+                if isWindowFocused {
+                    manuallyUnreadWindowIDs.remove(window.id)
+                }
                 for (blockID, block) in window.blocks {
                     liveBlockIDs.insert(blockID)
 
@@ -485,7 +661,8 @@ public final class AimNotificationCenter {
                     let subtitle = "\(session.label) · \(window.label)"
 
                     if block.attentionState == .blocked && prevAttention != .blocked {
-                        if settings.notificationsEnabled
+                        if !isWindowMuted
+                            && settings.notificationsEnabled
                             && settings.notificationsOnBlocked
                             && (!isBlockFocused || settings.notificationsWhenFocused)
                             && allowAfterCooldown(key: "\(blockID.rawValue):attention")
@@ -498,6 +675,8 @@ public final class AimNotificationCenter {
                                     subtitle: subtitle,
                                     body: "Waiting for your input or approval in \(abbreviateHomePath(block.workingDirectory)).",
                                     sound: settings.notificationsSound,
+                                    soundName: resolvedSoundName(for: .blocked),
+                                    soundVolume: settings.notificationsSoundVolume,
                                     windowID: window.id,
                                     blockID: blockID
                                 )
@@ -510,12 +689,13 @@ public final class AimNotificationCenter {
                     }
 
                     if block.completionSeq > prevCompletion
-                        && (block.attentionState == .done || prevAttention == .working)
+                        && block.attentionState == .done
                     {
                         if !isWindowFocused {
                             unreadDoneBlocks.insert(blockID)
                         }
-                        if settings.notificationsEnabled
+                        if !isWindowMuted
+                            && settings.notificationsEnabled
                             && settings.notificationsOnDone
                             && (!isBlockFocused || settings.notificationsWhenFocused)
                             && allowAfterCooldown(key: "\(blockID.rawValue):done")
@@ -527,6 +707,8 @@ public final class AimNotificationCenter {
                                     subtitle: subtitle,
                                     body: "Completed in \(abbreviateHomePath(block.workingDirectory)).",
                                     sound: settings.notificationsSound,
+                                    soundName: resolvedSoundName(for: .done),
+                                    soundVolume: settings.notificationsSoundVolume,
                                     windowID: window.id,
                                     blockID: blockID
                                 )
@@ -537,9 +719,11 @@ public final class AimNotificationCenter {
             }
         }
 
-        // Prune closed blocks.
+        // Prune closed blocks & windows.
         seededBlocks = seededBlocks.intersection(liveBlockIDs)
         unreadDoneBlocks = unreadDoneBlocks.intersection(liveBlockIDs)
+        mutedWindowIDs = mutedWindowIDs.intersection(liveWindowIDs)
+        manuallyUnreadWindowIDs = manuallyUnreadWindowIDs.intersection(liveWindowIDs)
         lastAttention = lastAttention.filter { liveBlockIDs.contains($0.key) }
         lastCompletionSeq = lastCompletionSeq.filter { liveBlockIDs.contains($0.key) }
         lastBellTime = lastBellTime.filter { liveBlockIDs.contains($0.key) }
@@ -572,6 +756,9 @@ public final class AimNotificationCenter {
             notifiedPermissionIDs.insert(request.id)
 
             let context = locate(blockID: request.blockID, in: sessions)
+            if let windowID = context?.windowID, mutedWindowIDs.contains(windowID) {
+                continue
+            }
             let isWindowFocused = isAppKeyAndActive && activeWindowID == context?.windowID
             let isBlockFocused: Bool
             if isWindowFocused, let context,
@@ -605,6 +792,8 @@ public final class AimNotificationCenter {
                     subtitle: subtitle,
                     body: body,
                     sound: settings.notificationsSound,
+                    soundName: resolvedSoundName(for: .permissionRequest),
+                    soundVolume: settings.notificationsSoundVolume,
                     windowID: context?.windowID,
                     blockID: request.blockID,
                     requestID: request.id,
@@ -668,13 +857,21 @@ public final class AimNotificationCenter {
         var attentionCount = pendingPermissionCount
         for session in sessions {
             for window in session.windows {
+                if mutedWindowIDs.contains(window.id) {
+                    continue
+                }
+                var countedInWindow = false
                 for (blockID, block) in window.blocks {
                     if pendingPermissionBlocks.contains(blockID) {
                         continue
                     }
                     if block.attentionState == .blocked || unreadDoneBlocks.contains(blockID) {
                         attentionCount += 1
+                        countedInWindow = true
                     }
+                }
+                if !countedInWindow && manuallyUnreadWindowIDs.contains(window.id) {
+                    attentionCount += 1
                 }
             }
         }

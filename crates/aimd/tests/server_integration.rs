@@ -1,4 +1,4 @@
-//! Integration tests driving a real `nd7d` binary over a short temporary Unix
+//! Integration tests driving a real `aimd` binary over a short temporary Unix
 //! socket directory (keeping paths well under macOS's 104-byte `SUN_LEN`).
 
 use std::{
@@ -27,7 +27,7 @@ use nd7_proto::{
     },
 };
 
-const ND7D: &str = env!("CARGO_BIN_EXE_nd7d");
+const AIMD: &str = env!("CARGO_BIN_EXE_aimd");
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct DaemonGuard {
@@ -39,22 +39,22 @@ impl DaemonGuard {
     fn start(tag: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let run_dir = PathBuf::from(format!(
-            "/private/tmp/nd7d-{tag}-{}-{n}",
+            "/private/tmp/aimd-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&run_dir);
 
-        let mut child = Command::new(ND7D)
+        let mut child = Command::new(AIMD)
             .args(["--run-dir", &run_dir.to_string_lossy()])
             .env("ND7_STATE_DIR", run_dir.join("state"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn nd7d");
+            .expect("spawn aimd");
 
         let owner_sock = run_dir.join("owner.sock");
-        let block_sock = run_dir.join("nd7d.sock");
+        let block_sock = run_dir.join("aimd.sock");
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if owner_sock.exists()
@@ -67,7 +67,7 @@ impl DaemonGuard {
         }
         let _ = child.kill();
         let _ = child.wait();
-        panic!("nd7d did not start listening in {}", run_dir.display());
+        panic!("aimd did not start listening in {}", run_dir.display());
     }
 
     fn owner_sock(&self) -> PathBuf {
@@ -75,7 +75,7 @@ impl DaemonGuard {
     }
 
     fn block_sock(&self) -> PathBuf {
-        self.run_dir.join("nd7d.sock")
+        self.run_dir.join("aimd.sock")
     }
 
     fn stop_via_rpc(mut self) {
@@ -86,16 +86,16 @@ impl DaemonGuard {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Ok(Some(status)) = self.child.try_wait() {
-                assert!(status.success(), "nd7d exited with {status}");
+                assert!(status.success(), "aimd exited with {status}");
                 assert!(!self.owner_sock().exists(), "owner.sock should be unlinked");
-                assert!(!self.block_sock().exists(), "nd7d.sock should be unlinked");
+                assert!(!self.block_sock().exists(), "aimd.sock should be unlinked");
                 let _ = fs::remove_dir_all(&self.run_dir);
                 return;
             }
             thread::sleep(Duration::from_millis(20));
         }
         let _ = self.child.kill();
-        panic!("nd7d did not exit after server.stop");
+        panic!("aimd did not exit after server.stop");
     }
 }
 
@@ -148,6 +148,8 @@ fn daemon_permissions_persistence_layout_data_plane_and_clean_stop() {
                     cols: Some(80),
                     rows: Some(24),
                     no_sandbox: false,
+                    sandbox_policy: None,
+                    env: Default::default(),
                 },
             )
             .unwrap();
@@ -220,6 +222,8 @@ fn daemon_permissions_persistence_layout_data_plane_and_clean_stop() {
                 rows: Some(24),
                 focus: true,
                 no_sandbox: false,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap();
@@ -357,15 +361,15 @@ fn block_sandbox_enforces_owner_sock_and_nd7_write_denies_and_refuses_no_sandbox
     let mut owner = ControlClient::connect(&daemon.owner_sock(), None).unwrap();
 
     let home = nd7_core::session::home().unwrap();
-    let nd7_probe = home.join(format!(".nd7/.nd7d-f2-probe-{}", std::process::id()));
-    let outside_probe = PathBuf::from(format!("/private/tmp/nd7d-f2-out-{}", std::process::id()));
+    let nd7_probe = home.join(format!(".nd7/.aimd-f2-probe-{}", std::process::id()));
+    let outside_probe = PathBuf::from(format!("/private/tmp/aimd-f2-out-{}", std::process::id()));
     let _ = fs::remove_file(&outside_probe);
 
     // Run a script inside a sandboxed block that checks:
     // 1. touch outside file succeeds
     // 2. writing under ~/.nd7 fails with EPERM
     // 3. connecting to owner.sock fails with EPERM
-    // 4. connecting to nd7d.sock with ND7_TOKEN works for server.whoami
+    // 4. connecting to aimd.sock with ND7_TOKEN works for server.whoami
     //    and refuses --no-sandbox with permission_denied!
     let script = format!(
         r#"
@@ -391,6 +395,8 @@ test -n "$ND7_TOKEN" && echo "ENV_TOKEN=set" || echo "ENV_TOKEN=unset"
                 cols: Some(120),
                 rows: Some(40),
                 no_sandbox: false,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap();
@@ -452,7 +458,7 @@ test -n "$ND7_TOKEN" && echo "ENV_TOKEN=set" || echo "ENV_TOKEN=unset"
     assert!(outside_probe.exists());
     assert!(!nd7_probe.exists());
 
-    // Connecting to nd7d.sock with no token or bad token must be refused (exit code 5).
+    // Connecting to aimd.sock with no token or bad token must be refused (exit code 5).
     let mut bad_client = ControlClient::connect(&daemon.block_sock(), None).unwrap();
     let err = bad_client
         .call::<_, ServerVersionResult>("server.version", &EmptyParams {})
@@ -475,6 +481,8 @@ test -n "$ND7_TOKEN" && echo "ENV_TOKEN=set" || echo "ENV_TOKEN=unset"
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: false,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap();
@@ -546,6 +554,8 @@ fn session_reorder_and_window_move_persist_and_emit_events() {
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: true,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap();
@@ -559,6 +569,8 @@ fn session_reorder_and_window_move_persist_and_emit_events() {
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: true,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap();
@@ -572,6 +584,8 @@ fn session_reorder_and_window_move_persist_and_emit_events() {
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: true,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap();
@@ -602,6 +616,8 @@ fn session_reorder_and_window_move_persist_and_emit_events() {
                 rows: Some(24),
                 focus: false,
                 no_sandbox: true,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap();
@@ -698,11 +714,17 @@ printf '\033[1;1HFINAL_CLEAN_LINE_1\033[K\r\n\033[2;1HFINAL_CLEAN_LINE_2\033[K\r
             "session.create",
             &SessionCreateParams {
                 label: Some("tui-burst".to_owned()),
-                argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()]),
+                argv: Some(vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    script.to_owned(),
+                ]),
                 cwd: Some("/private/tmp".to_owned()),
                 cols: Some(80),
                 rows: Some(12),
                 no_sandbox: true,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap();
@@ -766,7 +788,7 @@ printf '\033[1;1HFINAL_CLEAN_LINE_1\033[K\r\n\033[2;1HFINAL_CLEAN_LINE_2\033[K\r
     );
     assert_eq!(
         client_text, server_cap.content,
-        "client terminal diverged from authoritative nd7d terminal"
+        "client terminal diverged from authoritative aimd terminal"
     );
 
     drop(data);
@@ -779,7 +801,9 @@ fn osc_7501_program_status_updates_attention_and_emits_block_status_changed() {
     let daemon = DaemonGuard::start("osc7501-status");
     let mut owner = ControlClient::connect(&daemon.owner_sock(), None).unwrap();
     let mut events = ControlClient::connect(&daemon.owner_sock(), None).unwrap();
-    events.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    events
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let _: serde_json::Value = events
         .call("session.attach", &serde_json::json!({}))
         .unwrap();
@@ -796,11 +820,17 @@ fn osc_7501_program_status_updates_attention_and_emits_block_status_changed() {
             "session.create",
             &SessionCreateParams {
                 label: Some("agy-osc7501".to_owned()),
-                argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()]),
+                argv: Some(vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    script.to_owned(),
+                ]),
                 cwd: Some("/private/tmp".to_owned()),
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: true,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap();
@@ -838,7 +868,10 @@ fn osc_7501_program_status_updates_attention_and_emits_block_status_changed() {
         )
         .unwrap();
     let blk = &view.windows[0].blocks[0];
-    assert_eq!(blk.attention_state, nd7_proto::layout::AgentAttentionState::Done);
+    assert_eq!(
+        blk.attention_state,
+        nd7_proto::layout::AgentAttentionState::Done
+    );
     assert_eq!(blk.agent_name.as_deref(), Some("antigravity"));
     assert_eq!(blk.completion_seq, 1);
 

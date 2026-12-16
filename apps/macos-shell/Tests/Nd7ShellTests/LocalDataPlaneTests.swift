@@ -171,8 +171,21 @@ struct LocalDataPlaneTests {
         }
     }
 
-    @Test func aShellThatExitsLeavesItsCodeOnTheBlock() async {
+    @Test func anInteractiveShellExitingAfterFailedCommandOrSigintClosesItsBlock() async {
         let (backend, block) = backendWithOneBlock()
+        subscribe(backend, to: block)
+
+        // Simulates `curl ...` + `^C` ($? = 130) followed by bare `exit`.
+        backend.sendInput(Data("sh -c 'exit 130'; exit\n".utf8), to: block)
+
+        await waitFor("the interactive shell block to close after exit 130") {
+            backend.sessions.isEmpty
+        }
+    }
+
+    @Test func aShellThatExitsLeavesItsCodeOnTheBlockWhenAutoCloseIsDisabled() async {
+        let (backend, block) = backendWithOneBlock()
+        backend.closeOnCleanExit = false
         subscribe(backend, to: block)
         defer { backend.closeBlock(block) }
 
@@ -185,6 +198,7 @@ struct LocalDataPlaneTests {
 
     @Test func aBlockWhoseShellExitedDoesNotStartAnother() async throws {
         let (backend, block) = backendWithOneBlock()
+        backend.closeOnCleanExit = false
         subscribe(backend, to: block)
         defer { backend.closeBlock(block) }
         backend.sendInput(Data("exit 7\n".utf8), to: block)
@@ -307,6 +321,7 @@ struct LocalDataPlaneTests {
         let (backend, block) = backendWithOneBlock(
             now: { clock.now }, afterDelay: { _, work in quiet.work = work }
         )
+        backend.closeOnCleanExit = false
         let output = subscribe(backend, to: block)
         defer { backend.closeBlock(block) }
         await settle(backend, block, clock: clock, quiet: quiet)

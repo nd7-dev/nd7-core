@@ -1,9 +1,9 @@
 [package]
 name = "nd7-proto"
-version = "0.1.0-canary.4"
+version = "0.1.0-canary.5"
 edition = "2024"
 license = "MIT"
-description = "Wire protocol types, JSON schemas, and blocking Unix socket client for nd7d"
+description = "Wire protocol types, JSON schemas, and blocking Unix socket client for aimd"
 repository = "https://github.com/nd7-dev/nd7-core"
 homepage = "https://nd7.dev"
 

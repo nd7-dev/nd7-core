@@ -255,4 +255,66 @@ struct QuickActionsTests {
         controller.renameSessionAction(nil)
         #expect(window.firstResponder !== terminalView)
     }
+
+    @Test func quickActionsPlacesCaretAfterPrefixAndExecutesFilteredCommand() async throws {
+        let (controller, backend, _) = makeController()
+        defer { stop(controller, backend) }
+        let window = try #require(controller.window)
+        window.makeKeyAndOrderFront(nil)
+
+        controller.toggleQuickActionsAction(nil)
+        try? await Task.sleep(for: .milliseconds(250))
+
+        func findHostingTextField(in view: NSView) -> NSTextField? {
+            if let tf = view as? NSTextField,
+               String(describing: type(of: tf)) == "HostingTextField" {
+                return tf
+            }
+            for sub in view.subviews {
+                if let found = findHostingTextField(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let contentView = try #require(window.contentView)
+        let field = try #require(findHostingTextField(in: contentView))
+        let editor = try #require(field.currentEditor() as? NSTextView)
+
+        // Opening Quick Actions pre-fills "> " with the caret at the end so
+        // typing immediately filters commands instead of overwriting "> ".
+        #expect(editor.string == "> ")
+        #expect(editor.selectedRange() == NSRange(location: 2, length: 0))
+
+        for ch in "rename" {
+            editor.insertText(String(ch), replacementRange: editor.selectedRange())
+        }
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(field.stringValue == "> rename")
+
+        // Pressing Return executes the top filtered command ("Rename Current Window…"),
+        // switching into inline rename mode rather than executing "Split Pane Right".
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(backend.sessions[0].windows[0].layout.leaves.count == 1)
+        let renameField = try #require(findHostingTextField(in: contentView))
+        #expect(renameField.placeholderString == "Window name")
+    }
+
+    @Test func filtersCatalogWithoutScatteredKeywordFalsePositives() {
+        let (controller, backend, _) = makeController()
+        defer { stop(controller, backend) }
+        let catalog = controller.quickActionItems()
+
+        let renameHits = filterQuickActions(catalog, query: "rename")
+        #expect(renameHits.map(\.id) == ["windows.rename", "windows.rename_session"])
+
+        let splitHorizHits = filterQuickActions(catalog, query: "split horiz")
+        #expect(splitHorizHits.first?.id == "panes.split_right")
+
+        let scrollbackHits = filterQuickActions(catalog, query: "clear scrollback")
+        #expect(scrollbackHits.first?.id == "terminal.clear")
+
+        let initialsHits = filterQuickActions(catalog, query: "rcw")
+        #expect(initialsHits.first?.id == "windows.rename")
+    }
 }

@@ -131,7 +131,7 @@ impl SessionLog {
         })
     }
 
-    /// Link a `server:nd7d` audit frame to the chain, assign `seq`, and append
+    /// Link a `server:aimd` audit frame to the chain, assign `seq`, and append
     /// it as one sealed NDJSON line under the same lock and `head` sidecar.
     pub fn append_server_event(&self, mut event: ServerEvent) -> Result<()> {
         self.append_sealed(|seq, prev| {
@@ -753,7 +753,7 @@ fn check_session_id(session_id: &str) -> Result<()> {
 
 /// `$XDG_STATE_HOME/nd7`, default `~/.local/state/nd7`, or `$ND7_STATE_DIR`
 /// when explicitly set (useful for isolating test state roots). Shared with
-/// [`crate::ship`], `nd7d`'s audit log, and `nd7 run`.
+/// [`crate::ship`], `aimd`'s audit log, and `nd7 run`.
 pub fn state_root() -> Result<PathBuf> {
     if let Some(dir) = env::var_os("ND7_STATE_DIR").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
@@ -1362,7 +1362,7 @@ mod tests {
         use serde_json::json;
 
         let root = TempRoot::new();
-        let sid = "nd7d-01940000-0000-7000-8000-000000000001";
+        let sid = "aimd-01940000-0000-7000-8000-000000000001";
         let log = SessionLog::open_in(&root.0, sid).unwrap();
         let inv = Invocation {
             ts: 1_700_000_000_000_000_000,

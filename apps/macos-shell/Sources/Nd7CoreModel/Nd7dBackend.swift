@@ -18,8 +18,13 @@ public final class Nd7dBackend: Nd7Backend {
     public private(set) var auditEntries: [AuditEntry] = []
     public private(set) var pendingPermissions: [PermissionRequest] = []
 
-    /// Blocks spawned by `nd7d` run inside its Seatbelt sandbox by default;
-    /// each `Block.sandbox.sandboxed` reflects the daemon's per-block truth.
+    /// Live `[sandbox]` configuration synced from `AppSettings` / `config.toml`.
+    /// Controls default sandbox behavior for new shells, agents, and workspaces,
+    /// plus custom Seatbelt policy overrides when spawning sandboxed panes.
+    public var sandboxConfig: AimConfig.Sandbox = AimConfig.Sandbox()
+
+    /// Whether the backend supports ND7 Seatbelt sandboxing (individual panes
+    /// report their own live truth in `Block.sandbox`).
     public var isSandboxed: Bool { true }
 
     /// When `true`, blocks whose process exits cleanly (`exit_code == 0`) are
@@ -140,21 +145,75 @@ public final class Nd7dBackend: Nd7Backend {
 
     // MARK: - Structural RPCs (`Nd7Backend`)
 
+    private struct SandboxPolicyWire: Encodable {
+        let allow_write_paths: [String]
+        let deny_write_paths: [String]
+        let allow_network: Bool
+        let allow_keychain: Bool
+        let allow_ssh_agent: Bool
+
+        init(from policy: AimConfig.Sandbox.Policy) {
+            self.allow_write_paths = policy.allowWritePaths
+            self.deny_write_paths = policy.denyWritePaths
+            self.allow_network = policy.allowNetwork
+            self.allow_keychain = policy.allowKeychain
+            self.allow_ssh_agent = policy.allowSSHAgent
+        }
+    }
+
+    private func resolveSandboxDecision(
+        launch: PaneLaunchSpec,
+        cwd: String?
+    ) -> Bool {
+        let isAgent = launch.argv != nil || launch.program != .shell
+        let agentKey: String? = switch launch.program {
+        case .antigravity: "antigravity"
+        case .claude: "claude"
+        case .codex: "codex"
+        case .opencode: "opencode"
+        case .gemini: "gemini"
+        default: launch.argv?.first
+        }
+        return sandboxConfig.shouldSandbox(
+            isAgent: isAgent,
+            agentKey: agentKey,
+            cwd: cwd,
+            explicitOverride: launch.sandboxed
+        )
+    }
+
     @discardableResult
     public func createSession(
         label: String, workingDirectory: String, program: ProgramKind
+    ) -> SessionID {
+        createSession(
+            label: label,
+            workingDirectory: workingDirectory,
+            launch: PaneLaunchSpec(program: program)
+        )
+    }
+
+    @discardableResult
+    public func createSession(
+        label: String, workingDirectory: String, launch: PaneLaunchSpec
     ) -> SessionID {
         struct Params: Encodable {
             let label: String?
             let argv: [String]?
             let cwd: String?
             let no_sandbox: Bool
+            let sandbox_policy: SandboxPolicyWire?
+            let env: [String: String]?
         }
+        let cwd: String? = workingDirectory.isEmpty ? nil : workingDirectory
+        let useSandbox = resolveSandboxDecision(launch: launch, cwd: cwd)
         let params = Params(
             label: label.isEmpty ? nil : label,
-            argv: defaultArgv(),
-            cwd: workingDirectory.isEmpty ? nil : workingDirectory,
-            no_sandbox: false
+            argv: resolvedArgv(for: launch),
+            cwd: cwd,
+            no_sandbox: !useSandbox,
+            sandbox_policy: useSandbox ? SandboxPolicyWire(from: sandboxConfig.policy) : nil,
+            env: launch.env.isEmpty ? nil : launch.env
         )
         do {
             let res: Nd7dSessionCreateResult = try controlClient.call(
@@ -172,6 +231,18 @@ public final class Nd7dBackend: Nd7Backend {
     public func newWindow(
         in session: SessionID, label: String, workingDirectory: String, program: ProgramKind
     ) -> WindowID? {
+        newWindow(
+            in: session,
+            label: label,
+            workingDirectory: workingDirectory,
+            launch: PaneLaunchSpec(program: program)
+        )
+    }
+
+    @discardableResult
+    public func newWindow(
+        in session: SessionID, label: String, workingDirectory: String, launch: PaneLaunchSpec
+    ) -> WindowID? {
         struct Params: Encodable {
             let session: String
             let label: String?
@@ -179,15 +250,21 @@ public final class Nd7dBackend: Nd7Backend {
             let cwd: String?
             let focus: Bool
             let no_sandbox: Bool
+            let sandbox_policy: SandboxPolicyWire?
+            let env: [String: String]?
         }
         let explicitLabel: String? = (label.isEmpty || label == "Shell") ? nil : label
+        let cwd: String? = workingDirectory.isEmpty ? nil : workingDirectory
+        let useSandbox = resolveSandboxDecision(launch: launch, cwd: cwd)
         let params = Params(
             session: session.rawValue,
             label: explicitLabel,
-            argv: defaultArgv(),
-            cwd: workingDirectory.isEmpty ? nil : workingDirectory,
+            argv: resolvedArgv(for: launch),
+            cwd: cwd,
             focus: true,
-            no_sandbox: false
+            no_sandbox: !useSandbox,
+            sandbox_policy: useSandbox ? SandboxPolicyWire(from: sandboxConfig.policy) : nil,
+            env: launch.env.isEmpty ? nil : launch.env
         )
         do {
             let res: Nd7dSessionNewWindowResult = try controlClient.call(
@@ -207,6 +284,11 @@ public final class Nd7dBackend: Nd7Backend {
 
     @discardableResult
     public func splitBlock(_ block: BlockID, axis: SplitAxis) -> BlockID? {
+        splitBlock(block, axis: axis, launch: PaneLaunchSpec(program: .shell))
+    }
+
+    @discardableResult
+    public func splitBlock(_ block: BlockID, axis: SplitAxis, launch: PaneLaunchSpec) -> BlockID? {
         struct Params: Encodable {
             let block: String
             let direction: String
@@ -214,15 +296,21 @@ public final class Nd7dBackend: Nd7Backend {
             let cwd: String?
             let focus: Bool
             let no_sandbox: Bool
+            let sandbox_policy: SandboxPolicyWire?
+            let env: [String: String]?
         }
         let sourceCwd = currentBlock(block)?.workingDirectory
+        let cwd: String? = (sourceCwd?.isEmpty == false ? sourceCwd : nil)
+        let useSandbox = resolveSandboxDecision(launch: launch, cwd: cwd)
         let params = Params(
             block: block.rawValue,
             direction: axis == .horizontal ? "right" : "down",
-            argv: defaultArgv(),
-            cwd: (sourceCwd?.isEmpty == false ? sourceCwd : nil),
+            argv: resolvedArgv(for: launch),
+            cwd: cwd,
             focus: true,
-            no_sandbox: false
+            no_sandbox: !useSandbox,
+            sandbox_policy: useSandbox ? SandboxPolicyWire(from: sandboxConfig.policy) : nil,
+            env: launch.env.isEmpty ? nil : launch.env
         )
         do {
             let res: Nd7dSessionNewSplitResult = try controlClient.call(
@@ -233,6 +321,33 @@ public final class Nd7dBackend: Nd7Backend {
         } catch {
             fputs("aim: session.new_split failed: \(error.localizedDescription)\n", stderr)
             return nil
+        }
+    }
+
+    public func respawnBlock(_ block: BlockID, sandboxed: Bool) {
+        struct Params: Encodable {
+            let block: String
+            let cwd: String?
+            let no_sandbox: Bool
+            let sandboxed: Bool
+            let sandbox_policy: SandboxPolicyWire?
+        }
+        let sourceCwd = currentBlock(block)?.workingDirectory
+        let cwd: String? = (sourceCwd?.isEmpty == false ? sourceCwd : nil)
+        let params = Params(
+            block: block.rawValue,
+            cwd: cwd,
+            no_sandbox: !sandboxed,
+            sandboxed: sandboxed,
+            sandbox_policy: sandboxed ? SandboxPolicyWire(from: sandboxConfig.policy) : nil
+        )
+        do {
+            let _: Nd7dBlockView = try controlClient.call("block.respawn", params: params)
+            if let place = place(ofBlock: block) {
+                refreshSessionAsync(sessions[place.session].id)
+            }
+        } catch {
+            fputs("aim: block.respawn failed: \(error.localizedDescription)\n", stderr)
         }
     }
 
@@ -605,7 +720,12 @@ public final class Nd7dBackend: Nd7Backend {
     public func resizeBlock(_ block: BlockID, to grid: GridSize) {
         guard grid.columns > 0, grid.rows > 0 else { return }
         grids[block] = grid
-        dataStreams[block]?.sendResize(columns: grid.columns, rows: grid.rows)
+        dataStreams[block]?.sendResize(
+            columns: grid.columns,
+            rows: grid.rows,
+            cellWidthPx: grid.cellWidthPx,
+            cellHeightPx: grid.cellHeightPx
+        )
     }
 
     public func subscribeToOutput(
@@ -665,7 +785,12 @@ public final class Nd7dBackend: Nd7Backend {
             dataReconnectAttempts.removeValue(forKey: block)
             everAttachedBlocks.insert(block)
             if let grid = grids[block] {
-                stream.sendResize(columns: grid.columns, rows: grid.rows)
+                stream.sendResize(
+                    columns: grid.columns,
+                    rows: grid.rows,
+                    cellWidthPx: grid.cellWidthPx,
+                    cellHeightPx: grid.cellHeightPx
+                )
             }
         } catch {
             fputs("aim: data.attach(\(block.rawValue)) failed: \(error.localizedDescription)\n", stderr)
@@ -873,9 +998,16 @@ public final class Nd7dBackend: Nd7Backend {
             guard let rawBlock = event.payload.block else { return }
             let bid = BlockID(rawValue: rawBlock)
             let code = event.payload.exitCode ?? 0
+            let exitingBlock = currentBlock(bid)
+            let hadInput = lastInput[bid] != nil
             setActivity(.exited(code: code), for: bid)
             pendingPermissions.removeAll { $0.blockID == bid }
-            if closeOnCleanExit && code == 0 {
+            if shouldAutoCloseBlockOnExit(
+                exitCode: code,
+                isShell: exitingBlock?.isRootShell ?? (exitingBlock?.program.isShell ?? false),
+                hadUserInput: hadInput,
+                closeOnCleanExit: closeOnCleanExit
+            ) {
                 closeBlock(bid)
             }
 
@@ -1069,6 +1201,45 @@ public final class Nd7dBackend: Nd7Backend {
     private func defaultArgv() -> [String]? {
         guard let shellPath, !shellPath.isEmpty else { return nil }
         return [shellPath, "-l"]
+    }
+
+    private func resolvedArgv(for launch: PaneLaunchSpec) -> [String]? {
+        guard var argv = launch.argv, !argv.isEmpty else {
+            return defaultArgv()
+        }
+        let first = argv[0]
+        if first.hasPrefix("~/") {
+            argv[0] = NSHomeDirectory() + String(first.dropFirst())
+            return argv
+        }
+        if first.hasPrefix("/") {
+            return argv
+        }
+        // Bare command names (e.g. `claude`, `agy`, `opencode`) rely on the
+        // user's login shell PATH (`~/.local/bin`, `/opt/homebrew/bin`,
+        // `~/.opencode/bin`, nvm, etc.), which launchd's minimal PATH lacks.
+        // Using `exec "$@"` replaces the login shell cleanly without expanding
+        // interactive shell aliases.
+        let loginShell = resolvedLoginShell()
+        if loginShell.hasSuffix("/fish") {
+            return [loginShell, "-lc", "exec $argv", "--"] + argv
+        }
+        let script = """
+        command -v "$1" >/dev/null 2>&1 || PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+        exec "$@"
+        """
+        return [loginShell, "-lc", script, "--"] + argv
+    }
+
+    private func resolvedLoginShell() -> String {
+        if let shellPath, !shellPath.isEmpty {
+            return shellPath
+        }
+        if let entry = getpwuid(getuid()) {
+            let path = String(cString: entry.pointee.pw_shell)
+            if !path.isEmpty { return path }
+        }
+        return ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
     }
 
     private func currentBlock(_ block: BlockID) -> Block? {

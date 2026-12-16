@@ -171,6 +171,11 @@ pub struct ProcessInfo {
     pub script: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Live OS sandbox confinement state for this process (e.g., macOS
+    /// `sandbox_check(pid, NULL, 0) != 0`), so Aim's header chip accurately
+    /// reflects when an agent inside an unsandboxed shell runs under Seatbelt.
+    #[serde(default)]
+    pub sandboxed: bool,
 }
 
 /// Read-only view of a single block (pane).

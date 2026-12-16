@@ -147,7 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         // Flush any debounced UI settings changes to ~/.config/aim/config.toml.
         settings?.persistConfigNow()
-        // Disconnect cleanly from nd7d WITHOUT killing the daemon or its panes.
+        // Disconnect cleanly from aimd WITHOUT killing the daemon or its panes.
         daemonBackend?.disconnect()
         daemonBackend = nil
         settings?.stopWatchingConfig()
@@ -168,11 +168,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     autostart: true
                 )
                 daemon.closeOnCleanExit = settings.closeOnCleanExit
+                daemon.sandboxConfig = settings.sandboxConfig
                 self.daemonBackend = daemon
                 return daemon
             } catch {
                 fputs(
-                    "aim: could not connect to nd7d (\(error.localizedDescription)); falling back to --local\n",
+                    "aim: could not connect to aimd (\(error.localizedDescription)); falling back to --local\n",
                     stderr
                 )
             }

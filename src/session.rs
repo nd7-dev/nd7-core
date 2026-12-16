@@ -133,8 +133,8 @@ pub fn login_shell() -> io::Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(shell.to_bytes())))
 }
 
-/// The runtime directory holding `nd7d`'s Unix sockets (`owner.sock` and
-/// `nd7d.sock`). Defaults to `<passwd-home>/.nd7/run`, never `$HOME`.
+/// The runtime directory holding `aimd`'s Unix sockets (`owner.sock` and
+/// `aimd.sock`). Defaults to `<passwd-home>/.nd7/run`, never `$HOME`.
 /// Overridden by `ND7_RUN_DIR` when explicitly set (for example, to keep
 /// temporary test socket paths under macOS's 104-byte `SUN_LEN` limit).
 pub fn run_dir() -> io::Result<PathBuf> {

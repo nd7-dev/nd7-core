@@ -29,6 +29,36 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     /// Called when the program inside this pane rings the terminal bell (`BEL`, `\x07`).
     public var onBell: ((BlockID) -> Void)?
 
+    /// Called when the pane's scrollback offset changes (`0` = live bottom).
+    public var onScrollOffsetChanged: ((Int) -> Void)?
+
+    /// Called when the user `⌘`-clicks a URL or file path inside this pane.
+    public var onOpenLink: ((String, Bool) -> Void)?
+
+    /// Called when the user right-clicks (or `Shift+Right-Clicks` in mouse-reporting apps) inside this pane.
+    public var onContextMenuRequest: ((NSPoint, String?, Bool) -> NSMenu?)?
+
+    public var hasActiveSelection: Bool { surface.hasActiveSelection }
+    public var scrollLinesAboveBottom: Int { surface.scrollLinesAboveBottom }
+
+    public func scrollToBottom() {
+        surface.scrollToBottom()
+    }
+
+    @discardableResult
+    public func search(query: String, caseSensitive: Bool) -> (total: Int, current: Int) {
+        surface.search(query: query, caseSensitive: caseSensitive)
+    }
+
+    @discardableResult
+    public func stepSearch(forward: Bool) -> (total: Int, current: Int) {
+        surface.stepSearch(forward: forward)
+    }
+
+    public func clearSearch() {
+        surface.clearSearch()
+    }
+
     private let backend: any Nd7Backend
     private let surface: any TerminalSurface
     private var subscription: OutputSubscription?
@@ -96,7 +126,16 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
     public func surface(
         _ surface: any TerminalSurface, didResizeGridToColumns columns: Int, rows: Int
     ) {
-        backend.resizeBlock(block, to: GridSize(columns: columns, rows: rows))
+        let cellPx = surface.cellPixelSize
+        backend.resizeBlock(
+            block,
+            to: GridSize(
+                columns: columns,
+                rows: rows,
+                cellWidthPx: cellPx?.width,
+                cellHeightPx: cellPx?.height
+            )
+        )
     }
 
     public func surface(_ surface: any TerminalSurface, didChangeTitle title: String) {
@@ -152,5 +191,30 @@ public final class TerminalPaneController: TerminalSurfaceDelegate {
         body: String
     ) {
         onDesktopNotification?(block, title, body)
+    }
+
+    public func surface(_ surface: any TerminalSurface, didChangeScrollOffset linesAboveBottom: Int) {
+        onScrollOffsetChanged?(linesAboveBottom)
+    }
+
+    public func surface(
+        _ surface: any TerminalSurface,
+        didRequestOpenLink target: String,
+        isFilePath: Bool
+    ) {
+        if let onOpenLink {
+            onOpenLink(target, isFilePath)
+        } else if !isFilePath, let url = URL(string: target) {
+            self.surface(surface, didClickLink: url)
+        }
+    }
+
+    public func surface(
+        _ surface: any TerminalSurface,
+        contextMenuAt point: NSPoint,
+        linkTarget: String?,
+        isFilePath: Bool
+    ) -> NSMenu? {
+        onContextMenuRequest?(point, linkTarget, isFilePath)
     }
 }

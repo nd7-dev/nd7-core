@@ -19,6 +19,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aimd"
+version = "0.1.0-canary.5"
+dependencies = [
+ "base64",
+ "bytes",
+ "libc",
+ "nd7-core",
+ "nd7-proto",
+ "nd7term",
+ "rand_core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1116,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "nd7-core"
-version = "0.1.0-canary.4"
+version = "0.1.0-canary.5"
 dependencies = [
  "base64",
  "blake3",
@@ -1136,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "nd7-proto"
-version = "0.1.0-canary.4"
+version = "0.1.0-canary.5"
 dependencies = [
  "schemars",
  "serde",
@@ -1147,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "nd7-render"
-version = "0.1.0-canary.4"
+version = "0.1.0-canary.5"
 dependencies = [
  "bytemuck",
  "cbindgen",
@@ -1163,22 +1179,6 @@ dependencies = [
  "unicode-bidi",
  "unicode-script",
  "wgpu",
-]
-
-[[package]]
-name = "nd7d"
-version = "0.1.0-canary.4"
-dependencies = [
- "base64",
- "bytes",
- "libc",
- "nd7-core",
- "nd7-proto",
- "nd7term",
- "rand_core",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

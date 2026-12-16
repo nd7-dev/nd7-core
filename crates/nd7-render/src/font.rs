@@ -207,6 +207,11 @@ pub struct FontEngine {
     /// Font index for each of `[Regular, Bold, Italic, BoldItalic]`, plus whether
     /// bold must be synthesized by the rasterizer.
     primary: [(Option<u16>, bool); 4],
+    /// Whether the active primary monospace face actually performs OpenType
+    /// programming-operator ligature substitutions (`->`, `!=`, `==`, `<=`, etc.).
+    /// Cached once per primary font load so non-ligature fonts (SF Mono, Menlo)
+    /// stay 100% on the zero-shaping ASCII fast path.
+    has_programming_ligatures: bool,
     /// Fallback font indices actually matched and activated during font selection.
     fallbacks: Vec<u16>,
     /// Maps `(fontdb::ID)` -> index in `self.fonts` to avoid duplicate loads.
@@ -332,6 +337,7 @@ impl FontEngine {
             db_fallback_ids: None,
             fonts: Vec::new(),
             primary: [(None, false); 4],
+            has_programming_ligatures: false,
             fallbacks: Vec::new(),
             id_to_font: HashMap::new(),
             requested_family: family.filter(|s| !s.is_empty()).map(str::to_owned),
@@ -350,7 +356,59 @@ impl FontEngine {
         };
         engine.load_initial_fonts();
         engine.recompute_metrics(font_size_pt, scale_factor);
+        engine.refresh_programming_ligatures();
         engine
+    }
+
+    /// Whether the loaded primary monospace face substitutes ASCII operator
+    /// sequences (`->`, `!=`, `==`, `<=`, `>=`, `=>`, `::`) via OpenType
+    /// `calt`/`liga`.
+    #[inline]
+    pub(crate) fn has_programming_ligatures(&self) -> bool {
+        self.has_programming_ligatures
+    }
+
+    /// Probe the loaded primary Regular face once to see if enabling OpenType
+    /// `calt`/`liga` alters common coding-operator sequences.
+    fn refresh_programming_ligatures(&mut self) {
+        self.has_programming_ligatures = false;
+        let Some(font_idx) = self.primary[FontStyle::Regular.index()].0 else {
+            return;
+        };
+        let Some(face) = self
+            .fonts
+            .get_mut(usize::from(font_idx))
+            .and_then(|f| f.shaper_face())
+        else {
+            return;
+        };
+        const PROBE: &str = "-> != == <= >= => ::";
+        let px = self.metrics.font_size_px.max(12.0);
+        let mut with_lig = Vec::with_capacity(PROBE.len());
+        let mut without_lig = Vec::with_capacity(PROBE.len());
+        self.shaper.shape(
+            face,
+            PROBE,
+            Some("Latn"),
+            Direction::Ltr,
+            px,
+            true,
+            &mut with_lig,
+        );
+        self.shaper.shape(
+            face,
+            PROBE,
+            Some("Latn"),
+            Direction::Ltr,
+            px,
+            false,
+            &mut without_lig,
+        );
+        self.has_programming_ligatures = with_lig.len() != without_lig.len()
+            || with_lig
+                .iter()
+                .zip(without_lig.iter())
+                .any(|(a, b)| a.glyph_id != b.glyph_id);
     }
 
     /// Synchronize cached glyph coordinates against `atlas`; invalidates lookup caches
@@ -428,6 +486,11 @@ impl FontEngine {
     #[inline]
     pub(crate) fn cache_generation(&self) -> u64 {
         self.cache_generation
+    }
+
+    #[inline]
+    pub(crate) fn engine_id(&self) -> u16 {
+        self.engine_id
     }
 
     fn has_family(&self, name: &str) -> bool {
@@ -941,7 +1004,7 @@ impl FontEngine {
         let constrain_icon =
             is_nerd_font_codepoint(first_char) && !crate::builtin::is_builtin(first_char as u32);
         let mut shaped = std::mem::take(&mut self.scratch_shaped);
-        self.shape_run_into(font_idx, text, None, Direction::Ltr, &mut shaped);
+        self.shape_run_into(font_idx, text, None, Direction::Ltr, true, &mut shaped);
 
         let mut out = Vec::with_capacity(shaped.len());
         let mut pen_x = 0.0f32;
@@ -975,6 +1038,7 @@ impl FontEngine {
         text: &str,
         script_tag: Option<&str>,
         direction: Direction,
+        enable_ligatures: bool,
         out: &mut Vec<ShapedGlyph>,
     ) {
         out.clear();
@@ -991,6 +1055,7 @@ impl FontEngine {
             script_tag,
             direction,
             self.metrics.font_size_px,
+            enable_ligatures,
             out,
         );
     }

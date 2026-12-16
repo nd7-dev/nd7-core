@@ -1,7 +1,7 @@
 //! End-to-end F4 security, capability, grant, and BLAKE3 audit-log tests.
 //!
 //! Covers every F4 acceptance criterion from `docs/rex/first-five.md` lines 294-301
-//! against real `nd7d` and `nd7` binaries over short temporary Unix sockets and
+//! against real `aimd`, `aim`, and `nd7` binaries over short temporary Unix sockets and
 //! isolated `ND7_STATE_DIR` state roots.
 
 use std::{
@@ -22,24 +22,24 @@ use nd7_proto::{
 };
 use serde_json::Value;
 
-const ND7D: &str = env!("CARGO_BIN_EXE_nd7d");
+const AIMD: &str = env!("CARGO_BIN_EXE_aimd");
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn aim_bin() -> PathBuf {
-    let sibling = Path::new(ND7D).with_file_name("aim");
+    let sibling = Path::new(AIMD).with_file_name("aim");
     assert!(
         sibling.is_file(),
-        "expected `aim` binary next to `nd7d` at {} (build with `cargo build --workspace --bins`)",
+        "expected `aim` binary next to `aimd` at {} (build with `cargo build --workspace --bins`)",
         sibling.display()
     );
     sibling
 }
 
 fn nd7_bin() -> PathBuf {
-    let sibling = Path::new(ND7D).with_file_name("nd7");
+    let sibling = Path::new(AIMD).with_file_name("nd7");
     assert!(
         sibling.is_file(),
-        "expected `nd7` binary next to `nd7d` at {} (build with `cargo build --workspace --bins`)",
+        "expected `nd7` binary next to `aimd` at {} (build with `cargo build --workspace --bins`)",
         sibling.display()
     );
     sibling
@@ -67,7 +67,7 @@ impl F4Env {
     }
 
     fn block_sock(&self) -> PathBuf {
-        self.run_dir.join("nd7d.sock")
+        self.run_dir.join("aimd.sock")
     }
 
     fn nd7(&self, args: &[&str]) -> Command {
@@ -75,7 +75,7 @@ impl F4Env {
         cmd.args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", &self.state_dir)
-            .env("ND7D_BIN", ND7D)
+            .env("AIMD_BIN", AIMD)
             .env_remove("ND7_BLOCK")
             .env_remove("ND7_TOKEN")
             .env_remove("ND7_SERVER")
@@ -88,7 +88,7 @@ impl F4Env {
             .args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", &self.state_dir)
-            .env("ND7D_BIN", ND7D)
+            .env("AIMD_BIN", AIMD)
             .env_remove("ND7_BLOCK")
             .env_remove("ND7_TOKEN")
             .env_remove("ND7_SERVER")
@@ -196,7 +196,7 @@ echo "NOTOKEN_MSG=$OUT"
 }
 
 #[test]
-fn stolen_sibling_token_and_missing_token_on_nd7d_sock_refused_exit_5() {
+fn stolen_sibling_token_and_missing_token_on_aimd_sock_refused_exit_5() {
     let env = F4Env::new("stolen");
     let _audit_id = env.start_server();
     let nd7 = aim_bin();
@@ -224,7 +224,7 @@ fn stolen_sibling_token_and_missing_token_on_nd7d_sock_refused_exit_5() {
         .to_owned();
     env.wait_capture_contains(&victim_bid, "VICTIM_READY");
 
-    // Direct connection to nd7d.sock with no token must be refused (exit 5).
+    // Direct connection to aimd.sock with no token must be refused (exit 5).
     let mut no_tok = ControlClient::connect(&env.block_sock(), None).unwrap();
     let err = no_tok
         .call::<_, ServerVersionResult>("server.version", &EmptyParams {})
@@ -232,7 +232,7 @@ fn stolen_sibling_token_and_missing_token_on_nd7d_sock_refused_exit_5() {
     assert!(matches!(err, ClientError::PermissionDenied(_)), "{err:?}");
     assert_eq!(err.exit_code(), 5);
 
-    // Direct connection to nd7d.sock from this (non-descendant) test process using
+    // Direct connection to aimd.sock from this (non-descendant) test process using
     // the victim's genuine token must be refused (descendant-PID check -> exit 5).
     let stolen_token = fs::read_to_string(&tok_file).unwrap();
     assert_eq!(stolen_token.len(), 64);
@@ -490,7 +490,7 @@ echo "ALL_CREATOR_CHECKS_DONE"
 fn server_audit_log_records_all_kinds_redacts_tokens_and_detects_single_byte_tamper() {
     let env = F4Env::new("audit");
     let audit_id = env.start_server();
-    assert!(audit_id.starts_with("nd7d-"), "{audit_id}");
+    assert!(audit_id.starts_with("aimd-"), "{audit_id}");
 
     // 1. Spawn two blocks (`spawn` + `api_call`).
     let s = env.run(&[
@@ -567,7 +567,7 @@ fn server_audit_log_records_all_kinds_redacts_tokens_and_detects_single_byte_tam
         .unwrap();
     drop(owner);
 
-    // 5. `nd7 verify nd7d-<uuidv7>` passes cleanly on the live server audit log!
+    // 5. `nd7 verify aimd-<uuidv7>` passes cleanly on the live server audit log!
     let verify_ok = env.run_nd7(&["verify", &audit_id]);
     assert!(
         verify_ok.status.success(),
@@ -597,7 +597,7 @@ fn server_audit_log_records_all_kinds_redacts_tokens_and_detects_single_byte_tam
     let mut saw_grant_remove = false;
 
     for f in &frames {
-        assert_eq!(f["source"], "server:nd7d", "frame: {f}");
+        assert_eq!(f["source"], "server:aimd", "frame: {f}");
         match f["kind"].as_str() {
             Some("api_call") => saw_api_call = true,
             Some("spawn") => {

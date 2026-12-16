@@ -1,7 +1,7 @@
 //! `aim`: the Aim terminal multiplexer & workspace CLI.
 //!
 //! Controls sessions, windows, blocks (panes), live events, permissions, and the
-//! background `nd7d` daemon. Sandbox & audit log commands live on `nd7`.
+//! background `aimd` daemon. Sandbox & audit log commands live on `nd7`.
 
 #[path = "nd7_cli/mod.rs"]
 #[allow(dead_code)]
@@ -30,7 +30,7 @@ multiplexer commands:
   approve <req-id> [OPTS]    approve a pending permission request (--once|--ttl|--session)
   deny <req-id> [OPTS]       deny a pending permission request
   api <list|describe|call>   inspect schemas from help.all or invoke any RPC method
-  server <start|stop|status> manage the background nd7d daemon";
+  server <start|stop|status> manage the background aimd daemon";
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);

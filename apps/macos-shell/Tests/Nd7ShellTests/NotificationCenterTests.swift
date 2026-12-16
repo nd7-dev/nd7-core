@@ -46,6 +46,10 @@ struct NotificationCenterTests {
         )
         settings.notificationsEnabled = notifications.enabled
         settings.notificationsSound = notifications.sound
+        settings.notificationsSoundName = notifications.soundName
+        settings.notificationsSoundVolume = notifications.soundVolume
+        settings.notificationsSoundBlocked = notifications.soundBlocked
+        settings.notificationsSoundDone = notifications.soundDone
         settings.notificationsDockBadge = notifications.dockBadge
         settings.notificationsOnBlocked = notifications.onBlocked
         settings.notificationsOnDone = notifications.onDone
@@ -549,5 +553,49 @@ struct NotificationCenterTests {
         clock = clock.addingTimeInterval(1.0)
         center.reconcile(sessions: initial, activeWindowID: otherWin, isAppKeyAndActive: false)
         #expect(spy.removedIDs.contains(attentionID))
+    }
+
+    @Test func soundAndVolumeConfigRoundTripsAndResolvesPerEvent() throws {
+        let parsed = AimConfig.parse(
+            """
+            [notifications]
+            enabled = true
+            sound = true
+            sound_name = "Purr"
+            sound_volume = 0.25
+            sound_blocked = "Tink"
+            sound_done = "Pop"
+            """
+        )
+        #expect(parsed.succeeded)
+        #expect(parsed.warnings.isEmpty)
+        #expect(parsed.config.notifications.soundName == "Purr")
+        #expect(parsed.config.notifications.soundVolume == 0.25)
+        #expect(parsed.config.notifications.soundBlocked == "Tink")
+        #expect(parsed.config.notifications.soundDone == "Pop")
+
+        let updated = AimConfig.updatingTOML(AimConfig.defaultTemplate, with: parsed.config)
+        let reparsed = AimConfig.parse(updated)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(reparsed.config.notifications == parsed.config.notifications)
+
+        let (settings, suite) = try makeSettings(notifications: parsed.config.notifications)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let spy = SpySink()
+        let center = AimNotificationCenter(settings: settings, sink: spy)
+        #expect(center.resolvedSoundName(for: .blocked) == "Tink")
+        #expect(center.resolvedSoundName(for: .permissionRequest) == "Tink")
+        #expect(center.resolvedSoundName(for: .done) == "Pop")
+        #expect(center.resolvedSoundName(for: .osc) == "Purr")
+
+        center.sendTestNotification()
+        #expect(spy.delivered.count == 1)
+        #expect(spy.delivered[0].soundName == "Purr")
+        #expect(spy.delivered[0].soundVolume == 0.25)
+
+        #expect(AimNotificationSoundPlayer.resolveSound(named: "Tink") != nil)
+        #expect(AimNotificationSoundPlayer.resolveSound(named: "none") == nil)
     }
 }

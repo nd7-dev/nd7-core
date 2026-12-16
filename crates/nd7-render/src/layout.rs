@@ -127,13 +127,64 @@ impl Hasher for IdentityU64Hasher {
 
 type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
 
+/// ASCII punctuation bytes that commonly participate in programming font
+/// ligatures (`->`, `!=`, `===`, `<=`, `>=`, `=>`, `::`, `//`, `|>`, `&&`, etc.).
+#[inline]
+pub(crate) const fn is_ligature_ascii(cp: u32) -> bool {
+    if cp >= 0x80 {
+        return false;
+    }
+    matches!(
+        cp as u8,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'/'
+            | b':'
+            | b';'
+            | b'<'
+            | b'='
+            | b'>'
+            | b'?'
+            | b'@'
+            | b'\\'
+            | b'^'
+            | b'_'
+            | b'|'
+            | b'~'
+    )
+}
+
+/// Returns `true` when `bytes` contains at least two adjacent ASCII
+/// ligature-candidate characters, so plain ASCII runs without operator pairs
+/// can stay on the O(1) per-cell ASCII fast path.
+#[inline]
+pub(crate) fn has_ascii_ligature_pair_bytes(bytes: &[u8]) -> bool {
+    let mut prev = false;
+    for &b in bytes {
+        let cur = is_ligature_ascii(u32::from(b));
+        if prev && cur {
+            return true;
+        }
+        prev = cur;
+    }
+    false
+}
+
 /// Fast 64-bit FNV-1a hash for shaped-run cache keys (verified with exact equality on hit).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn hash_run_key(
     font_idx: u16,
     script_tag: &str,
     direction: Direction,
     synth_bold: bool,
+    enable_ligatures: bool,
     cell_width: u8,
     cell_count: u16,
     text: &str,
@@ -146,7 +197,8 @@ fn hash_run_key(
     let meta = u64::from(font_idx)
         | (u64::from(direction as u8) << 16)
         | (u64::from(synth_bold) << 17)
-        | (u64::from(cell_width) << 18)
+        | (u64::from(enable_ligatures) << 18)
+        | (u64::from(cell_width) << 19)
         | (u64::from(cell_count) << 24);
     mix(&mut h, meta);
     for &b in script_tag.as_bytes() {
@@ -249,6 +301,7 @@ struct LogicalCell {
     byte_start: usize,
     byte_end: usize,
     style: FontStyle,
+    style_id: u16,
     kind: CellKind,
     wide: bool,
 }
@@ -272,6 +325,7 @@ struct CachedRun {
     script_tag: &'static str,
     direction: Direction,
     synth_bold: bool,
+    enable_ligatures: bool,
     cell_width: u8,
     cell_count: u16,
     text: String,
@@ -295,7 +349,7 @@ pub(crate) struct LayoutEngine {
     scratch_items: Vec<RunItem>,
     scratch_cell_info: Vec<CellAnalysis>,
     scratch_shaped: Vec<ShapedGlyph>,
-    cache_generation: u64,
+    cache_generation: (u16, u64),
     cache_atlas_gen: (u64, u64),
     run_cache: FastU64Map<CachedRun>,
 }
@@ -310,7 +364,7 @@ impl LayoutEngine {
             scratch_items: Vec::with_capacity(32),
             scratch_cell_info: Vec::with_capacity(256),
             scratch_shaped: Vec::with_capacity(128),
-            cache_generation: 0,
+            cache_generation: (0, 0),
             cache_atlas_gen: (0, 0),
             run_cache: FastU64Map::with_capacity_and_hasher(256, Default::default()),
         }
@@ -320,11 +374,14 @@ impl LayoutEngine {
     /// (one [`RowLayout`] per row in `para_range`).
     ///
     /// Caller must ensure `para_range` is non-empty and not on the ASCII fast path.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn layout_paragraph(
         &mut self,
         rows: &[RenderRow],
         para_range: Range<usize>,
         cols: usize,
+        enable_ligatures: bool,
+        block_cursor_row_col: Option<(usize, u16)>,
         fonts: &mut FontEngine,
         atlas: &mut GlyphAtlas,
         out_rows: &mut [RowLayout],
@@ -333,9 +390,10 @@ impl LayoutEngine {
             atlas.mask_atlas().generation(),
             atlas.color_atlas().generation(),
         );
-        if self.cache_generation != fonts.cache_generation() || self.cache_atlas_gen != atlas_gen {
+        let font_key = (fonts.engine_id(), fonts.cache_generation());
+        if self.cache_generation != font_key || self.cache_atlas_gen != atlas_gen {
             self.run_cache.clear();
-            self.cache_generation = fonts.cache_generation();
+            self.cache_generation = font_key;
             self.cache_atlas_gen = atlas_gen;
         }
 
@@ -371,10 +429,15 @@ impl LayoutEngine {
                     continue;
                 }
 
+                let row_cursor_col = block_cursor_row_col
+                    .filter(|&(r, _)| r == para_range.start + local_idx)
+                    .map(|(_, c)| c);
                 self.shape_visual_run(
                     &para_text,
                     row_cells,
                     false,
+                    enable_ligatures,
+                    row_cursor_col,
                     &slot.bidi,
                     metrics,
                     fonts,
@@ -472,12 +535,17 @@ impl LayoutEngine {
                 slot.bidi.clear_to_identity();
             }
 
+            let row_cursor_col = block_cursor_row_col
+                .filter(|&(r, _)| r == para_range.start + local_idx)
+                .map(|(_, c)| c);
             // Itemize and shape each visual run left to right.
             for (c_range, rtl, _run_vis_start) in &run_spans {
                 self.shape_visual_run(
                     &para_text,
                     &row_cells[c_range.clone()],
                     *rtl,
+                    enable_ligatures,
+                    row_cursor_col,
                     &slot.bidi,
                     metrics,
                     fonts,
@@ -564,6 +632,7 @@ impl LayoutEngine {
                     byte_start,
                     byte_end,
                     style,
+                    style_id: cell.style_id(),
                     kind,
                     wide: wide == CellWide::Wide,
                 });
@@ -583,6 +652,8 @@ impl LayoutEngine {
         para_text: &str,
         run_cells: &[LogicalCell],
         rtl: bool,
+        enable_ligatures: bool,
+        block_cursor_col: Option<u16>,
         bidi: &RowBidiMap,
         metrics: CellMetrics,
         fonts: &mut FontEngine,
@@ -654,10 +725,15 @@ impl LayoutEngine {
                 }
                 CellKind::Text => {
                     let style = cell.style;
+                    let style_id = cell.style_id;
                     let info = cell_info[idx];
                     let script = info.script;
                     let emoji = info.emoji;
                     let probe = info.probe;
+                    let break_on_style_or_cursor =
+                        !rtl && script != Script::Arabic && script != Script::Devanagari;
+                    let starts_on_cursor =
+                        break_on_style_or_cursor && block_cursor_col == Some(cell.logical_col);
 
                     let Some((font_idx, synth_bold)) =
                         fonts.select_font_for_char(probe, style, emoji)
@@ -677,40 +753,25 @@ impl LayoutEngine {
                     // missing from the primary font), re-check `select_font_for_char`
                     // so subsequent ASCII/primary-font characters switch right back
                     // to the primary monospace face instead of staying stuck in the
-                    // fallback face. For Arabic RTL runs, keep interior single spaces
-                    // between words of the same style inside one phrase so word
-                    // spacing matches HarfBuzz shaping.
-                    if !emoji && !face_is_emoji {
-                        let keep_spaces =
-                            rtl && script == Script::Arabic && fonts.face_has_glyph(font_idx, ' ');
+                    // fallback face. Breaking Arabic runs on whitespace anchors each
+                    // cursively joined word directly to its own monospace cell span
+                    // so proportional-vs-monospace slack never accumulates into a
+                    // large trailing gap at the end of multi-word Arabic phrases.
+                    // For LTR Latin/programming runs, also break on cell color
+                    // (`style_id`) and block-cursor boundaries so syntax-highlighted
+                    // tokens and the character under the cursor never fuse across
+                    // different colors.
+                    if !emoji && !face_is_emoji && !starts_on_cursor {
                         while idx < run_cells.len() {
                             let next = run_cells[idx];
-                            if keep_spaces && next.kind == CellKind::Space {
-                                // Only absorb a space if another compatible Arabic Text
-                                // cell immediately follows it.
-                                let follows = run_cells.get(idx + 1).is_some_and(|after| {
-                                    let after_info = cell_info[idx + 1];
-                                    after.kind == CellKind::Text
-                                        && after.style == style
-                                        && after_info.script == script
-                                        && !after_info.emoji
-                                        && fonts.select_font_for_char(
-                                            after_info.probe,
-                                            style,
-                                            false,
-                                        ) == Some((font_idx, synth_bold))
-                                });
-                                if follows {
-                                    idx += 1;
-                                    continue;
-                                }
-                                break;
-                            }
                             let next_info = cell_info[idx];
                             if next.kind != CellKind::Text
                                 || next.style != style
                                 || next_info.script != script
                                 || next_info.emoji
+                                || (break_on_style_or_cursor
+                                    && (next.style_id != style_id
+                                        || block_cursor_col == Some(next.logical_col)))
                             {
                                 break;
                             }
@@ -772,10 +833,17 @@ impl LayoutEngine {
                     let item_text = &para_text[item_byte_start..item_byte_end];
 
                     // Fast path inside mixed rows: pure printable LTR ASCII runs
-                    // (e.g. "0123456789", "hello", "ls") go straight through the O(1)
-                    // ASCII cache without hashing, shaping, or atlas lookups.
+                    // without adjacent ligature candidates (e.g. "0123456789", "hello")
+                    // go straight through the O(1) ASCII cache without hashing, shaping,
+                    // or atlas lookups.
+                    let needs_ascii_ligatures = enable_ligatures
+                        && !rtl
+                        && !is_emoji
+                        && item_text.is_ascii()
+                        && has_ascii_ligature_pair_bytes(item_text.as_bytes());
                     if !rtl
                         && !is_emoji
+                        && !needs_ascii_ligatures
                         && item_text.len() == item_cells.len()
                         && item_text.is_ascii()
                     {
@@ -796,12 +864,17 @@ impl LayoutEngine {
                         continue;
                     }
 
+                    // Keep OpenType ligatures enabled for complex scripts (Arabic,
+                    // Devanagari, etc.) unconditionally; for Latin runs honor the
+                    // user's `enable_ligatures` preference.
+                    let shape_ligatures = enable_ligatures || script != Script::Latin;
                     self.place_item_cached(
                         item_text,
                         item_byte_start,
                         item_cells,
                         font_idx,
                         synth_bold,
+                        shape_ligatures,
                         script,
                         direction,
                         rtl,
@@ -827,6 +900,7 @@ impl LayoutEngine {
         item_cells: &[LogicalCell],
         font_idx: u16,
         synth_bold: bool,
+        enable_ligatures: bool,
         script: Script,
         direction: Direction,
         rtl: bool,
@@ -872,6 +946,7 @@ impl LayoutEngine {
                 script_tag,
                 direction,
                 synth_bold,
+                enable_ligatures,
                 uniform_width,
                 cell_count,
                 item_text,
@@ -881,6 +956,7 @@ impl LayoutEngine {
                 && hit.script_tag == script_tag
                 && hit.direction == direction
                 && hit.synth_bold == synth_bold
+                && hit.enable_ligatures == enable_ligatures
                 && hit.cell_width == uniform_width
                 && hit.cell_count == cell_count
                 && hit.text == item_text
@@ -904,6 +980,7 @@ impl LayoutEngine {
                 item_text,
                 Some(script_tag),
                 direction,
+                enable_ligatures,
                 &mut shaped,
             );
 
@@ -948,6 +1025,7 @@ impl LayoutEngine {
                     script_tag,
                     direction,
                     synth_bold,
+                    enable_ligatures,
                     cell_width: uniform_width,
                     cell_count,
                     text: item_text.to_owned(),
@@ -961,6 +1039,7 @@ impl LayoutEngine {
                 item_text,
                 Some(script_tag),
                 direction,
+                enable_ligatures,
                 &mut shaped,
             );
             let mut tmp = Vec::with_capacity(shaped.len());
@@ -1058,6 +1137,15 @@ fn place_item_glyphs(
         } else {
             1.0
         };
+        // Center proportional RTL Arabic words within their own visual cell
+        // span so any leftover monospace cell slack distributes symmetrically
+        // instead of creating a lopsided gap on the right side.
+        let scaled_adv = total_adv * x_scale;
+        let origin_x = if is_arabic_rtl && scaled_adv < target_w {
+            (target_w - scaled_adv) * 0.5
+        } else {
+            0.0
+        };
 
         let mut pen_x = 0.0f32;
         for g in shaped {
@@ -1074,14 +1162,17 @@ fn place_item_glyphs(
                 .rasterize_shaped_glyph(font_idx, g.glyph_id, synth_bold, any_wide, false, atlas);
             if cached.width > 0 && cached.height > 0 {
                 let (x_off_px, width_px) = if (x_scale - 1.0).abs() < 0.005 {
-                    (pen_x + g.x_offset + cached.left as f32, cached.width as f32)
+                    (
+                        origin_x + pen_x + g.x_offset + cached.left as f32,
+                        cached.width as f32,
+                    )
                 } else if g.x_advance <= 0.0 {
                     let w = cached.width as f32;
                     let unscaled_center = pen_x + g.x_offset + cached.left as f32 + w * 0.5;
-                    (unscaled_center * x_scale - w * 0.5, w)
+                    (origin_x + unscaled_center * x_scale - w * 0.5, w)
                 } else {
                     (
-                        (pen_x + g.x_offset + cached.left as f32) * x_scale,
+                        origin_x + (pen_x + g.x_offset + cached.left as f32) * x_scale,
                         (cached.width as f32 * x_scale).max(1.0),
                     )
                 };
@@ -1175,16 +1266,20 @@ fn place_item_glyphs(
     }
 }
 
-/// Fast check: true when a row contains only ASCII or built-in glyphs and no
-/// grapheme clusters, so it can never require bidi reordering or shaping.
-pub(crate) fn row_is_fast_ltr(row: &RenderRow, cols: usize) -> bool {
+/// Fast check: true when a row contains only ASCII or built-in glyphs, no
+/// grapheme clusters, and (when `check_ligatures` is `true`) no adjacent
+/// same-style ASCII ligature-candidate pairs, so it can bypass bidi & shaping.
+pub(crate) fn row_is_fast_ltr(row: &RenderRow, cols: usize, check_ligatures: bool) -> bool {
     if row.raw.grapheme() {
         return false;
     }
     let n = cols.min(row.raws.len());
+    let mut prev_lig = false;
+    let mut prev_style_id = 0u16;
     for cell in &row.raws[..n] {
         let tag = cell.content_tag();
         if tag >= 2 {
+            prev_lig = false;
             continue;
         }
         if tag != 0 || cell.wide() != CellWide::Narrow {
@@ -1193,6 +1288,15 @@ pub(crate) fn row_is_fast_ltr(row: &RenderRow, cols: usize) -> bool {
         let cp = cell.cp();
         if cp >= 0x80 && !builtin::is_builtin(cp) {
             return false;
+        }
+        if check_ligatures {
+            let cur_lig = is_ligature_ascii(cp);
+            let sid = cell.style_id();
+            if prev_lig && cur_lig && sid == prev_style_id {
+                return false;
+            }
+            prev_lig = cur_lig;
+            prev_style_id = sid;
         }
     }
     true
@@ -1221,7 +1325,7 @@ pub(crate) fn row_bidi_map(rows: &[RenderRow], target: usize, cols: usize) -> Ro
     let para_range = paragraph_bounds(rows, target);
     if rows[para_range.clone()]
         .iter()
-        .all(|r| row_is_fast_ltr(r, cols))
+        .all(|r| row_is_fast_ltr(r, cols, false))
     {
         return RowBidiMap::identity();
     }
@@ -1635,6 +1739,8 @@ mod tests {
                 rows,
                 row_idx..row_idx + 1,
                 40,
+                true,
+                None,
                 &mut fonts,
                 &mut atlas,
                 &mut out,
@@ -1687,7 +1793,16 @@ mod tests {
         let mut atlas = GlyphAtlas::new();
         let mut layout = LayoutEngine::new();
         let mut out = vec![RowLayout::default()];
-        layout.layout_paragraph(rs.row_data(), 0..1, 20, &mut fonts, &mut atlas, &mut out);
+        layout.layout_paragraph(
+            rs.row_data(),
+            0..1,
+            20,
+            false,
+            None,
+            &mut fonts,
+            &mut atlas,
+            &mut out,
+        );
 
         // Only 'a', 'b', 'c' emit glyphs; blank Unicode spaces emit nothing and
         // never trigger fallback font loading.
@@ -1701,5 +1816,109 @@ mod tests {
             vec![0, 2, 4]
         );
         assert_eq!(fonts.loaded_font_count(), loaded_before);
+    }
+
+    #[test]
+    fn programming_ligature_candidates_and_shaping_respect_toggle_style_and_cursor() {
+        use nd7term::grid::{Config, Terminal};
+        use nd7term::render::RenderState;
+
+        // Candidate pair detection: plain prose stays on the O(1) fast path.
+        assert!(!has_ascii_ligature_pair_bytes(b"hello world 123"));
+        assert!(!has_ascii_ligature_pair_bytes(b"foo.bar, baz-qux!"));
+        assert!(has_ascii_ligature_pair_bytes(b"a -> b"));
+        assert!(has_ascii_ligature_pair_bytes(b"x != y"));
+        assert!(has_ascii_ligature_pair_bytes(b"a === b"));
+        assert!(has_ascii_ligature_pair_bytes(b"std::io"));
+
+        // Verify real OpenType ligature substitution when a ligature font is installed.
+        let mut fonts = FontEngine::new(14.0, 2.0, Some("JetBrainsMono Nerd Font Mono"));
+        if !fonts.has_programming_ligatures() {
+            return;
+        }
+
+        let mut term = Terminal::new(Config::new(24, 2));
+        // Row 0: plain `-> != ===` (same style); Row 1: syntax-colored `-` + `>` (different styles).
+        term.feed(b"-> != ===\r\n\x1b[31m-\x1b[32m>\x1b[0m");
+
+        let mut rs = RenderState::new();
+        rs.update(&mut term);
+        let rows = rs.row_data();
+
+        // Row 0 drops off fast path when ligatures enabled, stays fast when disabled.
+        assert!(!row_is_fast_ltr(&rows[0], 24, true));
+        assert!(row_is_fast_ltr(&rows[0], 24, false));
+        // Row 1 has differently styled `-` and `>`, so it never leaves fast path.
+        assert!(row_is_fast_ltr(&rows[1], 24, true));
+
+        let mut atlas = GlyphAtlas::new();
+        let mut layout = LayoutEngine::new();
+
+        let mut with_lig = vec![RowLayout::default()];
+        layout.layout_paragraph(
+            rows,
+            0..1,
+            24,
+            true,
+            None,
+            &mut fonts,
+            &mut atlas,
+            &mut with_lig,
+        );
+
+        let mut without_lig = vec![RowLayout::default()];
+        layout.layout_paragraph(
+            rows,
+            0..1,
+            24,
+            false,
+            None,
+            &mut fonts,
+            &mut atlas,
+            &mut without_lig,
+        );
+
+        assert_ne!(
+            with_lig[0]
+                .glyphs
+                .iter()
+                .map(|g| g.cached)
+                .collect::<Vec<_>>(),
+            without_lig[0]
+                .glyphs
+                .iter()
+                .map(|g| g.cached)
+                .collect::<Vec<_>>(),
+            "JetBrains Mono should produce ligated glyphs when enable_ligatures=true"
+        );
+
+        // Block cursor on col 0 (`-` of `->`) breaks the `->` ligature into unligated glyphs.
+        let mut with_cursor = vec![RowLayout::default()];
+        layout.layout_paragraph(
+            rows,
+            0..1,
+            24,
+            true,
+            Some((0, 0)),
+            &mut fonts,
+            &mut atlas,
+            &mut with_cursor,
+        );
+        let arrow_with_cursor: Vec<_> = with_cursor[0]
+            .glyphs
+            .iter()
+            .filter(|g| g.logical_col <= 1)
+            .map(|g| g.cached)
+            .collect();
+        let arrow_unligated: Vec<_> = without_lig[0]
+            .glyphs
+            .iter()
+            .filter(|g| g.logical_col <= 1)
+            .map(|g| g.cached)
+            .collect();
+        assert_eq!(
+            arrow_with_cursor, arrow_unligated,
+            "block cursor on a ligature must reveal unligated characters"
+        );
     }
 }

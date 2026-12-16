@@ -109,7 +109,9 @@ struct SystemStatsTests {
         )
         #expect(monitor.isRunning)
 
-        let deadline = Date().addingTimeInterval(3)
+        // Give the background sampler enough wall time even when all Swift Testing
+        // suites contend on @MainActor in parallel.
+        let deadline = Date().addingTimeInterval(10)
         while Date() < deadline, (monitor.snapshot.ram == nil || monitor.snapshot.disk == nil) {
             try await Task.sleep(for: .milliseconds(25))
         }

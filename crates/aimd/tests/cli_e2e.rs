@@ -1,4 +1,4 @@
-//! End-to-end tests driving the real `nd7` CLI binary against a real `nd7d`
+//! End-to-end tests driving the real `aim` CLI binary against a real `aimd`
 //! daemon over a short temporary Unix socket directory (covering F1, F2, F3).
 
 use std::{
@@ -14,24 +14,24 @@ use std::{
 
 use serde_json::Value;
 
-const ND7D: &str = env!("CARGO_BIN_EXE_nd7d");
+const AIMD: &str = env!("CARGO_BIN_EXE_aimd");
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn aim_bin() -> PathBuf {
-    let sibling = Path::new(ND7D).with_file_name("aim");
+    let sibling = Path::new(AIMD).with_file_name("aim");
     assert!(
         sibling.is_file(),
-        "expected `aim` binary next to `nd7d` at {} (build with `cargo build --bin aim` or `cargo test --workspace`)",
+        "expected `aim` binary next to `aimd` at {} (build with `cargo build --bin aim` or `cargo test --workspace`)",
         sibling.display()
     );
     sibling
 }
 
 fn nd7_bin() -> PathBuf {
-    let sibling = Path::new(ND7D).with_file_name("nd7");
+    let sibling = Path::new(AIMD).with_file_name("nd7");
     assert!(
         sibling.is_file(),
-        "expected `nd7` binary next to `nd7d` at {} (build with `cargo build --bin nd7` or `cargo test --workspace`)",
+        "expected `nd7` binary next to `aimd` at {} (build with `cargo build --bin nd7` or `cargo test --workspace`)",
         sibling.display()
     );
     sibling
@@ -57,7 +57,7 @@ impl TestEnv {
         cmd.args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", self.run_dir.join("state"))
-            .env("ND7D_BIN", ND7D)
+            .env("AIMD_BIN", AIMD)
             .env_remove("ND7_BLOCK")
             .env_remove("ND7_TOKEN")
             .env_remove("ND7_SERVER")
@@ -99,7 +99,7 @@ fn cli_server_lifecycle_autostart_api_and_exit_code_4() {
     let stop = env.run(&["server", "stop"]);
     assert_eq!(stop.status.code(), Some(4), "stderr: {}", stderr(&stop));
 
-    // `nd7 api list --json` autostarts nd7d and returns all methods with schemas.
+    // `aim api list --json` autostarts aimd and returns all methods with schemas.
     let api_list = env.run(&["api", "list", "--json"]);
     assert!(api_list.status.success(), "stderr: {}", stderr(&api_list));
     let parsed: Value = serde_json::from_str(&stdout(&api_list)).unwrap();
@@ -134,7 +134,7 @@ fn cli_server_lifecycle_autostart_api_and_exit_code_4() {
     let stop = env.run(&["server", "stop"]);
     assert!(stop.status.success(), "stderr: {}", stderr(&stop));
     assert!(!env.run_dir.join("owner.sock").exists());
-    assert!(!env.run_dir.join("nd7d.sock").exists());
+    assert!(!env.run_dir.join("aimd.sock").exists());
     assert_eq!(env.run(&["server", "status"]).status.code(), Some(4));
 }
 

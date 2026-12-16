@@ -50,11 +50,18 @@ public struct AimConfig: Equatable, Sendable {
         public var family: String
         public var size: Double
         public var lineHeight: Double
+        public var ligatures: Bool
 
-        public init(family: String = "SF Mono", size: Double = 13.0, lineHeight: Double = 1.15) {
+        public init(
+            family: String = "SF Mono",
+            size: Double = 13.0,
+            lineHeight: Double = 1.15,
+            ligatures: Bool = true
+        ) {
             self.family = family
             self.size = size
             self.lineHeight = lineHeight
+            self.ligatures = ligatures
         }
     }
 
@@ -184,37 +191,160 @@ public struct AimConfig: Equatable, Sendable {
     }
 
     public struct Keybindings: Equatable, Sendable {
-        public static let knownCommands: Set<String> = [
-            "new_window",
-            "split_right",
-            "split_down",
-            "close_pane",
-            "zoom_pane",
-            "toggle_sidebar",
-            "switcher",
-            "quick_actions",
-            "font_increase",
-            "font_decrease",
-            "font_reset",
-            "reload_config",
-            "open_config",
+        public struct CommandSpec: Identifiable, Equatable, Hashable, Sendable {
+            public let id: String
+            public let title: String
+            public let category: String
+            public let defaultShortcut: String
+
+            public init(id: String, title: String, category: String, defaultShortcut: String) {
+                self.id = id
+                self.title = title
+                self.category = category
+                self.defaultShortcut = defaultShortcut
+            }
+        }
+
+        /// Canonical catalog of every configurable keyboard shortcut in Aim,
+        /// ordered by UI section. Empty `defaultShortcut` means unbound by
+        /// default until set under `[keybindings]` in `config.toml`.
+        public static let catalog: [CommandSpec] = [
+            // Windows & Sessions
+            CommandSpec(id: "new_window", title: "New Window", category: "Windows & Sessions", defaultShortcut: "cmd+t"),
+            CommandSpec(id: "new_session", title: "New Session", category: "Windows & Sessions", defaultShortcut: "cmd+shift+n"),
+            CommandSpec(id: "rename_session", title: "Rename Session", category: "Windows & Sessions", defaultShortcut: "cmd+shift+e"),
+            CommandSpec(id: "next_window", title: "Next Window", category: "Windows & Sessions", defaultShortcut: "ctrl+tab"),
+            CommandSpec(id: "previous_window", title: "Previous Window", category: "Windows & Sessions", defaultShortcut: "ctrl+shift+tab"),
+            CommandSpec(id: "duplicate_window", title: "Duplicate Window", category: "Windows & Sessions", defaultShortcut: ""),
+            CommandSpec(id: "close_window", title: "Close Window", category: "Windows & Sessions", defaultShortcut: ""),
+            CommandSpec(id: "mute_window", title: "Mute Window Notifications", category: "Windows & Sessions", defaultShortcut: ""),
+            CommandSpec(id: "select_window_1", title: "Select Window 1", category: "Windows & Sessions", defaultShortcut: "cmd+1"),
+            CommandSpec(id: "select_window_2", title: "Select Window 2", category: "Windows & Sessions", defaultShortcut: "cmd+2"),
+            CommandSpec(id: "select_window_3", title: "Select Window 3", category: "Windows & Sessions", defaultShortcut: "cmd+3"),
+            CommandSpec(id: "select_window_4", title: "Select Window 4", category: "Windows & Sessions", defaultShortcut: "cmd+4"),
+            CommandSpec(id: "select_window_5", title: "Select Window 5", category: "Windows & Sessions", defaultShortcut: "cmd+5"),
+            CommandSpec(id: "select_window_6", title: "Select Window 6", category: "Windows & Sessions", defaultShortcut: "cmd+6"),
+            CommandSpec(id: "select_window_7", title: "Select Window 7", category: "Windows & Sessions", defaultShortcut: "cmd+7"),
+            CommandSpec(id: "select_window_8", title: "Select Window 8", category: "Windows & Sessions", defaultShortcut: "cmd+8"),
+            CommandSpec(id: "select_window_9", title: "Select Window 9", category: "Windows & Sessions", defaultShortcut: "cmd+9"),
+
+            // Panes & Splits
+            CommandSpec(id: "split_right", title: "Split Right", category: "Panes & Splits", defaultShortcut: "cmd+d"),
+            CommandSpec(id: "split_down", title: "Split Down", category: "Panes & Splits", defaultShortcut: "cmd+shift+d"),
+            CommandSpec(id: "close_pane", title: "Close Pane", category: "Panes & Splits", defaultShortcut: "cmd+w"),
+            CommandSpec(id: "zoom_pane", title: "Toggle Pane Zoom", category: "Panes & Splits", defaultShortcut: "cmd+shift+return"),
+            CommandSpec(id: "equalize_splits", title: "Equalize Splits", category: "Panes & Splits", defaultShortcut: ""),
+            CommandSpec(id: "focus_left", title: "Focus Pane Left", category: "Panes & Splits", defaultShortcut: "opt+cmd+left"),
+            CommandSpec(id: "focus_right", title: "Focus Pane Right", category: "Panes & Splits", defaultShortcut: "opt+cmd+right"),
+            CommandSpec(id: "focus_up", title: "Focus Pane Up", category: "Panes & Splits", defaultShortcut: "opt+cmd+up"),
+            CommandSpec(id: "focus_down", title: "Focus Pane Down", category: "Panes & Splits", defaultShortcut: "opt+cmd+down"),
+            CommandSpec(id: "focus_next_pane", title: "Focus Next Pane", category: "Panes & Splits", defaultShortcut: "cmd+]"),
+            CommandSpec(id: "focus_previous_pane", title: "Focus Previous Pane", category: "Panes & Splits", defaultShortcut: "cmd+["),
+
+            // Navigation & Overlays
+            CommandSpec(id: "switcher", title: "Command Palette (Windows)", category: "Navigation & Overlays", defaultShortcut: "cmd+p"),
+            CommandSpec(id: "quick_actions", title: "Command Palette (Commands)", category: "Navigation & Overlays", defaultShortcut: "cmd+shift+p"),
+            CommandSpec(id: "toggle_sidebar", title: "Toggle Sidebar", category: "Navigation & Overlays", defaultShortcut: "ctrl+cmd+s"),
+            CommandSpec(id: "toggle_activity_inbox", title: "Toggle Activity Inbox", category: "Navigation & Overlays", defaultShortcut: "cmd+."),
+            CommandSpec(id: "jump_next_attention", title: "Jump to Next Waiting Agent", category: "Navigation & Overlays", defaultShortcut: "opt+cmd+."),
+            CommandSpec(id: "navigate_back", title: "Navigate Back", category: "Navigation & Overlays", defaultShortcut: "opt+cmd+["),
+            CommandSpec(id: "navigate_forward", title: "Navigate Forward", category: "Navigation & Overlays", defaultShortcut: "opt+cmd+]"),
+            CommandSpec(id: "sidebar_filter", title: "Filter Sidebar", category: "Navigation & Overlays", defaultShortcut: "opt+cmd+f"),
+
+            // Edit & Terminal
+            CommandSpec(id: "copy", title: "Copy", category: "Edit & Terminal", defaultShortcut: "cmd+c"),
+            CommandSpec(id: "paste", title: "Paste", category: "Edit & Terminal", defaultShortcut: "cmd+v"),
+            CommandSpec(id: "select_all", title: "Select All", category: "Edit & Terminal", defaultShortcut: "cmd+a"),
+            CommandSpec(id: "clear_terminal", title: "Clear Terminal", category: "Edit & Terminal", defaultShortcut: "cmd+k"),
+            CommandSpec(id: "find", title: "Find in Terminal", category: "Edit & Terminal", defaultShortcut: "cmd+f"),
+            CommandSpec(id: "find_next", title: "Find Next", category: "Edit & Terminal", defaultShortcut: "cmd+g"),
+            CommandSpec(id: "find_previous", title: "Find Previous", category: "Edit & Terminal", defaultShortcut: "cmd+shift+g"),
+            CommandSpec(id: "insert_path", title: "Insert File Path", category: "Edit & Terminal", defaultShortcut: "ctrl+cmd+i"),
+
+            // Typography
+            CommandSpec(id: "font_increase", title: "Bigger Font", category: "Typography", defaultShortcut: "cmd++"),
+            CommandSpec(id: "font_decrease", title: "Smaller Font", category: "Typography", defaultShortcut: "cmd+-"),
+            CommandSpec(id: "font_reset", title: "Actual Font Size", category: "Typography", defaultShortcut: "cmd+0"),
+
+            // Application
+            CommandSpec(id: "open_config", title: "Settings", category: "Application", defaultShortcut: "cmd+,"),
+            CommandSpec(id: "open_config_file", title: "Open config.toml", category: "Application", defaultShortcut: "cmd+shift+,"),
+            CommandSpec(id: "reload_config", title: "Reload Config", category: "Application", defaultShortcut: "cmd+shift+r"),
+            CommandSpec(id: "toggle_fullscreen", title: "Enter Full Screen", category: "Application", defaultShortcut: "ctrl+cmd+f"),
+            CommandSpec(id: "minimize", title: "Minimize Window", category: "Application", defaultShortcut: "cmd+m"),
+            CommandSpec(id: "zoom_window", title: "Zoom Window", category: "Application", defaultShortcut: ""),
+            CommandSpec(id: "hide_app", title: "Hide Aim", category: "Application", defaultShortcut: "cmd+h"),
+            CommandSpec(id: "hide_others", title: "Hide Others", category: "Application", defaultShortcut: "opt+cmd+h"),
+            CommandSpec(id: "quit", title: "Quit Aim", category: "Application", defaultShortcut: "cmd+q"),
         ]
+
+        /// Command aliases normalized when reading `[keybindings]`.
+        public static let commandAliases: [String: String] = [
+            "open_settings": "open_config",
+            "settings": "open_config",
+        ]
+
+        public static let knownCommands: Set<String> = Set(catalog.map(\.id))
+            .union(commandAliases.keys)
+
+        public static func canonicalCommand(_ raw: String) -> String {
+            commandAliases[raw] ?? raw
+        }
+
+        public static func defaultShortcut(for command: String) -> String {
+            let canonical = canonicalCommand(command)
+            return catalog.first(where: { $0.id == canonical })?.defaultShortcut ?? ""
+        }
+
+        public static func isUnboundSpec(_ spec: String) -> Bool {
+            let lower = spec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower == "none" || lower == "unbound" || lower == "disabled"
+        }
 
         public var overrides: [String: String]
 
         public init(overrides: [String: String] = [:]) {
-            self.overrides = overrides
+            var normalized: [String: String] = [:]
+            for (k, v) in overrides {
+                normalized[Self.canonicalCommand(k)] = v
+            }
+            self.overrides = normalized
         }
 
         public subscript(command: String) -> String? {
-            get { overrides[command] }
-            set { overrides[command] = newValue }
+            get { overrides[Self.canonicalCommand(command)] }
+            set { overrides[Self.canonicalCommand(command)] = newValue }
+        }
+
+        /// Returns the active shortcut string for `command` (empty when unbound
+        /// by default or explicitly disabled via `"none"` / `"unbound"`).
+        public func effectiveShortcut(for command: String) -> String {
+            let canonical = Self.canonicalCommand(command)
+            if let override = overrides[canonical] {
+                return Self.isUnboundSpec(override) ? "" : override
+            }
+            return Self.defaultShortcut(for: canonical)
         }
     }
 
     public struct Notifications: Equatable, Sendable {
+        public static let defaultSoundName = "Tink"
+        public static let defaultSoundVolume: Double = 0.35
+        public static let builtInSystemSounds: [String] = [
+            "Tink", "Pop", "Purr", "Morse", "Submarine", "Glass", "Ping",
+            "Bottle", "Frog", "Funk", "Hero", "Sosumi", "Basso", "Blow",
+        ]
+
         public var enabled: Bool
         public var sound: Bool
+        /// Sound name (`"Tink"`, `"Pop"`, ..., `"default"`, `"none"`, or a path to an audio file).
+        public var soundName: String
+        /// Playback volume (`0.0...1.0`, default `0.35`).
+        public var soundVolume: Double
+        /// Optional sound override when an agent is blocked / waiting for approval (`nil` inherits `soundName`).
+        public var soundBlocked: String?
+        /// Optional sound override when an agent finishes a task (`nil` inherits `soundName`).
+        public var soundDone: String?
         public var dockBadge: Bool
         public var onBlocked: Bool
         public var onDone: Bool
@@ -224,6 +354,10 @@ public struct AimConfig: Equatable, Sendable {
         public init(
             enabled: Bool = true,
             sound: Bool = true,
+            soundName: String = Notifications.defaultSoundName,
+            soundVolume: Double = Notifications.defaultSoundVolume,
+            soundBlocked: String? = nil,
+            soundDone: String? = nil,
             dockBadge: Bool = true,
             onBlocked: Bool = true,
             onDone: Bool = true,
@@ -232,11 +366,60 @@ public struct AimConfig: Equatable, Sendable {
         ) {
             self.enabled = enabled
             self.sound = sound
+            let trimmed = soundName.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.soundName = trimmed.isEmpty ? Self.defaultSoundName : trimmed
+            self.soundVolume = Self.clampVolume(soundVolume)
+            let blockedTrimmed = soundBlocked?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.soundBlocked = (blockedTrimmed?.isEmpty == false) ? blockedTrimmed : nil
+            let doneTrimmed = soundDone?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.soundDone = (doneTrimmed?.isEmpty == false) ? doneTrimmed : nil
             self.dockBadge = dockBadge
             self.onBlocked = onBlocked
             self.onDone = onDone
             self.onOsc = onOsc
             self.whenFocused = whenFocused
+        }
+
+        public static func clampVolume(_ value: Double) -> Double {
+            guard value.isFinite else { return defaultSoundVolume }
+            return min(1.0, max(0.0, value))
+        }
+
+        /// Discovers installed macOS system & user sounds (`/System/Library/Sounds` and
+        /// `~/Library/Sounds`), returning gentle defaults first followed by remaining names.
+        public static func availableSystemSounds(
+            homeDirectory: String = NSHomeDirectory()
+        ) -> [String] {
+            let dirs = [
+                "/System/Library/Sounds",
+                URL(fileURLWithPath: homeDirectory, isDirectory: true)
+                    .appendingPathComponent("Library/Sounds", isDirectory: true).path,
+            ]
+            let audioExts: Set<String> = ["aiff", "aif", "wav", "mp3", "m4a", "caf"]
+            var discovered: Set<String> = []
+            for dir in dirs {
+                if let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) {
+                    for entry in entries {
+                        let url = URL(fileURLWithPath: entry)
+                        if audioExts.contains(url.pathExtension.lowercased()) {
+                            let base = url.deletingPathExtension().lastPathComponent
+                            if !base.isEmpty {
+                                discovered.insert(base)
+                            }
+                        }
+                    }
+                }
+            }
+            if discovered.isEmpty {
+                return builtInSystemSounds
+            }
+            let preferredOrder = ["Tink", "Pop", "Purr", "Submarine", "Glass", "Morse", "Ping"]
+            var ordered: [String] = []
+            for name in preferredOrder where discovered.remove(name) != nil {
+                ordered.append(name)
+            }
+            ordered.append(contentsOf: discovered.sorted())
+            return ordered
         }
     }
 
@@ -248,6 +431,237 @@ public struct AimConfig: Equatable, Sendable {
         }
     }
 
+    public struct Sandbox: Equatable, Sendable {
+        public enum BadgeMode: String, CaseIterable, Equatable, Sendable {
+            case always
+            case sandboxedOnly = "sandboxed_only"
+            case never
+
+            public var label: String {
+                switch self {
+                case .always: "Always"
+                case .sandboxedOnly: "Only When Sandboxed"
+                case .never: "Never"
+                }
+            }
+        }
+
+        public struct Policy: Equatable, Sendable {
+            public var allowWritePaths: [String]
+            public var denyWritePaths: [String]
+            public var allowNetwork: Bool
+            public var allowSSHAgent: Bool
+            public var allowKeychain: Bool
+
+            public init(
+                allowWritePaths: [String] = [],
+                denyWritePaths: [String] = [],
+                allowNetwork: Bool = true,
+                allowSSHAgent: Bool = true,
+                allowKeychain: Bool = true
+            ) {
+                self.allowWritePaths = allowWritePaths
+                self.denyWritePaths = denyWritePaths
+                self.allowNetwork = allowNetwork
+                self.allowSSHAgent = allowSSHAgent
+                self.allowKeychain = allowKeychain
+            }
+        }
+
+        public static let defaultAgentKeys: [String] = [
+            "antigravity", "claude", "codex", "opencode", "gemini",
+        ]
+
+        public var enabled: Bool
+        public var sandboxShells: Bool
+        public var sandboxAgents: Bool
+        public var badgeMode: BadgeMode
+        public var agents: [String: Bool]
+        public var policy: Policy
+        public var workspaces: [String: Bool]
+
+        public init(
+            enabled: Bool = false,
+            sandboxShells: Bool = false,
+            sandboxAgents: Bool = false,
+            badgeMode: BadgeMode = .sandboxedOnly,
+            agents: [String: Bool] = [
+                "antigravity": false,
+                "claude": false,
+                "codex": false,
+                "opencode": false,
+                "gemini": false,
+            ],
+            policy: Policy = Policy(),
+            workspaces: [String: Bool] = [:]
+        ) {
+            self.enabled = enabled
+            self.sandboxShells = sandboxShells
+            self.sandboxAgents = sandboxAgents
+            self.badgeMode = badgeMode
+            self.agents = agents
+            self.policy = policy
+            self.workspaces = workspaces
+        }
+
+        /// Resolves whether a new pane should start under `nd7`'s Seatbelt sandbox.
+        public func shouldSandbox(
+            isAgent: Bool,
+            agentKey: String? = nil,
+            cwd: String? = nil,
+            explicitOverride: Bool? = nil,
+            homeDirectory: String = NSHomeDirectory()
+        ) -> Bool {
+            if let explicitOverride {
+                return explicitOverride
+            }
+            if let cwd, !cwd.isEmpty, !workspaces.isEmpty {
+                let normCwd = Self.expandAndNormalize(cwd, home: homeDirectory)
+                // Longest matching workspace prefix wins.
+                var bestMatch: (len: Int, sandbox: Bool)?
+                for (rawPath, value) in workspaces {
+                    let normRule = Self.expandAndNormalize(rawPath, home: homeDirectory)
+                    guard !normRule.isEmpty else { continue }
+                    if normCwd == normRule || normCwd.hasPrefix(normRule + "/") {
+                        if bestMatch == nil || normRule.count > bestMatch!.len {
+                            bestMatch = (normRule.count, value)
+                        }
+                    }
+                }
+                if let bestMatch {
+                    return bestMatch.sandbox
+                }
+            }
+            guard enabled else { return false }
+            if isAgent {
+                if let key = agentKey?.lowercased() {
+                    let canonical = key == "agy" ? "antigravity" : key
+                    if let specific = agents[canonical] ?? agents[key] {
+                        return specific
+                    }
+                }
+                return sandboxAgents
+            }
+            return sandboxShells
+        }
+
+        private static func expandAndNormalize(_ raw: String, home: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expanded: String
+            if trimmed == "~" {
+                expanded = home
+            } else if trimmed.hasPrefix("~/") {
+                expanded = home + String(trimmed.dropFirst())
+            } else {
+                expanded = trimmed
+            }
+            let std = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            if std.count > 1 && std.hasSuffix("/") {
+                return String(std.dropLast())
+            }
+            return std
+        }
+    }
+
+    /// A configurable pane launcher shown in the sidebar `+` New Window / New Session menus
+    /// (e.g. `claude`, `claudep` with `CLAUDE_CONFIG_DIR`, `agy`, `codex`, `opencode`, `gemini`).
+    public struct PaneLauncher: Identifiable, Equatable, Hashable, Sendable {
+        public var id: String
+        public var name: String
+        public var command: String
+        public var args: [String]
+        public var icon: ProgramKind
+        public var sandboxed: Bool
+        public var env: [String: String]
+
+        public init(
+            id: String,
+            name: String,
+            command: String,
+            args: [String] = [],
+            icon: ProgramKind = .shell,
+            sandboxed: Bool = true,
+            env: [String: String] = [:]
+        ) {
+            self.id = id
+            self.name = name
+            self.command = command
+            self.args = args
+            self.icon = icon
+            self.sandboxed = sandboxed
+            self.env = env
+        }
+
+        public var resolvedArgv: [String] {
+            let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return [] }
+            return [trimmed] + args
+        }
+
+        public func expandedEnv(homeDirectory: String = NSHomeDirectory()) -> [String: String] {
+            var out: [String: String] = [:]
+            for (k, v) in env {
+                let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty else { continue }
+                if v == "~" {
+                    out[key] = homeDirectory
+                } else if v.hasPrefix("~/") {
+                    out[key] = homeDirectory + String(v.dropFirst())
+                } else {
+                    out[key] = v
+                }
+            }
+            return out
+        }
+
+        public func toLaunchSpec(homeDirectory: String = NSHomeDirectory()) -> PaneLaunchSpec {
+            PaneLaunchSpec(
+                argv: resolvedArgv.isEmpty ? nil : resolvedArgv,
+                env: expandedEnv(homeDirectory: homeDirectory),
+                sandboxed: sandboxed,
+                program: icon
+            )
+        }
+
+        public static let builtInDefaults: [PaneLauncher] = [
+            PaneLauncher(
+                id: "antigravity",
+                name: "Antigravity",
+                command: "agy",
+                icon: .antigravity,
+                sandboxed: true
+            ),
+            PaneLauncher(
+                id: "claude",
+                name: "Claude Code",
+                command: "claude",
+                icon: .claude,
+                sandboxed: true
+            ),
+            PaneLauncher(
+                id: "codex",
+                name: "Codex",
+                command: "codex",
+                icon: .codex,
+                sandboxed: true
+            ),
+            PaneLauncher(
+                id: "opencode",
+                name: "OpenCode",
+                command: "opencode",
+                icon: .opencode,
+                sandboxed: true
+            ),
+            PaneLauncher(
+                id: "gemini",
+                name: "Gemini",
+                command: "gemini",
+                icon: .gemini,
+                sandboxed: true
+            ),
+        ]
+    }
+
     public var font: Font
     public var colors: Colors
     public var window: Window
@@ -255,6 +669,8 @@ public struct AimConfig: Equatable, Sendable {
     public var stats: Stats
     public var notifications: Notifications
     public var menuBar: MenuBar
+    public var sandbox: Sandbox
+    public var launchers: [PaneLauncher]
     public var keybindings: Keybindings
 
     public init(
@@ -265,6 +681,8 @@ public struct AimConfig: Equatable, Sendable {
         stats: Stats = Stats(),
         notifications: Notifications = Notifications(),
         menuBar: MenuBar = MenuBar(),
+        sandbox: Sandbox = Sandbox(),
+        launchers: [PaneLauncher] = PaneLauncher.builtInDefaults,
         keybindings: Keybindings = Keybindings()
     ) {
         self.font = font
@@ -274,6 +692,8 @@ public struct AimConfig: Equatable, Sendable {
         self.stats = stats
         self.notifications = notifications
         self.menuBar = menuBar
+        self.sandbox = sandbox
+        self.launchers = launchers
         self.keybindings = keybindings
     }
 }
@@ -397,7 +817,8 @@ extension AimConfig {
         var config = AimConfig()
         var warnings: [String] = []
         let knownSections: Set<String> = [
-            "font", "colors", "window", "terminal", "stats", "notifications", "menu_bar", "keybindings",
+            "font", "colors", "window", "terminal", "stats", "notifications", "menu_bar",
+            "sandbox", "launchers", "keybindings",
         ]
 
         for (key, value) in document.sorted(by: { $0.key < $1.key }) {
@@ -424,6 +845,10 @@ extension AimConfig {
                 applyNotifications(table, to: &config.notifications, warnings: &warnings)
             case "menu_bar":
                 applyMenuBar(table, to: &config.menuBar, warnings: &warnings)
+            case "sandbox":
+                applySandbox(table, to: &config.sandbox, warnings: &warnings)
+            case "launchers":
+                applyLaunchers(table, to: &config.launchers, warnings: &warnings)
             case "keybindings":
                 applyKeybindings(table, to: &config.keybindings, warnings: &warnings)
             default:
@@ -457,8 +882,15 @@ extension AimConfig {
             ("font", "family", formatTOMLString(config.font.family)),
             ("font", "size", formatTOMLDouble(config.font.size, places: 1)),
             ("font", "line_height", formatTOMLDouble(config.font.lineHeight, places: 2)),
+            ("font", "ligatures", config.font.ligatures ? "true" : "false"),
             ("colors", "preset", formatTOMLString(config.colors.preset)),
             ("window", "padding", "\(Int(config.window.padding.rounded()))"),
+            ("window", "sidebar_visible", config.window.sidebarVisible ? "true" : "false"),
+            (
+                "window",
+                "sidebar_width",
+                "\(Int(min(480, max(160, config.window.sidebarWidth)).rounded()))"
+            ),
             ("window", "opacity", formatTOMLOpacity(config.window.opacity)),
             ("window", "background_blur", config.window.backgroundBlur ? "true" : "false"),
             ("window", "blur_radius", "\(min(100, max(0, config.window.blurRadius)))"),
@@ -488,6 +920,25 @@ extension AimConfig {
             ),
             ("notifications", "enabled", config.notifications.enabled ? "true" : "false"),
             ("notifications", "sound", config.notifications.sound ? "true" : "false"),
+            ("notifications", "sound_name", formatTOMLString(config.notifications.soundName)),
+            (
+                "notifications",
+                "sound_volume",
+                formatTOMLDouble(
+                    Notifications.clampVolume(config.notifications.soundVolume),
+                    places: 2
+                )
+            ),
+            (
+                "notifications",
+                "sound_blocked",
+                formatTOMLString(config.notifications.soundBlocked ?? "")
+            ),
+            (
+                "notifications",
+                "sound_done",
+                formatTOMLString(config.notifications.soundDone ?? "")
+            ),
             ("notifications", "dock_badge", config.notifications.dockBadge ? "true" : "false"),
             ("notifications", "on_blocked", config.notifications.onBlocked ? "true" : "false"),
             ("notifications", "on_done", config.notifications.onDone ? "true" : "false"),
@@ -498,7 +949,33 @@ extension AimConfig {
                 config.notifications.whenFocused ? "true" : "false"
             ),
             ("menu_bar", "enabled", config.menuBar.enabled ? "true" : "false"),
-        ]
+            ("sandbox", "enabled", config.sandbox.enabled ? "true" : "false"),
+            ("sandbox", "sandbox_shells", config.sandbox.sandboxShells ? "true" : "false"),
+            ("sandbox", "sandbox_agents", config.sandbox.sandboxAgents ? "true" : "false"),
+            ("sandbox", "badge_mode", formatTOMLString(config.sandbox.badgeMode.rawValue)),
+            (
+                "sandbox.policy",
+                "allow_write_paths",
+                formatTOMLStringArray(config.sandbox.policy.allowWritePaths)
+            ),
+            (
+                "sandbox.policy",
+                "deny_write_paths",
+                formatTOMLStringArray(config.sandbox.policy.denyWritePaths)
+            ),
+            ("sandbox.policy", "allow_network", config.sandbox.policy.allowNetwork ? "true" : "false"),
+            ("sandbox.policy", "allow_ssh_agent", config.sandbox.policy.allowSSHAgent ? "true" : "false"),
+            ("sandbox.policy", "allow_keychain", config.sandbox.policy.allowKeychain ? "true" : "false"),
+        ] + config.sandbox.agents.keys.sorted().map { agentKey in
+            (
+                "sandbox.agents",
+                agentKey,
+                (config.sandbox.agents[agentKey] ?? false) ? "true" : "false"
+            )
+        } + config.keybindings.overrides.keys.sorted().compactMap { cmd -> (String, String, String)? in
+            guard let val = config.keybindings.overrides[cmd] else { return nil }
+            return ("keybindings", cmd, formatTOMLString(val))
+        }
 
         var bySection: [String: [(key: String, value: String)]] = [:]
         var sectionOrder: [String] = []
@@ -519,6 +996,7 @@ extension AimConfig {
         var writtenKeys: [String: Set<String>] = [:]
         var sectionEndIndices: [String: Int] = [:]
         var currentSection: String? = nil
+        var indicesToRemove: [Int] = []
 
         for idx in lines.indices {
             let line = lines[idx]
@@ -536,6 +1014,15 @@ extension AimConfig {
                       let eq = line.firstIndex(of: "=")
                 else { continue }
                 let rawKey = line[..<eq].trimmingCharacters(in: .whitespaces)
+                if sec == "keybindings" {
+                    let canonical = Keybindings.canonicalCommand(rawKey)
+                    if Keybindings.knownCommands.contains(rawKey),
+                       config.keybindings.overrides[canonical] == nil
+                    {
+                        indicesToRemove.append(idx)
+                        continue
+                    }
+                }
                 guard let pair = bySection[sec]?.first(where: { $0.key == rawKey }) else {
                     continue
                 }
@@ -544,6 +1031,23 @@ extension AimConfig {
                 let trailingComment = extractInlineComment(from: valuePart)
                 lines[idx] = "\(leadingIndent)\(rawKey) = \(pair.value)\(trailingComment)"
                 writtenKeys[sec, default: []].insert(rawKey)
+            }
+        }
+
+        // Remove any known `[keybindings]` lines that were explicitly reset to default.
+        if !indicesToRemove.isEmpty {
+            let removeSet = Set(indicesToRemove)
+            lines = lines.enumerated().compactMap { removeSet.contains($0.offset) ? nil : $0.element }
+            sectionEndIndices.removeAll()
+            currentSection = nil
+            for idx in lines.indices {
+                let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                if let header = parseSectionHeader(trimmed) {
+                    currentSection = header
+                    sectionEndIndices[header] = idx
+                } else if let sec = currentSection, !trimmed.isEmpty {
+                    sectionEndIndices[sec] = idx
+                }
             }
         }
 
@@ -575,6 +1079,48 @@ extension AimConfig {
             lines.append("[\(missing.section)]")
             for pair in missing.pairs {
                 lines.append("\(pair.key) = \(pair.value)")
+            }
+        }
+
+        // Rewrite dynamic `[sandbox.workspaces]` and `[launchers.<id>]` sections
+        // cleanly when customized or already present in the file.
+        let hadWorkspacesSection = lines.contains {
+            parseSectionHeader($0.trimmingCharacters(in: .whitespaces)) == "sandbox.workspaces"
+        }
+        let hadLaunchersSection = lines.contains { line in
+            guard let hdr = parseSectionHeader(line.trimmingCharacters(in: .whitespaces)) else {
+                return false
+            }
+            return hdr == "launchers" || hdr.hasPrefix("launchers.")
+        }
+        if hadWorkspacesSection || !config.sandbox.workspaces.isEmpty {
+            lines = removingSections(matching: { $0 == "sandbox.workspaces" }, from: lines)
+            if !config.sandbox.workspaces.isEmpty {
+                if let last = lines.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
+                    lines.append("")
+                }
+                lines.append("[sandbox.workspaces]")
+                for (path, enabled) in config.sandbox.workspaces.sorted(by: { $0.key < $1.key }) {
+                    lines.append("\(formatTOMLString(path)) = \(enabled ? "true" : "false")")
+                }
+            }
+        }
+        if hadLaunchersSection || config.launchers != PaneLauncher.builtInDefaults {
+            lines = removingSections(
+                matching: { $0 == "launchers" || $0.hasPrefix("launchers.") },
+                from: lines
+            )
+            for launcher in config.launchers {
+                if let last = lines.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
+                    lines.append("")
+                }
+                lines.append("[launchers.\(formatTOMLKeySegment(launcher.id))]")
+                lines.append("name = \(formatTOMLString(launcher.name))")
+                lines.append("command = \(formatTOMLString(launcher.command))")
+                lines.append("args = \(formatTOMLStringArray(launcher.args))")
+                lines.append("icon = \(formatTOMLString(launcherIconString(launcher.icon)))")
+                lines.append("sandboxed = \(launcher.sandboxed ? "true" : "false")")
+                lines.append("env = \(formatTOMLInlineTable(launcher.env))")
             }
         }
 
@@ -683,6 +1229,7 @@ extension AimConfig {
     family = "SF Mono"
     size = 13.0
     line_height = 1.15
+    ligatures = true
 
     [colors]
     # Built-in presets include "aim-dark", "aim-light", "nightowl", and all 41 Rex themes
@@ -741,6 +1288,13 @@ extension AimConfig {
     # Native macOS notifications for agent status (Claude/Codex/etc.) and OSC 9/777:
     enabled = true
     sound = true
+    # System sound name ("Tink", "Pop", "Purr", "Submarine", "Glass", "default", "none") or audio file path:
+    sound_name = "Tink"
+    # Playback volume (0.0..1.0):
+    sound_volume = 0.35
+    # Optional per-event sound overrides (empty string inherits sound_name):
+    sound_blocked = ""
+    sound_done = ""
     dock_badge = true
     on_blocked = true
     on_done = true
@@ -748,24 +1302,91 @@ extension AimConfig {
     when_focused = false
 
     [menu_bar]
-    # Lightweight persistent macOS menu bar icon showing live nd7d sessions even when Aim is quit:
+    # Lightweight persistent macOS menu bar icon showing live aimd sessions even when Aim is quit:
     enabled = true
 
+    [sandbox]
+    # Interactive shells and agents run unsandboxed by default; enable globally,
+    # per-agent, per-workspace, or launch sandboxed agents from the sidebar '+' menu:
+    enabled = false
+    sandbox_shells = false
+    sandbox_agents = false
+    badge_mode = "sandboxed_only"   # "always" | "sandboxed_only" | "never"
+
+    [sandbox.agents]
+    antigravity = false
+    claude = false
+    codex = false
+    opencode = false
+    gemini = false
+
+    [sandbox.policy]
+    allow_write_paths = []
+    deny_write_paths = []
+    allow_network = true
+    allow_ssh_agent = true
+    allow_keychain = true
+
+    # Custom agent launchers for the '+' New Window / New Session menu (optional):
+    # [launchers.claudep]
+    # name = "Claude Personal"
+    # command = "claude"
+    # args = []
+    # icon = "claude"
+    # sandboxed = true
+    # env = { CLAUDE_CONFIG_DIR = "~/.claude-p" }
+
     [keybindings]
-    # Optional shortcut overrides (e.g. "cmd+t", "cmd+shift+d", "ctrl+cmd+s"):
+    # Override any Aim shortcut below (set to "none" to unbind a shortcut):
+    # Modifiers: cmd, shift, ctrl, opt (alt)  ·  Keys: a-z, 0-9, return, tab, space,
+    # escape, left/right/up/down, backspace, delete, home, end, pageup, pagedown, f1-f12, +, -, [, ], etc.
     # new_window = "cmd+t"
+    # new_session = "cmd+shift+n"
+    # rename_session = "cmd+shift+e"
+    # next_window = "ctrl+tab"
+    # previous_window = "ctrl+shift+tab"
+    # duplicate_window = "cmd+shift+t"
+    # close_window = "cmd+shift+w"
     # split_right = "cmd+d"
     # split_down = "cmd+shift+d"
     # close_pane = "cmd+w"
     # zoom_pane = "cmd+shift+return"
+    # equalize_splits = "cmd+shift+="
+    # focus_left = "opt+cmd+left"
+    # focus_right = "opt+cmd+right"
+    # focus_up = "opt+cmd+up"
+    # focus_down = "opt+cmd+down"
     # toggle_sidebar = "ctrl+cmd+s"
-    # switcher = "cmd+k"
+    # switcher = "cmd+p"
     # quick_actions = "cmd+shift+p"
+    # toggle_activity_inbox = "cmd+."
+    # jump_next_attention = "opt+cmd+."
+    # navigate_back = "opt+cmd+["
+    # navigate_forward = "opt+cmd+]"
+    # sidebar_filter = "opt+cmd+f"
+    # copy = "cmd+c"
+    # paste = "cmd+v"
+    # select_all = "cmd+a"
+    # clear_terminal = "cmd+k"
+    # find = "cmd+f"
+    # find_next = "cmd+g"
+    # find_previous = "cmd+shift+g"
+    # insert_path = "ctrl+cmd+i"
+    # focus_next_pane = "cmd+]"
+    # focus_previous_pane = "cmd+["
+    # select_window_1 = "cmd+1" ... select_window_9 = "cmd+9"
     # font_increase = "cmd++"
     # font_decrease = "cmd+-"
     # font_reset = "cmd+0"
-    # reload_config = "cmd+shift+r"
     # open_config = "cmd+,"
+    # open_config_file = "cmd+shift+,"
+    # reload_config = "cmd+shift+r"
+    # toggle_fullscreen = "ctrl+cmd+f"
+    # minimize = "cmd+m"
+    # zoom_window = ""
+    # hide_app = "cmd+h"
+    # hide_others = "opt+cmd+h"
+    # quit = "cmd+q"
     """
 
     // MARK: - Section decoders
@@ -792,6 +1413,12 @@ extension AimConfig {
                     font.lineHeight = d
                 } else {
                     warnings.append("aim config: font.line_height must be a number between 0.8 and 3.0")
+                }
+            case "ligatures":
+                if let b = value.boolValue {
+                    font.ligatures = b
+                } else {
+                    warnings.append("aim config: font.ligatures must be a boolean")
                 }
             default:
                 warnings.append("aim config: unknown key 'font.\(key)' ignored")
@@ -1032,18 +1659,49 @@ extension AimConfig {
         warnings: inout [String]
     ) {
         for (key, value) in table.sorted(by: { $0.key < $1.key }) {
-            guard let b = value.boolValue else {
-                warnings.append("aim config: notifications.\(key) must be a boolean")
-                continue
-            }
             switch key {
-            case "enabled": notifications.enabled = b
-            case "sound": notifications.sound = b
-            case "dock_badge": notifications.dockBadge = b
-            case "on_blocked": notifications.onBlocked = b
-            case "on_done": notifications.onDone = b
-            case "on_osc": notifications.onOsc = b
-            case "when_focused": notifications.whenFocused = b
+            case "enabled", "sound", "dock_badge", "on_blocked", "on_done", "on_osc", "when_focused":
+                guard let b = value.boolValue else {
+                    warnings.append("aim config: notifications.\(key) must be a boolean")
+                    continue
+                }
+                switch key {
+                case "enabled": notifications.enabled = b
+                case "sound": notifications.sound = b
+                case "dock_badge": notifications.dockBadge = b
+                case "on_blocked": notifications.onBlocked = b
+                case "on_done": notifications.onDone = b
+                case "on_osc": notifications.onOsc = b
+                case "when_focused": notifications.whenFocused = b
+                default: break
+                }
+            case "sound_name":
+                if let s = value.stringValue {
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    notifications.soundName = trimmed.isEmpty ? Notifications.defaultSoundName : trimmed
+                } else {
+                    warnings.append("aim config: notifications.sound_name must be a string")
+                }
+            case "sound_volume":
+                if let d = value.doubleValue, d.isFinite, d >= 0.0, d <= 1.0 {
+                    notifications.soundVolume = d
+                } else {
+                    warnings.append("aim config: notifications.sound_volume must be a number between 0.0 and 1.0")
+                }
+            case "sound_blocked":
+                if let s = value.stringValue {
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    notifications.soundBlocked = trimmed.isEmpty ? nil : trimmed
+                } else {
+                    warnings.append("aim config: notifications.sound_blocked must be a string")
+                }
+            case "sound_done":
+                if let s = value.stringValue {
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    notifications.soundDone = trimmed.isEmpty ? nil : trimmed
+                } else {
+                    warnings.append("aim config: notifications.sound_done must be a string")
+                }
             default:
                 warnings.append("aim config: unknown key 'notifications.\(key)' ignored")
             }
@@ -1067,6 +1725,207 @@ extension AimConfig {
                 warnings.append("aim config: unknown key 'menu_bar.\(key)' ignored")
             }
         }
+    }
+
+    private static func applySandbox(
+        _ table: [String: TomlValue],
+        to sandbox: inout Sandbox,
+        warnings: inout [String]
+    ) {
+        for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+            switch key {
+            case "enabled":
+                if let b = value.boolValue { sandbox.enabled = b }
+                else { warnings.append("aim config: sandbox.enabled must be a boolean") }
+            case "sandbox_shells":
+                if let b = value.boolValue { sandbox.sandboxShells = b }
+                else { warnings.append("aim config: sandbox.sandbox_shells must be a boolean") }
+            case "sandbox_agents":
+                if let b = value.boolValue { sandbox.sandboxAgents = b }
+                else { warnings.append("aim config: sandbox.sandbox_agents must be a boolean") }
+            case "badge_mode":
+                if let s = value.stringValue, let parsed = Sandbox.BadgeMode(rawValue: s.lowercased()) {
+                    sandbox.badgeMode = parsed
+                } else {
+                    warnings.append("aim config: sandbox.badge_mode must be 'always', 'sandboxed_only', or 'never'")
+                }
+            case "agents":
+                guard let sub = value.tableValue else {
+                    warnings.append("aim config: expected table for '[sandbox.agents]'")
+                    continue
+                }
+                for (agentKey, agentVal) in sub.sorted(by: { $0.key < $1.key }) {
+                    if let b = agentVal.boolValue {
+                        let canonical = agentKey.lowercased() == "agy" ? "antigravity" : agentKey.lowercased()
+                        sandbox.agents[canonical] = b
+                    } else {
+                        warnings.append("aim config: sandbox.agents.\(agentKey) must be a boolean")
+                    }
+                }
+            case "policy":
+                guard let sub = value.tableValue else {
+                    warnings.append("aim config: expected table for '[sandbox.policy]'")
+                    continue
+                }
+                for (pkey, pval) in sub.sorted(by: { $0.key < $1.key }) {
+                    switch pkey {
+                    case "allow_write_paths":
+                        if let arr = pval.arrayValue {
+                            sandbox.policy.allowWritePaths = arr.compactMap(\.stringValue)
+                        } else {
+                            warnings.append("aim config: sandbox.policy.allow_write_paths must be an array of strings")
+                        }
+                    case "deny_write_paths":
+                        if let arr = pval.arrayValue {
+                            sandbox.policy.denyWritePaths = arr.compactMap(\.stringValue)
+                        } else {
+                            warnings.append("aim config: sandbox.policy.deny_write_paths must be an array of strings")
+                        }
+                    case "allow_network":
+                        if let b = pval.boolValue { sandbox.policy.allowNetwork = b }
+                        else { warnings.append("aim config: sandbox.policy.allow_network must be a boolean") }
+                    case "allow_ssh_agent":
+                        if let b = pval.boolValue { sandbox.policy.allowSSHAgent = b }
+                        else { warnings.append("aim config: sandbox.policy.allow_ssh_agent must be a boolean") }
+                    case "allow_keychain":
+                        if let b = pval.boolValue { sandbox.policy.allowKeychain = b }
+                        else { warnings.append("aim config: sandbox.policy.allow_keychain must be a boolean") }
+                    default:
+                        warnings.append("aim config: unknown key 'sandbox.policy.\(pkey)' ignored")
+                    }
+                }
+            case "workspaces":
+                guard let sub = value.tableValue else {
+                    warnings.append("aim config: expected table for '[sandbox.workspaces]'")
+                    continue
+                }
+                for (wsPath, wsVal) in sub.sorted(by: { $0.key < $1.key }) {
+                    if let b = wsVal.boolValue {
+                        sandbox.workspaces[wsPath] = b
+                    } else {
+                        warnings.append("aim config: sandbox.workspaces.\(wsPath) must be a boolean")
+                    }
+                }
+            default:
+                warnings.append("aim config: unknown key 'sandbox.\(key)' ignored")
+            }
+        }
+    }
+
+    private static func applyLaunchers(
+        _ table: [String: TomlValue],
+        to launchers: inout [PaneLauncher],
+        warnings: inout [String]
+    ) {
+        var parsed: [PaneLauncher] = []
+        for (id, value) in table.sorted(by: { $0.key < $1.key }) {
+            guard let entry = value.tableValue else {
+                warnings.append("aim config: expected table for '[launchers.\(id)]'")
+                continue
+            }
+            guard let command = entry["command"]?.stringValue, !command.isEmpty else {
+                warnings.append("aim config: launchers.\(id).command must be a non-empty string")
+                continue
+            }
+            let name = entry["name"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? id
+            let args = entry["args"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let icon = parseLauncherIcon(entry["icon"]?.stringValue, fallbackCommand: command)
+            let sandboxed = entry["sandboxed"]?.boolValue ?? true
+            var env: [String: String] = [:]
+            if let envTable = entry["env"]?.tableValue {
+                for (ek, ev) in envTable {
+                    if let s = ev.stringValue {
+                        env[ek] = s
+                    } else {
+                        warnings.append("aim config: launchers.\(id).env.\(ek) must be a string")
+                    }
+                }
+            }
+            parsed.append(
+                PaneLauncher(
+                    id: id,
+                    name: name,
+                    command: command,
+                    args: args,
+                    icon: icon,
+                    sandboxed: sandboxed,
+                    env: env
+                )
+            )
+        }
+        if !parsed.isEmpty {
+            launchers = parsed
+        }
+    }
+
+    private static func parseLauncherIcon(_ raw: String?, fallbackCommand: String) -> ProgramKind {
+        let token = (raw ?? URL(fileURLWithPath: fallbackCommand).lastPathComponent).lowercased()
+        switch token {
+        case "antigravity", "agy": return .antigravity
+        case "claude", "claude-code": return .claude
+        case "codex": return .codex
+        case "opencode": return .opencode
+        case "gemini": return .gemini
+        case "bash": return .bash
+        case "zsh": return .zsh
+        case "fish": return .fish
+        default: return .shell
+        }
+    }
+
+    private static func launcherIconString(_ kind: ProgramKind) -> String {
+        switch kind {
+        case .antigravity: "antigravity"
+        case .claude: "claude"
+        case .codex: "codex"
+        case .opencode: "opencode"
+        case .gemini: "gemini"
+        case .bash: "bash"
+        case .zsh: "zsh"
+        case .fish: "fish"
+        default: "shell"
+        }
+    }
+
+    private static func formatTOMLStringArray(_ values: [String]) -> String {
+        "[" + values.map(formatTOMLString).joined(separator: ", ") + "]"
+    }
+
+    private static func formatTOMLKeySegment(_ key: String) -> String {
+        let bare = !key.isEmpty && key.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        return bare ? key : formatTOMLString(key)
+    }
+
+    private static func formatTOMLInlineTable(_ dict: [String: String]) -> String {
+        if dict.isEmpty { return "{}" }
+        let body = dict.sorted(by: { $0.key < $1.key })
+            .map { "\(formatTOMLKeySegment($0.key)) = \(formatTOMLString($0.value))" }
+            .joined(separator: ", ")
+        return "{ \(body) }"
+    }
+
+    private static func removingSections(
+        matching predicate: (String) -> Bool,
+        from lines: [String]
+    ) -> [String] {
+        var out: [String] = []
+        var skipping = false
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let header = parseSectionHeader(trimmed) {
+                skipping = predicate(header)
+                if skipping {
+                    if let last = out.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+                        out.removeLast()
+                    }
+                    continue
+                }
+            }
+            if !skipping {
+                out.append(line)
+            }
+        }
+        return out
     }
 
     private static func applyKeybindings(

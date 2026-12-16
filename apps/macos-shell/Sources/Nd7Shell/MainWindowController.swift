@@ -55,6 +55,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Native macOS notification & Dock badge coordinator (OSC 9/777 + agent status).
     public let notifications: AimNotificationCenter
 
+    /// Observable sidebar state (Sessions vs. Activity Inbox, filter, mute/unread badges, working timers).
+    public let sidebarState = SidebarUIState()
+
     private let backend: any Nd7Backend
     private let factory: any TerminalSurfaceFactory
     private let host: AimWindow
@@ -66,6 +69,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let railResizeHandle = RailResizeHandleView()
     private let collapsedToggleButton = NSButton()
     private let paneLayout = PaneLayoutView()
+    private let toastHUD = ToastHUDView()
     private let shown: ShownWindow
     private let railEditing = RailEditingState()
     private let statsMonitor = SystemStatsMonitor()
@@ -73,21 +77,36 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var railWidthConstraint: NSLayoutConstraint?
     private var paneTopConstraint: NSLayoutConstraint?
     private var paneLeadingConstraint: NSLayoutConstraint?
-    private var switcherView: NSView?
-    private var quickActionsView: NSView?
+    private var commandPaletteView: NSView?
+    private var commandPaletteInitialPrefix: String = ""
     private var settingsController: SettingsWindowController?
     private var railWidth: CGFloat
     private var isRailCollapsed: Bool
     private var lastAppliedKeybindings: AimConfig.Keybindings?
+    private var mruWindowOrder: [WindowID] = []
+    private var navBackStack: [(WindowID, BlockID?)] = []
+    private var navForwardStack: [(WindowID, BlockID?)] = []
+    private var isNavigatingHistory = false
+    private var workingSince: [BlockID: Date] = [:]
+    private var contextMenuTargetBlock: BlockID?
+    private var contextMenuLinkTarget: (target: String, isFilePath: Bool)?
 
     private static let minRailWidth: CGFloat = 180
     private static let maxRailWidth: CGFloat = 380
+    private static let maxNavHistoryDepth = 50
 
-    /// Whether the floating `⌘K` switcher overlay is currently on screen.
-    public var isSwitcherVisible: Bool { switcherView != nil }
+    /// Whether the Unified Command Palette overlay is currently on screen.
+    public var isCommandPaletteVisible: Bool { commandPaletteView != nil }
 
-    /// Whether the floating `⌃⇧P` Quick Actions palette is currently on screen.
-    public var isQuickActionsVisible: Bool { quickActionsView != nil }
+    /// Whether the floating `⌘P` palette was opened in default window-switcher mode.
+    public var isSwitcherVisible: Bool {
+        commandPaletteView != nil && commandPaletteInitialPrefix.isEmpty
+    }
+
+    /// Whether the floating `⇧⌘P` / `⌃⇧P` palette was opened in `> ` command mode.
+    public var isQuickActionsVisible: Bool {
+        commandPaletteView != nil && !commandPaletteInitialPrefix.isEmpty
+    }
 
     /// Whether the back-layer session rail is currently collapsed.
     public var isSidebarCollapsed: Bool { isRailCollapsed }
@@ -105,6 +124,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         self.notifications = notificationCenter ?? AimNotificationCenter(settings: settings)
         self.registry = PaneRegistry(backend: backend, factory: factory)
         self.shown = ShownWindow(id: window)
+        self.mruWindowOrder = [window]
         self.railWidth = min(
             Self.maxRailWidth,
             max(Self.minRailWidth, CGFloat(settings.config.window.sidebarWidth))
@@ -212,12 +232,38 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Puts a workspace window on screen, auto-unfolding its parent session in
     /// the rail if folded, with the keyboard in the pane it left the focus in.
     public func show(_ window: WindowID) {
+        let previousWindow = shown.id
+        if !isNavigatingHistory && previousWindow != window {
+            navBackStack.append((previousWindow, currentFocusedBlock()))
+            if navBackStack.count > Self.maxNavHistoryDepth {
+                navBackStack.removeFirst(navBackStack.count - Self.maxNavHistoryDepth)
+            }
+            navForwardStack.removeAll()
+        }
+        recordWindowMRU(window)
         if let parent = backend.sessions.first(where: { $0.windows.contains { $0.id == window } }) {
             settings.setSessionFolded(parent.id, folded: false)
         }
         shown.id = window
         notifications.markWindowViewed(window, in: backend.sessions)
+        syncSidebarBadges()
         layOut()
+    }
+
+    private func recordWindowMRU(_ windowID: WindowID) {
+        mruWindowOrder.removeAll { $0 == windowID }
+        mruWindowOrder.insert(windowID, at: 0)
+    }
+
+    private func syncSidebarBadges() {
+        sidebarState.mutedWindowIDs = notifications.mutedWindowIDs
+        sidebarState.unreadWindowIDs = notifications.unreadWindowIDs(in: backend.sessions)
+        sidebarState.workingSince = workingSince
+    }
+
+    /// Shows a brief click-through Liquid Glass HUD toast at the bottom center.
+    public func showToast(symbol: String, message: String) {
+        toastHUD.show(symbol: symbol, message: message)
     }
 
     /// The name a new session gets: the lowest number no session has taken.
@@ -302,6 +348,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 backend: backend,
                 shown: shown,
                 editing: railEditing,
+                uiState: sidebarState,
                 settings: settings,
                 statsMonitor: statsMonitor,
                 select: { [weak self] window in self?.show(window) },
@@ -312,6 +359,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                     self?.newWindow(inSession: sessionID)
                 },
                 newSession: { [weak self] in self?.newSessionAction(nil) },
+                newWindowWithLauncher: { [weak self] sessionID, launcher in
+                    self?.newWindow(inSession: sessionID, launcher: launcher)
+                },
+                newSessionWithLauncher: { [weak self] launcher in
+                    self?.newSession(with: launcher)
+                },
                 renameSession: { [weak self] sessionID, label in
                     self?.backend.renameSession(sessionID, label: label)
                 },
@@ -330,6 +383,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 duplicateWindow: { [weak self] sessionID, window in
                     self?.duplicateWindow(window, in: sessionID)
                 },
+                toggleMuteWindow: { [weak self] windowID in
+                    self?.toggleMute(windowID: windowID)
+                },
+                markWindowUnread: { [weak self] windowID in
+                    self?.markUnread(windowID: windowID)
+                },
                 closeWindow: { [weak self] windowID, sessionID in
                     self?.backend.closeWindow(windowID, in: sessionID)
                 },
@@ -339,7 +398,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 onFinishEditing: { [weak self] in
                     self?.refocusCurrentTerminal()
                 },
-                openSettings: { [weak self] in self?.openSettingsAction(nil) }
+                openSettings: { [weak self] in self?.openSettingsAction(nil) },
+                openSandboxSettings: { [weak self] in self?.openSettings(section: .sandbox) }
             )
         )
         rail.sizingOptions = []
@@ -377,6 +437,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         paneLayout.onClose = { [weak self] block in
             self?.backend.closeBlock(block)
         }
+        paneLayout.onToggleSandbox = { [weak self] block, sandboxed in
+            self?.backend.respawnBlock(block, sandboxed: sandboxed)
+            self?.showToast(
+                symbol: sandboxed ? "shield.lefthalf.filled" : "shield.slash",
+                message: sandboxed ? "Respawned sandboxed" : "Respawned unsandboxed"
+            )
+        }
+        paneLayout.onOpenSandboxSettings = { [weak self] in
+            self?.openSettings(section: .sandbox)
+        }
         paneLayout.onResizeSplit = { [weak self] split, ratio in
             guard let self else { return }
             self.backend.setRatio(ratio, ofSplit: split, in: self.shown.id)
@@ -394,6 +464,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 note: nil
             )
         }
+        paneLayout.onOpenLink = { [weak self] blockID, target, isFilePath in
+            self?.openTerminalLink(target, isFilePath: isFilePath, blockID: blockID)
+        }
+        paneLayout.onContextMenuRequest = { [weak self] blockID, linkTarget, isFilePath in
+            self?.makeTerminalContextMenu(for: blockID, linkTarget: linkTarget, isFilePath: isFilePath)
+        }
         paneLayout.onLayoutChanged = { [weak self] in
             self?.updateBaseTintMask()
         }
@@ -410,6 +486,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             self.updateBaseTintMask()
         }
         rootView.addSubview(railResizeHandle)
+
+        toastHUD.translatesAutoresizingMaskIntoConstraints = false
+        rootView.addSubview(toastHUD)
 
         let railWidth = rail.view.widthAnchor.constraint(
             equalToConstant: isRailCollapsed ? 0 : self.railWidth
@@ -469,6 +548,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             railResizeHandle.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 38),
             railResizeHandle.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             railResizeHandle.widthAnchor.constraint(equalToConstant: 6),
+
+            toastHUD.centerXAnchor.constraint(equalTo: rootView.centerXAnchor),
+            toastHUD.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -22),
+            toastHUD.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
         ])
 
         updateRailVisibility()
@@ -594,7 +677,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func refocusCurrentTerminal() {
-        guard switcherView == nil, quickActionsView == nil, railEditing.target == nil,
+        guard commandPaletteView == nil, railEditing.target == nil,
               let focused = currentFocusedBlock()
         else { return }
         paneLayout.focus(focused)
@@ -616,6 +699,34 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc public func closePaneAction(_ sender: Any?) {
         guard let block = currentFocusedBlock() else { return }
         backend.closeBlock(block)
+    }
+
+    @objc public func nextWindowAction(_ sender: Any?) {
+        cycleWindow(delta: 1)
+    }
+
+    @objc public func previousWindowAction(_ sender: Any?) {
+        cycleWindow(delta: -1)
+    }
+
+    @objc public func duplicateWindowAction(_ sender: Any?) {
+        if let session = currentSession(), let win = currentWindow() {
+            duplicateWindow(win, in: session.id)
+        }
+    }
+
+    @objc public func closeWindowAction(_ sender: Any?) {
+        closeCurrentWindow()
+    }
+
+    @objc public func equalizeSplitsAction(_ sender: Any?) {
+        equalizeSplits()
+    }
+
+    @objc public func clearTerminalAction(_ sender: Any?) {
+        if let block = currentFocusedBlock() {
+            backend.sendInput(Data([0x0C]), to: block)
+        }
     }
 
     /// Zooms the focused pane to fill the window, or restores the split (⇧⌘↩).
@@ -643,23 +754,172 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         backend.moveFocus(.down, in: shown.id)
     }
 
-    /// Shows or hides the floating `⌘K` window switcher overlay.
-    @objc public func toggleSwitcherAction(_ sender: Any?) {
-        if switcherView != nil {
-            dismissSwitcher()
+    /// Moves focus to the next pane in layout order (`⌘]`).
+    @objc public func focusNextPaneAction(_ sender: Any?) {
+        cycleFocusedPane(delta: 1)
+    }
+
+    /// Moves focus to the previous pane in layout order (`⌘[`).
+    @objc public func focusPreviousPaneAction(_ sender: Any?) {
+        cycleFocusedPane(delta: -1)
+    }
+
+    /// Toggles the sidebar between the `Sessions` tree and `Activity Inbox` (`⌘.`).
+    @objc public func toggleActivityInboxAction(_ sender: Any?) {
+        if isRailCollapsed {
+            isRailCollapsed = false
+            updateRailVisibility(animated: true)
+        }
+        sidebarState.toggleMode()
+    }
+
+    /// Jumps directly to the next waiting/blocked agent across all sessions (`⌥⌘.`).
+    @objc public func jumpNextAttentionAction(_ sender: Any?) {
+        let attentionWindows = windowsNeedingAttention()
+        guard !attentionWindows.isEmpty else {
+            showToast(symbol: "checkmark.circle", message: "No waiting agents")
+            return
+        }
+        if let idx = attentionWindows.firstIndex(of: shown.id) {
+            let next = attentionWindows[(idx + 1) % attentionWindows.count]
+            show(next)
         } else {
-            dismissQuickActions(refocusTerminal: false)
-            presentSwitcher()
+            show(attentionWindows[0])
         }
     }
 
-    /// Shows or hides the floating `⌃⇧P` Quick Actions command palette.
-    @objc public func toggleQuickActionsAction(_ sender: Any?) {
-        if quickActionsView != nil {
-            dismissQuickActions()
+    /// Reveals and focuses the inline sidebar filter field (`⌥⌘F`).
+    @objc public func focusSidebarFilterAction(_ sender: Any?) {
+        if isRailCollapsed {
+            isRailCollapsed = false
+            updateRailVisibility(animated: true)
+        }
+        sidebarState.openFilter()
+    }
+
+    /// Navigates back to the previously visited window/pane (`⌥⌘[`).
+    @objc public func navigateBackAction(_ sender: Any?) {
+        let liveIDs = Set(backend.sessions.flatMap(\.windows).map(\.id))
+        while let target = navBackStack.popLast() {
+            guard liveIDs.contains(target.0), target.0 != shown.id || target.1 != currentFocusedBlock() else {
+                continue
+            }
+            navForwardStack.append((shown.id, currentFocusedBlock()))
+            if navForwardStack.count > Self.maxNavHistoryDepth {
+                navForwardStack.removeFirst(navForwardStack.count - Self.maxNavHistoryDepth)
+            }
+            isNavigatingHistory = true
+            show(target.0)
+            isNavigatingHistory = false
+            if let bid = target.1, currentWindow()?.blocks[bid] != nil {
+                backend.focusBlock(bid)
+                paneLayout.focus(bid)
+            }
+            return
+        }
+    }
+
+    /// Navigates forward in the visited window/pane history (`⌥⌘]`).
+    @objc public func navigateForwardAction(_ sender: Any?) {
+        let liveIDs = Set(backend.sessions.flatMap(\.windows).map(\.id))
+        while let target = navForwardStack.popLast() {
+            guard liveIDs.contains(target.0), target.0 != shown.id || target.1 != currentFocusedBlock() else {
+                continue
+            }
+            navBackStack.append((shown.id, currentFocusedBlock()))
+            if navBackStack.count > Self.maxNavHistoryDepth {
+                navBackStack.removeFirst(navBackStack.count - Self.maxNavHistoryDepth)
+            }
+            isNavigatingHistory = true
+            show(target.0)
+            isNavigatingHistory = false
+            if let bid = target.1, currentWindow()?.blocks[bid] != nil {
+                backend.focusBlock(bid)
+                paneLayout.focus(bid)
+            }
+            return
+        }
+    }
+
+    /// Opens the floating Terminal Find bar inside the focused pane (`⌘F`).
+    @objc public func openFindAction(_ sender: Any?) {
+        guard let block = currentFocusedBlock() else { return }
+        paneLayout.openFind(for: block)
+    }
+
+    /// Steps to the next Find match inside the focused pane (`⌘G`).
+    @objc public func findNextAction(_ sender: Any?) {
+        guard let block = currentFocusedBlock() else { return }
+        paneLayout.stepFind(for: block, forward: true)
+    }
+
+    /// Steps to the previous Find match inside the focused pane (`⇧⌘G`).
+    @objc public func findPreviousAction(_ sender: Any?) {
+        guard let block = currentFocusedBlock() else { return }
+        paneLayout.stepFind(for: block, forward: false)
+    }
+
+    /// Opens a native file picker and inserts shell-escaped path(s) into the focused pane (`⌃⌘I`).
+    @objc public func insertPathAction(_ sender: Any?) {
+        guard let block = currentFocusedBlock() else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Insert Path"
+        panel.directoryURL = URL(fileURLWithPath: currentWorkingDirectory())
+        panel.beginSheetModal(for: host) { [weak self] response in
+            guard response == .OK,
+                  let self,
+                  let formatted = TerminalPasteResolver.formatFilePaths(panel.urls),
+                  let data = formatted.data(using: .utf8)
+            else { return }
+            self.backend.sendInput(data, to: block)
+            self.paneLayout.focus(block)
+        }
+    }
+
+    /// Toggles notification mute for the current window.
+    @objc public func toggleMuteWindowAction(_ sender: Any?) {
+        toggleMute(windowID: shown.id)
+    }
+
+    @objc public func selectWindow1Action(_ sender: Any?) { selectWindowInCurrentSession(atOneBasedIndex: 1) }
+    @objc public func selectWindow2Action(_ sender: Any?) { selectWindowInCurrentSession(atOneBasedIndex: 2) }
+    @objc public func selectWindow3Action(_ sender: Any?) { selectWindowInCurrentSession(atOneBasedIndex: 3) }
+    @objc public func selectWindow4Action(_ sender: Any?) { selectWindowInCurrentSession(atOneBasedIndex: 4) }
+    @objc public func selectWindow5Action(_ sender: Any?) { selectWindowInCurrentSession(atOneBasedIndex: 5) }
+    @objc public func selectWindow6Action(_ sender: Any?) { selectWindowInCurrentSession(atOneBasedIndex: 6) }
+    @objc public func selectWindow7Action(_ sender: Any?) { selectWindowInCurrentSession(atOneBasedIndex: 7) }
+    @objc public func selectWindow8Action(_ sender: Any?) { selectWindowInCurrentSession(atOneBasedIndex: 8) }
+    @objc public func selectWindow9Action(_ sender: Any?) { selectWindowInCurrentSession(atOneBasedIndex: 9) }
+
+    /// Jumps to window `1...9` in the active session (`⌘9` jumps to the last window when >= 9).
+    public func selectWindowInCurrentSession(atOneBasedIndex index: Int) {
+        guard index >= 1, let session = currentSession(), !session.windows.isEmpty else { return }
+        if index == 9 && session.windows.count >= 9 {
+            show(session.windows[session.windows.count - 1].id)
+            return
+        }
+        guard index <= session.windows.count else { return }
+        show(session.windows[index - 1].id)
+    }
+
+    /// Shows or hides the Unified Command Palette (`⌘P`, default MRU windows mode).
+    @objc public func toggleSwitcherAction(_ sender: Any?) {
+        if commandPaletteView != nil && commandPaletteInitialPrefix.isEmpty {
+            dismissCommandPalette()
         } else {
-            dismissSwitcher(refocusTerminal: false)
-            presentQuickActions()
+            presentCommandPalette(initialQuery: "")
+        }
+    }
+
+    /// Shows or hides the Unified Command Palette pre-filled in `> ` command mode (`⇧⌘P` / `⌃⇧P`).
+    @objc public func toggleQuickActionsAction(_ sender: Any?) {
+        if commandPaletteView != nil && !commandPaletteInitialPrefix.isEmpty {
+            dismissCommandPalette()
+        } else {
+            presentCommandPalette(initialQuery: "> ")
         }
     }
 
@@ -694,6 +954,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Reloads `~/.config/aim/config.toml` immediately (`⇧⌘R`).
     @objc public func reloadConfigAction(_ sender: Any?) {
         settings.reloadConfig()
+        showToast(symbol: "arrow.clockwise", message: "Config reloaded")
     }
 
     /// Shows the Aim About panel with brand mark and version details.
@@ -734,19 +995,42 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         settings.resetFontSize()
     }
 
-    private func presentSwitcher() {
-        guard switcherView == nil, let container = host.contentView else { return }
+    private func presentCommandPalette(initialQuery: String) {
+        if commandPaletteView != nil {
+            dismissCommandPalette(refocusTerminal: false)
+        }
+        guard let container = host.contentView else { return }
+        commandPaletteInitialPrefix = initialQuery
         let overlay = NSHostingView(
-            rootView: WindowSwitcherOverlay(
-                backend: backend,
-                shown: shown,
+            rootView: CommandPaletteOverlay(
+                initialQuery: initialQuery,
+                windows: buildPaletteWindowEntries(),
+                commands: quickActionItems(),
+                currentWindowTitle: currentWindow()?.label ?? "Shell",
+                currentSessionTitle: currentSession()?.label ?? "Session 1",
                 settings: settings,
-                onSelect: { [weak self] window in
-                    self?.dismissSwitcher()
+                onSelectWindow: { [weak self] window in
+                    self?.dismissCommandPalette(refocusTerminal: false)
                     self?.show(window)
                 },
+                onRunCommand: { [weak self] actionID in
+                    self?.dismissCommandPalette(refocusTerminal: true)
+                    self?.runQuickAction(id: actionID)
+                },
+                onLaunchAgent: { [weak self] launcher, target in
+                    self?.dismissCommandPalette(refocusTerminal: true)
+                    self?.launchAgent(launcher, target: target)
+                },
+                onRenameWindow: { [weak self] newTitle in
+                    guard let self else { return }
+                    self.backend.setLabel(newTitle, forWindow: self.shown.id)
+                },
+                onRenameSession: { [weak self] newTitle in
+                    guard let self, let session = self.currentSession() else { return }
+                    self.backend.renameSession(session.id, label: newTitle)
+                },
                 onDismiss: { [weak self] in
-                    self?.dismissSwitcher()
+                    self?.dismissCommandPalette()
                 }
             )
         )
@@ -758,9 +1042,73 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             overlay.topAnchor.constraint(equalTo: container.topAnchor),
             overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
-        switcherView = overlay
+        commandPaletteView = overlay
         host.makeFirstResponder(overlay)
         animateOverlayIn(overlay)
+    }
+
+    private func dismissCommandPalette(refocusTerminal: Bool = true) {
+        let overlay = commandPaletteView
+        commandPaletteView = nil
+        commandPaletteInitialPrefix = ""
+        removeOverlay(overlay)
+        if refocusTerminal, let focused = currentFocusedBlock() {
+            paneLayout.focus(focused)
+        }
+    }
+
+    private func buildPaletteWindowEntries() -> [PaletteWindowEntry] {
+        let now = Date()
+        let pending = backend.pendingPermissions
+        var entries: [PaletteWindowEntry] = []
+        for session in backend.sessions {
+            for window in session.windows {
+                let activeBlock = window.focusedBlock.flatMap { window.blocks[$0] }
+                    ?? window.layout.leaves.first.flatMap { window.blocks[$0] }
+                let program = activeBlock?.program ?? .shell
+                let attention = AgentAttentionState.rollup(window.blocks.values.map(\.attentionState))
+                let pendingCount = pending.filter {
+                    $0.status == .pending && window.blocks[$0.blockID] != nil
+                }.count
+                let isBusy = window.blocks.values.contains {
+                    $0.attentionState == .unknown && !$0.isAtShellPrompt && $0.activity == .busy
+                }
+                let earliestStart = window.blocks.keys.compactMap { workingSince[$0] }.min()
+                let durationText = earliestStart.map { formatElapsedDuration(now.timeIntervalSince($0)) }
+                let rank = mruWindowOrder.firstIndex(of: window.id) ?? Int.max
+                entries.append(
+                    PaletteWindowEntry(
+                        id: window.id,
+                        windowLabel: window.label,
+                        sessionLabel: session.label,
+                        program: program,
+                        attention: attention,
+                        pendingPermissionCount: pendingCount,
+                        isBusy: isBusy,
+                        isCurrent: window.id == shown.id,
+                        isMuted: notifications.isWindowMuted(window.id),
+                        workingDurationText: durationText,
+                        mruRank: rank
+                    )
+                )
+            }
+        }
+        return entries
+    }
+
+    private func launchAgent(_ launcher: AimConfig.PaneLauncher, target: LauncherSpawnTarget) {
+        switch target {
+        case .newWindow:
+            newWindow(inSession: nil, launcher: launcher)
+        case .splitRight:
+            if let block = currentFocusedBlock() {
+                backend.splitBlock(block, axis: .horizontal, launch: launcher.toLaunchSpec())
+            } else {
+                newWindow(inSession: nil, launcher: launcher)
+            }
+        case .newSession:
+            newSession(with: launcher)
+        }
     }
 
     private func animateOverlayIn(_ overlay: NSView) {
@@ -812,76 +1160,106 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         })
     }
 
-    private func dismissSwitcher(refocusTerminal: Bool = true) {
-        let overlay = switcherView
-        switcherView = nil
-        removeOverlay(overlay)
-        if refocusTerminal, let focused = currentFocusedBlock() {
-            paneLayout.focus(focused)
-        }
-    }
-
-    private func presentQuickActions() {
-        guard quickActionsView == nil, let container = host.contentView else { return }
-        let overlay = NSHostingView(
-            rootView: QuickActionsOverlay(
-                items: quickActionItems(),
-                currentWindowTitle: currentWindow()?.label ?? "Shell",
-                currentSessionTitle: currentSession()?.label ?? "Session 1",
-                settings: settings,
-                onRun: { [weak self] actionID in
-                    self?.dismissQuickActions(refocusTerminal: true)
-                    self?.runQuickAction(id: actionID)
-                },
-                onRenameWindow: { [weak self] newTitle in
-                    guard let self else { return }
-                    self.backend.setLabel(newTitle, forWindow: self.shown.id)
-                },
-                onRenameSession: { [weak self] newTitle in
-                    guard let self, let session = self.currentSession() else { return }
-                    self.backend.renameSession(session.id, label: newTitle)
-                },
-                onDismiss: { [weak self] in
-                    self?.dismissQuickActions()
-                }
-            )
-        )
-        overlay.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(overlay)
-        NSLayoutConstraint.activate([
-            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            overlay.topAnchor.constraint(equalTo: container.topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-        quickActionsView = overlay
-        host.makeFirstResponder(overlay)
-        animateOverlayIn(overlay)
-    }
-
-    private func dismissQuickActions(refocusTerminal: Bool = true) {
-        let overlay = quickActionsView
-        quickActionsView = nil
-        removeOverlay(overlay)
-        if refocusTerminal, let focused = currentFocusedBlock() {
-            paneLayout.focus(focused)
-        }
-    }
-
-    /// Intercepts non-Command Quick Actions shortcuts (`⌃⇧P` secondary alias by
-    /// default, or any custom non-Command `[keybindings] quick_actions` override)
-    /// before AppKit forwards `keyDown` to the terminal PTY. The primary `⇧⌘P`
-    /// default is handled natively by `MainMenu`.
+    /// Intercepts configured non-Command shortcuts (such as `⌃⇧P` for Quick
+    /// Actions or any custom non-Command `[keybindings]` entry like `ctrl+tab`
+    /// for `next_window` or `opt+h` for `focus_left`) before AppKit forwards
+    /// `keyDown` to the terminal PTY. Command-based shortcuts are routed natively
+    /// through `MainMenu`.
     private func handleWindowKeyDown(_ event: NSEvent) -> Bool {
-        let spec = settings.keybindings["quick_actions"] ?? "ctrl+shift+p"
-        guard let parsed = parseKeybinding(spec), !parsed.modifiers.contains(.command) else {
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard !mods.contains(.command) else { return false }
+        guard let rawChars = event.charactersIgnoringModifiers?.lowercased(), !rawChars.isEmpty else {
             return false
         }
-        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        guard mods == parsed.modifiers else { return false }
-        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        guard chars == parsed.keyEquivalent else { return false }
-        toggleQuickActionsAction(nil)
+        // Shift+Tab delivers BackTab (0x19) in AppKit; normalize to "\t" so
+        // shortcuts like `ctrl+shift+tab` match `parseKeybinding`.
+        let chars = rawChars == "\u{19}" ? "\t" : rawChars
+
+        // Check every configured non-Command `[keybindings]` override first.
+        for spec in AimConfig.Keybindings.catalog {
+            let effective = settings.keybindings.effectiveShortcut(for: spec.id)
+            guard !effective.isEmpty,
+                  let parsed = parseKeybinding(effective),
+                  !parsed.modifiers.contains(.command),
+                  mods == parsed.modifiers,
+                  chars == parsed.keyEquivalent
+            else { continue }
+            return dispatchKeybindingCommand(spec.id)
+        }
+
+        // Preserve default secondary `⌃⇧P` alias for Quick Actions unless
+        // `quick_actions` was explicitly overridden or unbound.
+        if settings.keybindings["quick_actions"] == nil,
+           let fallback = parseKeybinding("ctrl+shift+p"),
+           mods == fallback.modifiers,
+           chars == fallback.keyEquivalent
+        {
+            toggleQuickActionsAction(nil)
+            return true
+        }
+        return false
+    }
+
+    private func dispatchKeybindingCommand(_ command: String) -> Bool {
+        switch AimConfig.Keybindings.canonicalCommand(command) {
+        case "new_window": newWindowAction(nil)
+        case "new_session": newSessionAction(nil)
+        case "rename_session": renameSessionAction(nil)
+        case "next_window": nextWindowAction(nil)
+        case "previous_window": previousWindowAction(nil)
+        case "duplicate_window": duplicateWindowAction(nil)
+        case "close_window": closeWindowAction(nil)
+        case "split_right": splitRightAction(nil)
+        case "split_down": splitDownAction(nil)
+        case "close_pane": closePaneAction(nil)
+        case "zoom_pane": toggleZoomAction(nil)
+        case "equalize_splits": equalizeSplitsAction(nil)
+        case "focus_left": focusLeftAction(nil)
+        case "focus_right": focusRightAction(nil)
+        case "focus_up": focusUpAction(nil)
+        case "focus_down": focusDownAction(nil)
+        case "focus_next_pane": focusNextPaneAction(nil)
+        case "focus_previous_pane": focusPreviousPaneAction(nil)
+        case "toggle_sidebar": toggleSidebar(nil)
+        case "toggle_activity_inbox": toggleActivityInboxAction(nil)
+        case "jump_next_attention": jumpNextAttentionAction(nil)
+        case "sidebar_filter": focusSidebarFilterAction(nil)
+        case "navigate_back": navigateBackAction(nil)
+        case "navigate_forward": navigateForwardAction(nil)
+        case "mute_window": toggleMuteWindowAction(nil)
+        case "switcher": toggleSwitcherAction(nil)
+        case "quick_actions": toggleQuickActionsAction(nil)
+        case "find": openFindAction(nil)
+        case "find_next": findNextAction(nil)
+        case "find_previous": findPreviousAction(nil)
+        case "insert_path": insertPathAction(nil)
+        case "select_window_1": selectWindow1Action(nil)
+        case "select_window_2": selectWindow2Action(nil)
+        case "select_window_3": selectWindow3Action(nil)
+        case "select_window_4": selectWindow4Action(nil)
+        case "select_window_5": selectWindow5Action(nil)
+        case "select_window_6": selectWindow6Action(nil)
+        case "select_window_7": selectWindow7Action(nil)
+        case "select_window_8": selectWindow8Action(nil)
+        case "select_window_9": selectWindow9Action(nil)
+        case "copy": NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+        case "paste": NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+        case "select_all": NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
+        case "clear_terminal": clearTerminalAction(nil)
+        case "font_increase": increaseFontSizeAction(nil)
+        case "font_decrease": decreaseFontSizeAction(nil)
+        case "font_reset": resetFontSizeAction(nil)
+        case "open_config": openSettingsAction(nil)
+        case "open_config_file": openConfigFileAction(nil)
+        case "reload_config": reloadConfigAction(nil)
+        case "toggle_fullscreen": host.toggleFullScreen(nil)
+        case "minimize": host.performMiniaturize(nil)
+        case "zoom_window": host.performZoom(nil)
+        case "hide_app": NSApp.hide(nil)
+        case "hide_others": NSApp.hideOtherApplications(nil)
+        case "quit": NSApp.terminate(nil)
+        default: return false
+        }
         return true
     }
 
@@ -890,9 +1268,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Builds the live list of Quick Actions (commands, toggles, themes, and
     /// open windows) reflecting current window state, settings, and shortcuts.
     public func quickActionItems() -> [QuickActionItem] {
-        func shortcut(_ command: String, fallback: String) -> String {
-            if let override = settings.keybindings[command] {
-                return formatShortcutDisplay(override)
+        func shortcut(_ command: String, fallback: String? = nil) -> String? {
+            let effective = settings.keybindings.effectiveShortcut(for: command)
+            if !effective.isEmpty {
+                return formatShortcutDisplay(effective)
+            }
+            if settings.keybindings[command] != nil {
+                return nil
             }
             return fallback
         }
@@ -945,7 +1327,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Focus Pane Left",
                 category: .panes,
                 symbol: "arrow.left.square",
-                shortcut: "⌥⌘←",
+                shortcut: shortcut("focus_left"),
                 keywords: "navigate move focus left pane"
             ),
             QuickActionItem(
@@ -953,7 +1335,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Focus Pane Right",
                 category: .panes,
                 symbol: "arrow.right.square",
-                shortcut: "⌥⌘→",
+                shortcut: shortcut("focus_right"),
                 keywords: "navigate move focus right pane"
             ),
             QuickActionItem(
@@ -961,7 +1343,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Focus Pane Up",
                 category: .panes,
                 symbol: "arrow.up.square",
-                shortcut: "⌥⌘↑",
+                shortcut: shortcut("focus_up"),
                 keywords: "navigate move focus up above pane"
             ),
             QuickActionItem(
@@ -969,7 +1351,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Focus Pane Down",
                 category: .panes,
                 symbol: "arrow.down.square",
-                shortcut: "⌥⌘↓",
+                shortcut: shortcut("focus_down"),
                 keywords: "navigate move focus down below pane"
             ),
             QuickActionItem(
@@ -1004,16 +1386,50 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "New Session",
                 category: .windows,
                 symbol: "rectangle.stack.badge.plus",
-                shortcut: "⇧⌘N",
+                shortcut: shortcut("new_session"),
                 keywords: "create session workspace group"
             ),
             QuickActionItem(
                 id: "windows.switcher",
-                title: "Switch Window…",
+                title: "Command Palette (Go to Window)…",
                 category: .windows,
                 symbol: "command",
-                shortcut: shortcut("switcher", fallback: "⌘K"),
-                keywords: "jump goto switch window session search"
+                shortcut: shortcut("switcher", fallback: "⌘P"),
+                keywords: "jump goto switch window session search palette"
+            ),
+            QuickActionItem(
+                id: "windows.jump_next_attention",
+                title: "Jump to Next Waiting Agent",
+                category: .windows,
+                symbol: "exclamationmark.bubble.fill",
+                shortcut: shortcut("jump_next_attention", fallback: "⌥⌘."),
+                keywords: "attention blocked approval waiting agent inbox next"
+            ),
+            QuickActionItem(
+                id: "windows.navigate_back",
+                title: "Navigate Back",
+                category: .windows,
+                symbol: "chevron.backward.circle",
+                shortcut: shortcut("navigate_back", fallback: "⌥⌘["),
+                keywords: "back history previous window pane navigate"
+            ),
+            QuickActionItem(
+                id: "windows.navigate_forward",
+                title: "Navigate Forward",
+                category: .windows,
+                symbol: "chevron.forward.circle",
+                shortcut: shortcut("navigate_forward", fallback: "⌥⌘]"),
+                keywords: "forward history next window pane navigate"
+            ),
+            QuickActionItem(
+                id: "windows.toggle_mute",
+                title: notifications.isWindowMuted(shown.id)
+                    ? "Unmute Notifications for Current Window"
+                    : "Mute Notifications for Current Window",
+                category: .windows,
+                symbol: notifications.isWindowMuted(shown.id) ? "bell.fill" : "bell.slash.fill",
+                badge: notifications.isWindowMuted(shown.id) ? "Muted" : nil,
+                keywords: "mute unmute quiet silence notifications window"
             ),
             QuickActionItem(
                 id: "windows.next",
@@ -1043,7 +1459,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 subtitle: currentSession()?.label,
                 category: .windows,
                 symbol: "pencil.line",
-                shortcut: "⇧⌘E",
+                shortcut: shortcut("rename_session"),
                 keywords: "rename title label session group"
             ),
             QuickActionItem(
@@ -1074,11 +1490,27 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
             // Terminal
             QuickActionItem(
+                id: "terminal.find",
+                title: "Find in Terminal…",
+                category: .terminal,
+                symbol: "magnifyingglass",
+                shortcut: shortcut("find", fallback: "⌘F"),
+                keywords: "find search scrollback grep terminal"
+            ),
+            QuickActionItem(
+                id: "terminal.insert_path",
+                title: "Insert File or Folder Path…",
+                category: .terminal,
+                symbol: "doc.badge.plus",
+                shortcut: shortcut("insert_path", fallback: "⌃⌘I"),
+                keywords: "insert attach file folder path finder picker"
+            ),
+            QuickActionItem(
                 id: "terminal.clear",
                 title: "Clear Terminal",
                 category: .terminal,
                 symbol: "eraser",
-                shortcut: "⌃L",
+                shortcut: shortcut("clear_terminal", fallback: "⌘K"),
                 keywords: "clear screen scrollback clean reset"
             ),
             QuickActionItem(
@@ -1086,7 +1518,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Copy Selection",
                 category: .terminal,
                 symbol: "doc.on.doc",
-                shortcut: "⌘C",
+                shortcut: shortcut("copy"),
                 keywords: "copy clipboard yank"
             ),
             QuickActionItem(
@@ -1094,7 +1526,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Paste from Clipboard",
                 category: .terminal,
                 symbol: "doc.on.clipboard",
-                shortcut: "⌘V",
+                shortcut: shortcut("paste"),
                 keywords: "paste clipboard insert"
             ),
             QuickActionItem(
@@ -1102,7 +1534,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Select All",
                 category: .terminal,
                 symbol: "selection.pin.in.out",
-                shortcut: "⌘A",
+                shortcut: shortcut("select_all"),
                 keywords: "select all terminal buffer"
             ),
             QuickActionItem(
@@ -1279,6 +1711,25 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 keywords: "toggle sidebar rail sessions list show hide"
             ),
             QuickActionItem(
+                id: "view.toggle_activity_inbox",
+                title: sidebarState.mode == .activity
+                    ? "Switch Sidebar to Sessions Tree"
+                    : "Switch Sidebar to Activity Inbox",
+                category: .view,
+                symbol: "tray.full",
+                shortcut: shortcut("toggle_activity_inbox", fallback: "⌘."),
+                badge: sidebarState.mode == .activity ? "Inbox" : "Sessions",
+                keywords: "activity inbox agents waiting working done sidebar mode"
+            ),
+            QuickActionItem(
+                id: "view.sidebar_filter",
+                title: "Filter Sidebar…",
+                category: .view,
+                symbol: "line.3.horizontal.decrease.circle",
+                shortcut: shortcut("sidebar_filter", fallback: "⌥⌘F"),
+                keywords: "filter search sidebar sessions windows"
+            ),
+            QuickActionItem(
                 id: "view.toggle_fold_session",
                 title: (currentSession().map { settings.isSessionFolded($0.id) } ?? false)
                     ? "Unfold Current Session"
@@ -1362,7 +1813,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Toggle Full Screen",
                 category: .view,
                 symbol: "arrow.up.left.and.arrow.down.right.circle",
-                shortcut: "⌃⌘F",
+                shortcut: shortcut("toggle_fullscreen"),
                 keywords: "fullscreen enter exit maximize screen"
             ),
             QuickActionItem(
@@ -1377,7 +1828,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Minimize Window",
                 category: .view,
                 symbol: "minus.square",
-                shortcut: "⌘M",
+                shortcut: shortcut("minimize"),
                 keywords: "minimize dock hide window"
             ),
 
@@ -1405,6 +1856,27 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 keywords: "preferences font typography cursor"
             ),
             QuickActionItem(
+                id: "settings.sandbox",
+                title: "Open Settings: Sandbox & Agents",
+                category: .settings,
+                symbol: "shield.lefthalf.filled",
+                keywords: "preferences sandbox seatbelt agents launchers claude claudep agy codex opencode env policy"
+            ),
+            QuickActionItem(
+                id: "panes.respawn_sandboxed",
+                title: "Respawn Current Pane Sandboxed",
+                category: .panes,
+                symbol: "shield.lefthalf.filled",
+                keywords: "sandbox seatbelt confine respawn pane"
+            ),
+            QuickActionItem(
+                id: "panes.respawn_unsandboxed",
+                title: "Respawn Current Pane Unsandboxed",
+                category: .panes,
+                symbol: "shield.slash",
+                keywords: "unsandbox no-sandbox brew xcode respawn pane"
+            ),
+            QuickActionItem(
                 id: "settings.interface",
                 title: "Open Settings: Interface",
                 category: .settings,
@@ -1424,7 +1896,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 subtitle: abbreviateHomePath(settings.configURL.path),
                 category: .settings,
                 symbol: "doc.text",
-                shortcut: "⇧⌘,",
+                shortcut: shortcut("open_config_file"),
                 keywords: "edit config toml file ~/.config/aim"
             ),
             QuickActionItem(
@@ -1455,11 +1927,39 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Quit \(AimBrand.productName)",
                 category: .settings,
                 symbol: "power",
-                shortcut: "⌘Q",
+                shortcut: shortcut("quit"),
                 keywords: "quit exit terminate close app",
                 isDestructive: true
             ),
         ]
+
+        // Configured agent launchers (start a new window or session directly).
+        for launcher in settings.launchers {
+            let badge = launcher.sandboxed ? "Sandboxed" : nil
+            items.append(
+                QuickActionItem(
+                    id: "launcher:window:\(launcher.id)",
+                    title: "New Window: \(launcher.name)",
+                    subtitle: ([launcher.command] + launcher.args).joined(separator: " "),
+                    category: .windows,
+                    symbol: "sparkles",
+                    badge: badge,
+                    keywords: "agent launcher window \(launcher.id) \(launcher.name) \(launcher.command)"
+                )
+            )
+            items.append(
+                QuickActionItem(
+                    id: "launcher:session:\(launcher.id)",
+                    title: "New Session: \(launcher.name)",
+                    subtitle: ([launcher.command] + launcher.args).joined(separator: " "),
+                    category: .windows,
+                    symbol: "rectangle.stack.badge.plus",
+                    badge: badge,
+                    keywords: "agent launcher session \(launcher.id) \(launcher.name) \(launcher.command)",
+                    requiresSearch: true
+                )
+            )
+        }
 
         // Inline search targets for all bundled themes (shown while typing).
         for preset in ThemeCatalog.all {
@@ -1513,6 +2013,22 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             settings.themeID = presetID
             return true
         }
+        if id.hasPrefix("launcher:window:") {
+            let launcherID = String(id.dropFirst("launcher:window:".count))
+            if let launcher = settings.launchers.first(where: { $0.id == launcherID }) {
+                newWindow(inSession: nil, launcher: launcher)
+                return true
+            }
+            return false
+        }
+        if id.hasPrefix("launcher:session:") {
+            let launcherID = String(id.dropFirst("launcher:session:".count))
+            if let launcher = settings.launchers.first(where: { $0.id == launcherID }) {
+                newSession(with: launcher)
+                return true
+            }
+            return false
+        }
         if id.hasPrefix("window:") {
             let rawID = String(id.dropFirst("window:".count))
             if let win = backend.sessions.flatMap(\.windows).first(where: { $0.id.rawValue == rawID }) {
@@ -1532,11 +2048,25 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "panes.focus_up": focusUpAction(nil)
         case "panes.focus_down": focusDownAction(nil)
         case "panes.close": closePaneAction(nil)
+        case "panes.respawn_sandboxed":
+            if let block = currentFocusedBlock() {
+                backend.respawnBlock(block, sandboxed: true)
+                showToast(symbol: "shield.lefthalf.filled", message: "Respawned sandboxed")
+            }
+        case "panes.respawn_unsandboxed":
+            if let block = currentFocusedBlock() {
+                backend.respawnBlock(block, sandboxed: false)
+                showToast(symbol: "shield.slash", message: "Respawned unsandboxed")
+            }
 
         case "windows.new": newWindowAction(nil)
         case "windows.new_in_cwd": openNewWindowInCurrentDirectory()
         case "windows.new_session": newSessionAction(nil)
         case "windows.switcher": toggleSwitcherAction(nil)
+        case "windows.jump_next_attention": jumpNextAttentionAction(nil)
+        case "windows.navigate_back": navigateBackAction(nil)
+        case "windows.navigate_forward": navigateForwardAction(nil)
+        case "windows.toggle_mute": toggleMuteWindowAction(nil)
         case "windows.next": cycleWindow(delta: 1)
         case "windows.previous": cycleWindow(delta: -1)
         case "windows.duplicate":
@@ -1549,6 +2079,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 requestDestroySession(session)
             }
 
+        case "terminal.find": openFindAction(nil)
+        case "terminal.insert_path": insertPathAction(nil)
         case "terminal.clear":
             if let block = currentFocusedBlock() {
                 backend.sendInput(Data([0x0C]), to: block)
@@ -1560,9 +2092,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "terminal.select_all":
             NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
         case "terminal.copy_cwd":
+            let cwd = currentWorkingDirectory()
             let pb = NSPasteboard.general
             pb.clearContents()
-            pb.setString(currentWorkingDirectory(), forType: .string)
+            pb.setString(cwd, forType: .string)
+            showToast(symbol: "doc.on.doc", message: "Copied \(abbreviateHomePath(cwd))")
         case "terminal.open_finder":
             NSWorkspace.shared.open(URL(fileURLWithPath: currentWorkingDirectory()))
         case "terminal.interrupt":
@@ -1597,6 +2131,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             settings.backgroundBlur.toggle()
 
         case "view.toggle_sidebar": toggleSidebar(nil)
+        case "view.toggle_activity_inbox": toggleActivityInboxAction(nil)
+        case "view.sidebar_filter": focusSidebarFilterAction(nil)
         case "view.toggle_fold_session":
             if let session = currentSession() {
                 settings.toggleSessionFolded(session.id)
@@ -1619,6 +2155,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "settings.open": openSettings(section: nil)
         case "settings.themes": openSettings(section: .themes)
         case "settings.terminal": openSettings(section: .terminal)
+        case "settings.sandbox": openSettings(section: .sandbox)
         case "settings.interface": openSettings(section: .interface)
         case "settings.shortcuts": openSettings(section: .shortcuts)
         case "settings.open_config": openConfigFileAction(nil)
@@ -1635,9 +2172,303 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func equalizeSplits() {
         guard let window = currentWindow() else { return }
-        for splitID in collectSplitIDs(from: window.layout) {
+        let splits = collectSplitIDs(from: window.layout)
+        guard !splits.isEmpty else { return }
+        for splitID in splits {
             backend.setRatio(0.5, ofSplit: splitID, in: window.id)
         }
+        showToast(symbol: "rectangle.split.2x2", message: "Splits equalized")
+    }
+
+    private func cycleFocusedPane(delta: Int) {
+        guard let window = currentWindow() else { return }
+        let leaves = window.layout.leaves
+        guard leaves.count > 1 else { return }
+        let current = window.focusedBlock ?? leaves[0]
+        let idx = leaves.firstIndex(of: current) ?? 0
+        let next = moveSwitcherSelection(idx, delta: delta, count: leaves.count)
+        let target = leaves[next]
+        backend.focusBlock(target)
+        paneLayout.focus(target)
+    }
+
+    private func windowsNeedingAttention() -> [WindowID] {
+        let pending = backend.pendingPermissions
+        var result: [WindowID] = []
+        for session in backend.sessions {
+            for window in session.windows {
+                let hasPending = pending.contains { $0.status == .pending && window.blocks[$0.blockID] != nil }
+                let attention = AgentAttentionState.rollup(window.blocks.values.map(\.attentionState))
+                if hasPending || attention == .blocked {
+                    result.append(window.id)
+                }
+            }
+        }
+        return result
+    }
+
+    private func toggleMute(windowID: WindowID) {
+        let nowMuted = notifications.toggleMute(windowID: windowID, in: backend.sessions)
+        syncSidebarBadges()
+        showToast(
+            symbol: nowMuted ? "bell.slash.fill" : "bell.fill",
+            message: nowMuted ? "Window notifications muted" : "Window notifications unmuted"
+        )
+    }
+
+    private func markUnread(windowID: WindowID) {
+        notifications.markWindowUnread(windowID, in: backend.sessions)
+        syncSidebarBadges()
+        showToast(symbol: "circle.badge.fill", message: "Marked as unread")
+    }
+
+    // MARK: - Terminal Link Opening & Right-Click Context Menu
+
+    private func openTerminalLink(_ target: String, isFilePath: Bool, blockID: BlockID) {
+        if !isFilePath {
+            guard let url = URL(string: target),
+                  let scheme = url.scheme?.lowercased(),
+                  ["http", "https", "mailto"].contains(scheme)
+            else { return }
+            NSWorkspace.shared.open(url)
+            return
+        }
+
+        // Strip trailing `:line` or `:line:col` suffix when opening in macOS.
+        let strippedPath = stripLineColumnSuffix(target)
+        let expanded: String
+        if strippedPath.hasPrefix("~/") {
+            expanded = NSHomeDirectory() + String(strippedPath.dropFirst())
+        } else if strippedPath.hasPrefix("/") {
+            expanded = strippedPath
+        } else {
+            let baseDir = workingDirectory(forBlock: blockID)
+            expanded = URL(fileURLWithPath: baseDir, isDirectory: true)
+                .appendingPathComponent(strippedPath)
+                .standardizedFileURL.path
+        }
+
+        guard FileManager.default.fileExists(atPath: expanded) else {
+            showToast(symbol: "exclamationmark.triangle", message: "Not found: \(abbreviateHomePath(expanded))")
+            return
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+    }
+
+    private func stripLineColumnSuffix(_ raw: String) -> String {
+        var path = raw
+        // Strip up to two trailing `:digits` suffixes (e.g. `foo.swift:42:10`).
+        for _ in 0..<2 {
+            if let colon = path.lastIndex(of: ":"),
+               colon > path.startIndex
+            {
+                let tail = path[path.index(after: colon)...]
+                if !tail.isEmpty && tail.allSatisfy(\.isNumber) {
+                    path = String(path[..<colon])
+                    continue
+                }
+            }
+            break
+        }
+        return path
+    }
+
+    private func workingDirectory(forBlock blockID: BlockID) -> String {
+        if let local = backend as? LocalNd7Backend,
+           let live = local.liveWorkingDirectory(forBlock: blockID),
+           !live.isEmpty
+        {
+            return live
+        }
+        if let dir = backend.sessions
+            .flatMap(\.windows)
+            .compactMap({ $0.blocks[blockID]?.workingDirectory })
+            .first,
+           !dir.isEmpty
+        {
+            return dir
+        }
+        return NSHomeDirectory()
+    }
+
+    private func makeTerminalContextMenu(
+        for blockID: BlockID,
+        linkTarget: String?,
+        isFilePath: Bool
+    ) -> NSMenu {
+        contextMenuTargetBlock = blockID
+        contextMenuLinkTarget = linkTarget.map { ($0, isFilePath) }
+
+        let menu = NSMenu(title: "Terminal")
+        let pane = registry.pane(for: blockID)
+        let blockModel = backend.sessions
+            .flatMap(\.windows)
+            .compactMap { $0.blocks[blockID] }
+            .first
+        let parentWindow = backend.sessions
+            .flatMap(\.windows)
+            .first { $0.blocks[blockID] != nil }
+
+        if let linkTarget {
+            let title = isFilePath ? "Open File “\(abbreviateHomePath(linkTarget))”" : "Open Link"
+            let openItem = NSMenuItem(title: title, action: #selector(contextOpenLinkAction), keyEquivalent: "")
+            openItem.target = self
+            menu.addItem(openItem)
+            menu.addItem(.separator())
+        }
+
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "")
+        copyItem.isEnabled = pane.hasActiveSelection
+        menu.addItem(copyItem)
+        menu.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: ""))
+        menu.addItem(.separator())
+
+        let splitRight = NSMenuItem(title: "Split Right", action: #selector(contextSplitRightAction), keyEquivalent: "")
+        splitRight.target = self
+        menu.addItem(splitRight)
+
+        let splitDown = NSMenuItem(title: "Split Down", action: #selector(contextSplitDownAction), keyEquivalent: "")
+        splitDown.target = self
+        menu.addItem(splitDown)
+
+        if !settings.launchers.isEmpty {
+            let launchSubmenu = NSMenu(title: "Launch Agent in Split")
+            for launcher in settings.launchers {
+                let item = NSMenuItem(
+                    title: launcher.sandboxed ? "\(launcher.name) (Sandboxed)" : launcher.name,
+                    action: #selector(contextLaunchAgentSplitAction(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = launcher.id
+                item.image = ProgramIconRenderer.image(
+                    for: launcher.icon,
+                    size: 15,
+                    darkMode: settings.theme.isDark
+                )
+                launchSubmenu.addItem(item)
+            }
+            let launchParent = NSMenuItem(title: "Launch Agent in Split", action: nil, keyEquivalent: "")
+            launchParent.submenu = launchSubmenu
+            menu.addItem(launchParent)
+        }
+
+        menu.addItem(.separator())
+
+        let findItem = NSMenuItem(title: "Find in Terminal…", action: #selector(openFindAction(_:)), keyEquivalent: "")
+        findItem.target = self
+        menu.addItem(findItem)
+
+        let insertPath = NSMenuItem(title: "Insert File Path…", action: #selector(insertPathAction(_:)), keyEquivalent: "")
+        insertPath.target = self
+        menu.addItem(insertPath)
+
+        let clearItem = NSMenuItem(title: "Clear Terminal", action: #selector(contextClearTerminalAction), keyEquivalent: "")
+        clearItem.target = self
+        menu.addItem(clearItem)
+
+        menu.addItem(.separator())
+
+        let copyCwd = NSMenuItem(title: "Copy Working Directory", action: #selector(contextCopyCwdAction), keyEquivalent: "")
+        copyCwd.target = self
+        menu.addItem(copyCwd)
+
+        let revealFinder = NSMenuItem(title: "Reveal Working Directory in Finder", action: #selector(contextRevealFinderAction), keyEquivalent: "")
+        revealFinder.target = self
+        menu.addItem(revealFinder)
+
+        menu.addItem(.separator())
+
+        if let parentWindow {
+            let isMuted = notifications.isWindowMuted(parentWindow.id)
+            let muteItem = NSMenuItem(
+                title: isMuted ? "Unmute Window Notifications" : "Mute Window Notifications",
+                action: #selector(contextToggleMuteAction),
+                keyEquivalent: ""
+            )
+            muteItem.target = self
+            muteItem.representedObject = parentWindow.id.rawValue
+            menu.addItem(muteItem)
+        }
+
+        if let blockModel {
+            let respawnItem = NSMenuItem(
+                title: blockModel.sandbox.sandboxed ? "Respawn Pane Unsandboxed" : "Respawn Pane Sandboxed",
+                action: #selector(contextToggleSandboxAction),
+                keyEquivalent: ""
+            )
+            respawnItem.target = self
+            respawnItem.representedObject = !blockModel.sandbox.sandboxed
+            menu.addItem(respawnItem)
+        }
+
+        let closeItem = NSMenuItem(title: "Close Pane", action: #selector(contextClosePaneAction), keyEquivalent: "")
+        closeItem.target = self
+        menu.addItem(closeItem)
+
+        return menu
+    }
+
+    @objc private func contextOpenLinkAction() {
+        guard let block = contextMenuTargetBlock, let link = contextMenuLinkTarget else { return }
+        openTerminalLink(link.target, isFilePath: link.isFilePath, blockID: block)
+    }
+
+    @objc private func contextSplitRightAction() {
+        guard let block = contextMenuTargetBlock else { return }
+        backend.splitBlock(block, axis: .horizontal)
+    }
+
+    @objc private func contextSplitDownAction() {
+        guard let block = contextMenuTargetBlock else { return }
+        backend.splitBlock(block, axis: .vertical)
+    }
+
+    @objc private func contextLaunchAgentSplitAction(_ sender: NSMenuItem) {
+        guard let block = contextMenuTargetBlock,
+              let launcherID = sender.representedObject as? String,
+              let launcher = settings.launchers.first(where: { $0.id == launcherID })
+        else { return }
+        backend.splitBlock(block, axis: .horizontal, launch: launcher.toLaunchSpec())
+    }
+
+    @objc private func contextClearTerminalAction() {
+        guard let block = contextMenuTargetBlock else { return }
+        backend.sendInput(Data([0x0C]), to: block)
+    }
+
+    @objc private func contextCopyCwdAction() {
+        guard let block = contextMenuTargetBlock else { return }
+        let cwd = workingDirectory(forBlock: block)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(cwd, forType: .string)
+        showToast(symbol: "doc.on.doc", message: "Copied \(abbreviateHomePath(cwd))")
+    }
+
+    @objc private func contextRevealFinderAction() {
+        guard let block = contextMenuTargetBlock else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: workingDirectory(forBlock: block)))
+    }
+
+    @objc private func contextToggleMuteAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        toggleMute(windowID: WindowID(rawValue: raw))
+    }
+
+    @objc private func contextToggleSandboxAction(_ sender: NSMenuItem) {
+        guard let block = contextMenuTargetBlock, let nextSandboxed = sender.representedObject as? Bool else { return }
+        backend.respawnBlock(block, sandboxed: nextSandboxed)
+        showToast(
+            symbol: nextSandboxed ? "shield.lefthalf.filled" : "shield.slash",
+            message: nextSandboxed ? "Respawned sandboxed" : "Respawned unsandboxed"
+        )
+    }
+
+    @objc private func contextClosePaneAction() {
+        guard let block = contextMenuTargetBlock else { return }
+        backend.closeBlock(block)
     }
 
     private func collectSplitIDs(from node: SplitNode) -> [SplitID] {
@@ -1691,6 +2522,60 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         ) {
             pendingPaneTransition = .newWindow
             show(id)
+        }
+    }
+
+    /// Opens a new window running a configured agent launcher (with its custom
+    /// command, arguments, environment variables, and sandbox setting).
+    public func newWindow(inSession sessionID: SessionID?, launcher: AimConfig.PaneLauncher) {
+        let targetSessionID: SessionID
+        if let sessionID {
+            targetSessionID = sessionID
+        } else if let current = currentSession() {
+            targetSessionID = current.id
+        } else if let first = backend.sessions.first {
+            targetSessionID = first.id
+        } else {
+            newSession(with: launcher)
+            return
+        }
+
+        let dir: String
+        if let activeSession = currentSession(), activeSession.id == targetSessionID {
+            dir = currentWorkingDirectory()
+        } else if let session = backend.sessions.first(where: { $0.id == targetSessionID }),
+                  let lastWin = session.windows.last,
+                  let blockID = lastWin.focusedBlock ?? lastWin.layout.leaves.first,
+                  let recorded = lastWin.blocks[blockID]?.workingDirectory,
+                  !recorded.isEmpty
+        {
+            dir = recorded
+        } else {
+            dir = NSHomeDirectory()
+        }
+
+        if let id = backend.newWindow(
+            in: targetSessionID,
+            label: launcher.name,
+            workingDirectory: dir,
+            launch: launcher.toLaunchSpec()
+        ) {
+            pendingPaneTransition = .newWindow
+            show(id)
+        }
+    }
+
+    /// Starts a new session running a configured agent launcher.
+    public func newSession(with launcher: AimConfig.PaneLauncher) {
+        let session = backend.createSession(
+            label: Self.nextSessionLabel(taken: backend.sessions.map(\.label)),
+            workingDirectory: currentWorkingDirectory(),
+            launch: launcher.toLaunchSpec()
+        )
+        if let window = backend.sessions.first(where: { $0.id == session })?.windows.first {
+            backend.setLabel(launcher.name, forWindow: window.id)
+            pendingPaneTransition = .newSession
+            show(window.id)
         }
     }
 
@@ -1791,6 +2676,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         let theme = settings.theme
         let isTranslucent = settings.opacity < 0.999
         if isTranslucent {
+            host.isOpaque = false
+            host.backgroundColor = .clear
             let radius: Int32 = settings.backgroundBlur ? Int32(settings.blurRadius.rounded()) : 0
             let appliedCGS = CGSWindowBlur.apply(windowNumber: host.windowNumber, radius: radius)
             // Use tint-free CGS behind-window blur (matching Rex/Ghostty) so
@@ -1805,10 +2692,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 .withAlphaComponent(backAlpha).cgColor
         } else {
             CGSWindowBlur.apply(windowNumber: host.windowNumber, radius: 0)
-            baseEffectView.material = .underWindowBackground
-            baseEffectView.isHidden = !settings.backgroundBlur
-            baseTintView.layer?.backgroundColor = theme.baseLayerTintColor.cgColor
+            baseEffectView.isHidden = true
+            let solid = theme.sidebarBackgroundNSColor
+            baseTintView.layer?.backgroundColor = solid.cgColor
+            host.isOpaque = true
+            host.backgroundColor = solid
         }
+        host.invalidateShadow()
     }
 
     private func updateBaseTintMask() {
@@ -1844,6 +2734,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             statsMonitor.update(config: settings.statsConfig)
             syncStatsMonitorPauseState()
             applyWindowBackdrop()
+            toastHUD.applyTheme(theme)
             collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)
             paneLayout.animationStyle = settings.animationStyle
             paneLayout.applyTheme(
@@ -1861,10 +2752,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 renderFactory.macosEditingShortcuts = settings.macosEditingShortcuts
                 renderFactory.backgroundOpacity = settings.opacity
             }
+            let badgeModeChanged = paneLayout.sandboxBadgeMode != settings.sandboxConfig.badgeMode
+            paneLayout.sandboxBadgeMode = settings.sandboxConfig.badgeMode
             if let local = backend as? LocalNd7Backend {
                 local.closeOnCleanExit = settings.closeOnCleanExit
             } else if let daemon = backend as? Nd7dBackend {
                 daemon.closeOnCleanExit = settings.closeOnCleanExit
+                daemon.sandboxConfig = settings.sandboxConfig
+            }
+            if badgeModeChanged {
+                layOut()
             }
             if lastAppliedKeybindings != settings.keybindings {
                 lastAppliedKeybindings = settings.keybindings
@@ -1924,11 +2821,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         )
         let isKeyAndActive = NSApp.isActive && host.isKeyWindow
         paneLayout.setWindowFocused(isKeyAndActive)
-        if switcherView == nil && quickActionsView == nil && railEditing.target == nil,
+        if commandPaletteView == nil && railEditing.target == nil,
            let focused = target.focusedBlock
         {
             paneLayout.focus(focused)
         }
+        reconcileWorkingTimers(sessions: backend.sessions)
         notifications.reconcile(
             sessions: backend.sessions,
             activeWindowID: shown.id,
@@ -1940,6 +2838,27 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             activeWindowID: shown.id,
             isAppKeyAndActive: isKeyAndActive
         )
+        syncSidebarBadges()
+    }
+
+    private func reconcileWorkingTimers(sessions: [Session]) {
+        let now = Date()
+        var activeWorkingBlocks = Set<BlockID>()
+        for session in sessions {
+            for window in session.windows {
+                for (blockID, block) in window.blocks {
+                    let isWorking = block.attentionState == .working
+                        || (block.attentionState == .unknown && !block.isAtShellPrompt && block.activity == .busy)
+                    if isWorking {
+                        activeWorkingBlocks.insert(blockID)
+                        if workingSince[blockID] == nil {
+                            workingSince[blockID] = now
+                        }
+                    }
+                }
+            }
+        }
+        workingSince = workingSince.filter { activeWorkingBlocks.contains($0.key) }
     }
 }
 

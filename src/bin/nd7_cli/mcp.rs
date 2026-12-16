@@ -291,14 +291,14 @@ fn connect_block_client() -> Result<ControlClient, String> {
     let token = env::var("ND7_TOKEN").ok().filter(|s| !s.is_empty());
     let (Some(_block), Some(token)) = (block, token) else {
         return Err(
-            "not running inside an nd7d block (ND7_BLOCK and ND7_TOKEN must be set)".to_owned(),
+            "not running inside an aimd block (ND7_BLOCK and ND7_TOKEN must be set)".to_owned(),
         );
     };
     let sock = match env::var_os("ND7_SERVER") {
         Some(p) if !p.is_empty() => PathBuf::from(p),
         _ => session::run_dir()
             .map_err(|e| format!("failed to resolve nd7 run dir: {e}"))?
-            .join("nd7d.sock"),
+            .join("aimd.sock"),
     };
     ControlClient::connect(&sock, Some(token)).map_err(|e| format_client_error(&e))
 }

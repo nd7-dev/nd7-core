@@ -2,17 +2,17 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Resolves `nd7d`'s runtime socket directory, locates the `nd7d` executable,
-/// and autostarts `nd7d` as an independent macOS `launchd` LaunchAgent
+/// Resolves `aimd`'s runtime socket directory, locates the `aimd` executable,
+/// and autostarts `aimd` as an independent macOS `launchd` LaunchAgent
 /// (`PPID = 1`) so quitting, crashing, or upgrading `Aim.app` never kills
 /// running shells or coding agents.
 public enum Nd7dLocator {
-    /// Resolves the socket run directory containing `owner.sock` and `nd7d.sock`.
+    /// Resolves the socket run directory containing `owner.sock` and `aimd.sock`.
     ///
     /// Precedence:
     /// 1. `--socket-dir <path>` CLI argument
     /// 2. `ND7_SOCKET_DIR` environment variable
-    /// 3. `ND7_RUN_DIR` environment variable (matching `nd7` CLI / `nd7d`)
+    /// 3. `ND7_RUN_DIR` environment variable (matching `aim` CLI / `aimd`)
     /// 4. `<passwd-home>/.nd7/run`
     public static func resolveRunDir(
         arguments: [String] = CommandLine.arguments,
@@ -45,9 +45,9 @@ public enum Nd7dLocator {
     }
 
     /// Deterministic `launchd` job label for a given `runDir`:
-    /// `dev.nd7.nd7d.<16-hex-sha256>`.
+    /// `dev.nd7.aimd.<16-hex-sha256>`.
     public static func launchdLabel(for runDir: URL) -> String {
-        "dev.nd7.nd7d.\(runDirHash(runDir))"
+        "dev.nd7.aimd.\(runDirHash(runDir))"
     }
 
     /// Short 16-hex SHA-256 fingerprint of a canonicalized `runDir` path.
@@ -64,9 +64,9 @@ public enum Nd7dLocator {
             .appendingPathComponent("Library/Application Support/dev.nd7.aim/launchd", isDirectory: true)
     }
 
-    /// Computes the `PATH` exported to `nd7d` (and inherited by its shells).
+    /// Computes the `PATH` exported to `aimd` (and inherited by its shells).
     ///
-    /// When `nd7d` lives inside `Aim.app/Contents/MacOS/nd7d` and the dedicated
+    /// When `aimd` lives inside `Aim.app/Contents/MacOS/aimd` and the dedicated
     /// `Aim.app/Contents/Resources/bin` directory exists, prepends
     /// `Contents/Resources/bin` and strips `Contents/MacOS` so the macOS GUI
     /// `Aim` executable is never exposed on shell `PATH` (preventing APFS
@@ -99,7 +99,7 @@ public enum Nd7dLocator {
         return parts.joined(separator: ":")
     }
 
-    /// Builds the `launchd` LaunchAgent plist dictionary for `nd7d`.
+    /// Builds the `launchd` LaunchAgent plist dictionary for `aimd`.
     public static func makeDaemonLaunchdPlist(
         daemonURL: URL,
         runDir: URL,
@@ -119,7 +119,7 @@ public enum Nd7dLocator {
         if let user = environment["USER"], !user.isEmpty {
             envVars["USER"] = user
         }
-        let logPath = runDir.appendingPathComponent("nd7d.log").path
+        let logPath = runDir.appendingPathComponent("aimd.log").path
 
         return [
             "Label": label,
@@ -134,11 +134,11 @@ public enum Nd7dLocator {
         ]
     }
 
-    /// Locates the `nd7d` binary in priority order:
-    /// 1. `ND7D_BIN` environment override
-    /// 2. Bundled beside the current executable (`Aim.app/Contents/MacOS/nd7d`)
-    /// 3. Bundled in the enclosing `Aim.app/Contents/MacOS/nd7d` (when called from Helpers)
-    /// 4. Repo `target/release/nd7d` or `target/debug/nd7d` walking upward from cwd/executable
+    /// Locates the `aimd` binary in priority order:
+    /// 1. `AIMD_BIN` environment override
+    /// 2. Bundled beside the current executable (`Aim.app/Contents/MacOS/aimd`)
+    /// 3. Bundled in the enclosing `Aim.app/Contents/MacOS/aimd` (when called from Helpers)
+    /// 4. Repo `target/release/aimd` or `target/debug/aimd` walking upward from cwd/executable
     /// 5. `PATH` lookup
     public static func findDaemonBinary(
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -152,7 +152,7 @@ public enum Nd7dLocator {
             fm.isExecutableFile(atPath: url.path)
         }
 
-        if let explicit = environment["ND7D_BIN"], !explicit.isEmpty {
+        if let explicit = environment["AIMD_BIN"], !explicit.isEmpty {
             let url = URL(fileURLWithPath: explicit)
             if isExecutableFile(url) { return url }
         }
@@ -161,17 +161,17 @@ public enum Nd7dLocator {
             let resolved = exe.resolvingSymlinksInPath()
             let sibling = resolved
                 .deletingLastPathComponent()
-                .appendingPathComponent("nd7d")
+                .appendingPathComponent("aimd")
             if isExecutableFile(sibling) { return sibling }
 
-            // Check enclosing Aim.app/Contents/MacOS/nd7d (e.g. from Helpers/Aim Menu Bar.app).
+            // Check enclosing Aim.app/Contents/MacOS/aimd (e.g. from Helpers/Aim Menu Bar.app).
             if let appBundle = enclosingAimAppBundle(from: resolved) {
-                let bundled = appBundle.appendingPathComponent("Contents/MacOS/nd7d")
+                let bundled = appBundle.appendingPathComponent("Contents/MacOS/aimd")
                 if isExecutableFile(bundled) { return bundled }
             }
         }
 
-        // Walk up from cwd and executable directory to find `target/{release,debug}/nd7d`.
+        // Walk up from cwd and executable directory to find `target/{release,debug}/aimd`.
         var roots: [URL] = [currentDirectoryURL]
         if let exe = executableURL {
             roots.append(exe.resolvingSymlinksInPath().deletingLastPathComponent())
@@ -179,7 +179,7 @@ public enum Nd7dLocator {
         for root in roots {
             var cursor = root.standardizedFileURL
             for _ in 0..<8 {
-                for rel in ["target/release/nd7d", "target/debug/nd7d"] {
+                for rel in ["target/release/aimd", "target/debug/aimd"] {
                     let candidate = cursor.appendingPathComponent(rel)
                     if isExecutableFile(candidate) {
                         return candidate
@@ -194,7 +194,7 @@ public enum Nd7dLocator {
         if let pathEnv = environment["PATH"] {
             for entry in pathEnv.split(separator: ":") where !entry.isEmpty {
                 let candidate = URL(fileURLWithPath: String(entry), isDirectory: true)
-                    .appendingPathComponent("nd7d")
+                    .appendingPathComponent("aimd")
                 if isExecutableFile(candidate) {
                     return candidate
                 }
@@ -203,7 +203,7 @@ public enum Nd7dLocator {
         return nil
     }
 
-    /// Ensures `nd7d` is listening on `<runDir>/owner.sock`, autostarting it
+    /// Ensures `aimd` is listening on `<runDir>/owner.sock`, autostarting it
     /// via `launchctl bootstrap gui/<uid>` (falling back to `posix_spawn` when
     /// `ND7_NO_LAUNCHD=1`, inside test runners, or if `launchctl` fails).
     @discardableResult
@@ -223,7 +223,7 @@ public enum Nd7dLocator {
             executableURL: executableURL
         ) else {
             throw Nd7dWireError.autostartFailed(
-                "could not locate `nd7d` binary (checked ND7D_BIN, app bundle, target/, PATH)"
+                "could not locate `aimd` binary (checked AIMD_BIN, app bundle, target/, PATH)"
             )
         }
 
@@ -253,7 +253,7 @@ public enum Nd7dLocator {
             Thread.sleep(forTimeInterval: 0.025)
         }
         throw Nd7dWireError.autostartFailed(
-            "timed out waiting for nd7d to listen at \(sockPath)"
+            "timed out waiting for aimd to listen at \(sockPath)"
         )
     }
 

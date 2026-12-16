@@ -1,5 +1,7 @@
 //! Typed RPC method definitions and `schemars` JSON Schema generation for `help.all`.
 
+use std::collections::BTreeMap;
+
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -67,6 +69,22 @@ pub struct HelpAllResult {
 
 // --- Sessions & windows ---
 
+/// Optional fine-grained sandbox policy overrides supplied by the owner when
+/// spawning or respawning a sandboxed block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SandboxPolicySpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_network: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_keychain: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_ssh_agent: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +99,10 @@ pub struct SessionCreateParams {
     pub rows: Option<u16>,
     #[serde(default)]
     pub no_sandbox: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<SandboxPolicySpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -142,6 +164,10 @@ pub struct SessionNewWindowParams {
     pub focus: bool,
     #[serde(default)]
     pub no_sandbox: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<SandboxPolicySpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -172,6 +198,10 @@ pub struct SessionNewSplitParams {
     pub focus: bool,
     #[serde(default)]
     pub no_sandbox: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<SandboxPolicySpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -370,6 +400,14 @@ pub struct BlockRespawnParams {
     pub cwd: Option<String>,
     #[serde(default)]
     pub no_sandbox: bool,
+    /// Explicit sandbox override (`Some(true)` forces sandboxed, `Some(false)`
+    /// forces unsandboxed, `None` preserves existing `no_sandbox` / previous behavior).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandboxed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<SandboxPolicySpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -508,7 +546,7 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
         ),
         doc::<EmptyParams, ServerStopResult>(
             "server.stop",
-            "Stop nd7d cleanly, terminating all blocks and removing both Unix sockets (owner only).",
+            "Stop aimd cleanly, terminating all blocks and removing both Unix sockets (owner only).",
         ),
         doc::<EmptyParams, HelpAllResult>(
             "help.all",

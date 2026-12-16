@@ -14,7 +14,7 @@ BENCH_LOCK := /tmp/nd7-bench.lock
 BENCH_BASELINE := bench/baseline.json
 BENCH_TMP := /tmp/nd7-bench-current.json
 
-.PHONY: check fmt fmt-fix clippy clippy-fix test unit integration e2e render-test bench bench-baseline outside-session install
+.PHONY: check fmt fmt-fix clippy clippy-fix test unit integration e2e render-test swift-test verify-all bench bench-baseline outside-session install
 
 ## Everything CI runs, in CI's order.
 check: fmt clippy test
@@ -27,15 +27,13 @@ fmt:
 fmt-fix:
 	cargo fmt
 
-## Lints over the library, both binaries and every test, warnings as errors.
+## Lints over the entire workspace (all crates, binaries and tests), warnings as errors.
 clippy:
-	cargo clippy --all-targets $(FEATURES) -- -D warnings
-	cargo clippy -p nd7-render --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets $(FEATURES) -- -D warnings
 
 ## Apply clippy's mechanical fixes. Read the diff afterwards.
 clippy-fix:
-	cargo clippy --fix --allow-dirty --all-targets $(FEATURES)
-	cargo clippy --fix --allow-dirty -p nd7-render --all-targets
+	cargo clippy --fix --allow-dirty --workspace --all-targets $(FEATURES)
 
 ## Fails with one line when run from inside an nd7 session; see the top.
 outside-session:
@@ -44,14 +42,20 @@ outside-session:
 		exit 1; \
 	}
 
-## Every test: unit, integration, end-to-end, and nd7-render.
+## Every Rust test across the full workspace (nd7-core, nd7-proto, nd7-render, aimd).
 test: outside-session
-	cargo test $(FEATURES)
-	cargo test -p nd7-render
+	cargo test --workspace $(FEATURES)
 
-## nd7-render crate tests only.
+## nd7-render crate tests only (including headless Metal ghostty_parity & golden).
 render-test:
 	cargo test -p nd7-render
+
+## Native macOS Swift shell test suite (requires build/Nd7Render.xcframework).
+swift-test:
+	swift test --package-path apps/macos-shell
+
+## Complete verification gate: Rust workspace + Swift macOS shell.
+verify-all: check swift-test
 
 ## Rerun the renderer benchmark suite under lockf and fail if any gated metric regresses >5%.
 bench:

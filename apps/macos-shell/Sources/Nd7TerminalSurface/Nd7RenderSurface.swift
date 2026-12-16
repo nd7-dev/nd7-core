@@ -228,6 +228,13 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Live Option-as-Alt mode (`0`=none, `1`=both, `2`=left, `3`=right).
     private var optionAsAlt: Int32
 
+    /// Last reported lines above scrollback bottom so delegate notifications
+    /// fire only on actual transitions.
+    private var lastReportedScrollAboveBottom: Int = 0
+
+    /// Currently hovered link while `⌘` is held.
+    private var hoveredLink: (target: String, isFilePath: Bool)?
+
     /// Whether macOS line/word editing shortcuts translate to Emacs sequences.
     private var macosEditingShortcuts: Bool
 
@@ -528,7 +535,65 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             _ = nd7_surface_feed(surface, base, UInt(vtBytes.count))
         }
+        notifyScrollOffsetIfChanged()
         scheduleRender()
+    }
+
+    public var hasActiveSelection: Bool {
+        guard let surface else { return false }
+        var len: UInt = 0
+        guard let ptr = nd7_surface_selection_text(surface, &len) else { return false }
+        nd7_bytes_free(ptr, len)
+        return len > 0
+    }
+
+    public var scrollLinesAboveBottom: Int {
+        guard let surface else { return 0 }
+        return Int(nd7_surface_scroll_above_bottom(surface))
+    }
+
+    public func scrollToBottom() {
+        guard let surface else { return }
+        nd7_surface_scroll_to_bottom(surface)
+        notifyScrollOffsetIfChanged()
+        scheduleRender()
+    }
+
+    @discardableResult
+    public func search(query: String, caseSensitive: Bool) -> (total: Int, current: Int) {
+        guard let surface else { return (0, 0) }
+        let status: Nd7SearchStatus = query.utf8CString.withUnsafeBufferPointer { _ in
+            let bytes = Array(query.utf8)
+            return bytes.withUnsafeBufferPointer { buf in
+                nd7_surface_search(surface, buf.baseAddress, UInt(buf.count), caseSensitive)
+            }
+        }
+        notifyScrollOffsetIfChanged()
+        scheduleRender()
+        return (Int(status.total), Int(status.current))
+    }
+
+    @discardableResult
+    public func stepSearch(forward: Bool) -> (total: Int, current: Int) {
+        guard let surface else { return (0, 0) }
+        let status = nd7_surface_search_step(surface, forward)
+        notifyScrollOffsetIfChanged()
+        scheduleRender()
+        return (Int(status.total), Int(status.current))
+    }
+
+    public func clearSearch() {
+        guard let surface else { return }
+        nd7_surface_search_clear(surface)
+        scheduleRender()
+    }
+
+    private func notifyScrollOffsetIfChanged() {
+        let current = scrollLinesAboveBottom
+        if current != lastReportedScrollAboveBottom {
+            lastReportedScrollAboveBottom = current
+            delegate?.surface(self, didChangeScrollOffset: current)
+        }
     }
 
     public func resize(pixelSize: CGSize, scale: CGFloat) {
@@ -560,6 +625,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         copyOnSelect = appearance.copyOnSelect
         optionAsAlt = appearance.optionAsAlt
         macosEditingShortcuts = appearance.macosEditingShortcuts
+        nd7_surface_set_ligatures(surface, appearance.ligatures)
         setBackgroundOpacity(appearance.backgroundOpacity, renderImmediately: false)
         overlayForeground = appearance.foreground
         overlayBackground = appearance.background
@@ -740,14 +806,37 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     // MARK: - Mouse input
 
+    public override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        if event.modifierFlags.contains(.command), let window {
+            let locInWin = window.mouseLocationOutsideOfEventStream
+            updateHoverLink(windowPoint: locInWin, commandHeld: true)
+        } else {
+            clearHoverLinkIfNeeded()
+        }
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        clearHoverLinkIfNeeded()
+    }
+
     public override func mouseDown(with event: NSEvent) {
         // The pane has no other way to learn it was clicked: the surface sits
         // over the whole pane, so the click stops here.
         delegate?.surfaceDidReceiveClick(self)
+        if event.modifierFlags.contains(.command) {
+            updateHoverLink(windowPoint: event.locationInWindow, commandHeld: true)
+            if let hit = hoveredLink {
+                delegate?.surface(self, didRequestOpenLink: hit.target, isFilePath: hit.isFilePath)
+                return
+            }
+        }
         sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Left)
     }
 
     public override func mouseDragged(with event: NSEvent) {
+        clearHoverLinkIfNeeded()
         sendMouse(event, action: Nd7MouseAction_Motion, button: Nd7MouseButton_Left)
     }
 
@@ -759,10 +848,30 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     public override func mouseMoved(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            updateHoverLink(windowPoint: event.locationInWindow, commandHeld: true)
+        } else {
+            clearHoverLinkIfNeeded()
+        }
         sendMouse(event, action: Nd7MouseAction_Motion, button: Nd7MouseButton_None)
     }
 
     public override func rightMouseDown(with event: NSEvent) {
+        delegate?.surfaceDidReceiveClick(self)
+        let capturesMouse = surface.map { nd7_surface_captures_mouse($0) } ?? false
+        if !capturesMouse || event.modifierFlags.contains(.shift) {
+            let link = detectLink(windowPoint: event.locationInWindow)
+            let localPoint = convert(event.locationInWindow, from: nil)
+            if let menu = delegate?.surface(
+                self,
+                contextMenuAt: localPoint,
+                linkTarget: link?.target,
+                isFilePath: link?.isFilePath ?? false
+            ) {
+                NSMenu.popUpContextMenu(menu, with: event, for: self)
+                return
+            }
+        }
         sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Right)
     }
 
@@ -796,7 +905,50 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         let point = pixelPoint(of: event)
         let mods = KeyMapping.modifiers(from: event.modifierFlags)
         if nd7_surface_scroll(surface, scrolled, mods, point.x, point.y) {
+            notifyScrollOffsetIfChanged()
             scheduleRender()
+        }
+    }
+
+    private func detectLink(
+        windowPoint: NSPoint
+    ) -> (target: String, isFilePath: Bool, vpRow: UInt16, startCol: UInt16, endCol: UInt16)? {
+        guard let surface else { return nil }
+        let local = convert(windowPoint, from: nil)
+        guard bounds.contains(local) else { return nil }
+        let scale = currentScale()
+        let xPx = Float(local.x * scale)
+        let yPx = Float((bounds.height - local.y) * scale)
+        let hit = nd7_surface_link_at_point(surface, xPx, yPx)
+        guard hit.kind != 0, let ptr = hit.utf8 else { return nil }
+        let target = String(
+            decoding: UnsafeBufferPointer(start: ptr, count: Int(hit.utf8_len)),
+            as: UTF8.self
+        )
+        nd7_bytes_free(ptr, hit.utf8_len)
+        return (target, hit.kind == 2, hit.vp_row, hit.start_col, hit.end_col)
+    }
+
+    private func updateHoverLink(windowPoint: NSPoint, commandHeld: Bool) {
+        guard commandHeld, let surface, let hit = detectLink(windowPoint: windowPoint) else {
+            clearHoverLinkIfNeeded()
+            return
+        }
+        hoveredLink = (hit.target, hit.isFilePath)
+        if nd7_surface_set_hover_link(surface, true, hit.vpRow, hit.startCol, hit.endCol) {
+            scheduleRender()
+        }
+        NSCursor.pointingHand.set()
+    }
+
+    private func clearHoverLinkIfNeeded() {
+        let hadHover = hoveredLink != nil
+        hoveredLink = nil
+        if let surface, nd7_surface_set_hover_link(surface, false, 0, 0, 0) {
+            scheduleRender()
+        }
+        if hadHover {
+            NSCursor.iBeam.set()
         }
     }
 
@@ -810,7 +962,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         addTrackingArea(
             NSTrackingArea(
                 rect: .zero,
-                options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
                 owner: self
             )
         )
@@ -995,8 +1147,17 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         UInt32(max(1, (points * scale).rounded()))
     }
 
+    public var cellPixelSize: (width: UInt16, height: UInt16)? {
+        guard grid.cell_width_px > 0, grid.cell_height_px > 0 else { return nil }
+        return (UInt16(clamping: grid.cell_width_px), UInt16(clamping: grid.cell_height_px))
+    }
+
     private func publish(_ newGrid: Nd7CellSize) {
-        guard newGrid.cols != grid.cols || newGrid.rows != grid.rows else { return }
+        guard newGrid.cols != grid.cols
+            || newGrid.rows != grid.rows
+            || newGrid.cell_width_px != grid.cell_width_px
+            || newGrid.cell_height_px != grid.cell_height_px
+        else { return }
         grid = newGrid
         delegate?.surface(self, didResizeGridToColumns: Int(newGrid.cols), rows: Int(newGrid.rows))
     }

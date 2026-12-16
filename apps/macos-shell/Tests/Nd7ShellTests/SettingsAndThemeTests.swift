@@ -183,4 +183,81 @@ struct SettingsAndThemeTests {
         #expect(filterSettingsSections(query: "palette") == [.themes])
         #expect(filterSettingsSections(query: "shortcuts") == [.shortcuts])
     }
+
+    @Test func configuresAllShortcutsUnbindsWithNoneAndRoundTripsTOML() throws {
+        // Extended key parsing & display formatting
+        let ctrlTab = try #require(parseKeybinding("ctrl+tab"))
+        #expect(ctrlTab.keyEquivalent == "\t")
+        #expect(ctrlTab.modifiers == [.control])
+        #expect(formatShortcutDisplay("ctrl+tab") == "⌃⇥")
+        #expect(formatShortcutDisplay("cmd+f5") == "⌘F5")
+        #expect(formatShortcutDisplay("cmd+backspace") == "⌘⌫")
+        #expect(formatShortcutDisplay("none") == "")
+        #expect(parseKeybinding("none") == nil)
+
+        // Parse comprehensive [keybindings] including newly configurable commands & aliases
+        let toml = """
+        [keybindings]
+        new_session = "cmd+shift+s"
+        rename_session = "opt+cmd+r"
+        next_window = "cmd+]"
+        previous_window = "cmd+["
+        focus_left = "opt+h"
+        toggle_fullscreen = "cmd+return"
+        hide_app = "none"
+        open_settings = "cmd+;"
+        clear_terminal = "cmd+shift+k"
+        """
+        let parsed = AimConfig.parse(toml)
+        #expect(parsed.succeeded)
+        #expect(parsed.warnings.isEmpty)
+        #expect(parsed.config.keybindings.effectiveShortcut(for: "new_session") == "cmd+shift+s")
+        #expect(parsed.config.keybindings.effectiveShortcut(for: "open_config") == "cmd+;")
+        #expect(parsed.config.keybindings.effectiveShortcut(for: "hide_app") == "")
+        #expect(parsed.config.keybindings.effectiveShortcut(for: "next_window") == "cmd+]")
+
+        // Verify buildMainMenu honors overrides and unbinds "none"
+        let menu = buildMainMenu(keybindings: parsed.config.keybindings)
+        let items = menu.items.compactMap(\.submenu).flatMap(\.items)
+        #expect(items.contains {
+            $0.action == #selector(MainWindowController.newSessionAction(_:))
+                && $0.keyEquivalent == "s"
+                && $0.keyEquivalentModifierMask == [.command, .shift]
+        })
+        #expect(items.contains {
+            $0.action == #selector(MainWindowController.nextWindowAction(_:))
+                && $0.keyEquivalent == "]"
+                && $0.keyEquivalentModifierMask == [.command]
+        })
+        #expect(items.contains {
+            $0.action == #selector(MainWindowController.focusLeftAction(_:))
+                && $0.keyEquivalent == "h"
+                && $0.keyEquivalentModifierMask == [.option]
+        })
+        #expect(items.contains {
+            $0.action == #selector(NSApplication.hide(_:))
+                && $0.keyEquivalent == ""
+                && $0.keyEquivalentModifierMask == []
+        })
+        #expect(items.contains {
+            $0.action == #selector(MainWindowController.clearTerminalAction(_:))
+                && $0.keyEquivalent == "k"
+                && $0.keyEquivalentModifierMask == [.command, .shift]
+        })
+
+        // Round-trip through updatingTOML and verify removing an override deletes the TOML key
+        let written = AimConfig.updatingTOML(AimConfig.defaultTemplate, with: parsed.config)
+        let reparsed = AimConfig.parse(written)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(reparsed.config.keybindings == parsed.config.keybindings)
+
+        var resetConfig = reparsed.config
+        resetConfig.keybindings["next_window"] = nil
+        let afterReset = AimConfig.updatingTOML(written, with: resetConfig)
+        let reparsedReset = AimConfig.parse(afterReset)
+        #expect(reparsedReset.succeeded)
+        #expect(reparsedReset.config.keybindings["next_window"] == nil)
+        #expect(reparsedReset.config.keybindings["new_session"] == "cmd+shift+s")
+    }
 }

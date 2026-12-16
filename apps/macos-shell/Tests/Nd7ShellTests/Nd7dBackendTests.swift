@@ -163,10 +163,10 @@ struct Nd7dWireTests {
 
     @Test func buildsLaunchdPlistsWithInteractiveAndAbandonProcessGroup() throws {
         let runDir = URL(fileURLWithPath: "/tmp/aim-test-run", isDirectory: true)
-        let daemonURL = URL(fileURLWithPath: "/Applications/Aim.app/Contents/MacOS/nd7d")
+        let daemonURL = URL(fileURLWithPath: "/Applications/Aim.app/Contents/MacOS/aimd")
         let label = Nd7dLocator.launchdLabel(for: runDir)
-        #expect(label.hasPrefix("dev.nd7.nd7d."))
-        #expect(label.count == "dev.nd7.nd7d.".count + 16)
+        #expect(label.hasPrefix("dev.nd7.aimd."))
+        #expect(label.count == "dev.nd7.aimd.".count + 16)
         // Trailing slash normalization yields the exact same deterministic label.
         #expect(label == Nd7dLocator.launchdLabel(for: URL(fileURLWithPath: "/tmp/aim-test-run/")))
 
@@ -184,7 +184,13 @@ struct Nd7dWireTests {
         #expect(args == [daemonURL.path, "--run-dir", runDir.path])
         let env = try #require(plist["EnvironmentVariables"] as? [String: String])
         #expect(env["ND7_RUN_DIR"] == runDir.path)
-        #expect(env["PATH"]?.hasPrefix("/Applications/Aim.app/Contents/MacOS:") == true)
+        let hasResourcesBin = FileManager.default.fileExists(
+            atPath: "/Applications/Aim.app/Contents/Resources/bin"
+        )
+        let expectedPrefix = hasResourcesBin
+            ? "/Applications/Aim.app/Contents/Resources/bin:"
+            : "/Applications/Aim.app/Contents/MacOS:"
+        #expect(env["PATH"]?.hasPrefix(expectedPrefix) == true)
 
         // Menu bar label is clean for default runDir and hashed for isolated test runDirs.
         #expect(AimMenuBarLauncher.launchdLabel(for: Nd7dLocator.defaultRunDir()) == "dev.nd7.aim.menubar")
@@ -260,6 +266,46 @@ struct Nd7dWireTests {
         #expect(version.version == "0.1.0-canary.4")
         #expect(version.pid == 4242)
     }
+
+    @Test func classifiesInteractiveShellArgvAndAutoCloseExitPolicy() {
+        // Interactive shells vs one-shot command wrappers / direct launchers.
+        #expect(BlockProcessInfo.isInteractiveShellArgv(["/bin/zsh", "-l"]))
+        #expect(BlockProcessInfo.isInteractiveShellArgv(["/bin/bash"]))
+        #expect(BlockProcessInfo.isInteractiveShellArgv(["/opt/homebrew/bin/fish", "-il"]))
+        #expect(!BlockProcessInfo.isInteractiveShellArgv(["/bin/zsh", "-lc", "exec \"$@\"", "--", "claude"]))
+        #expect(!BlockProcessInfo.isInteractiveShellArgv(["/opt/homebrew/bin/fish", "-lc", "exec $argv", "--", "agy"]))
+        #expect(!BlockProcessInfo.isInteractiveShellArgv(["/bin/sh", "-c", "cargo test"]))
+        #expect(!BlockProcessInfo.isInteractiveShellArgv(["/bin/sh", "/tmp/script.sh"]))
+        #expect(!BlockProcessInfo.isInteractiveShellArgv(["/opt/homebrew/bin/claude"]))
+
+        // Interactive shell after user input closes on $? carry-over codes (1, 127, 130, 141, 143, 255).
+        #expect(shouldAutoCloseBlockOnExit(exitCode: 0, isShell: true, hadUserInput: false, closeOnCleanExit: true))
+        #expect(shouldAutoCloseBlockOnExit(exitCode: 130, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+        #expect(shouldAutoCloseBlockOnExit(exitCode: 1, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+        #expect(shouldAutoCloseBlockOnExit(exitCode: 127, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+        #expect(shouldAutoCloseBlockOnExit(exitCode: 141, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+        #expect(shouldAutoCloseBlockOnExit(exitCode: 143, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+        #expect(shouldAutoCloseBlockOnExit(exitCode: 255, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+
+        // Immediate startup failure (no user input) or fatal crash signals stay open.
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 1, isShell: true, hadUserInput: false, closeOnCleanExit: true))
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 255, isShell: true, hadUserInput: false, closeOnCleanExit: true))
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 130, isShell: true, hadUserInput: false, closeOnCleanExit: true))
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 137, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 139, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 134, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: -1, isShell: true, hadUserInput: true, closeOnCleanExit: true))
+
+        // Non-shell direct commands close on 0 or user ^C (130), stay open on crash/error codes.
+        #expect(shouldAutoCloseBlockOnExit(exitCode: 0, isShell: false, hadUserInput: false, closeOnCleanExit: true))
+        #expect(shouldAutoCloseBlockOnExit(exitCode: 130, isShell: false, hadUserInput: true, closeOnCleanExit: true))
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 1, isShell: false, hadUserInput: true, closeOnCleanExit: true))
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 2, isShell: false, hadUserInput: true, closeOnCleanExit: true))
+
+        // Respects disabled closeOnCleanExit setting unconditionally.
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 0, isShell: true, hadUserInput: true, closeOnCleanExit: false))
+        #expect(!shouldAutoCloseBlockOnExit(exitCode: 130, isShell: true, hadUserInput: true, closeOnCleanExit: false))
+    }
 }
 
 @MainActor
@@ -280,7 +326,7 @@ struct Nd7dIntegrationTests {
         let daemonBin = Nd7dLocator.findDaemonBinary(currentDirectoryURL: repoRoot)
         let resolvedBin = try #require(
             daemonBin,
-            "nd7d binary not found; run `cargo build -p nd7d --bin nd7d` before running integration tests"
+            "aimd binary not found; run `cargo build -p aimd --bin aimd` before running integration tests"
         )
 
         // Short path well under macOS 104-byte SUN_LEN.
@@ -302,12 +348,13 @@ struct Nd7dIntegrationTests {
         let version = try Nd7dLocator.ensureDaemonRunning(
             runDir: runDir,
             timeoutSeconds: 5.0,
-            environment: ProcessInfo.processInfo.environment.merging(["ND7D_BIN": resolvedBin.path]) { _, new in new }
+            environment: ProcessInfo.processInfo.environment.merging(["AIMD_BIN": resolvedBin.path]) { _, new in new }
         )
         #expect(version.pid > 0)
 
-        // 1. Connect first Nd7dBackend, create a sandboxed session, and verify live PTY I/O.
+        // 1. Connect first Nd7dBackend with shell sandboxing explicitly enabled, and verify live PTY I/O.
         let backend1 = try Nd7dBackend(runDir: runDir, shellPath: "/bin/sh", autostart: false)
+        backend1.sandboxConfig = AimConfig.Sandbox(enabled: true, sandboxShells: true)
         let sessionID = backend1.createSession(
             label: "F5-Test",
             workingDirectory: "/tmp",
@@ -410,7 +457,7 @@ struct Nd7dIntegrationTests {
         try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: resourcesBin, withIntermediateDirectories: true)
 
-        let daemonURL = macOSDir.appendingPathComponent("nd7d")
+        let daemonURL = macOSDir.appendingPathComponent("aimd")
         let computed = Nd7dLocator.daemonPathEnvironment(
             daemonURL: daemonURL,
             existingPath: "\(macOSDir.path):/usr/local/bin:/usr/bin:/bin"

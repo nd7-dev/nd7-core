@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 import Nd7CoreModel
 import Nd7TerminalSurface
@@ -10,6 +11,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
     case interface
     case themes
     case terminal
+    case sandbox
     case notifications
     case shortcuts
 
@@ -21,6 +23,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .interface: "Interface"
         case .themes: "Themes"
         case .terminal: "Terminal"
+        case .sandbox: "Sandbox & Agents"
         case .notifications: "Notifications"
         case .shortcuts: "Shortcuts"
         }
@@ -32,6 +35,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .interface: "macwindow"
         case .themes: "paintpalette.fill"
         case .terminal: "terminal.fill"
+        case .sandbox: "shield.lefthalf.filled"
         case .notifications: "bell.badge.fill"
         case .shortcuts: "command"
         }
@@ -43,6 +47,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .interface: .indigo
         case .themes: .purple
         case .terminal: .teal
+        case .sandbox: .green
         case .notifications: .red
         case .shortcuts: .orange
         }
@@ -54,6 +59,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .interface: "interface sidebar busy dots headers spacing chrome stats htop cpu ram memory heat temperature disk"
         case .themes: "themes colors palette dark light rex appearance"
         case .terminal: "terminal font typography size cursor block underline bar blink"
+        case .sandbox: "sandbox seatbelt shield agents launchers claude claudep agy antigravity codex opencode gemini env policy network ssh keychain workspace"
         case .notifications: "notifications alerts sound dock badge claude agent blocked done osc 9 777"
         case .shortcuts: "shortcuts keys keybindings split zoom switcher"
         }
@@ -198,13 +204,15 @@ private struct SettingsRootView: View {
                         ThemesSettingsPane(settings: settings)
                     case .terminal:
                         TerminalSettingsPane(settings: settings)
+                    case .sandbox:
+                        SandboxSettingsPane(settings: settings)
                     case .notifications:
                         NotificationsSettingsPane(
                             settings: settings,
                             onSendTest: onSendTestNotification
                         )
                     case .shortcuts:
-                        ShortcutsSettingsPane()
+                        ShortcutsSettingsPane(settings: settings)
                     }
                 }
                 .padding(.horizontal, 24)
@@ -261,7 +269,7 @@ private struct GeneralSettingsPane: View {
         SettingsCard(title: "Shell Lifecycle") {
             SettingsToggleRow(
                 title: "Close pane on clean exit",
-                subtitle: "Automatically close a pane when the shell exits with status 0 (exit / ⌃D). Non-zero exits stay open so errors remain readable.",
+                subtitle: "Automatically close a pane when an interactive shell exits (exit / ⌃D, even after a failed command or ^C) or a command exits with status 0. Crashed commands stay open so errors remain readable.",
                 isOn: $settings.closeOnCleanExit
             )
         }
@@ -303,7 +311,7 @@ private struct InterfaceSettingsPane: View {
             Divider().opacity(0.25)
             SettingsToggleRow(
                 title: "Show Aim menu bar icon",
-                subtitle: "Keep a lightweight menu bar companion showing live nd7d sessions even when Aim is quit ([menu_bar] enabled in config.toml).",
+                subtitle: "Keep a lightweight menu bar companion showing live aimd sessions even when Aim is quit ([menu_bar] enabled in config.toml).",
                 isOn: $settings.showMenuBarIcon
             )
             Divider().opacity(0.25)
@@ -636,6 +644,14 @@ private struct TerminalSettingsPane: View {
                     .labelsHidden()
             }
 
+            Divider().opacity(0.25)
+
+            SettingsToggleRow(
+                title: "Programming ligatures",
+                subtitle: "Render OpenType operator ligatures (-> != === <=) when supported by the selected font.",
+                isOn: $settings.fontLigatures
+            )
+
             VStack(alignment: .leading, spacing: 4) {
                 Text("~/nd7 main $ swift build && swift test")
                 Text("Build complete! (1.24 sec)")
@@ -729,50 +745,192 @@ private struct TerminalSettingsPane: View {
 }
 
 private struct ShortcutsSettingsPane: View {
-    private let entries: [(String, String)] = [
-        ("New Window", "⌘T"),
-        ("New Session", "⇧⌘N"),
-        ("Rename Session", "⇧⌘E"),
-        ("Split Right", "⌘D"),
-        ("Split Down", "⇧⌘D"),
-        ("Close Pane", "⌘W"),
-        ("Focus Neighboring Pane", "⌥⌘← / → / ↑ / ↓"),
-        ("Toggle Pane Zoom", "⇧⌘↩"),
-        ("Quick Actions", "⇧⌘P"),
-        ("Switch Window", "⌘K"),
-        ("Toggle Sidebar", "⌃⌘S"),
-        ("Bigger / Smaller / Reset Font", "⌘+ / ⌘- / ⌘0"),
-        ("Settings", "⌘,"),
-        ("Open config.toml", "⇧⌘,"),
-        ("Reload Config", "⇧⌘R"),
-        ("Enter Full Screen", "⌃⌘F"),
+    @Bindable var settings: AppSettings
+    @State private var filterText = ""
+    @State private var editingCommandID: String?
+    @State private var draftSpec = ""
+    @State private var validationError: String?
+
+    private static let categoryOrder: [String] = [
+        "Windows & Sessions",
+        "Panes & Splits",
+        "Navigation & Overlays",
+        "Edit & Terminal",
+        "Typography",
+        "Application",
     ]
 
+    private var filteredCatalog: [AimConfig.Keybindings.CommandSpec] {
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return AimConfig.Keybindings.catalog }
+        return AimConfig.Keybindings.catalog.filter {
+            $0.title.lowercased().contains(q)
+                || $0.id.lowercased().contains(q)
+                || $0.category.lowercased().contains(q)
+                || settings.keybindings.effectiveShortcut(for: $0.id).lowercased().contains(q)
+        }
+    }
+
     var body: some View {
-        SettingsCard(title: "Keyboard Shortcuts") {
-            ForEach(Array(entries.enumerated()), id: \.offset) { index, entry in
-                if index > 0 {
-                    Divider().opacity(0.22)
-                }
-                HStack {
-                    Text(entry.0)
-                        .font(.system(size: 13))
-                    Spacer()
-                    Text(entry.1)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+        SettingsCard(title: "Shortcut Configuration") {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(.primary.opacity(0.08), in: .rect(cornerRadius: 5))
+                    TextField("Filter shortcuts or config keys…", text: $filterText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(.primary.opacity(0.07), in: .rect(cornerRadius: 7, style: .continuous))
+
+                Button("Open config.toml…") {
+                    settings.openConfigInEditor()
+                }
+                .controlSize(.small)
+
+                Button("Reset All") {
+                    editingCommandID = nil
+                    validationError = nil
+                    settings.keybindings = AimConfig.Keybindings()
+                }
+                .controlSize(.small)
+                .disabled(settings.keybindings.overrides.isEmpty)
+            }
+            Text("All shortcuts live under [keybindings] in ~/.config/aim/config.toml. Click any shortcut to edit (e.g. cmd+shift+k, ctrl+tab, opt+h, or none to unbind).")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+
+        let grouped = Dictionary(grouping: filteredCatalog, by: \.category)
+        ForEach(Self.categoryOrder, id: \.self) { category in
+            if let specs = grouped[category], !specs.isEmpty {
+                SettingsCard(title: category) {
+                    ForEach(Array(specs.enumerated()), id: \.element.id) { index, spec in
+                        if index > 0 {
+                            Divider().opacity(0.22)
+                        }
+                        shortcutRow(for: spec)
+                    }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func shortcutRow(for spec: AimConfig.Keybindings.CommandSpec) -> some View {
+        let isEditing = editingCommandID == spec.id
+        let isCustomized = settings.keybindings[spec.id] != nil
+        let effective = settings.keybindings.effectiveShortcut(for: spec.id)
+        let display = effective.isEmpty ? "Unbound" : formatShortcutDisplay(effective)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(spec.title)
+                        .font(.system(size: 13, weight: .medium))
+                    Text(spec.id)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+
+                if isEditing {
+                    TextField("e.g. cmd+t or none", text: $draftSpec)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .frame(width: 155)
+                        .onSubmit { commitEdit(for: spec) }
+                    Button("Save") { commitEdit(for: spec) }
+                        .controlSize(.small)
+                    Button("Cancel") {
+                        editingCommandID = nil
+                        validationError = nil
+                    }
+                    .controlSize(.small)
+                } else {
+                    if isCustomized {
+                        Button("Reset") {
+                            settings.keybindings[spec.id] = nil
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        editingCommandID = spec.id
+                        draftSpec = settings.keybindings[spec.id] ?? spec.defaultShortcut
+                        validationError = nil
+                    } label: {
+                        Text(display)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(
+                                effective.isEmpty
+                                    ? Color.secondary.opacity(0.55)
+                                    : (isCustomized ? Color.accentColor : Color.secondary)
+                            )
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                isCustomized ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.08),
+                                in: .rect(cornerRadius: 5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to edit shortcut for \(spec.id)")
+                }
+            }
+
+            if isEditing, let validationError {
+                Text(validationError)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func commitEdit(for spec: AimConfig.Keybindings.CommandSpec) {
+        let trimmed = draftSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if spec.defaultShortcut.isEmpty {
+                settings.keybindings[spec.id] = nil
+            } else {
+                settings.keybindings[spec.id] = "none"
+            }
+            editingCommandID = nil
+            validationError = nil
+            return
+        }
+        if AimConfig.Keybindings.isUnboundSpec(trimmed) {
+            settings.keybindings[spec.id] = spec.defaultShortcut.isEmpty ? nil : "none"
+            editingCommandID = nil
+            validationError = nil
+            return
+        }
+        guard parseKeybinding(trimmed) != nil else {
+            validationError = "Invalid shortcut '\(trimmed)'. Use e.g. cmd+shift+k, ctrl+tab, opt+left, or none."
+            return
+        }
+        if trimmed.lowercased() == spec.defaultShortcut.lowercased() {
+            settings.keybindings[spec.id] = nil
+        } else {
+            settings.keybindings[spec.id] = trimmed
+        }
+        editingCommandID = nil
+        validationError = nil
     }
 }
 
 private struct NotificationsSettingsPane: View {
     @Bindable var settings: AppSettings
     let onSendTest: (@MainActor () -> Void)?
+    private let systemSounds = AimConfig.Notifications.availableSystemSounds()
+
+    private var soundControlsEnabled: Bool {
+        settings.notificationsEnabled && settings.notificationsSound
+    }
 
     var body: some View {
         SettingsCard(title: "System Notifications") {
@@ -781,14 +939,6 @@ private struct NotificationsSettingsPane: View {
                 subtitle: "Deliver native macOS Notification Center alerts ([notifications] enabled in config.toml). Clicking a notification jumps directly to that window and pane.",
                 isOn: $settings.notificationsEnabled
             )
-            Divider().opacity(0.25)
-            SettingsToggleRow(
-                title: "Play notification sound",
-                subtitle: "Use the default macOS alert chime when delivering notifications.",
-                isOn: $settings.notificationsSound
-            )
-            .disabled(!settings.notificationsEnabled)
-            .opacity(settings.notificationsEnabled ? 1.0 : 0.5)
             Divider().opacity(0.25)
             SettingsToggleRow(
                 title: "Show Dock badge",
@@ -807,10 +957,136 @@ private struct NotificationsSettingsPane: View {
             .opacity(settings.notificationsEnabled ? 1.0 : 0.5)
         }
 
+        SettingsCard(title: "Sound & Volume") {
+            SettingsToggleRow(
+                title: "Play notification sound",
+                subtitle: "Play a configurable chime when delivering notifications ([notifications] sound).",
+                isOn: $settings.notificationsSound
+            )
+            .disabled(!settings.notificationsEnabled)
+            .opacity(settings.notificationsEnabled ? 1.0 : 0.5)
+
+            Divider().opacity(0.25)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Volume")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Independent playback volume so alerts stay gentle ([notifications] sound_volume).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: settings.notificationsSoundVolume <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Slider(
+                    value: $settings.notificationsSoundVolume,
+                    in: 0.0...1.0,
+                    step: 0.05,
+                    onEditingChanged: { editing in
+                        if !editing && soundControlsEnabled {
+                            AimNotificationSoundPlayer.shared.play(
+                                name: settings.notificationsSoundName,
+                                volume: settings.notificationsSoundVolume
+                            )
+                        }
+                    }
+                )
+                .frame(width: 130)
+                Text("\(Int((settings.notificationsSoundVolume * 100).rounded()))%")
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(width: 40, alignment: .trailing)
+            }
+            .disabled(!soundControlsEnabled)
+            .opacity(soundControlsEnabled ? 1.0 : 0.5)
+
+            Divider().opacity(0.25)
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Default sound")
+                        .font(.system(size: 13, weight: .medium))
+                    Text(soundSubtitle(for: settings.notificationsSoundName))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                Picker("Default sound", selection: $settings.notificationsSoundName) {
+                    ForEach(systemSounds, id: \.self) { name in
+                        Text(name).tag(name)
+                    }
+                    if isCustomPath(settings.notificationsSoundName) {
+                        Divider()
+                        Text(customDisplayName(settings.notificationsSoundName))
+                            .tag(settings.notificationsSoundName)
+                    }
+                    Divider()
+                    Text("System Default").tag("default")
+                    Text("None (Silent)").tag("none")
+                }
+                .labelsHidden()
+                .frame(width: 145)
+                .onChange(of: settings.notificationsSoundName) { _, newValue in
+                    if soundControlsEnabled {
+                        AimNotificationSoundPlayer.shared.play(
+                            name: newValue,
+                            volume: settings.notificationsSoundVolume
+                        )
+                    }
+                }
+                Button {
+                    AimNotificationSoundPlayer.shared.play(
+                        name: settings.notificationsSoundName,
+                        volume: settings.notificationsSoundVolume
+                    )
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 10.5))
+                }
+                .help("Preview sound")
+                Button("File…") {
+                    chooseCustomSoundFile { path in
+                        settings.notificationsSoundName = path
+                        AimNotificationSoundPlayer.shared.play(
+                            name: path,
+                            volume: settings.notificationsSoundVolume
+                        )
+                    }
+                }
+                .controlSize(.small)
+                .help("Choose custom audio file (.aiff, .wav, .mp3, .m4a)")
+            }
+            .disabled(!soundControlsEnabled)
+            .opacity(soundControlsEnabled ? 1.0 : 0.5)
+
+            Divider().opacity(0.25)
+
+            overrideSoundRow(
+                title: "Agent waiting / approval sound",
+                subtitle: "Optional override for blocked & permission alerts ([notifications] sound_blocked).",
+                selection: $settings.notificationsSoundBlocked
+            )
+            .disabled(!soundControlsEnabled)
+            .opacity(soundControlsEnabled ? 1.0 : 0.5)
+
+            Divider().opacity(0.25)
+
+            overrideSoundRow(
+                title: "Agent finished sound",
+                subtitle: "Optional override when an agent completes a task ([notifications] sound_done).",
+                selection: $settings.notificationsSoundDone
+            )
+            .disabled(!soundControlsEnabled)
+            .opacity(soundControlsEnabled ? 1.0 : 0.5)
+        }
+
         SettingsCard(title: "Triggers") {
             SettingsToggleRow(
                 title: "Agent waiting for input or approval",
-                subtitle: "Notify when Claude Code, Codex, or another hooked agent enters the blocked state.",
+                subtitle: "Notify when Antigravity, Claude Code, Codex, or another hooked agent enters the blocked state.",
                 isOn: $settings.notificationsOnBlocked
             )
             Divider().opacity(0.25)
@@ -835,7 +1111,7 @@ private struct NotificationsSettingsPane: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Send a test notification")
                             .font(.system(size: 13, weight: .medium))
-                        Text("Prompts for macOS Notification permission if needed and delivers a sample banner.")
+                        Text("Prompts for macOS Notification permission if needed and delivers a sample banner at your chosen sound & volume.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
@@ -845,6 +1121,91 @@ private struct NotificationsSettingsPane: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func overrideSoundRow(
+        title: String,
+        subtitle: String,
+        selection: Binding<String?>
+    ) -> some View {
+        let stringBinding = Binding<String>(
+            get: { selection.wrappedValue ?? "" },
+            set: { newVal in
+                let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                selection.wrappedValue = trimmed.isEmpty ? nil : trimmed
+                if soundControlsEnabled {
+                    let effective = trimmed.isEmpty ? settings.notificationsSoundName : trimmed
+                    AimNotificationSoundPlayer.shared.play(
+                        name: effective,
+                        volume: settings.notificationsSoundVolume
+                    )
+                }
+            }
+        )
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Picker(title, selection: stringBinding) {
+                Text("Same as Default").tag("")
+                Divider()
+                ForEach(systemSounds, id: \.self) { name in
+                    Text(name).tag(name)
+                }
+                if let current = selection.wrappedValue, isCustomPath(current) {
+                    Divider()
+                    Text(customDisplayName(current)).tag(current)
+                }
+                Divider()
+                Text("None (Silent)").tag("none")
+            }
+            .labelsHidden()
+            .frame(width: 145)
+            Button {
+                let effective = selection.wrappedValue ?? settings.notificationsSoundName
+                AimNotificationSoundPlayer.shared.play(
+                    name: effective,
+                    volume: settings.notificationsSoundVolume
+                )
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 10.5))
+            }
+            .help("Preview sound")
+        }
+    }
+
+    private func isCustomPath(_ name: String) -> Bool {
+        name.hasPrefix("/") || name.hasPrefix("~/")
+    }
+
+    private func customDisplayName(_ path: String) -> String {
+        URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    private func soundSubtitle(for name: String) -> String {
+        if isCustomPath(name) {
+            return abbreviateHomePath(name)
+        }
+        return "macOS system sound or custom audio file ([notifications] sound_name)."
+    }
+
+    private func chooseCustomSoundFile(onPicked: @escaping (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Notification Sound"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.audio]
+        if panel.runModal() == .OK, let url = panel.url {
+            onPicked(abbreviateHomePath(url.path))
         }
     }
 }
@@ -891,5 +1252,559 @@ private struct SettingsToggleRow: View {
                 .toggleStyle(.switch)
                 .labelsHidden()
         }
+    }
+}
+
+private struct SandboxSettingsPane: View {
+    @Bindable var settings: AppSettings
+    @State private var newAllowPath = ""
+    @State private var newDenyPath = ""
+    @State private var newWorkspacePath = ""
+    @State private var newWorkspaceSandboxed = true
+    @State private var expandedLauncherID: String?
+    @State private var envDrafts: [String: String] = [:]
+
+    private static let agentRows: [(key: String, title: String, icon: ProgramKind)] = [
+        ("antigravity", "Antigravity (agy)", .antigravity),
+        ("claude", "Claude Code", .claude),
+        ("codex", "Codex", .codex),
+        ("opencode", "OpenCode", .opencode),
+        ("gemini", "Gemini", .gemini),
+    ]
+
+    private static let launcherIconChoices: [(label: String, kind: ProgramKind)] = [
+        ("Antigravity", .antigravity),
+        ("Claude Code", .claude),
+        ("Codex", .codex),
+        ("OpenCode", .opencode),
+        ("Gemini", .gemini),
+        ("Shell", .shell),
+        ("Neovim", .neovim),
+        ("Python", .python),
+        ("Node", .node),
+        ("Rust", .rust),
+        ("Go", .go),
+        ("SSH", .ssh),
+        ("Docker", .docker),
+    ]
+
+    var body: some View {
+        SettingsCard(title: "Default Sandbox Behavior") {
+            SettingsToggleRow(
+                title: "Enable Seatbelt sandbox by default",
+                subtitle: "When off (recommended), interactive shells and tools that nest Seatbelt (brew, swift build, Xcode) run natively. You can still launch sandboxed agent panes from the + menu or respawn any pane sandboxed.",
+                isOn: Binding(
+                    get: { settings.sandboxConfig.enabled },
+                    set: { settings.sandboxConfig.enabled = $0 }
+                )
+            )
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Sandbox interactive shells",
+                subtitle: "Wrap new zsh/bash/fish panes in Seatbelt ([sandbox] sandbox_shells).",
+                isOn: Binding(
+                    get: { settings.sandboxConfig.sandboxShells },
+                    set: { settings.sandboxConfig.sandboxShells = $0 }
+                )
+            )
+            .disabled(!settings.sandboxConfig.enabled)
+            .opacity(settings.sandboxConfig.enabled ? 1.0 : 0.5)
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Sandbox agents by default",
+                subtitle: "Default policy for agents without an explicit per-agent or launcher override ([sandbox] sandbox_agents).",
+                isOn: Binding(
+                    get: { settings.sandboxConfig.sandboxAgents },
+                    set: { settings.sandboxConfig.sandboxAgents = $0 }
+                )
+            )
+            .disabled(!settings.sandboxConfig.enabled)
+            .opacity(settings.sandboxConfig.enabled ? 1.0 : 0.5)
+            Divider().opacity(0.25)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pane header sandbox chip")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Also detects live child processes running in a Seatbelt sandbox (e.g. nd7 run claude or agy's sandbox).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker(
+                    "Pane header sandbox chip",
+                    selection: Binding(
+                        get: { settings.sandboxConfig.badgeMode },
+                        set: { settings.sandboxConfig.badgeMode = $0 }
+                    )
+                ) {
+                    ForEach(AimConfig.Sandbox.BadgeMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 175)
+            }
+        }
+
+        SettingsCard(title: "Per-Agent Sandbox Defaults") {
+            ForEach(Array(Self.agentRows.enumerated()), id: \.element.key) { index, row in
+                if index > 0 {
+                    Divider().opacity(0.22)
+                }
+                HStack(spacing: 10) {
+                    ProgramIconView(program: row.icon, size: 18, darkMode: settings.theme.isDark)
+                    Text(row.title)
+                        .font(.system(size: 13, weight: .medium))
+                    Spacer()
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { settings.sandboxConfig.agents[row.key] ?? settings.sandboxConfig.sandboxAgents },
+                            set: { settings.sandboxConfig.agents[row.key] = $0 }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                }
+            }
+        }
+        .disabled(!settings.sandboxConfig.enabled)
+        .opacity(settings.sandboxConfig.enabled ? 1.0 : 0.5)
+
+        SettingsCard(title: "Sandbox Policy (When Sandboxed)") {
+            SettingsToggleRow(
+                title: "Allow outbound network",
+                subtitle: "Permit outbound TCP/UDP connections inside sandboxed panes ([sandbox.policy] allow_network).",
+                isOn: Binding(
+                    get: { settings.sandboxConfig.policy.allowNetwork },
+                    set: { settings.sandboxConfig.policy.allowNetwork = $0 }
+                )
+            )
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Allow ssh-agent forwarding",
+                subtitle: "Keep SSH_AUTH_SOCK available for git push/pull inside sandboxed panes ([sandbox.policy] allow_ssh_agent).",
+                isOn: Binding(
+                    get: { settings.sandboxConfig.policy.allowSSHAgent },
+                    set: { settings.sandboxConfig.policy.allowSSHAgent = $0 }
+                )
+            )
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Allow macOS Keychain access",
+                subtitle: "Allow sandboxed tools to read credentials from Keychain ([sandbox.policy] allow_keychain).",
+                isOn: Binding(
+                    get: { settings.sandboxConfig.policy.allowKeychain },
+                    set: { settings.sandboxConfig.policy.allowKeychain = $0 }
+                )
+            )
+            Divider().opacity(0.25)
+            pathListEditor(
+                title: "Extra writable paths",
+                subtitle: "Additional directories sandboxed panes may write to (e.g. ~/scratch, /tmp/shared).",
+                placeholder: "~/path/to/allow",
+                paths: Binding(
+                    get: { settings.sandboxConfig.policy.allowWritePaths },
+                    set: { settings.sandboxConfig.policy.allowWritePaths = $0 }
+                ),
+                draft: $newAllowPath
+            )
+            Divider().opacity(0.25)
+            pathListEditor(
+                title: "Extra protected paths (write-denied)",
+                subtitle: "Paths always write-denied inside sandboxed panes (in addition to ~/.nd7 and owner.sock).",
+                placeholder: "~/.aws",
+                paths: Binding(
+                    get: { settings.sandboxConfig.policy.denyWritePaths },
+                    set: { settings.sandboxConfig.policy.denyWritePaths = $0 }
+                ),
+                draft: $newDenyPath
+            )
+        }
+
+        SettingsCard(title: "Per-Workspace Rules") {
+            Text("Override sandboxing for specific directory prefixes ([sandbox.workspaces]). Longest matching path wins.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            let sortedWorkspaces = settings.sandboxConfig.workspaces.keys.sorted()
+            if !sortedWorkspaces.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(sortedWorkspaces, id: \.self) { path in
+                        HStack(spacing: 8) {
+                            Text(path)
+                                .font(.system(size: 12, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Toggle(
+                                "Sandboxed",
+                                isOn: Binding(
+                                    get: { settings.sandboxConfig.workspaces[path] ?? false },
+                                    set: { settings.sandboxConfig.workspaces[path] = $0 }
+                                )
+                            )
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            Button {
+                                settings.sandboxConfig.workspaces.removeValue(forKey: path)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(.primary.opacity(0.045), in: .rect(cornerRadius: 6, style: .continuous))
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("~/code/untrusted", text: $newWorkspacePath)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                Toggle("Sandboxed", isOn: $newWorkspaceSandboxed)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12))
+                Button("Add") {
+                    let trimmed = newWorkspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    settings.sandboxConfig.workspaces[trimmed] = newWorkspaceSandboxed
+                    newWorkspacePath = ""
+                }
+                .disabled(newWorkspacePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+
+        SettingsCard(title: "Agent Launchers (+ Menu)") {
+            Text("Profiles shown in the sidebar + New Window and New Session menus ([launchers.<id>] in config.toml). Define separate profiles such as claude and claudep with custom environment variables.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            ForEach(Array(settings.launchers.enumerated()), id: \.element.id) { index, launcher in
+                if index > 0 {
+                    Divider().opacity(0.22)
+                }
+                launcherRow(index: index, launcher: launcher)
+            }
+
+            Divider().opacity(0.22)
+            HStack {
+                Button {
+                    let nextNum = settings.launchers.count + 1
+                    let uniqueID = nextUniqueLauncherID(base: "agent\(nextNum)")
+                    let created = AimConfig.PaneLauncher(
+                        id: uniqueID,
+                        name: "Custom Agent",
+                        command: "claude",
+                        args: [],
+                        icon: .claude,
+                        sandboxed: true,
+                        env: [:]
+                    )
+                    settings.launchers.append(created)
+                    expandedLauncherID = created.id
+                } label: {
+                    Label("Add Launcher", systemImage: "plus")
+                }
+                Spacer()
+                Button("Reset Built-ins") {
+                    settings.launchers = AimConfig.PaneLauncher.builtInDefaults
+                    expandedLauncherID = nil
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pathListEditor(
+        title: String,
+        subtitle: String,
+        placeholder: String,
+        paths: Binding<[String]>,
+        draft: Binding<String>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+            Text(subtitle)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            if !paths.wrappedValue.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(paths.wrappedValue.enumerated()), id: \.offset) { idx, item in
+                        HStack {
+                            Text(item)
+                                .font(.system(size: 12, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button {
+                                paths.wrappedValue.remove(at: idx)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.primary.opacity(0.045), in: .rect(cornerRadius: 6, style: .continuous))
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField(placeholder, text: draft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                Button("Add") {
+                    let trimmed = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    if !paths.wrappedValue.contains(trimmed) {
+                        paths.wrappedValue.append(trimmed)
+                    }
+                    draft.wrappedValue = ""
+                }
+                .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func launcherRow(index: Int, launcher: AimConfig.PaneLauncher) -> some View {
+        let isExpanded = expandedLauncherID == launcher.id
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                ProgramIconView(program: launcher.icon, size: 18, darkMode: settings.theme.isDark)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(launcher.name)
+                            .font(.system(size: 13, weight: .medium))
+                        Text("[\(launcher.id)]")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 6) {
+                        Text(([launcher.command] + launcher.args).joined(separator: " "))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if !launcher.env.isEmpty {
+                            Text("· \(launcher.env.count) env")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Spacer()
+                if launcher.sandboxed {
+                    HStack(spacing: 3) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.system(size: 10))
+                        Text("sandboxed")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.green.opacity(0.14), in: .capsule)
+                }
+                Button(isExpanded ? "Done" : "Edit") {
+                    if isExpanded {
+                        envDrafts.removeValue(forKey: launcher.id)
+                        expandedLauncherID = nil
+                    } else {
+                        envDrafts[launcher.id] = formatEnv(launcher.env)
+                        expandedLauncherID = launcher.id
+                    }
+                }
+                .controlSize(.small)
+                Button {
+                    if expandedLauncherID == launcher.id {
+                        expandedLauncherID = nil
+                    }
+                    settings.launchers.remove(at: index)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Name")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            TextField("Claude Personal", text: launcherBinding(index, \.name))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12))
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Config ID")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            TextField("claudep", text: Binding(
+                                get: { settings.launchers[safe: index]?.id ?? launcher.id },
+                                set: { raw in
+                                    let sanitized = sanitizeLauncherID(raw)
+                                    guard !sanitized.isEmpty, settings.launchers.indices.contains(index) else { return }
+                                    let duplicate = settings.launchers.enumerated().contains { $0.offset != index && $0.element.id == sanitized }
+                                    guard !duplicate else { return }
+                                    let oldID = settings.launchers[index].id
+                                    settings.launchers[index].id = sanitized
+                                    if let draft = envDrafts.removeValue(forKey: oldID) {
+                                        envDrafts[sanitized] = draft
+                                    }
+                                    expandedLauncherID = sanitized
+                                }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Command")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            TextField("claude", text: launcherBinding(index, \.command))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Arguments (space-separated)")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            TextField(
+                                "--model sonnet",
+                                text: Binding(
+                                    get: { (settings.launchers[safe: index]?.args ?? []).joined(separator: " ") },
+                                    set: { raw in
+                                        guard settings.launchers.indices.contains(index) else { return }
+                                        settings.launchers[index].args = raw
+                                            .split(whereSeparator: \.isWhitespace)
+                                            .map(String.init)
+                                    }
+                                )
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        HStack(spacing: 6) {
+                            Text("Icon")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Picker("Icon", selection: launcherBinding(index, \.icon)) {
+                                ForEach(Self.launcherIconChoices, id: \.kind) { choice in
+                                    Text(choice.label).tag(choice.kind)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 135)
+                        }
+                        Spacer()
+                        Toggle("Start Sandboxed", isOn: launcherBinding(index, \.sandboxed))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .font(.system(size: 12))
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Environment variables (one KEY=VALUE per line, ~ expands to home)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        TextEditor(text: envTextBinding(index: index))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .frame(minHeight: 54, maxHeight: 96)
+                            .scrollContentBackground(.hidden)
+                            .padding(6)
+                            .background(.primary.opacity(0.05), in: .rect(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(.primary.opacity(0.12), lineWidth: 1)
+                            )
+                    }
+                }
+                .padding(10)
+                .background(.primary.opacity(0.035), in: .rect(cornerRadius: 8, style: .continuous))
+            }
+        }
+    }
+
+    private func launcherBinding<T>(
+        _ index: Int,
+        _ keyPath: WritableKeyPath<AimConfig.PaneLauncher, T>
+    ) -> Binding<T> {
+        Binding(
+            get: { settings.launchers[index][keyPath: keyPath] },
+            set: { newValue in
+                guard settings.launchers.indices.contains(index) else { return }
+                settings.launchers[index][keyPath: keyPath] = newValue
+            }
+        )
+    }
+
+    private func formatEnv(_ env: [String: String]) -> String {
+        env.keys.sorted().map { "\($0)=\(env[$0] ?? "")" }.joined(separator: "\n")
+    }
+
+    private func envTextBinding(index: Int) -> Binding<String> {
+        Binding(
+            get: {
+                guard let launcher = settings.launchers[safe: index] else { return "" }
+                return envDrafts[launcher.id] ?? formatEnv(launcher.env)
+            },
+            set: { text in
+                guard settings.launchers.indices.contains(index) else { return }
+                let id = settings.launchers[index].id
+                envDrafts[id] = text
+                var parsed: [String: String] = [:]
+                for rawLine in text.split(whereSeparator: \.isNewline) {
+                    let line = rawLine.trimmingCharacters(in: .whitespaces)
+                    guard !line.isEmpty, !line.hasPrefix("#"),
+                          let eq = line.firstIndex(of: "=")
+                    else { continue }
+                    let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+                    let value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                    if !key.isEmpty {
+                        parsed[key] = value
+                    }
+                }
+                settings.launchers[index].env = parsed
+            }
+        )
+    }
+
+    private func sanitizeLauncherID(_ raw: String) -> String {
+        let lower = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(lower.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
+    }
+
+    private func nextUniqueLauncherID(base: String) -> String {
+        let existing = Set(settings.launchers.map(\.id))
+        if !existing.contains(base) { return base }
+        var n = 2
+        while existing.contains("\(base)_\(n)") { n += 1 }
+        return "\(base)_\(n)"
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }

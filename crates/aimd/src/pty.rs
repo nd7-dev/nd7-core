@@ -2,6 +2,7 @@
 //! state, and zero-copy `Bytes` output fan-out for a single block.
 
 use std::{
+    collections::BTreeMap,
     ffi::c_int,
     fs::File,
     io::{self, Write},
@@ -20,9 +21,10 @@ use std::{
 
 use bytes::Bytes;
 use nd7_core::agent_config;
+use nd7_core::policy::SandboxPolicyOverrides;
 use nd7_proto::{id::BlockId, layout::AgentAttentionState, methods::CaptureFormat};
 use nd7term::{
-    Config as TermConfig, Event as TermEvent, EventCollector, Terminal,
+    Config as TermConfig, Event as TermEvent, EventCollector, Mode, Rgb, Terminal,
     formatter::{Format, FormatterOptions, extras, format_terminal},
     grid::{ColorScheme, DeviceAttributes, ProgramStatusReport, ProgramStatusState},
     osc::ProgressState,
@@ -44,6 +46,13 @@ const PTY_READ_BUF_BYTES: usize = 64 * 1024;
 /// Broadcast channel capacity (number of batched chunks per attached subscriber).
 const OUTPUT_CHANNEL_CAP: usize = 2048;
 
+/// Default Aim Dark terminal colors so OSC 10/11/12 queries from TUIs
+/// (Claude Code, Neovim, Codex, bat, delta) answer immediately with real RGB
+/// values instead of timing out (matching Ghostty 1.4.0).
+const DEFAULT_BG: Rgb = Rgb::new(0x0D, 0x0E, 0x10);
+const DEFAULT_FG: Rgb = Rgb::new(0xF2, 0xF2, 0xEE);
+const DEFAULT_CURSOR: Rgb = Rgb::new(0x24, 0xA1, 0x48);
+
 /// Prefix prepended to mid-session resync `0x04` VT snapshots (`RIS` + `CSI 3 J`)
 /// so attached clients reset modes/screen/cursor and clear scrollback before replaying.
 pub const VT_RESYNC_RESET_PREFIX: &[u8] = b"\x1bc\x1b[3J";
@@ -51,6 +60,21 @@ pub const VT_RESYNC_RESET_PREFIX: &[u8] = b"\x1bc\x1b[3J";
 struct TerminalState {
     terminal: Terminal,
     output_seq: u64,
+    cell_width_px: u32,
+    cell_height_px: u32,
+}
+
+fn new_daemon_terminal(cols: u16, rows: u16) -> Terminal {
+    let mut term = Terminal::new(TermConfig::new(cols, rows));
+    // Match Ghostty 1.4.0 and nd7-render: enable DEC mode 2027 (grapheme
+    // clustering) as the reset default so ZWJ emoji and combining clusters
+    // agree across aimd, nd7-render, and DECRQM `?2027$p`.
+    term.set_mode_default(Mode::GraphemeCluster, true);
+    term.set_scrollback_max_lines(Some(DEFAULT_SCROLLBACK_LINES));
+    term.set_default_background(Some(DEFAULT_BG));
+    term.set_default_foreground(Some(DEFAULT_FG));
+    term.set_default_cursor(Some(DEFAULT_CURSOR));
+    term
 }
 
 /// Live exit state published to `block.wait` waiters.
@@ -68,6 +92,8 @@ pub struct SpawnSpec {
     pub cols: u16,
     pub rows: u16,
     pub sandboxed: bool,
+    pub sandbox_policy: SandboxPolicyOverrides,
+    pub env: BTreeMap<String, String>,
     pub home: PathBuf,
     pub run_dir: PathBuf,
     pub owner_sock: PathBuf,
@@ -132,7 +158,7 @@ impl BlockRuntime {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "Aim")
-            .env_remove("TERM_PROGRAM_VERSION")
+            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
             .env_remove("REX_BLOCK")
             .env_remove("REX_SESSION")
             .env_remove("REX_WINDOW")
@@ -143,8 +169,32 @@ impl BlockRuntime {
             .env("ND7_ONCE_DIR", &once_dir)
             .env("ND7_TOKEN", &spec.token);
 
+        // Apply per-launcher custom environment variables (e.g., `CLAUDE_CONFIG_DIR`),
+        // never allowing overrides of daemon-owned `ND7_*` control variables.
+        for (key, value) in &spec.env {
+            let trimmed = key.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("ND7_")
+                || trimmed.contains('=')
+                || trimmed.contains('\0')
+                || value.contains('\0')
+            {
+                continue;
+            }
+            cmd.env(trimmed, value);
+        }
+
+        if spec.sandboxed {
+            // macOS Seatbelt does not allow nested `sandbox-exec`; tell Homebrew
+            // not to nest its own Seatbelt call if invoked inside a sandboxed pane.
+            cmd.env("HOMEBREW_NO_SANDBOX", "1");
+            if !spec.sandbox_policy.allow_ssh_agent {
+                cmd.env_remove("SSH_AUTH_SOCK");
+            }
+        }
+
         // Strip non-interactive pager/editor overrides inherited when `Aim.app`
-        // or `nd7d` was launched from an agent/scripted shell so interactive
+        // or `aimd` was launched from an agent/scripted shell so interactive
         // commands like `git log` use the user's real pager (`delta` / `less`).
         if std::env::var("PAGER").ok().as_deref() == Some("cat") {
             cmd.env_remove("PAGER");
@@ -186,11 +236,12 @@ impl BlockRuntime {
         let master_read_fd = dup_cloexec(master_raw)?;
         let master_write_file = File::from(master_fd);
 
-        let mut term = Terminal::new(TermConfig::new(cols, rows));
-        term.set_scrollback_max_lines(Some(DEFAULT_SCROLLBACK_LINES));
+        let term = new_daemon_terminal(cols, rows);
         let terminal = Arc::new(Mutex::new(TerminalState {
             terminal: term,
             output_seq: 0,
+            cell_width_px: 0,
+            cell_height_px: 0,
         }));
         let title = Arc::new(Mutex::new(None));
 
@@ -207,7 +258,7 @@ impl BlockRuntime {
         // Thread 1: wait for root child process exit.
         let exit_slot_waiter = Arc::clone(&exit_code_slot);
         thread::Builder::new()
-            .name(format!("nd7d-wait-{pid}"))
+            .name(format!("aimd-wait-{pid}"))
             .spawn(move || {
                 let code = match child.wait() {
                     Ok(status) => status
@@ -228,7 +279,7 @@ impl BlockRuntime {
         let reply_fd = dup_cloexec(master_raw)?;
         let block_id = spec.block_id;
         thread::Builder::new()
-            .name(format!("nd7d-pty-{pid}"))
+            .name(format!("aimd-pty-{pid}"))
             .spawn(move || {
                 pty_reader_loop(
                     block_id,
@@ -378,6 +429,10 @@ impl BlockRuntime {
             return Err(io::Error::last_os_error());
         }
         let mut state = self.terminal.lock().expect("terminal lock poisoned");
+        if let Some((cw, ch)) = cell_px {
+            state.cell_width_px = cw;
+            state.cell_height_px = ch;
+        }
         let _ = state.terminal.resize(cols, rows, cell_px);
         Ok(())
     }
@@ -467,22 +522,30 @@ impl Drop for BlockRuntime {
 /// Builds the daemon's authoritative `EventCollector` for answering VT queries
 /// (`DSR`, `DA1`/`DA2`, `XTVERSION`, `CSI ? u`, color scheme, size) once on the
 /// server side so attached GUI clients never emit duplicate answerback.
-fn daemon_event_collector(cols: u16, rows: u16) -> EventCollector {
+fn daemon_event_collector(
+    cols: u16,
+    rows: u16,
+    cell_width: u32,
+    cell_height: u32,
+) -> EventCollector {
     let mut collector = EventCollector::new();
-    collector.device_attributes = Some(DeviceAttributes::default());
-    collector.xtversion = Some(format!("nd7d {}", env!("CARGO_PKG_VERSION")));
+    collector.device_attributes = Some(DeviceAttributes {
+        primary_features: vec![22, 52], // ANSI color + OSC 52 clipboard (Ghostty 1.4.0 parity)
+        ..DeviceAttributes::default()
+    });
+    collector.xtversion = Some(format!("aimd {}", env!("CARGO_PKG_VERSION")));
     collector.color_scheme = Some(ColorScheme::Dark);
     collector.size = Some(SizeReportSize {
         rows,
         columns: cols,
-        cell_width: 0,
-        cell_height: 0,
+        cell_width,
+        cell_height,
     });
     collector
 }
 
 /// Maps an `OSC 7501` [`ProgramStatusReport`] (emitted by `agy` and other
-/// status-aware TUIs) into `nd7d`'s 5-state [`AgentAttentionState`] and an
+/// status-aware TUIs) into `aimd`'s 5-state [`AgentAttentionState`] and an
 /// optional normalized agent name.
 fn map_program_status(report: &ProgramStatusReport) -> (AgentAttentionState, Option<String>) {
     let state = match report.state {
@@ -555,6 +618,8 @@ fn pty_reader_loop(
             let mut collector = daemon_event_collector(
                 state.terminal.cols(),
                 state.terminal.rows(),
+                state.cell_width_px,
+                state.cell_height_px,
             );
             state.terminal.feed_with_effects(&chunk, &mut collector);
             for ev in collector.take_events() {
@@ -744,11 +809,12 @@ fn build_command(program: &str, spec: &SpawnSpec) -> io::Result<(Command, String
         .nd7_exec_bin
         .as_deref()
         .map(nd7_core::policy::canonical_or_join);
-    let profile = nd7_core::policy::render_block_profile_for_daemon(
+    let profile = nd7_core::policy::render_block_profile_with_overrides(
         &nd7_dir,
         &owner_sock,
         &run_dir,
         nd7_exec.as_deref(),
+        &spec.sandbox_policy,
     );
     let hash = nd7_core::policy::profile_hash(&profile);
     Ok((
@@ -896,7 +962,7 @@ mod tests {
 
     #[test]
     fn resolves_claude_argv_with_agent_flags() {
-        let dir = std::env::temp_dir().join(format!("nd7d-pty-agent-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aimd-pty-agent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -911,10 +977,12 @@ mod tests {
             cols: 80,
             rows: 24,
             sandboxed: true,
+            sandbox_policy: SandboxPolicyOverrides::default(),
+            env: BTreeMap::new(),
             home: dir.clone(),
             run_dir: dir.clone(),
             owner_sock: dir.join("owner.sock"),
-            block_sock: dir.join("nd7d.sock"),
+            block_sock: dir.join("aimd.sock"),
             token: "00".repeat(32),
             nd7_bin: dir.join("nd7"),
             nd7_exec_bin: None,
@@ -929,10 +997,13 @@ mod tests {
     }
 
     #[test]
-    fn daemon_event_collector_answers_dsr_and_da1() {
-        let mut term = Terminal::new(TermConfig::new(80, 24));
-        let mut collector = daemon_event_collector(80, 24);
-        term.feed_with_effects(b"\x1b[6n\x1b[c", &mut collector);
+    fn daemon_event_collector_answers_dsr_da1_osc_colors_grapheme_and_xtwinops() {
+        let mut term = new_daemon_terminal(80, 24);
+        let mut collector = daemon_event_collector(80, 24, 16, 32);
+        term.feed_with_effects(
+            b"\x1b[6n\x1b[c\x1b[?2027$p\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b[14t\x1b[16t\x1b[18t",
+            &mut collector,
+        );
         let mut replied = Vec::new();
         for ev in collector.take_events() {
             if let TermEvent::WritePty(bytes) = ev {
@@ -941,13 +1012,30 @@ mod tests {
         }
         let s = String::from_utf8_lossy(&replied);
         assert!(s.contains("\x1b[1;1R"), "expected DSR CPR reply, got {s:?}");
-        assert!(s.contains("\x1b[?") && s.ends_with('c'), "expected DA1 reply, got {s:?}");
+        assert!(
+            s.contains("\x1b[?62;22;52c"),
+            "expected Ghostty-parity DA1 with OSC 52 feature (52), got {s:?}"
+        );
+        assert!(
+            s.contains("\x1b[?2027;1$y"),
+            "expected Mode 2027 grapheme clustering enabled by default, got {s:?}"
+        );
+        assert!(
+            s.contains("\x1b]10;rgb:") && s.contains("\x1b]11;rgb:") && s.contains("\x1b]12;rgb:"),
+            "expected OSC 10/11/12 dynamic color replies, got {s:?}"
+        );
+        assert!(
+            s.contains("\x1b[4;768;1280t")
+                && s.contains("\x1b[6;32;16t")
+                && s.contains("\x1b[8;24;80t"),
+            "expected XTWINOPS 14t/16t/18t replies with live pixel geometry, got {s:?}"
+        );
     }
 
     #[test]
     fn daemon_event_collector_answers_osc_7501_and_maps_program_status() {
-        let mut term = Terminal::new(TermConfig::new(80, 24));
-        let mut collector = daemon_event_collector(80, 24);
+        let mut term = new_daemon_terminal(80, 24);
+        let mut collector = daemon_event_collector(80, 24, 0, 0);
         term.feed_with_effects(
             b"\x1b]7501;?\x07\x1b]7501;state=blocked:kind=permission:app=agy\x07\x1b]7501;state=done\x07\x1b]7501;state=clear\x07",
             &mut collector,

@@ -53,8 +53,15 @@ public struct BlockGrant: Identifiable, Hashable, Sendable {
 
 /// What one block is allowed to reach (F2).
 public struct SandboxState: Hashable, Sendable {
-    /// False only for a block the owner started with `--no-sandbox`.
+    /// True when the block itself was launched inside `nd7d`'s Seatbelt sandbox.
     public var sandboxed: Bool
+
+    /// True when the live foreground process (or one of its ancestors inside an
+    /// unsandboxed shell, e.g. `nd7 run claude`) is currently Seatbelt-confined.
+    public var processSandboxed: Bool
+
+    /// True when either the block itself or its active foreground process is sandboxed.
+    public var isEffectivelySandboxed: Bool { sandboxed || processSandboxed }
 
     /// The directory the block's floor profile is built around.
     public var projectRoot: String
@@ -65,10 +72,12 @@ public struct SandboxState: Hashable, Sendable {
     public init(
         sandboxed: Bool,
         projectRoot: String,
+        processSandboxed: Bool = false,
         writableRoots: [WritableRoot] = [],
         blockGrants: [BlockGrant] = []
     ) {
         self.sandboxed = sandboxed
+        self.processSandboxed = processSandboxed
         self.projectRoot = projectRoot
         self.writableRoots = writableRoots
         self.blockGrants = blockGrants

@@ -22,7 +22,7 @@ use nd7term::{Config, Mode, RenderDirty, RenderState, Rgb, ScreenId, ScrollViewp
 use crate::context::RenderContext;
 use crate::font::{CellMetrics, FontEngine};
 use crate::gpu::GpuRenderer;
-use crate::scene::{CursorCell, Scene, cursor_cell};
+use crate::scene::{CursorCell, HighlightSpan, HoverUnderline, Scene, cursor_cell};
 
 /// Default modern dark terminal colors (overridable by OSC 10/11/12).
 const DEFAULT_BG: Rgb = Rgb::new(0x11, 0x13, 0x18);
@@ -93,6 +93,40 @@ pub struct FrameStats {
     pub atlas_glyphs: u32,
 }
 
+/// Kind of Cmd-clickable link detected under a cursor cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    Url = 1,
+    FilePath = 2,
+}
+
+/// A URL or file path detected under a terminal cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedLink {
+    pub target: String,
+    pub vp_row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub kind: LinkKind,
+}
+
+/// One scrollback/screen search match in absolute screen row coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchMatch {
+    abs_row: usize,
+    start_col: u16,
+    end_col: u16,
+}
+
+/// Summary returned by [`Surface::search_set_query`] and [`Surface::search_step`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchStatus {
+    /// Total number of matches across scrollback + active screen.
+    pub total: u32,
+    /// 1-based active match index (`0` when `total == 0`).
+    pub current: u32,
+}
+
 /// Embedder callbacks invoked synchronously during `feed`, `resize`, or input calls.
 pub trait SurfaceHost {
     /// Deliver encoded terminal input or VT query replies back to the PTY / socket.
@@ -147,7 +181,10 @@ impl Effects for HostEffects<'_> {
     }
 
     fn device_attributes(&mut self) -> Option<nd7term::grid::DeviceAttributes> {
-        Some(nd7term::grid::DeviceAttributes::default())
+        Some(nd7term::grid::DeviceAttributes {
+            primary_features: vec![22, 52],
+            ..nd7term::grid::DeviceAttributes::default()
+        })
     }
 
     fn color_scheme(&mut self) -> Option<ColorScheme> {
@@ -248,6 +285,11 @@ pub struct Surface {
     origin_instant: Instant,
     left_button_down: bool,
     stats: FrameStats,
+    search_query: String,
+    search_case_sensitive: bool,
+    search_matches: Vec<SearchMatch>,
+    search_active_index: Option<usize>,
+    hover_link: Option<HoverUnderline>,
 }
 
 impl Surface {
@@ -403,6 +445,11 @@ impl Surface {
             origin_instant: Instant::now(),
             left_button_down: false,
             stats: FrameStats::default(),
+            search_query: String::new(),
+            search_case_sensitive: false,
+            search_matches: Vec::new(),
+            search_active_index: None,
+            hover_link: None,
         };
         surface.sync_mouse_encoder_geometry();
         surface
@@ -570,6 +617,14 @@ impl Surface {
         self.apply_grid_resize()
     }
 
+    /// Enable or disable OpenType programming font ligatures (`calt`/`liga`) on
+    /// ASCII operator runs.
+    pub fn set_ligatures(&mut self, enabled: bool) {
+        if self.scene.set_ligatures(enabled) {
+            self.force_redraw = true;
+        }
+    }
+
     fn apply_grid_resize(&mut self) -> CellGridSize {
         let grid = compute_grid_size(self.width_px, self.height_px, self.padding_px, self.metrics);
         let size = SizeReportSize {
@@ -621,6 +676,9 @@ impl Surface {
                 self.focused,
                 self.padding_px,
             );
+            let highlights = self.visible_search_highlights();
+            self.scene
+                .apply_overlays(&highlights, self.hover_link, self.metrics, self.padding_px);
             drop(fonts);
             let t1 = Instant::now();
             self.stats.last_build_us = (t1 - t0).as_micros() as u64;
@@ -882,6 +940,266 @@ impl Surface {
         }
     }
 
+    /// Number of lines scrolled above the bottom of the primary screen (`0` when
+    /// pinned at the bottom or on the alternate screen).
+    pub fn scroll_lines_above_bottom(&self) -> usize {
+        if self.terminal.active_screen() == ScreenId::Alternate {
+            return 0;
+        }
+        let total = self.terminal.total_rows();
+        let rows = usize::from(self.terminal.rows());
+        let bottom_offset = total.saturating_sub(rows);
+        bottom_offset.saturating_sub(self.terminal.viewport_row_offset())
+    }
+
+    /// Snap the viewport back to the bottom of scrollback.
+    pub fn scroll_to_bottom(&mut self) {
+        self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        self.force_redraw = true;
+    }
+
+    /// Returns `true` when the active terminal program has enabled mouse reporting.
+    pub fn captures_mouse(&self) -> bool {
+        self.terminal.mouse_event_mode() != MouseEventMode::None
+    }
+
+    /// Searches scrollback + active screen for `query`, highlighting all visible
+    /// matches and scrolling to reveal the active match.
+    pub fn search_set_query(&mut self, query: &str, case_sensitive: bool) -> SearchStatus {
+        self.search_query = query.to_owned();
+        self.search_case_sensitive = case_sensitive;
+        self.search_matches.clear();
+        self.search_active_index = None;
+
+        if query.is_empty() {
+            self.force_redraw = true;
+            return SearchStatus::default();
+        }
+
+        let needle = if case_sensitive {
+            query.to_owned()
+        } else {
+            query.to_lowercase()
+        };
+        if needle.is_empty() {
+            self.force_redraw = true;
+            return SearchStatus::default();
+        }
+
+        let total_rows = self.terminal.total_rows();
+        let cols = self.terminal.cols();
+        if total_rows == 0 || cols == 0 {
+            self.force_redraw = true;
+            return SearchStatus::default();
+        }
+
+        let full_text = self.extract_plain_rows_text();
+        let needle_chars: Vec<char> = needle.chars().collect();
+        let needle_len = needle_chars.len();
+
+        for (abs_row, raw_line) in full_text.split('\n').enumerate() {
+            if abs_row >= total_rows {
+                break;
+            }
+            let line_chars: Vec<char> = if case_sensitive {
+                raw_line.chars().collect()
+            } else {
+                raw_line.to_lowercase().chars().collect()
+            };
+            if line_chars.len() < needle_len {
+                continue;
+            }
+            let mut idx = 0usize;
+            while idx + needle_len <= line_chars.len() {
+                if line_chars[idx..idx + needle_len] == needle_chars[..] {
+                    let start_col = (idx as u16).min(cols - 1);
+                    let end_col = ((idx + needle_len - 1) as u16).min(cols - 1);
+                    self.search_matches.push(SearchMatch {
+                        abs_row,
+                        start_col,
+                        end_col,
+                    });
+                    idx += needle_len.max(1);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
+        if self.search_matches.is_empty() {
+            self.force_redraw = true;
+            return SearchStatus::default();
+        }
+
+        // Prefer the last match visible in/before the current viewport (natural
+        // for terminal logs where the newest output is at the bottom).
+        let vp_end = self.terminal.viewport_row_offset() + usize::from(self.terminal.rows());
+        let picked = self
+            .search_matches
+            .iter()
+            .rposition(|m| m.abs_row < vp_end)
+            .unwrap_or(self.search_matches.len() - 1);
+        self.search_active_index = Some(picked);
+        self.scroll_to_match(picked);
+        self.force_redraw = true;
+        self.search_status()
+    }
+
+    /// Advances (`forward = true`) or rewinds (`forward = false`) the active search match.
+    pub fn search_step(&mut self, forward: bool) -> SearchStatus {
+        let len = self.search_matches.len();
+        if len == 0 {
+            return SearchStatus::default();
+        }
+        let next = match self.search_active_index {
+            Some(cur) if forward => (cur + 1) % len,
+            Some(cur) => (cur + len - 1) % len,
+            None => 0,
+        };
+        self.search_active_index = Some(next);
+        self.scroll_to_match(next);
+        self.force_redraw = true;
+        self.search_status()
+    }
+
+    /// Clears active terminal search matches and highlights.
+    pub fn search_clear(&mut self) {
+        let had = !self.search_matches.is_empty() || !self.search_query.is_empty();
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_active_index = None;
+        if had {
+            self.force_redraw = true;
+        }
+    }
+
+    /// Detects a URL or file path token under physical pixel coordinates `(x_px, y_px)`.
+    pub fn link_at_point(&self, pos: MousePosition) -> Option<DetectedLink> {
+        let cols = self.terminal.cols();
+        let rows = self.terminal.rows();
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        let m = self.metrics;
+        let tx = pos.x - self.padding_px.0;
+        let ty = pos.y - self.padding_px.1;
+        if tx < 0.0 || ty < 0.0 {
+            return None;
+        }
+        let vis_col = (tx / m.width_px) as usize;
+        let vp_row = (ty / m.height_px) as usize;
+        if vis_col >= usize::from(cols) || vp_row >= usize::from(rows) {
+            return None;
+        }
+        let col = usize::from(self.scene.visual_to_logical(vp_row as u16, vis_col as u16));
+        let abs_row = (self.terminal.viewport_row_offset() + vp_row)
+            .min(self.terminal.total_rows().saturating_sub(1));
+        let row_text = self.extract_single_row_text(abs_row);
+        detect_link_in_row(&row_text, col, vp_row as u16, cols)
+    }
+
+    /// Sets or clears the hovered link underline overlay. Returns `true` when changed.
+    pub fn set_hover_link(&mut self, span: Option<HoverUnderline>) -> bool {
+        if self.hover_link == span {
+            return false;
+        }
+        self.hover_link = span;
+        self.force_redraw = true;
+        true
+    }
+
+    fn search_status(&self) -> SearchStatus {
+        let total = self.search_matches.len() as u32;
+        let current = self.search_active_index.map_or(0, |i| (i as u32) + 1);
+        SearchStatus { total, current }
+    }
+
+    fn visible_search_highlights(&self) -> Vec<HighlightSpan> {
+        if self.search_matches.is_empty() {
+            return Vec::new();
+        }
+        let vp_start = self.terminal.viewport_row_offset();
+        let vp_rows = usize::from(self.terminal.rows());
+        let vp_end = vp_start.saturating_add(vp_rows);
+        let active = self.search_active_index;
+        let mut out = Vec::new();
+        for (idx, m) in self.search_matches.iter().enumerate() {
+            if m.abs_row >= vp_start && m.abs_row < vp_end {
+                out.push(HighlightSpan {
+                    vp_row: (m.abs_row - vp_start) as u16,
+                    start_col: m.start_col,
+                    end_col: m.end_col,
+                    active: active == Some(idx),
+                });
+            }
+        }
+        out
+    }
+
+    fn scroll_to_match(&mut self, match_idx: usize) {
+        let Some(m) = self.search_matches.get(match_idx) else {
+            return;
+        };
+        let rows = usize::from(self.terminal.rows());
+        let vp_start = self.terminal.viewport_row_offset();
+        let vp_end = vp_start.saturating_add(rows);
+        if m.abs_row >= vp_start && m.abs_row < vp_end {
+            return;
+        }
+        let desired_top = m.abs_row.saturating_sub(rows / 3);
+        let delta = (desired_top as isize) - (vp_start as isize);
+        if delta != 0 {
+            self.terminal.scroll_viewport(ScrollViewport::Delta(delta));
+        }
+    }
+
+    fn extract_plain_rows_text(&self) -> String {
+        let total = self.terminal.total_rows();
+        let cols = self.terminal.cols();
+        if total == 0 || cols == 0 {
+            return String::new();
+        }
+        let sel = Selection::new(
+            ScreenPoint::new(0, 0),
+            ScreenPoint::new(total - 1, cols - 1),
+            false,
+        );
+        let opts = FormatterOptions {
+            emit: Format::Plain,
+            unwrap: false,
+            trim: false,
+            selection: Some(sel),
+            extras: extras::NONE,
+            ..FormatterOptions::default()
+        };
+        let bytes = format_terminal(&self.terminal, &opts);
+        String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+
+    fn extract_single_row_text(&self, abs_row: usize) -> String {
+        let cols = self.terminal.cols();
+        if cols == 0 || abs_row >= self.terminal.total_rows() {
+            return String::new();
+        }
+        let sel = Selection::new(
+            ScreenPoint::new(abs_row, 0),
+            ScreenPoint::new(abs_row, cols - 1),
+            false,
+        );
+        let opts = FormatterOptions {
+            emit: Format::Plain,
+            unwrap: false,
+            trim: false,
+            selection: Some(sel),
+            extras: extras::NONE,
+            ..FormatterOptions::default()
+        };
+        let bytes = format_terminal(&self.terminal, &opts);
+        String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+
     fn size_report_size(&self) -> SizeReportSize {
         let g = self.cell_grid_size();
         SizeReportSize {
@@ -967,6 +1285,142 @@ fn compute_grid_size(
         cell_width_px: cw as u32,
         cell_height_px: ch as u32,
     }
+}
+
+/// Scans a single terminal row for a URL or file path covering `col`.
+fn detect_link_in_row(
+    row_text: &str,
+    col: usize,
+    vp_row: u16,
+    max_cols: u16,
+) -> Option<DetectedLink> {
+    let chars: Vec<char> = row_text.chars().collect();
+    if col >= chars.len() || chars[col].is_whitespace() {
+        return None;
+    }
+
+    // Expand to whitespace-delimited token containing `col`.
+    let mut start = col;
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < chars.len() && !chars[end + 1].is_whitespace() {
+        end += 1;
+    }
+
+    // Trim surrounding wrapper delimiters (`(`, `[`, `<`, `'`, `"`, `` ` ``).
+    let is_leading_wrap = |c: char| matches!(c, '(' | '[' | '{' | '<' | '\'' | '"' | '`');
+    let is_trailing_punct = |c: char| {
+        matches!(
+            c,
+            '.' | ',' | ';' | ':' | '\'' | '"' | '`' | '>' | '}' | ']'
+        )
+    };
+    while start < end && is_leading_wrap(chars[start]) {
+        start += 1;
+    }
+    while end > start {
+        let c = chars[end];
+        if is_trailing_punct(c) {
+            end -= 1;
+            continue;
+        }
+        if c == ')' {
+            let opens = chars[start..=end].iter().filter(|&&ch| ch == '(').count();
+            let closes = chars[start..=end].iter().filter(|&&ch| ch == ')').count();
+            if closes > opens {
+                end -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if col < start || col > end {
+        return None;
+    }
+
+    let token: String = chars[start..=end].iter().collect();
+    let clamp_col = |c: usize| (c as u16).min(max_cols.saturating_sub(1));
+
+    // 1. Explicit URL schemes (`https://`, `http://`, `file://`).
+    for scheme in ["https://", "http://", "file://"] {
+        if let Some(byte_off) = token.find(scheme) {
+            let char_off = token[..byte_off].chars().count();
+            let url_start = start + char_off;
+            if col >= url_start && col <= end {
+                let target = token[byte_off..].to_owned();
+                if target.len() > scheme.len() {
+                    return Some(DetectedLink {
+                        target,
+                        vp_row,
+                        start_col: clamp_col(url_start),
+                        end_col: clamp_col(end),
+                        kind: LinkKind::Url,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. File paths (`/abs/path`, `~/path`, `./rel`, `dir/file.ext:42:10`).
+    if looks_like_file_path(&token) {
+        return Some(DetectedLink {
+            target: token,
+            vp_row,
+            start_col: clamp_col(start),
+            end_col: clamp_col(end),
+            kind: LinkKind::FilePath,
+        });
+    }
+
+    None
+}
+
+fn looks_like_file_path(token: &str) -> bool {
+    if token.len() < 3 || token.contains("://") {
+        return false;
+    }
+    // Strip optional `:line` or `:line:col` suffix for structural validation.
+    let base = strip_line_col_suffix(token);
+    if base.is_empty() || base == "/" || base == "~" || base == "~/" {
+        return false;
+    }
+    if base.starts_with("~/") || base.starts_with("./") || base.starts_with("../") {
+        return base.len() > 2;
+    }
+    if base.starts_with('/') {
+        // Require at least two non-empty segments or a filename with an extension.
+        let parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+        return parts.len() >= 2
+            || parts
+                .first()
+                .is_some_and(|p| p.contains('.') && !p.starts_with('.'));
+    }
+    // Relative path like `src/server.rs` or `apps/macos-shell/Package.swift`
+    if let Some((_, tail)) = base.rsplit_once('/') {
+        let has_alpha = base.chars().any(|c| c.is_ascii_alphabetic());
+        let valid_tail = !tail.is_empty() && tail.chars().any(|c| c.is_ascii_alphanumeric());
+        return has_alpha && valid_tail;
+    }
+    false
+}
+
+fn strip_line_col_suffix(token: &str) -> &str {
+    let mut cur = token;
+    for _ in 0..2 {
+        if let Some((head, tail)) = cur.rsplit_once(':')
+            && !head.is_empty()
+            && !tail.is_empty()
+            && tail.chars().all(|c| c.is_ascii_digit())
+        {
+            cur = head;
+        } else {
+            break;
+        }
+    }
+    cur
 }
 
 #[cfg(test)]
@@ -1253,5 +1707,69 @@ mod tests {
             opaque_px.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
             "opacity=1.0 must keep alpha=255 on every pixel"
         );
+    }
+
+    #[test]
+    fn link_detection_finds_urls_and_file_paths() {
+        let url_row = "See (https://nd7.dev/docs_(v1)). and ignore plain words";
+        let hit = detect_link_in_row(url_row, 12, 0, 80).expect("should detect URL");
+        assert_eq!(hit.kind, LinkKind::Url);
+        assert_eq!(hit.target, "https://nd7.dev/docs_(v1)");
+
+        let path_row = "error in src/server.rs:42:10 while building";
+        let path_hit = detect_link_in_row(path_row, 15, 2, 80).expect("should detect file path");
+        assert_eq!(path_hit.kind, LinkKind::FilePath);
+        assert_eq!(path_hit.target, "src/server.rs:42:10");
+
+        let home_row = "open ~/.config/aim/config.toml now";
+        let home_hit = detect_link_in_row(home_row, 10, 1, 80).expect("should detect ~/ path");
+        assert_eq!(home_hit.kind, LinkKind::FilePath);
+        assert_eq!(home_hit.target, "~/.config/aim/config.toml");
+
+        assert!(detect_link_in_row("plain hello world", 7, 0, 80).is_none());
+    }
+
+    #[test]
+    fn scrollback_search_scroll_offset_and_mouse_capture() {
+        let mut surface = Surface::new_headless(
+            SurfaceConfig {
+                width_px: 400,
+                height_px: 200,
+                scale_factor: 1.0,
+                ..SurfaceConfig::default()
+            },
+            Box::new(NullHost),
+        );
+        assert!(!surface.captures_mouse());
+        surface.feed(b"\x1b[?1000h");
+        assert!(surface.captures_mouse());
+        surface.feed(b"\x1b[?1000l");
+        assert!(!surface.captures_mouse());
+
+        for i in 0..80 {
+            let line = if i == 5 || i == 40 || i == 75 {
+                format!("line {i}: NEEDLE_TOKEN here\r\n")
+            } else {
+                format!("line {i}: filler\r\n")
+            };
+            surface.feed(line.as_bytes());
+        }
+        assert_eq!(surface.scroll_lines_above_bottom(), 0);
+
+        let st = surface.search_set_query("needle_token", false);
+        assert_eq!(st.total, 3);
+        assert_eq!(st.current, 3);
+
+        // Step backward to an earlier match in scrollback.
+        let prev = surface.search_step(false);
+        assert_eq!(prev.total, 3);
+        assert_eq!(prev.current, 2);
+        assert!(surface.scroll_lines_above_bottom() > 0);
+
+        // Snap back to bottom and clear search.
+        surface.scroll_to_bottom();
+        assert_eq!(surface.scroll_lines_above_bottom(), 0);
+        surface.search_clear();
+        assert_eq!(surface.search_step(true).total, 0);
     }
 }

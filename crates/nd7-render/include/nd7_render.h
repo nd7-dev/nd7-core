@@ -226,6 +226,30 @@ typedef struct Nd7FrameStats {
   uint32_t atlas_glyphs;
 } Nd7FrameStats;
 
+/**
+ * Terminal scrollback search match summary returned by `nd7_surface_search*`.
+ */
+typedef struct Nd7SearchStatus {
+  uint32_t total;
+  uint32_t current;
+} Nd7SearchStatus;
+
+/**
+ * Link hit detected under a pixel coordinate by `nd7_surface_link_at_point`.
+ *
+ * When `kind == 0`, no link was found (`utf8` is `NULL`, `utf8_len == 0`).
+ * Otherwise `kind == 1` (URL) or `kind == 2` (file path), and `utf8` MUST be
+ * released with [`nd7_bytes_free`].
+ */
+typedef struct Nd7LinkHit {
+  uint8_t *utf8;
+  uintptr_t utf8_len;
+  uint16_t vp_row;
+  uint16_t start_col;
+  uint16_t end_col;
+  uint8_t kind;
+} Nd7LinkHit;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -394,6 +418,15 @@ struct Nd7CellSize nd7_surface_set_font_size(struct Nd7Surface *surface, float f
 struct Nd7CellSize nd7_surface_set_font_family(struct Nd7Surface *surface, const char *font_family);
 
 /**
+ * Enable or disable OpenType programming font ligatures (`calt`/`liga`) on
+ * ASCII operator runs.
+ *
+ * # Safety
+ * `surface` must be valid.
+ */
+void nd7_surface_set_ligatures(struct Nd7Surface *surface, bool enabled);
+
+/**
  * Deliver a keyboard event; encoded VT bytes are forwarded via `callbacks.write_pty`.
  *
  * # Safety
@@ -480,6 +513,82 @@ void nd7_surface_select_all(struct Nd7Surface *surface);
  * `surface` must be valid.
  */
 struct Nd7FrameStats nd7_surface_stats(const struct Nd7Surface *surface);
+
+/**
+ * Return how many lines the viewport is scrolled above the bottom (`0` when pinned at bottom).
+ *
+ * # Safety
+ * `surface` must be valid.
+ */
+uint32_t nd7_surface_scroll_above_bottom(const struct Nd7Surface *surface);
+
+/**
+ * Jump the terminal viewport directly to the bottom of scrollback.
+ *
+ * # Safety
+ * `surface` must be valid.
+ */
+void nd7_surface_scroll_to_bottom(struct Nd7Surface *surface);
+
+/**
+ * Return `true` when the active terminal program has enabled mouse reporting.
+ *
+ * # Safety
+ * `surface` must be valid.
+ */
+bool nd7_surface_captures_mouse(const struct Nd7Surface *surface);
+
+/**
+ * Search scrollback and active screen for `utf8` (`len` bytes).
+ *
+ * # Safety
+ * `surface` must be valid; if `len > 0`, `utf8` must be valid for `len` bytes.
+ */
+struct Nd7SearchStatus nd7_surface_search(struct Nd7Surface *surface,
+                                          const uint8_t *utf8,
+                                          uintptr_t len,
+                                          bool case_sensitive);
+
+/**
+ * Step to the next (`forward = true`) or previous (`forward = false`) search match.
+ *
+ * # Safety
+ * `surface` must be valid.
+ */
+struct Nd7SearchStatus nd7_surface_search_step(struct Nd7Surface *surface, bool forward);
+
+/**
+ * Clear active search highlights and query.
+ *
+ * # Safety
+ * `surface` must be valid.
+ */
+void nd7_surface_search_clear(struct Nd7Surface *surface);
+
+/**
+ * Detect a Cmd-clickable URL or file path under physical pixel coordinates `(x_px, y_px)`.
+ *
+ * If `kind != 0`, the returned `utf8` buffer MUST be freed with [`nd7_bytes_free`].
+ *
+ * # Safety
+ * `surface` must be valid.
+ */
+struct Nd7LinkHit nd7_surface_link_at_point(const struct Nd7Surface *surface,
+                                            float x_px,
+                                            float y_px);
+
+/**
+ * Set or clear the hovered link underline overlay on the terminal surface.
+ * Returns `true` when the hover state changed and a re-render is needed.
+ *
+ * # Safety
+ * `surface` must be valid.
+ */
+bool nd7_surface_set_hover_link(struct Nd7Surface *surface,
+                                bool active,
+                                uint16_t vp_row,
+                                uint16_t start_col,
+                                uint16_t end_col);
 
 #ifdef __cplusplus
 }  // extern "C"

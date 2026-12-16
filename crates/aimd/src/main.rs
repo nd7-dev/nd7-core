@@ -1,15 +1,15 @@
-//! `nd7d`: persistent terminal multiplexer daemon.
+//! `aimd`: persistent terminal multiplexer daemon.
 
 use std::{env, path::PathBuf, process::ExitCode, sync::Arc};
 
-use nd7_core::{agent_config, session, session_log};
-use nd7d::{
+use aimd::{
     audit::AuditLog,
     server::{SocketListeners, run_server},
     state::ServerState,
 };
+use nd7_core::{agent_config, session, session_log};
 
-const USAGE: &str = "usage: nd7d [--run-dir <dir>] [--state-dir <dir>] [--version] [--help]";
+const USAGE: &str = "usage: aimd [--run-dir <dir>] [--state-dir <dir>] [--version] [--help]";
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
@@ -21,19 +21,19 @@ fn main() -> ExitCode {
             "--run-dir" => match args.next() {
                 Some(dir) if !dir.is_empty() => run_dir_override = Some(PathBuf::from(dir)),
                 _ => {
-                    eprintln!("nd7d: --run-dir requires a directory path\n{USAGE}");
+                    eprintln!("aimd: --run-dir requires a directory path\n{USAGE}");
                     return ExitCode::from(2);
                 }
             },
             "--state-dir" => match args.next() {
                 Some(dir) if !dir.is_empty() => state_dir_override = Some(PathBuf::from(dir)),
                 _ => {
-                    eprintln!("nd7d: --state-dir requires a directory path\n{USAGE}");
+                    eprintln!("aimd: --state-dir requires a directory path\n{USAGE}");
                     return ExitCode::from(2);
                 }
             },
             "-V" | "--version" => {
-                println!("nd7d {}", env!("CARGO_PKG_VERSION"));
+                println!("aimd {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             "-h" | "--help" => {
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("nd7d: unknown argument `{other}`\n{USAGE}");
+                eprintln!("aimd: unknown argument `{other}`\n{USAGE}");
                 return ExitCode::from(2);
             }
         }
@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     let home = match session::home() {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("nd7d: failed to resolve passwd home: {e}");
+            eprintln!("aimd: failed to resolve passwd home: {e}");
             return ExitCode::from(1);
         }
     };
@@ -60,7 +60,7 @@ fn main() -> ExitCode {
         None => match session::run_dir() {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("nd7d: failed to resolve run dir: {e}");
+                eprintln!("aimd: failed to resolve run dir: {e}");
                 return ExitCode::from(1);
             }
         },
@@ -71,7 +71,7 @@ fn main() -> ExitCode {
         None => match session_log::state_root() {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("nd7d: failed to resolve state root: {e}");
+                eprintln!("aimd: failed to resolve state root: {e}");
                 return ExitCode::from(1);
             }
         },
@@ -80,7 +80,7 @@ fn main() -> ExitCode {
     let audit = match AuditLog::open_in(&state_dir) {
         Ok(log) => Arc::new(log),
         Err(e) => {
-            eprintln!("nd7d: failed to open audit log: {e}");
+            eprintln!("aimd: failed to open audit log: {e}");
             return ExitCode::from(1);
         }
     };
@@ -106,7 +106,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("nd7d: failed to start runtime: {e}");
+            eprintln!("aimd: failed to start runtime: {e}");
             return ExitCode::from(1);
         }
     };
@@ -115,7 +115,7 @@ fn main() -> ExitCode {
         let listeners = match SocketListeners::bind(&run_dir) {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("nd7d: failed to bind sockets in {}: {e}", run_dir.display());
+                eprintln!("aimd: failed to bind sockets in {}: {e}", run_dir.display());
                 return ExitCode::from(1);
             }
         };
@@ -134,7 +134,7 @@ fn main() -> ExitCode {
         match run_server(listeners, state).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("nd7d: server error: {e}");
+                eprintln!("aimd: server error: {e}");
                 ExitCode::from(1)
             }
         }

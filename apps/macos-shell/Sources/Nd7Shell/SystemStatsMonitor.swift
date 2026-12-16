@@ -568,7 +568,11 @@ public final class SystemStatsMonitor {
         !isPaused && config.anyEnabled
     }
 
+    @ObservationIgnored private var pollGeneration: UInt64 = 0
+
     private func reconcilePolling() {
+        pollGeneration &+= 1
+        let generation = pollGeneration
         pollTask?.cancel()
         pollTask = nil
 
@@ -581,31 +585,33 @@ public final class SystemStatsMonitor {
         let activeConfig = config
         pollTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.sampleOnce(for: activeConfig)
+            await self.sampleOnce(for: activeConfig, generation: generation)
 
             // If CPU had no baseline yet, take one fast follow-up sample so
             // the initial CPU bar reflects real load within ~250 ms instead
             // of waiting a full polling interval.
-            if activeConfig.cpu, self.snapshot.cpu == nil, !Task.isCancelled {
+            if activeConfig.cpu, self.snapshot.cpu == nil, !Task.isCancelled, self.pollGeneration == generation {
                 try? await Task.sleep(for: .milliseconds(250))
-                if !Task.isCancelled, self.shouldPoll {
-                    await self.sampleOnce(for: activeConfig)
+                if !Task.isCancelled, self.pollGeneration == generation, self.shouldPoll {
+                    await self.sampleOnce(for: activeConfig, generation: generation)
                 }
             }
 
             let intervalNs = UInt64((AimConfig.Stats.clampInterval(activeConfig.intervalSeconds) * 1_000_000_000).rounded())
-            while !Task.isCancelled && self.shouldPoll {
+            while !Task.isCancelled && self.pollGeneration == generation && self.shouldPoll {
                 try? await Task.sleep(nanoseconds: max(500_000_000, intervalNs))
-                guard !Task.isCancelled && self.shouldPoll else { break }
-                await self.sampleOnce(for: activeConfig)
+                guard !Task.isCancelled && self.pollGeneration == generation && self.shouldPoll else { break }
+                await self.sampleOnce(for: activeConfig, generation: generation)
             }
-            self.isRunning = false
+            if self.pollGeneration == generation {
+                self.isRunning = false
+            }
         }
     }
 
-    private func sampleOnce(for activeConfig: AimConfig.Stats) async {
+    private func sampleOnce(for activeConfig: AimConfig.Stats, generation: UInt64) async {
         let prevTicks = previousCPUTicks
-        let result = await Task.detached(priority: .utility) {
+        let result = await Task.detached(priority: .medium) {
             var next = SystemStatsSnapshot()
             var latestTicks = prevTicks
             if activeConfig.cpu, let ticks = NativeSystemStatsSampler.readCPUTicks() {
@@ -626,7 +632,7 @@ public final class SystemStatsMonitor {
             return (next, latestTicks)
         }.value
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, pollGeneration == generation else { return }
         previousCPUTicks = result.1
         var merged = result.0
         if activeConfig.cpu && merged.cpu == nil {

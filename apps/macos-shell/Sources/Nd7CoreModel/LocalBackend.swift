@@ -417,13 +417,21 @@ public final class LocalNd7Backend: Nd7Backend {
         return exists && isDirectory.boolValue ? path : NSHomeDirectory()
     }
 
-    /// A clean exit (`code == 0`, e.g. typing `exit` or `⌃D`) closes the block
-    /// automatically. A non-zero exit leaves the block behind with its status
-    /// code so the user can read why it failed.
+    /// Closes the block automatically on clean exit (`code == 0`) or normal
+    /// interactive shell exit (`exit` / `⌃D`, even when `$?` carries over a
+    /// previous command's status like `1` or `130`). Immediate startup failures
+    /// and fatal crashes stay open with their exit code so output stays readable.
     private func shellExited(_ block: BlockID, code: Int32) {
         ptys[block] = nil
         guard let place = place(ofBlock: block) else { return }
-        if code == 0, closeOnCleanExit {
+        let exitingBlock = window(at: place).blocks[block]
+        let hadInput = lastInput[block] != nil
+        if shouldAutoCloseBlockOnExit(
+            exitCode: code,
+            isShell: exitingBlock?.isRootShell ?? (exitingBlock?.program.isShell ?? true),
+            hadUserInput: hadInput,
+            closeOnCleanExit: closeOnCleanExit
+        ) {
             closeBlock(block)
             return
         }

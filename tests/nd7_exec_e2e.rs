@@ -22,7 +22,10 @@ const ND7: &str = env!("CARGO_BIN_EXE_nd7");
 /// this process. Returns the root, the writable project directory, and the
 /// floor profile's path.
 fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let root = env::temp_dir().join(format!("nd7-e2e-{name}-{}", std::process::id()));
+    // Use `/tmp` instead of `env::temp_dir()` because macOS `$TMPDIR`
+    // (`/var/folders/...`) + test name + `/sessions/<pid>/open.sock` exceeds
+    // the 104-byte Unix domain socket `SUN_LEN` limit.
+    let root = PathBuf::from("/tmp").join(format!("nd7-e2e-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     // `subpath` matches resolved paths, and macOS temp dirs live under

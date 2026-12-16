@@ -76,7 +76,7 @@ fn socket_and_token() -> Result<(PathBuf, Option<String>, bool), String> {
             Some(p) if !p.is_empty() => PathBuf::from(p),
             _ => session::run_dir()
                 .map_err(|e| format!("failed to resolve run dir: {e}"))?
-                .join("nd7d.sock"),
+                .join("aimd.sock"),
         };
         return Ok((sock, Some(token), false));
     }
@@ -112,8 +112,8 @@ fn connect_client(autostart: bool) -> Result<ControlClient, ClientError> {
     }
 }
 
-fn find_nd7d_binary() -> Result<PathBuf, String> {
-    if let Some(bin) = env::var_os("ND7D_BIN")
+fn find_aimd_binary() -> Result<PathBuf, String> {
+    if let Some(bin) = env::var_os("AIMD_BIN")
         && !bin.is_empty()
     {
         return Ok(PathBuf::from(bin));
@@ -121,30 +121,30 @@ fn find_nd7d_binary() -> Result<PathBuf, String> {
     if let Ok(exe) = env::current_exe()
         && let Ok(canon) = exe.canonicalize()
     {
-        let sibling = canon.with_file_name("nd7d");
+        let sibling = canon.with_file_name("aimd");
         if sibling.is_file() {
             return Ok(sibling);
         }
-        // When `aim` lives in `Aim.app/Contents/Resources/bin/aim`, `nd7d`
-        // lives in `Aim.app/Contents/MacOS/nd7d`.
-        if let Some(macos_nd7d) = canon
+        // When `aim` lives in `Aim.app/Contents/Resources/bin/aim`, `aimd`
+        // lives in `Aim.app/Contents/MacOS/aimd`.
+        if let Some(macos_aimd) = canon
             .parent()
             .and_then(|bin| bin.parent())
             .and_then(|res| res.parent())
-            .map(|contents| contents.join("MacOS/nd7d"))
-            && macos_nd7d.is_file()
+            .map(|contents| contents.join("MacOS/aimd"))
+            && macos_aimd.is_file()
         {
-            return Ok(macos_nd7d);
+            return Ok(macos_aimd);
         }
     }
-    if let Some(found) = nd7_core::agent_config::resolve("nd7d") {
+    if let Some(found) = nd7_core::agent_config::resolve("aimd") {
         return Ok(found);
     }
-    Err("could not locate `nd7d` binary next to `aim` or on PATH".to_owned())
+    Err("could not locate `aimd` binary next to `aim` or on PATH".to_owned())
 }
 
 #[cfg(target_os = "macos")]
-fn nd7d_launchd_label(run_dir: &Path) -> String {
+fn aimd_launchd_label(run_dir: &Path) -> String {
     use sha2::{Digest, Sha256};
     let raw = run_dir.to_string_lossy();
     let normalized = if raw.len() > 1 {
@@ -158,7 +158,7 @@ fn nd7d_launchd_label(run_dir: &Path) -> String {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    format!("dev.nd7.nd7d.{hex}")
+    format!("dev.nd7.aimd.{hex}")
 }
 
 #[cfg(target_os = "macos")]
@@ -171,7 +171,7 @@ fn xml_escape(s: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn try_start_daemon_via_launchd(nd7d: &Path, run_dir: &Path) -> bool {
+fn try_start_daemon_via_launchd(aimd: &Path, run_dir: &Path) -> bool {
     if std::env::var("ND7_NO_LAUNCHD").as_deref() == Ok("1") {
         return false;
     }
@@ -193,12 +193,12 @@ fn try_start_daemon_via_launchd(nd7d: &Path, run_dir: &Path) -> bool {
     }
     let _ = std::fs::create_dir_all(run_dir);
 
-    let label = nd7d_launchd_label(run_dir);
+    let label = aimd_launchd_label(run_dir);
     let plist_path = plist_dir.join(format!("{label}.plist"));
     // Prefer `Aim.app/Contents/Resources/bin` over `Contents/MacOS` on PATH so
     // the macOS GUI `Aim` executable is never exposed to shells (on
     // case-insensitive APFS, `aim` would otherwise launch the GUI binary).
-    let daemon_dir = nd7d.parent().map(Path::to_path_buf);
+    let daemon_dir = aimd.parent().map(Path::to_path_buf);
     let resources_bin = daemon_dir
         .as_ref()
         .filter(|d| d.file_name().and_then(|n| n.to_str()) == Some("MacOS"))
@@ -212,7 +212,11 @@ fn try_start_daemon_via_launchd(nd7d: &Path, run_dir: &Path) -> bool {
         .unwrap_or_default();
     let strip_macos_dir = resources_bin
         .is_some()
-        .then(|| daemon_dir.as_deref().map(|p| p.to_string_lossy().into_owned()))
+        .then(|| {
+            daemon_dir
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
         .flatten();
     let existing_path = std::env::var("PATH").unwrap_or_else(|_| {
         "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into()
@@ -225,7 +229,7 @@ fn try_start_daemon_via_launchd(nd7d: &Path, run_dir: &Path) -> bool {
         parts.insert(0, &path_bin_dir);
     }
     let full_path = parts.join(":");
-    let log_path = run_dir.join("nd7d.log");
+    let log_path = run_dir.join("aimd.log");
     let user_entry = std::env::var("USER")
         .ok()
         .filter(|u| !u.is_empty())
@@ -246,7 +250,7 @@ fn try_start_daemon_via_launchd(nd7d: &Path, run_dir: &Path) -> bool {
     <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{nd7d}</string>
+        <string>{aimd}</string>
         <string>--run-dir</string>
         <string>{run_dir}</string>
     </array>
@@ -275,7 +279,7 @@ fn try_start_daemon_via_launchd(nd7d: &Path, run_dir: &Path) -> bool {
 </plist>
 "#,
         label = xml_escape(&label),
-        nd7d = xml_escape(&nd7d.to_string_lossy()),
+        aimd = xml_escape(&aimd.to_string_lossy()),
         run_dir = xml_escape(&run_dir.to_string_lossy()),
         path = xml_escape(&full_path),
         home = xml_escape(&home.to_string_lossy()),
@@ -310,7 +314,7 @@ fn try_start_daemon_via_launchd(nd7d: &Path, run_dir: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn bootout_daemon_launchd_job(run_dir: &Path) {
-    let label = nd7d_launchd_label(run_dir);
+    let label = aimd_launchd_label(run_dir);
     let uid = unsafe { libc::geteuid() };
     let _ = Command::new("/bin/launchctl")
         .args(["bootout", &format!("gui/{uid}/{label}")])
@@ -330,16 +334,16 @@ fn start_daemon_background() -> Result<ServerVersionResult, String> {
         return Ok(ver);
     }
 
-    let nd7d = find_nd7d_binary()?;
+    let aimd = find_aimd_binary()?;
     let mut launched_child: Option<std::process::Child> = None;
 
     #[cfg(target_os = "macos")]
-    let via_launchd = try_start_daemon_via_launchd(&nd7d, &run_dir);
+    let via_launchd = try_start_daemon_via_launchd(&aimd, &run_dir);
     #[cfg(not(target_os = "macos"))]
     let via_launchd = false;
 
     if !via_launchd {
-        let mut cmd = Command::new(&nd7d);
+        let mut cmd = Command::new(&aimd);
         cmd.args(["--run-dir", &run_dir.to_string_lossy()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -352,7 +356,7 @@ fn start_daemon_background() -> Result<ServerVersionResult, String> {
         }
         launched_child = Some(
             cmd.spawn()
-                .map_err(|e| format!("spawn {}: {e}", nd7d.display()))?,
+                .map_err(|e| format!("spawn {}: {e}", aimd.display()))?,
         );
     }
 
@@ -361,7 +365,7 @@ fn start_daemon_background() -> Result<ServerVersionResult, String> {
         if let Some(child) = launched_child.as_mut()
             && let Ok(Some(status)) = child.try_wait()
         {
-            return Err(format!("nd7d exited immediately with status {status}"));
+            return Err(format!("aimd exited immediately with status {status}"));
         }
         if let Ok(mut client) = ControlClient::connect(&owner_sock, None)
             && let Ok(ver) =
@@ -372,7 +376,7 @@ fn start_daemon_background() -> Result<ServerVersionResult, String> {
         thread::sleep(Duration::from_millis(20));
     }
     Err(format!(
-        "timed out waiting for nd7d to listen at {}",
+        "timed out waiting for aimd to listen at {}",
         owner_sock.display()
     ))
 }
@@ -472,6 +476,7 @@ pub fn cmd_new(args: impl Iterator<Item = String>) -> ExitCode {
                 break;
             }
             "--json" => json_mode = true,
+            "--sandbox" => no_sandbox = false,
             "--no-sandbox" => no_sandbox = true,
             "-c" | "--cwd" => match args.next() {
                 Some(d) => cwd = Some(d),
@@ -508,6 +513,8 @@ pub fn cmd_new(args: impl Iterator<Item = String>) -> ExitCode {
         cols: None,
         rows: None,
         no_sandbox,
+        sandbox_policy: None,
+        env: Default::default(),
     };
 
     match client.call::<_, SessionCreateResult>("session.create", &params) {
@@ -677,6 +684,7 @@ pub fn cmd_spawn_or_split(is_split: bool, args: impl Iterator<Item = String>) ->
                 Some(b) => block_arg = Some(b),
                 None => return emit_error(cmd_name, "-b requires a target", 2, json_mode),
             },
+            "--sandbox" => no_sandbox = false,
             "--no-sandbox" => no_sandbox = true,
             "--json" => json_mode = true,
             "-h" | "--help" => {
@@ -730,6 +738,8 @@ pub fn cmd_spawn_or_split(is_split: bool, args: impl Iterator<Item = String>) ->
                 rows: None,
                 focus,
                 no_sandbox,
+                sandbox_policy: None,
+                env: Default::default(),
             };
             match client.call::<_, SessionNewSplitResult>("session.new_split", &params) {
                 Ok(res) => (res.block_id, serde_json::to_value(&res).unwrap()),
@@ -753,6 +763,8 @@ pub fn cmd_spawn_or_split(is_split: bool, args: impl Iterator<Item = String>) ->
                         rows: None,
                         focus,
                         no_sandbox,
+                        sandbox_policy: None,
+                        env: Default::default(),
                     };
                     match client.call::<_, SessionNewWindowResult>("session.new_window", &params) {
                         Ok(res) => {
@@ -780,6 +792,8 @@ pub fn cmd_spawn_or_split(is_split: bool, args: impl Iterator<Item = String>) ->
                         cols: None,
                         rows: None,
                         no_sandbox,
+                        sandbox_policy: None,
+                        env: Default::default(),
                     };
                     match client.call::<_, SessionCreateResult>("session.create", &params) {
                         Ok(res) => {
@@ -1548,6 +1562,7 @@ fn cmd_window_new(args: impl Iterator<Item = String>) -> ExitCode {
             },
             "--focus" | "--focus=true" => focus = true,
             "--focus=false" | "--no-focus" => focus = false,
+            "--sandbox" => no_sandbox = false,
             "--no-sandbox" => no_sandbox = true,
             "--json" => json_mode = true,
             "-h" | "--help" => {
@@ -1589,6 +1604,8 @@ fn cmd_window_new(args: impl Iterator<Item = String>) -> ExitCode {
         rows: None,
         focus,
         no_sandbox,
+        sandbox_policy: None,
+        env: Default::default(),
     };
 
     match client.call::<_, SessionNewWindowResult>("session.new_window", &params) {
@@ -2201,6 +2218,7 @@ fn cmd_block_respawn(args: impl Iterator<Item = String>) -> ExitCode {
     let mut block_arg = None;
     let mut cwd = None;
     let mut no_sandbox = false;
+    let mut explicit_sandbox: Option<bool> = None;
     let mut json_mode = false;
     let mut argv: Vec<String> = Vec::new();
 
@@ -2228,11 +2246,18 @@ fn cmd_block_respawn(args: impl Iterator<Item = String>) -> ExitCode {
                     return emit_error("block respawn", "-c requires a directory", 2, json_mode);
                 }
             },
-            "--no-sandbox" => no_sandbox = true,
+            "--sandbox" => {
+                no_sandbox = false;
+                explicit_sandbox = Some(true);
+            }
+            "--no-sandbox" => {
+                no_sandbox = true;
+                explicit_sandbox = Some(false);
+            }
             "--json" => json_mode = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: aim window new [LABEL] [-s SESSION] [-c DIR] [-l LABEL] [--no-focus] [--no-sandbox] [--json] [-- CMD...]"
+                    "usage: aim block respawn [-b BLOCK] [-s SESSION] [-w WINDOW] [-c DIR] [--sandbox|--no-sandbox] [--json] [-- CMD...]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2268,6 +2293,9 @@ fn cmd_block_respawn(args: impl Iterator<Item = String>) -> ExitCode {
             argv: (!argv.is_empty()).then_some(argv),
             cwd,
             no_sandbox,
+            sandboxed: explicit_sandbox,
+            sandbox_policy: None,
+            env: Default::default(),
         },
     ) {
         Ok(view) => {
@@ -2858,7 +2886,7 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
                         "audit_session_id": ver.audit_session_id,
                     }))
                 } else {
-                    println!("nd7d running (pid {}, version {})", ver.pid, ver.version);
+                    println!("aimd running (pid {}, version {})", ver.pid, ver.version);
                     ExitCode::SUCCESS
                 }
             }
@@ -2880,7 +2908,7 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
                     if json_mode {
                         print_json(&res)
                     } else {
-                        println!("nd7d stopped");
+                        println!("aimd stopped");
                         ExitCode::SUCCESS
                     }
                 }
@@ -2904,7 +2932,7 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
                         }))
                     } else {
                         println!(
-                            "nd7d running (pid {}, version {}, proto v{})",
+                            "aimd running (pid {}, version {}, proto v{})",
                             ver.pid, ver.version, ver.protocol_version
                         );
                         ExitCode::SUCCESS
@@ -2924,7 +2952,7 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
 
 fn wait_for_sockets_removed(run_dir: &Path) {
     let owner = run_dir.join("owner.sock");
-    let block = run_dir.join("nd7d.sock");
+    let block = run_dir.join("aimd.sock");
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if !owner.exists() && !block.exists() {
@@ -2955,12 +2983,65 @@ fn is_user_input_tool(tool_name: &str) -> bool {
     )
 }
 
+/// Returns `true` when a hook payload originated from a background subagent
+/// rather than the root conversation displayed in an Aim pane:
+///
+/// - Antigravity sets `conversationId != rootConversationId` on every subagent.
+/// - Claude Code sets `agent_id` (and emits `SubagentStart` / `SubagentStop`).
+/// - Other harnesses may set `agentId`, `subagent_id`, `subagentId`,
+///   `parentConversationId`, or `is_subagent` / `isSubagent`.
+///
+/// Subagent events are still recorded verbatim in `SessionLog`, but must not
+/// flip the parent pane's attention state or trigger spurious "Completed"
+/// notifications while the parent session is idle.
+pub fn is_subagent_hook(hook_event_name: &str, raw: &serde_json::Map<String, Value>) -> bool {
+    if matches!(hook_event_name, "SubagentStart" | "SubagentStop") {
+        return true;
+    }
+    if let (Some(conv), Some(root)) = (
+        raw.get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
+        raw.get("rootConversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
+    ) && conv != root
+    {
+        return true;
+    }
+    for key in [
+        "agent_id",
+        "agentId",
+        "subagent_id",
+        "subagentId",
+        "parent_conversation_id",
+        "parentConversationId",
+    ] {
+        if raw
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return true;
+        }
+    }
+    for key in ["is_subagent", "isSubagent"] {
+        if raw.get(key).and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Maps a Claude Code / Codex / Antigravity / OpenCode / Gemini CLI hook event
 /// to an [`AgentAttentionState`] hint.
 pub fn attention_hint_for_hook(
     hook_event_name: &str,
     raw: &serde_json::Map<String, Value>,
 ) -> Option<AgentAttentionState> {
+    if is_subagent_hook(hook_event_name, raw) {
+        return None;
+    }
     match hook_event_name {
         "SessionStart" | "SessionEnd" => Some(AgentAttentionState::Idle),
         "UserPromptSubmit" | "PreInvocation" | "BeforeAgent" => Some(AgentAttentionState::Working),
@@ -2998,7 +3079,19 @@ pub fn attention_hint_for_hook(
                 None
             }
         }
-        "Stop" | "AfterAgent" => Some(AgentAttentionState::Done),
+        "Stop" | "AfterAgent" => {
+            // Do not emit Done when a Stop hook is forcing continuation or when
+            // Antigravity explicitly reports background tasks are still active
+            // (`fullyIdle: false`).
+            if raw.get("continuationActive").and_then(Value::as_bool) == Some(true)
+                || raw.get("stop_hook_active").and_then(Value::as_bool) == Some(true)
+                || raw.get("fullyIdle").and_then(Value::as_bool) == Some(false)
+            {
+                None
+            } else {
+                Some(AgentAttentionState::Done)
+            }
+        }
         _ => None,
     }
 }
@@ -3050,10 +3143,10 @@ fn infer_agent_name_for_hook(
 }
 
 /// Best-effort, strictly time-bounded (50 ms) attention hint pushed from `nd7 record`
-/// to `nd7d.sock` (when `ND7_BLOCK` + `ND7_TOKEN` are set) or, for unsandboxed
+/// to `aimd.sock` (when `ND7_BLOCK` + `ND7_TOKEN` are set) or, for unsandboxed
 /// shared-daemon hooks (like Antigravity's Language Server spawned outside Aim),
 /// matched by `agent_session_id` / `cwd` over `owner.sock`.
-/// Swallows all errors so `nd7 record` never slows down or fails if `nd7d` is unreachable.
+/// Swallows all errors so `nd7 record` never slows down or fails if `aimd` is unreachable.
 pub fn push_record_attention_hint(
     hook_event_name: &str,
     raw: &serde_json::Map<String, Value>,
@@ -3075,7 +3168,7 @@ pub fn push_record_attention_hint(
         None
     };
 
-    // Fast path: hook runs inside an Aim/nd7d block with its own block token.
+    // Fast path: hook runs inside an Aim/aimd block with its own block token.
     if let (Ok(block_str), Ok(token)) = (env::var("ND7_BLOCK"), env::var("ND7_TOKEN"))
         && !token.is_empty()
         && let Ok(block) = block_str.parse::<BlockId>()
@@ -3083,7 +3176,7 @@ pub fn push_record_attention_hint(
         let sock = match env::var_os("ND7_SERVER") {
             Some(p) if !p.is_empty() => PathBuf::from(p),
             _ => match session::run_dir() {
-                Ok(dir) => dir.join("nd7d.sock"),
+                Ok(dir) => dir.join("aimd.sock"),
                 Err(_) => return,
             },
         };
@@ -3149,6 +3242,11 @@ pub fn push_record_attention_hint(
                 {
                     matched_by_session = Some(blk.id);
                     break;
+                }
+                // Never hijack a block that is already bound to a different
+                // active agent conversation in the same directory.
+                if !agent_session_id.is_empty() && blk.agent_session_id.is_some() {
+                    continue;
                 }
                 let blk_cwd = blk
                     .foreground_process
@@ -3714,5 +3812,52 @@ mod tests {
             attention_hint_for_hook("PreToolUse", &opencode_ask),
             Some(AgentAttentionState::Blocked)
         );
+
+        // Antigravity subagent hooks (`conversationId != rootConversationId`)
+        // must never emit attention transitions for the parent pane.
+        let mut agy_subagent = serde_json::Map::new();
+        agy_subagent.insert("conversationId".into(), json!("sub-conv-1"));
+        agy_subagent.insert("rootConversationId".into(), json!("root-conv-0"));
+        assert!(is_subagent_hook("PreInvocation", &agy_subagent));
+        assert_eq!(
+            attention_hint_for_hook("PreInvocation", &agy_subagent),
+            None
+        );
+        assert_eq!(attention_hint_for_hook("PreToolUse", &agy_subagent), None);
+        assert_eq!(attention_hint_for_hook("Stop", &agy_subagent), None);
+
+        // Root Antigravity conversation (`conversationId == rootConversationId`)
+        // still reports Working and Done when `fullyIdle` is true (or absent).
+        let mut agy_root = serde_json::Map::new();
+        agy_root.insert("conversationId".into(), json!("root-conv-0"));
+        agy_root.insert("rootConversationId".into(), json!("root-conv-0"));
+        assert!(!is_subagent_hook("PreInvocation", &agy_root));
+        assert_eq!(
+            attention_hint_for_hook("PreInvocation", &agy_root),
+            Some(AgentAttentionState::Working)
+        );
+        agy_root.insert("fullyIdle".into(), json!(false));
+        assert_eq!(
+            attention_hint_for_hook("Stop", &agy_root),
+            None,
+            "Stop with fullyIdle=false must wait until background tasks finish"
+        );
+        agy_root.insert("fullyIdle".into(), json!(true));
+        assert_eq!(
+            attention_hint_for_hook("Stop", &agy_root),
+            Some(AgentAttentionState::Done)
+        );
+        agy_root.insert("continuationActive".into(), json!(true));
+        assert_eq!(attention_hint_for_hook("Stop", &agy_root), None);
+
+        // Claude Code subagent hooks (`agent_id` present) are also ignored.
+        let mut claude_subagent = serde_json::Map::new();
+        claude_subagent.insert("agent_id".into(), json!("subagent-abc"));
+        assert!(is_subagent_hook("Stop", &claude_subagent));
+        assert_eq!(
+            attention_hint_for_hook("PreToolUse", &claude_subagent),
+            None
+        );
+        assert_eq!(attention_hint_for_hook("Stop", &claude_subagent), None);
     }
 }

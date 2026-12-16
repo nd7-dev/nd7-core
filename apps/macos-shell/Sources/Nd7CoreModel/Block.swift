@@ -85,6 +85,8 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
     public let argv0: String?
     public let script: String?
     public let cwd: String?
+    /// Live OS Seatbelt confinement status reported by `nd7d` (`sandbox_check`).
+    public let sandboxed: Bool
 
     enum CodingKeys: String, CodingKey {
         case pid
@@ -94,6 +96,7 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         case argv0
         case script
         case cwd
+        case sandboxed
     }
 
     public init(
@@ -103,7 +106,8 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         invokedPath: String? = nil,
         argv0: String? = nil,
         script: String? = nil,
-        cwd: String? = nil
+        cwd: String? = nil,
+        sandboxed: Bool = false
     ) {
         self.pid = pid
         self.name = name
@@ -112,6 +116,19 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         self.argv0 = argv0
         self.script = script
         self.cwd = cwd
+        self.sandboxed = sandboxed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.pid = try c.decode(UInt32.self, forKey: .pid)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.path = try c.decodeIfPresent(String.self, forKey: .path)
+        self.invokedPath = try c.decodeIfPresent(String.self, forKey: .invokedPath)
+        self.argv0 = try c.decodeIfPresent(String.self, forKey: .argv0)
+        self.script = try c.decodeIfPresent(String.self, forKey: .script)
+        self.cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        self.sandboxed = try c.decodeIfPresent(Bool.self, forKey: .sandboxed) ?? false
     }
 
     /// Classifies a block's live foreground process and ancestor chain into a
@@ -311,6 +328,27 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         classifyShellKind(lower) != nil
     }
 
+    /// Returns `true` when `argv` launches an interactive shell session
+    /// (e.g. `["/bin/zsh", "-l"]`, `["/bin/bash"]`, `["/opt/homebrew/bin/fish", "-l"]`)
+    /// rather than a one-shot `-c`/`-lc` command wrapper or script file.
+    public static func isInteractiveShellArgv(_ argv: [String]) -> Bool {
+        guard let first = argv.first, !first.isEmpty else { return false }
+        let base = URL(fileURLWithPath: first).lastPathComponent.lowercased()
+        guard isShellName(base) else { return false }
+        for arg in argv.dropFirst() {
+            if arg == "--" || arg == "-c" || arg == "--command" {
+                return false
+            }
+            if arg.hasPrefix("-"), !arg.hasPrefix("--"), arg.dropFirst().contains("c") {
+                return false
+            }
+            if !arg.hasPrefix("-") {
+                return false
+            }
+        }
+        return true
+    }
+
     private static func shellDirectoryLabel(cwd: String?, homeDirectory: String) -> String {
         guard let cwd, !cwd.isEmpty else { return "Shell" }
         let trimmedHome = homeDirectory.count > 1 && homeDirectory.hasSuffix("/")
@@ -344,6 +382,10 @@ public struct Block: Identifiable, Hashable, Sendable {
     public var attentionState: AgentAttentionState
     public var foregroundName: String?
     public var isAtShellPrompt: Bool
+    /// Whether the block's root process was spawned as an interactive shell
+    /// (e.g. `/bin/zsh -l`), independent of what foreground child process ran
+    /// moments before the shell exited.
+    public var isRootShell: Bool
     public var completionSeq: UInt64
     public var sandbox: SandboxState
 
@@ -360,6 +402,7 @@ public struct Block: Identifiable, Hashable, Sendable {
         attentionState: AgentAttentionState = .unknown,
         foregroundName: String? = nil,
         isAtShellPrompt: Bool = false,
+        isRootShell: Bool? = nil,
         completionSeq: UInt64 = 0,
         sandbox: SandboxState? = nil,
         creator: BlockID? = nil
@@ -372,6 +415,7 @@ public struct Block: Identifiable, Hashable, Sendable {
         self.attentionState = attentionState
         self.foregroundName = foregroundName
         self.isAtShellPrompt = isAtShellPrompt
+        self.isRootShell = isRootShell ?? program.isShell
         self.completionSeq = completionSeq
         self.sandbox = sandbox ?? SandboxState(sandboxed: false, projectRoot: workingDirectory)
         self.creator = creator

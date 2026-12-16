@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
 # Package the macOS SwiftPM shell as build/Aim.app with Info.plist, Aim.icns,
-# bundled aim + nd7d + nd7 + nd7-exec binaries, and the Nd7Shell resource bundle.
+# bundled aim + aimd + nd7 + nd7-exec binaries, and the Nd7Shell resource bundle.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_DIR="$ROOT_DIR/apps/macos-shell"
 OUT_APP="$ROOT_DIR/build/Aim.app"
 SKIP_BUILD=0
+SIGN_IDENTITY="${AIM_SIGN_IDENTITY:--}"
+KEYCHAIN="${AIM_KEYCHAIN:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --skip-build) SKIP_BUILD=1; shift ;;
         --output) OUT_APP="$2"; shift 2 ;;
+        --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
+        --keychain) KEYCHAIN="$2"; shift 2 ;;
         -h|--help)
             cat <<'USAGE'
 Usage: scripts/build-aim-app.sh [options]
-  --skip-build      reuse existing release builds for Aim, nd7d, and nd7
-  --output PATH     destination .app bundle path (default build/Aim.app)
+  --skip-build            reuse existing release builds for Aim, aimd, and nd7
+  --output PATH           destination .app bundle path (default build/Aim.app)
+  --sign-identity IDENT   codesign identity (default: "-" ad-hoc, or $AIM_SIGN_IDENTITY)
+  --keychain PATH         keychain path for codesign (optional, or $AIM_KEYCHAIN)
 USAGE
             exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -34,7 +40,7 @@ if [[ -n "${ND7_SESSION:-}${ND7_BLOCK:-}${ND7_SOCKET:-}" ]]; then
 fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p nd7d --bin nd7d
+    cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p aimd --bin aimd
     cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin aim --bin nd7 --bin nd7-exec
     swift build "${SWIFT_BUILD_FLAGS[@]}" -c release --package-path "$PKG_DIR"
 fi
@@ -44,7 +50,7 @@ EXECUTABLE="$BIN_DIR/Nd7App"
 MENUBAR_EXECUTABLE="$BIN_DIR/AimMenuBar"
 RESOURCE_BUNDLE="$BIN_DIR/nd7-macos-shell_Nd7Shell.bundle"
 ICON_SRC="$ROOT_DIR/assets/brand/Aim.icns"
-ND7D_BIN="$ROOT_DIR/target/release/nd7d"
+AIMD_BIN="$ROOT_DIR/target/release/aimd"
 AIM_CLI_BIN="$ROOT_DIR/target/release/aim"
 ND7_BIN="$ROOT_DIR/target/release/nd7"
 ND7_EXEC_BIN="$ROOT_DIR/target/release/nd7-exec"
@@ -52,7 +58,7 @@ ND7_EXEC_BIN="$ROOT_DIR/target/release/nd7-exec"
 test -x "$EXECUTABLE" || { echo "Missing executable at $EXECUTABLE" >&2; exit 1; }
 test -x "$MENUBAR_EXECUTABLE" || { echo "Missing menu bar executable at $MENUBAR_EXECUTABLE" >&2; exit 1; }
 test -f "$ICON_SRC" || { echo "Missing icon at $ICON_SRC" >&2; exit 1; }
-test -x "$ND7D_BIN" || { echo "Missing nd7d binary at $ND7D_BIN" >&2; exit 1; }
+test -x "$AIMD_BIN" || { echo "Missing aimd binary at $AIMD_BIN" >&2; exit 1; }
 test -x "$AIM_CLI_BIN" || { echo "Missing aim CLI binary at $AIM_CLI_BIN" >&2; exit 1; }
 test -x "$ND7_BIN" || { echo "Missing nd7 binary at $ND7_BIN" >&2; exit 1; }
 test -x "$ND7_EXEC_BIN" || { echo "Missing nd7-exec binary at $ND7_EXEC_BIN" >&2; exit 1; }
@@ -63,10 +69,10 @@ MENUBAR_APP="$OUT_APP/Contents/Helpers/Aim Menu Bar.app"
 mkdir -p "$MENUBAR_APP/Contents/MacOS" "$MENUBAR_APP/Contents/Resources"
 
 cp "$EXECUTABLE" "$OUT_APP/Contents/MacOS/Aim"
-cp "$ND7D_BIN" "$OUT_APP/Contents/MacOS/nd7d"
+cp "$AIMD_BIN" "$OUT_APP/Contents/MacOS/aimd"
 cp "$ND7_BIN" "$OUT_APP/Contents/MacOS/nd7"
 cp "$ND7_EXEC_BIN" "$OUT_APP/Contents/MacOS/nd7-exec"
-chmod +x "$OUT_APP/Contents/MacOS/Aim" "$OUT_APP/Contents/MacOS/nd7d" "$OUT_APP/Contents/MacOS/nd7" "$OUT_APP/Contents/MacOS/nd7-exec"
+chmod +x "$OUT_APP/Contents/MacOS/Aim" "$OUT_APP/Contents/MacOS/aimd" "$OUT_APP/Contents/MacOS/nd7" "$OUT_APP/Contents/MacOS/nd7-exec"
 
 # Dedicated CLI bin dir (keeps lowercase `aim` isolated from `Contents/MacOS/Aim`
 # so macOS case-insensitive APFS never launches the GUI binary from shell PATH).
@@ -74,7 +80,7 @@ cp "$AIM_CLI_BIN" "$OUT_APP/Contents/Resources/bin/aim"
 chmod +x "$OUT_APP/Contents/Resources/bin/aim"
 ln -sf ../../MacOS/nd7 "$OUT_APP/Contents/Resources/bin/nd7"
 ln -sf ../../MacOS/nd7-exec "$OUT_APP/Contents/Resources/bin/nd7-exec"
-ln -sf ../../MacOS/nd7d "$OUT_APP/Contents/Resources/bin/nd7d"
+ln -sf ../../MacOS/aimd "$OUT_APP/Contents/Resources/bin/aimd"
 
 cp "$ICON_SRC" "$OUT_APP/Contents/Resources/Aim.icns"
 
@@ -104,9 +110,9 @@ cat > "$MENUBAR_APP/Contents/Info.plist" <<'MENUBAR_PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0-canary.4</string>
+    <string>0.1.0-canary.5</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
@@ -143,9 +149,9 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0-canary.4</string>
+    <string>0.1.0-canary.5</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>
@@ -156,6 +162,26 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --sign - "$OUT_APP/Contents/Resources/bin/aim" >/dev/null
-codesign --force --deep --sign - "$OUT_APP" >/dev/null
-echo "Built $OUT_APP (with bundled aim + nd7d + nd7 + nd7-exec + Aim Menu Bar.app)"
+ENTITLEMENTS="$PKG_DIR/Aim.entitlements"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    codesign --force --sign - "$OUT_APP/Contents/Resources/bin/aim" >/dev/null
+    codesign --force --deep --sign - "$OUT_APP" >/dev/null
+    echo "Built $OUT_APP (ad-hoc signed; bundled aim + aimd + nd7 + nd7-exec + Aim Menu Bar.app)"
+else
+    # Apple notarization requires explicit inside-out signing of every nested
+    # binary and helper bundle with Hardened Runtime and a secure timestamp.
+    SIGN_ARGS=(--force --options runtime --timestamp --sign "$SIGN_IDENTITY")
+    if [[ -n "$KEYCHAIN" ]]; then
+        SIGN_ARGS+=(--keychain "$KEYCHAIN")
+    fi
+    codesign "${SIGN_ARGS[@]}" "$OUT_APP/Contents/MacOS/aimd"
+    codesign "${SIGN_ARGS[@]}" "$OUT_APP/Contents/MacOS/nd7"
+    codesign "${SIGN_ARGS[@]}" "$OUT_APP/Contents/MacOS/nd7-exec"
+    codesign "${SIGN_ARGS[@]}" "$OUT_APP/Contents/Resources/bin/aim"
+    codesign "${SIGN_ARGS[@]}" "$MENUBAR_APP/Contents/MacOS/AimMenuBar"
+    codesign "${SIGN_ARGS[@]}" "$MENUBAR_APP"
+    codesign "${SIGN_ARGS[@]}" --entitlements "$ENTITLEMENTS" "$OUT_APP/Contents/MacOS/Aim"
+    codesign "${SIGN_ARGS[@]}" --entitlements "$ENTITLEMENTS" "$OUT_APP"
+    codesign --verify --deep --strict --verbose=2 "$OUT_APP"
+    echo "Built $OUT_APP (Developer ID signed with Hardened Runtime: $SIGN_IDENTITY)"
+fi

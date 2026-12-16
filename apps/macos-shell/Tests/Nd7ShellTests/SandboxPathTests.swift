@@ -39,7 +39,7 @@ struct SandboxPathTests {
     @Test func refusesTheSandboxState() {
         #expect(isFloor("~/.nd7"))
         #expect(isFloor("~/.nd7/sessions/4812/record.json"))
-        #expect(isFloor("~/foo/../.nd7/run/nd7d.sock"))
+        #expect(isFloor("~/foo/../.nd7/run/aimd.sock"))
         #expect(isFloor("/Users/tester/.local/state/nd7"))
         #expect(isFloor("~/.local/state/nd7/sessions/x/events.ndjson"))
     }

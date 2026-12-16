@@ -57,6 +57,9 @@ public struct TerminalAppearance {
     /// and `Opt+Left/Right/Backspace/ForwardDelete`) translate to Emacs sequences.
     public var macosEditingShortcuts: Bool
 
+    /// Whether OpenType programming ligatures (`calt`/`liga`) are enabled.
+    public var ligatures: Bool
+
     /// Default terminal background opacity (`0.0` = transparent .. `1.0` = opaque).
     public var backgroundOpacity: Double
 
@@ -73,6 +76,7 @@ public struct TerminalAppearance {
         copyOnSelect: Bool = false,
         optionAsAlt: Int32 = 2,
         macosEditingShortcuts: Bool = true,
+        ligatures: Bool = true,
         backgroundOpacity: Double = 1.0
     ) {
         self.font = font
@@ -87,6 +91,7 @@ public struct TerminalAppearance {
         self.copyOnSelect = copyOnSelect
         self.optionAsAlt = optionAsAlt
         self.macosEditingShortcuts = macosEditingShortcuts
+        self.ligatures = ligatures
         self.backgroundOpacity = backgroundOpacity.isFinite
             ? min(1.0, max(0.0, backgroundOpacity))
             : 1.0
@@ -162,6 +167,20 @@ public protocol TerminalSurfaceDelegate: AnyObject {
         didReceiveDesktopNotification title: String,
         body: String
     )
+
+    /// Viewport scroll offset above bottom changed (`0` when pinned at bottom).
+    func surface(_ surface: any TerminalSurface, didChangeScrollOffset linesAboveBottom: Int)
+
+    /// User Cmd-clicked a URL or detected file path on the surface.
+    func surface(_ surface: any TerminalSurface, didRequestOpenLink target: String, isFilePath: Bool)
+
+    /// User right-clicked on the surface while mouse tracking was inactive (or with Shift).
+    func surface(
+        _ surface: any TerminalSurface,
+        contextMenuAt point: NSPoint,
+        linkTarget: String?,
+        isFilePath: Bool
+    ) -> NSMenu?
 }
 
 public extension TerminalSurfaceDelegate {
@@ -171,6 +190,14 @@ public extension TerminalSurfaceDelegate {
         didReceiveDesktopNotification title: String,
         body: String
     ) {}
+    func surface(_ surface: any TerminalSurface, didChangeScrollOffset linesAboveBottom: Int) {}
+    func surface(_ surface: any TerminalSurface, didRequestOpenLink target: String, isFilePath: Bool) {}
+    func surface(
+        _ surface: any TerminalSurface,
+        contextMenuAt point: NSPoint,
+        linkTarget: String?,
+        isFilePath: Bool
+    ) -> NSMenu? { nil }
 }
 
 /// One live terminal view, drawn by whichever engine the app was built with.
@@ -194,6 +221,41 @@ public protocol TerminalSurface: AnyObject {
 
     /// Applies a new look to the surface.
     func applyAppearance(_ appearance: TerminalAppearance)
+
+    /// Whether the surface currently has non-empty selected text.
+    var hasActiveSelection: Bool { get }
+
+    /// Lines currently scrolled above the bottom of primary scrollback.
+    var scrollLinesAboveBottom: Int { get }
+
+    /// Jumps the viewport back to the bottom of scrollback.
+    func scrollToBottom()
+
+    /// Searches scrollback + active screen and returns `(total, 1-based current)`.
+    @discardableResult
+    func search(query: String, caseSensitive: Bool) -> (total: Int, current: Int)
+
+    /// Steps the active search match forward (`true`) or backward (`false`).
+    @discardableResult
+    func stepSearch(forward: Bool) -> (total: Int, current: Int)
+
+    /// Physical cell pixel size (`(width, height)`), or `nil` for non-pixel surfaces.
+    var cellPixelSize: (width: UInt16, height: UInt16)? { get }
+
+    /// Clears active search highlights.
+    func clearSearch()
+}
+
+public extension TerminalSurface {
+    var hasActiveSelection: Bool { false }
+    var scrollLinesAboveBottom: Int { 0 }
+    var cellPixelSize: (width: UInt16, height: UInt16)? { nil }
+    func scrollToBottom() {}
+    @discardableResult
+    func search(query: String, caseSensitive: Bool) -> (total: Int, current: Int) { (0, 0) }
+    @discardableResult
+    func stepSearch(forward: Bool) -> (total: Int, current: Int) { (0, 0) }
+    func clearSearch() {}
 }
 
 /// Makes a terminal surface for a block. The app is built with one engine and

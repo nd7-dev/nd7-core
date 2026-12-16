@@ -1,4 +1,4 @@
-//! Synchronous blocking Unix-socket client for `nd7d` control and data planes.
+//! Synchronous blocking Unix-socket client for `aimd` control and data planes.
 
 use std::{fmt, io, os::unix::net::UnixStream, path::Path, time::Duration};
 
@@ -25,7 +25,7 @@ pub enum ClientError {
     Unreachable(io::Error),
     /// Kernel (`EPERM` / `EACCES`) or daemon denied access.
     PermissionDenied(String),
-    /// Structured RPC error returned by `nd7d`.
+    /// Structured RPC error returned by `aimd`.
     Rpc(RpcError),
     /// Transport or serialization error.
     Io(io::Error),
@@ -51,7 +51,7 @@ impl ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ClientError::Unreachable(e) => write!(f, "nd7d unreachable: {e}"),
+            ClientError::Unreachable(e) => write!(f, "aimd unreachable: {e}"),
             ClientError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             ClientError::Rpc(err) => write!(f, "{err}"),
             ClientError::Io(e) => write!(f, "protocol I/O error: {e}"),
@@ -85,7 +85,7 @@ pub struct ControlClient {
 }
 
 impl ControlClient {
-    /// Connects to `path` (`owner.sock` when `token` is `None`, `nd7d.sock` when `Some`).
+    /// Connects to `path` (`owner.sock` when `token` is `None`, `aimd.sock` when `Some`).
     pub fn connect(path: &Path, token: Option<String>) -> Result<Self, ClientError> {
         let stream = connect_unix(path)?;
         Ok(Self {

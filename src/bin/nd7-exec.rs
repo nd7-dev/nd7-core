@@ -78,7 +78,7 @@ fn run(cmd: &str) -> ExitCode {
     if confined() {
         return exec_shell(cmd);
     }
-    // 1. Inside an `nd7d` multiplexer block (resolved via kernel process-tree
+    // 1. Inside an `aimd` multiplexer block (resolved via kernel process-tree
     // ancestry, never trusting spoofed env vars).
     if let Some((run_dir, block_id)) = find_block_in_run_dirs() {
         return run_in_block(&run_dir, &block_id, cmd);
@@ -112,7 +112,7 @@ fn run_in_block(run_dir: &Path, block_id: &str, cmd: &str) -> ExitCode {
     let wanted_grant = env::var("ND7_GRANT").ok().filter(|s| !s.is_empty());
 
     if let Ok(Some(claimed)) = claim_once_grant(&once_dir, wanted_grant.as_deref(), now_ms()) {
-        report_once_consumed(&run_dir.join("nd7d.sock"), &claimed.meta.grant_id, cmd);
+        report_once_consumed(&run_dir.join("aimd.sock"), &claimed.meta.grant_id, cmd);
         return apply_and_exec(&claimed.profile, cmd);
     }
 

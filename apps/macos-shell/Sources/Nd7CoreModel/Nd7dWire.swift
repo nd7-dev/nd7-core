@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Errors raised by `nd7d` Unix socket framing, RPC calls, or autostart.
+/// Errors raised by `aimd` Unix socket framing, RPC calls, or autostart.
 public enum Nd7dWireError: Error, LocalizedError, Equatable, Sendable {
     case socketPathTooLong(String)
     case connectFailed(Int32, String)
@@ -19,17 +19,17 @@ public enum Nd7dWireError: Error, LocalizedError, Equatable, Sendable {
         case let .connectFailed(code, path):
             "Failed to connect to \(path) (errno \(code): \(String(cString: strerror(code))))"
         case .eof:
-            "Unexpected EOF on nd7d socket"
+            "Unexpected EOF on aimd socket"
         case let .ioError(code, op):
-            "nd7d socket \(op) failed (errno \(code): \(String(cString: strerror(code))))"
+            "aimd socket \(op) failed (errno \(code): \(String(cString: strerror(code))))"
         case let .frameTooLarge(size):
-            "nd7d frame size \(size) exceeds protocol limit"
+            "aimd frame size \(size) exceeds protocol limit"
         case let .invalidData(reason):
-            "Invalid nd7d wire frame: \(reason)"
+            "Invalid aimd wire frame: \(reason)"
         case let .rpcError(code, message):
-            "nd7d RPC error (\(code)): \(message)"
+            "aimd RPC error (\(code)): \(message)"
         case let .autostartFailed(reason):
-            "Failed to start nd7d: \(reason)"
+            "Failed to start aimd: \(reason)"
         }
     }
 }
@@ -553,6 +553,12 @@ public struct Nd7dBlockView: Decodable, Equatable, Sendable {
             activity = .idle
         }
 
+        let liveProcessSandboxed = (foregroundProcess?.sandboxed ?? false)
+            || (processAncestors ?? []).contains(where: \.sandboxed)
+        let rootIsShell = argv.isEmpty
+            ? (existing?.isRootShell ?? classified.kind.isShell)
+            : BlockProcessInfo.isInteractiveShellArgv(argv)
+
         return Block(
             id: blockID,
             label: resolvedLabel,
@@ -562,8 +568,13 @@ public struct Nd7dBlockView: Decodable, Equatable, Sendable {
             attentionState: attention,
             foregroundName: classified.displayName,
             isAtShellPrompt: classified.isAtShellPrompt,
+            isRootShell: rootIsShell,
             completionSeq: completionSeq ?? 0,
-            sandbox: SandboxState(sandboxed: sandboxed, projectRoot: cwd),
+            sandbox: SandboxState(
+                sandboxed: sandboxed,
+                projectRoot: cwd,
+                processSandboxed: liveProcessSandboxed
+            ),
             creator: creator.map(BlockID.init(rawValue:))
         )
     }

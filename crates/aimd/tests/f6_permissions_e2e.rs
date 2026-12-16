@@ -38,13 +38,13 @@ use nd7_proto::{
 };
 use serde_json::{Value, json};
 
-const ND7D_BIN: &str = env!("CARGO_BIN_EXE_nd7d");
+const AIMD_BIN: &str = env!("CARGO_BIN_EXE_aimd");
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn sibling_bin(name: &str) -> PathBuf {
-    let p = Path::new(ND7D_BIN)
+    let p = Path::new(AIMD_BIN)
         .canonicalize()
-        .expect("canonical nd7d")
+        .expect("canonical aimd")
         .with_file_name(name);
     assert!(
         p.is_file(),
@@ -93,13 +93,13 @@ impl EnvHarness {
             .args(["server", "start", "--json"])
             .env("ND7_RUN_DIR", &run_dir)
             .env("ND7_STATE_DIR", &state_dir)
-            .env("ND7D_BIN", ND7D_BIN)
+            .env("AIMD_BIN", AIMD_BIN)
             .env("ND7_OPEN_CMD", "/usr/bin/true")
             .env_remove("ND7_TOKEN")
             .env_remove("ND7_BLOCK")
             .env_remove("ND7_SERVER")
             .output()
-            .expect("start nd7d");
+            .expect("start aimd");
         assert!(
             out.status.success(),
             "server start failed: {} {}",
@@ -124,7 +124,7 @@ impl EnvHarness {
     }
 
     fn block_sock(&self) -> PathBuf {
-        self.run_dir.join("nd7d.sock")
+        self.run_dir.join("aimd.sock")
     }
 
     fn audit_log_path(&self) -> PathBuf {
@@ -143,7 +143,7 @@ impl EnvHarness {
             .args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", &self.state_dir)
-            .env("ND7D_BIN", ND7D_BIN)
+            .env("AIMD_BIN", AIMD_BIN)
             .env("ND7_NO_AUTOSTART", "1")
             .env_remove("ND7_TOKEN")
             .env_remove("ND7_BLOCK")
@@ -157,7 +157,7 @@ impl EnvHarness {
             .args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", &self.state_dir)
-            .env("ND7D_BIN", ND7D_BIN)
+            .env("AIMD_BIN", AIMD_BIN)
             .env("ND7_NO_AUTOSTART", "1")
             .env_remove("ND7_TOKEN")
             .env_remove("ND7_BLOCK")
@@ -735,7 +735,7 @@ fn approve_only_delegate_token_allowlist_and_denials() {
         )
         .unwrap();
 
-    // Connect to nd7d.sock using the scoped delegate token.
+    // Connect to aimd.sock using the scoped delegate token.
     let mut delegate = ControlClient::connect(&h.block_sock(), Some(issued.token.clone())).unwrap();
     let whoami: ServerWhoamiResult = delegate.call("server.whoami", &EmptyParams {}).unwrap();
     assert_eq!(
@@ -829,6 +829,8 @@ fn approve_only_delegate_token_allowlist_and_denials() {
                 rows: None,
                 focus: false,
                 no_sandbox: false,
+                sandbox_policy: None,
+                env: Default::default(),
             },
         )
         .unwrap_err();

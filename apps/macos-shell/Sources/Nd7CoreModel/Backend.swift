@@ -4,10 +4,19 @@ import Foundation
 public struct GridSize: Hashable, Sendable {
     public var columns: Int
     public var rows: Int
+    public var cellWidthPx: UInt16?
+    public var cellHeightPx: UInt16?
 
-    public init(columns: Int, rows: Int) {
+    public init(
+        columns: Int,
+        rows: Int,
+        cellWidthPx: UInt16? = nil,
+        cellHeightPx: UInt16? = nil
+    ) {
         self.columns = columns
         self.rows = rows
+        self.cellWidthPx = cellWidthPx
+        self.cellHeightPx = cellHeightPx
     }
 }
 
@@ -27,6 +36,42 @@ public final class OutputSubscription {
     }
 }
 
+/// Decides whether an exited block should be closed automatically when
+/// `closeOnCleanExit` is enabled.
+///
+/// - Clean exit (`exitCode == 0`) always closes.
+/// - Interactive shells (`isShell == true`, e.g. `zsh`, `bash`, `fish`, `sh`):
+///   Typing bare `exit` or `⌃D` after a failed command or `^C` exits the shell
+///   with the previous command's `$?` (e.g. `1`, `127`, `130`, `141` SIGPIPE,
+///   or `255` from `ssh` / `exit -1`). Once the user has interacted with the
+///   shell (`hadUserInput == true`), any normal exit status (`1...255`) closes
+///   the pane automatically unless it matches a fatal crash signal (`SIGILL`
+///   132, `SIGTRAP` 133, `SIGABRT` 134, `SIGEMT` 135, `SIGFPE` 136, `SIGKILL`
+///   137, `SIGBUS` 138, `SIGSEGV` 139, `SIGSYS` 140). Non-zero exits without
+///   user input (e.g. immediate startup failure) or fatal crash signals stay
+///   open so errors remain readable.
+/// - Direct non-shell commands / agent launchers: close on `0` (or `130`
+///   `SIGINT` after user interaction); stay open on other non-zero exit codes
+///   so failure output remains readable.
+public func shouldAutoCloseBlockOnExit(
+    exitCode: Int32,
+    isShell: Bool,
+    hadUserInput: Bool,
+    closeOnCleanExit: Bool
+) -> Bool {
+    guard closeOnCleanExit else { return false }
+    if exitCode == 0 {
+        return true
+    }
+    guard hadUserInput else { return false }
+    if isShell {
+        guard (1...255).contains(exitCode) else { return false }
+        let fatalCrashSignals: Set<Int32> = [132, 133, 134, 135, 136, 137, 138, 139, 140]
+        return !fatalCrashSignals.contains(exitCode)
+    }
+    return exitCode == 130
+}
+
 /// Which approval surface resolved an F6 permission request.
 public enum PermissionResolutionChannel: String, Sendable {
     case macosApp = "macos_app"
@@ -37,6 +82,28 @@ public enum PermissionResolutionChannel: String, Sendable {
 /// until the real client exists.
 ///
 /// The structure half holds the sessions, windows and blocks the user sees,
+/// Explicit launch parameters for creating a session, window, or split with a
+/// configured agent profile (custom argv, env vars, and sandbox setting).
+public struct PaneLaunchSpec: Equatable, Sendable {
+    public var argv: [String]?
+    public var env: [String: String]
+    /// Explicit sandbox override (`nil` falls back to `[sandbox]` config defaults).
+    public var sandboxed: Bool?
+    public var program: ProgramKind
+
+    public init(
+        argv: [String]? = nil,
+        env: [String: String] = [:],
+        sandboxed: Bool? = nil,
+        program: ProgramKind = .shell
+    ) {
+        self.argv = argv
+        self.env = env
+        self.sandboxed = sandboxed
+        self.program = program
+    }
+}
+
 /// and the audit log behind them; the data plane carries what the terminals
 /// type and print.
 @MainActor
@@ -58,6 +125,12 @@ public protocol Nd7Backend: AnyObject {
         label: String, workingDirectory: String, program: ProgramKind
     ) -> SessionID
 
+    /// Starts a session using explicit launch parameters (custom command, env, sandbox).
+    @discardableResult
+    func createSession(
+        label: String, workingDirectory: String, launch: PaneLaunchSpec
+    ) -> SessionID
+
     /// Adds a window with one block to a session (⌘T). Returns nil when no
     /// session holds that id.
     @discardableResult
@@ -65,10 +138,23 @@ public protocol Nd7Backend: AnyObject {
         in session: SessionID, label: String, workingDirectory: String, program: ProgramKind
     ) -> WindowID?
 
+    /// Adds a window using explicit launch parameters (custom command, env, sandbox).
+    @discardableResult
+    func newWindow(
+        in session: SessionID, label: String, workingDirectory: String, launch: PaneLaunchSpec
+    ) -> WindowID?
+
     /// Splits a block's pane and starts a shell in the new half, which takes
     /// the focus. Returns nil when no window holds that block.
     @discardableResult
     func splitBlock(_ block: BlockID, axis: SplitAxis) -> BlockID?
+
+    /// Splits a block's pane using explicit launch parameters.
+    @discardableResult
+    func splitBlock(_ block: BlockID, axis: SplitAxis, launch: PaneLaunchSpec) -> BlockID?
+
+    /// Respawns an existing block toggling its Seatbelt sandbox confinement.
+    func respawnBlock(_ block: BlockID, sandboxed: Bool)
 
     /// Closes a block. Its window goes with it when it was the last block,
     /// and its session when that was the last window.
@@ -152,6 +238,32 @@ public extension Nd7Backend {
     ) {}
 
     func moveSession(_ session: SessionID, toIndex index: Int) {}
+
+    @discardableResult
+    func createSession(
+        label: String, workingDirectory: String, launch: PaneLaunchSpec
+    ) -> SessionID {
+        createSession(label: label, workingDirectory: workingDirectory, program: launch.program)
+    }
+
+    @discardableResult
+    func newWindow(
+        in session: SessionID, label: String, workingDirectory: String, launch: PaneLaunchSpec
+    ) -> WindowID? {
+        newWindow(
+            in: session,
+            label: label,
+            workingDirectory: workingDirectory,
+            program: launch.program
+        )
+    }
+
+    @discardableResult
+    func splitBlock(_ block: BlockID, axis: SplitAxis, launch: PaneLaunchSpec) -> BlockID? {
+        splitBlock(block, axis: axis)
+    }
+
+    func respawnBlock(_ block: BlockID, sandboxed: Bool) {}
 
     func moveWindow(_ window: WindowID, toSession targetSession: SessionID, atIndex index: Int?) {}
 

@@ -24,6 +24,15 @@ pub fn is_confined() -> bool {
     unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) != 0 }
 }
 
+/// Whether an arbitrary process `pid` is currently confined by a macOS Seatbelt
+/// profile (returns `false` on error or for unconfined processes).
+pub fn is_pid_confined(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    raw > 0 && unsafe { sandbox_check(raw, std::ptr::null(), 0) != 0 }
+}
+
 /// Applies profile to the calling process. Irreversible.
 fn apply(profile: &CStr, params: &[*const c_char]) -> Result<(), String> {
     let mut err: *mut c_char = std::ptr::null_mut();

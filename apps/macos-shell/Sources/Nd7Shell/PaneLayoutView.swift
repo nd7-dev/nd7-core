@@ -40,9 +40,13 @@ public final class PaneLayoutView: NSView {
     public var onSplit: ((BlockID, SplitAxis) -> Void)?
     public var onToggleZoom: ((BlockID) -> Void)?
     public var onClose: ((BlockID) -> Void)?
+    public var onToggleSandbox: ((BlockID, Bool) -> Void)?
+    public var onOpenSandboxSettings: (() -> Void)?
     public var onResizeSplit: ((SplitID, Double) -> Void)?
     public var onSwapBlocks: ((BlockID, BlockID) -> Void)?
     public var onResolvePermission: ((RequestID, Bool, PermissionScope?) -> Void)?
+    public var onOpenLink: ((BlockID, String, Bool) -> Void)?
+    public var onContextMenuRequest: ((BlockID, String?, Bool) -> NSMenu?)?
     public var onLayoutChanged: (() -> Void)?
 
     /// Returns the frames and corner radii of all visible pane cards converted
@@ -74,6 +78,8 @@ public final class PaneLayoutView: NSView {
     private var contentPadding: CGFloat = 8
     /// Live terminal background opacity (`0.0..=1.0`).
     private var backgroundOpacity: Double = 1.0
+    /// Live visibility mode for the pane header sandbox chip (`[sandbox] badge_mode`).
+    public var sandboxBadgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly
     /// Live motion style applied to split/zoom layout transitions and focus borders.
     public var animationStyle: AimAnimationStyle = .snappy {
         didSet {
@@ -169,11 +175,23 @@ public final class PaneLayoutView: NSView {
         for (block, pane) in panes {
             let card = cards[block] ?? makeCard(for: block)
             pane.onClick = { [weak self] in self?.focus(block) }
+            pane.onScrollOffsetChanged = { [weak card] lines in
+                card?.setScrollLinesAboveBottom(lines)
+            }
+            pane.onOpenLink = { [weak self] target, isFilePath in
+                self?.onOpenLink?(block, target, isFilePath)
+            }
+            pane.onContextMenuRequest = { [weak self] _, linkTarget, isFilePath in
+                self?.onContextMenuRequest?(block, linkTarget, isFilePath)
+            }
+            card.setScrollLinesAboveBottom(pane.scrollLinesAboveBottom)
             if let model = blocks[block] {
                 card.header.configure(
                     block: model,
                     isSandboxed: model.sandbox.sandboxed,
-                    isZoomed: zoomedBlock == block
+                    isZoomed: zoomedBlock == block,
+                    canZoom: layout.leaves.count > 1,
+                    badgeMode: sandboxBadgeMode
                 )
             }
             card.setPendingPermissions(pendingPermissionsByBlock[block] ?? [])
@@ -311,6 +329,37 @@ public final class PaneLayoutView: NSView {
         }
     }
 
+    /// Opens the floating Find bar inside `block`'s pane card.
+    public func openFind(for block: BlockID, initialQuery: String? = nil) {
+        guard let card = cards[block], !card.isHidden else { return }
+        card.findBar.open(initialQuery: initialQuery)
+    }
+
+    /// Steps the active Find highlight forward or backward inside `block`'s pane card.
+    public func stepFind(for block: BlockID, forward: Bool) {
+        guard let card = cards[block], let pane = panes[block] else { return }
+        if card.findBar.isHidden {
+            card.findBar.open()
+            return
+        }
+        let status = pane.stepSearch(forward: forward)
+        card.findBar.updateMatchCount(total: status.total, current: status.current)
+    }
+
+    /// Dismisses the floating Find bar for `block` if it is currently visible.
+    @discardableResult
+    public func dismissFind(for block: BlockID) -> Bool {
+        guard let card = cards[block], !card.findBar.isHidden else { return false }
+        card.findBar.dismiss()
+        return true
+    }
+
+    /// Returns whether the floating Find bar is currently open for `block`.
+    public func isFindVisible(for block: BlockID) -> Bool {
+        guard let card = cards[block] else { return false }
+        return !card.findBar.isHidden
+    }
+
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         layOutPanes()
@@ -326,12 +375,39 @@ public final class PaneLayoutView: NSView {
         card.header.onSplit = { [weak self] axis in self?.onSplit?(block, axis) }
         card.header.onToggleZoom = { [weak self] in self?.onToggleZoom?(block) }
         card.header.onClose = { [weak self] in self?.onClose?(block) }
+        card.header.onToggleSandbox = { [weak self] sandboxed in
+            self?.onToggleSandbox?(block, sandboxed)
+        }
+        card.header.onOpenSandboxSettings = { [weak self] in
+            self?.onOpenSandboxSettings?()
+        }
         card.header.onDragBegin = { [weak self] in self?.beginPaneDrag(block) }
         card.header.onDragMove = { [weak self] pt in self?.updatePaneDrag(block, pointInWindow: pt) }
         card.header.onDragEnd = { [weak self] pt in self?.finishPaneDrag(block, pointInWindow: pt) }
         card.header.onDragCancel = { [weak self] in self?.cancelPaneDrag() }
         card.approvalBanner.onResolve = { [weak self] reqID, approved, scope in
             self?.onResolvePermission?(reqID, approved, scope)
+        }
+        card.onJumpToBottom = { [weak self] in
+            self?.panes[block]?.scrollToBottom()
+            self?.focus(block)
+        }
+        card.findBar.onQueryChanged = { [weak self, weak card] query, caseSensitive in
+            guard let self, let pane = self.panes[block] else { return }
+            let status = pane.search(query: query, caseSensitive: caseSensitive)
+            card?.findBar.updateMatchCount(total: status.total, current: status.current)
+        }
+        card.findBar.onStep = { [weak self, weak card] forward in
+            guard let self, let pane = self.panes[block] else { return }
+            let status = pane.stepSearch(forward: forward)
+            card?.findBar.updateMatchCount(total: status.total, current: status.current)
+        }
+        card.findBar.onClose = { [weak self] in
+            guard let self else { return }
+            self.panes[block]?.clearSearch()
+            if let pane = self.panes[block] {
+                self.window?.makeFirstResponder(pane.view)
+            }
         }
         cards[block] = card
         return card

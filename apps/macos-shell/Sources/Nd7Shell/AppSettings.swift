@@ -89,6 +89,11 @@ public final class AppSettings {
             if !isApplyingConfig { syncAndScheduleConfigSave() }
         }
     }
+    public var fontLigatures: Bool {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
     public var padding: Double {
         didSet {
             let clamped = min(24, max(0, padding.rounded()))
@@ -174,6 +179,31 @@ public final class AppSettings {
             if !isApplyingConfig { syncAndScheduleConfigSave() }
         }
     }
+    public var notificationsSoundName: String {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var notificationsSoundVolume: Double {
+        didSet {
+            let clamped = AimConfig.Notifications.clampVolume(notificationsSoundVolume)
+            if clamped != notificationsSoundVolume {
+                notificationsSoundVolume = clamped
+                return
+            }
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var notificationsSoundBlocked: String? {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
+    public var notificationsSoundDone: String? {
+        didSet {
+            if !isApplyingConfig { syncAndScheduleConfigSave() }
+        }
+    }
     public var notificationsDockBadge: Bool {
         didSet {
             if !isApplyingConfig { syncAndScheduleConfigSave() }
@@ -211,7 +241,27 @@ public final class AppSettings {
         }
     }
     @ObservationIgnored public var onMenuBarChanged: ((Bool) -> Void)?
-    public var keybindings: AimConfig.Keybindings
+    public var sandboxConfig: AimConfig.Sandbox {
+        didSet {
+            if !isApplyingConfig {
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+    public var launchers: [AimConfig.PaneLauncher] {
+        didSet {
+            if !isApplyingConfig {
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
+    public var keybindings: AimConfig.Keybindings {
+        didSet {
+            if !isApplyingConfig {
+                syncAndScheduleConfigSave()
+            }
+        }
+    }
 
     public var cursorStyle: TerminalCursorStyle {
         didSet {
@@ -353,6 +403,7 @@ public final class AppSettings {
         }
 
         self.lineHeight = loaded.config.font.lineHeight
+        self.fontLigatures = loaded.config.font.ligatures
         self.baselineFontSize = Self.clampFontSize(loaded.config.font.size)
         if loaded.fileExisted {
             self.padding = loaded.config.window.padding
@@ -392,6 +443,10 @@ public final class AppSettings {
         self.macosEditingShortcuts = loaded.config.terminal.macosEditingShortcuts
         self.notificationsEnabled = loaded.config.notifications.enabled
         self.notificationsSound = loaded.config.notifications.sound
+        self.notificationsSoundName = loaded.config.notifications.soundName
+        self.notificationsSoundVolume = AimConfig.Notifications.clampVolume(loaded.config.notifications.soundVolume)
+        self.notificationsSoundBlocked = loaded.config.notifications.soundBlocked
+        self.notificationsSoundDone = loaded.config.notifications.soundDone
         self.notificationsDockBadge = loaded.config.notifications.dockBadge
         self.notificationsOnBlocked = loaded.config.notifications.onBlocked
         self.notificationsOnDone = loaded.config.notifications.onDone
@@ -403,6 +458,8 @@ public final class AppSettings {
             self.showMenuBarIcon = defaults.object(forKey: Keys.showMenuBarIcon) as? Bool
                 ?? loaded.config.menuBar.enabled
         }
+        self.sandboxConfig = loaded.config.sandbox
+        self.launchers = loaded.config.launchers
         self.keybindings = loaded.config.keybindings
 
         self.showBusyIndicators = defaults.object(forKey: Keys.showBusyIndicators) as? Bool ?? true
@@ -450,6 +507,7 @@ public final class AppSettings {
             copyOnSelect: copyOnSelect,
             optionAsAlt: optionAsAlt.renderCode,
             macosEditingShortcuts: macosEditingShortcuts,
+            ligatures: fontLigatures,
             backgroundOpacity: opacity
         )
     }
@@ -497,6 +555,7 @@ public final class AppSettings {
             fontFamily = result.config.font.family
             fontSize = Self.clampFontSize(result.config.font.size)
             lineHeight = result.config.font.lineHeight
+            fontLigatures = result.config.font.ligatures
             padding = result.config.window.padding
             opacity = Self.clampOpacity(result.config.window.opacity)
             backgroundBlur = result.config.window.backgroundBlur
@@ -515,12 +574,18 @@ public final class AppSettings {
             statsIntervalSeconds = AimConfig.Stats.clampInterval(result.config.stats.intervalSeconds)
             notificationsEnabled = result.config.notifications.enabled
             notificationsSound = result.config.notifications.sound
+            notificationsSoundName = result.config.notifications.soundName
+            notificationsSoundVolume = AimConfig.Notifications.clampVolume(result.config.notifications.soundVolume)
+            notificationsSoundBlocked = result.config.notifications.soundBlocked
+            notificationsSoundDone = result.config.notifications.soundDone
             notificationsDockBadge = result.config.notifications.dockBadge
             notificationsOnBlocked = result.config.notifications.onBlocked
             notificationsOnDone = result.config.notifications.onDone
             notificationsOnOsc = result.config.notifications.onOsc
             notificationsWhenFocused = result.config.notifications.whenFocused
             showMenuBarIcon = result.config.menuBar.enabled
+            sandboxConfig = result.config.sandbox
+            launchers = result.config.launchers
             keybindings = result.config.keybindings
             isApplyingConfig = false
         }
@@ -554,6 +619,7 @@ public final class AppSettings {
         config.font.family = fontFamily
         config.font.size = fontSize
         config.font.lineHeight = lineHeight
+        config.font.ligatures = fontLigatures
         config.window.padding = padding
         config.window.opacity = opacity
         config.window.backgroundBlur = backgroundBlur
@@ -572,12 +638,19 @@ public final class AppSettings {
         config.stats.intervalSeconds = AimConfig.Stats.clampInterval(statsIntervalSeconds)
         config.notifications.enabled = notificationsEnabled
         config.notifications.sound = notificationsSound
+        config.notifications.soundName = notificationsSoundName
+        config.notifications.soundVolume = AimConfig.Notifications.clampVolume(notificationsSoundVolume)
+        config.notifications.soundBlocked = notificationsSoundBlocked
+        config.notifications.soundDone = notificationsSoundDone
         config.notifications.dockBadge = notificationsDockBadge
         config.notifications.onBlocked = notificationsOnBlocked
         config.notifications.onDone = notificationsOnDone
         config.notifications.onOsc = notificationsOnOsc
         config.notifications.whenFocused = notificationsWhenFocused
         config.menuBar.enabled = showMenuBarIcon
+        config.sandbox = sandboxConfig
+        config.launchers = launchers
+        config.keybindings = keybindings
     }
 
     private func syncAndScheduleConfigSave() {
@@ -661,6 +734,7 @@ public final class AppSettings {
         fontFamily = "SF Mono"
         fontSize = Self.defaultFontSize
         lineHeight = 1.15
+        fontLigatures = true
         padding = AimConfig.Window().padding
         opacity = 1.0
         backgroundBlur = true
@@ -674,12 +748,19 @@ public final class AppSettings {
         macosEditingShortcuts = true
         notificationsEnabled = true
         notificationsSound = true
+        notificationsSoundName = AimConfig.Notifications.defaultSoundName
+        notificationsSoundVolume = AimConfig.Notifications.defaultSoundVolume
+        notificationsSoundBlocked = nil
+        notificationsSoundDone = nil
         notificationsDockBadge = true
         notificationsOnBlocked = true
         notificationsOnDone = true
         notificationsOnOsc = true
         notificationsWhenFocused = false
         showMenuBarIcon = true
+        sandboxConfig = AimConfig.Sandbox()
+        launchers = AimConfig.PaneLauncher.builtInDefaults
+        keybindings = AimConfig.Keybindings()
         showBusyIndicators = true
         showCpuStat = true
         showRamStat = true

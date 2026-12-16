@@ -1,11 +1,11 @@
 [workspace]
-members = [".", "crates/nd7-proto", "crates/nd7-render", "crates/nd7d"]
+members = [".", "crates/nd7-proto", "crates/nd7-render", "crates/aimd"]
 default-members = ["."]
 resolver = "3"
 
 [package]
 name = "nd7-core"
-version = "0.1.0-canary.4"
+version = "0.1.0-canary.5"
 edition = "2024"
 license = "MIT"
 description = "Kernel sandbox and secure audit log for AI coding agents"

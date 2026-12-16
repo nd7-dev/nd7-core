@@ -230,7 +230,7 @@ impl Policy {
     }
 }
 
-/// Renders the ADR-0013 allow-all Seatbelt profile for an `nd7d` block rooted
+/// Renders the ADR-0013 allow-all Seatbelt profile for an `aimd` block rooted
 /// at `home` (resolved from passwd via [`crate::session::home`], never `$HOME`).
 ///
 /// Permits everything by default except connecting to `owner.sock` and writing
@@ -254,21 +254,86 @@ pub fn render_block_profile_paths(nd7_dir: &Path, owner_sock: &Path) -> String {
     )
 }
 
-/// Renders the `nd7d` block Seatbelt profile (ADR-0013 allow-all + deny
+/// Renders the `aimd` block Seatbelt profile (ADR-0013 allow-all + deny
 /// `owner.sock` + deny writes to `nd7_dir` and `run_dir`) with an optional
 /// `(with no-sandbox)` exec transition for `nd7-exec` so per-command policies
 /// and single-use F6 `once` grants apply cleanly inside blocks.
+/// Optional fine-grained policy overrides applied when a daemon block is
+/// spawned sandboxed (from Aim `[sandbox.policy]` config or RPC params).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxPolicyOverrides {
+    /// Extra writable directories beyond the project working directory (passed
+    /// into `BlockCommandPolicy.grants`).
+    pub allow_write_paths: Vec<PathBuf>,
+    /// Extra protected directories denied writes on top of the immutable floor.
+    pub deny_write_paths: Vec<PathBuf>,
+    /// Allow outbound network access (default `true`). When `false`, outbound
+    /// TCP/UDP is denied while local Unix sockets (except `owner.sock`) stay open.
+    pub allow_network: bool,
+    /// Allow writing to the user's login keychain for agent sign-in (default `true`).
+    pub allow_keychain: bool,
+    /// Allow ssh-agent forwarding / Unix socket access (default `true`).
+    pub allow_ssh_agent: bool,
+}
+
+impl Default for SandboxPolicyOverrides {
+    fn default() -> Self {
+        Self {
+            allow_write_paths: Vec::new(),
+            deny_write_paths: Vec::new(),
+            allow_network: true,
+            allow_keychain: true,
+            allow_ssh_agent: true,
+        }
+    }
+}
+
 pub fn render_block_profile_for_daemon(
     nd7_dir: &Path,
     owner_sock: &Path,
     run_dir: &Path,
     nd7_exec: Option<&Path>,
 ) -> String {
+    render_block_profile_with_overrides(
+        nd7_dir,
+        owner_sock,
+        run_dir,
+        nd7_exec,
+        &SandboxPolicyOverrides::default(),
+    )
+}
+
+/// Renders the Seatbelt profile for a sandboxed `aimd` block with optional
+/// user-configured policy overrides. The immutable denies (`owner.sock`,
+/// `~/.nd7`, `run_dir/blocks`, `run_dir/once`) are always emitted last so no
+/// user override can weaken the daemon control boundary.
+pub fn render_block_profile_with_overrides(
+    nd7_dir: &Path,
+    owner_sock: &Path,
+    run_dir: &Path,
+    nd7_exec: Option<&Path>,
+    overrides: &SandboxPolicyOverrides,
+) -> String {
     let mut out = String::from("(version 1)\n(allow default)\n");
     if let Some(exit) = nd7_exec {
         out.push_str(&format!(
             "(allow process-exec (with no-sandbox) (literal {}))\n",
             sbpl_string(exit)
+        ));
+    }
+    if !overrides.allow_network {
+        out.push_str("(deny network-outbound (remote ip))\n");
+    }
+    if !overrides.allow_keychain {
+        out.push_str(&format!(
+            "(deny {WRITE_OPS} (regex #\"/Library/Keychains/login\\.keychain-db(\\.sb-[^/]*)?$\"))\n"
+        ));
+    }
+    for denied in &overrides.deny_write_paths {
+        let canon = canonical_or_join(denied);
+        out.push_str(&format!(
+            "(deny {WRITE_OPS} (subpath {}))\n",
+            sbpl_string(&canon)
         ));
     }
     out.push_str(&format!(
@@ -291,9 +356,9 @@ pub fn render_block_profile_for_daemon(
     out
 }
 
-/// Per-command Seatbelt policy applied by `nd7-exec` inside an `nd7d` block.
+/// Per-command Seatbelt policy applied by `nd7-exec` inside an `aimd` block.
 /// Uses the same `(deny default)` floor as [`Policy::render_policy`], permits
-/// `block_sock` (`nd7d.sock`) and active `grants`, and finishes with immutable
+/// `block_sock` (`aimd.sock`) and active `grants`, and finishes with immutable
 /// denies on `owner_sock`, `~/.nd7`, `state`, `run_dir`, and agent configs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockCommandPolicy {
@@ -452,6 +517,18 @@ pub fn immutable_floor_denial(
 
     let protected_dirs: &[(&Path, &'static str)] = &[
         (
+            &home.join(".ssh"),
+            "~/.ssh is protected by the immutable floor",
+        ),
+        (
+            &home.join(".aws"),
+            "~/.aws is protected by the immutable floor",
+        ),
+        (
+            &home.join(".gnupg"),
+            "~/.gnupg is protected by the immutable floor",
+        ),
+        (
             &home.join(".nd7"),
             "~/.nd7 is protected by the immutable floor",
         ),
@@ -534,7 +611,7 @@ pub fn immutable_floor_denial(
     None
 }
 
-/// BLAKE3 hex digest of a rendered Seatbelt profile, recorded in `server:nd7d`
+/// BLAKE3 hex digest of a rendered Seatbelt profile, recorded in `server:aimd`
 /// `spawn` audit events.
 pub fn profile_hash(profile: &str) -> String {
     blake3::hash(profile.as_bytes()).to_hex().to_string()
@@ -784,6 +861,12 @@ mod tests {
         std::os::unix::fs::symlink(home.join(".claude/settings.json"), &symlink).unwrap();
 
         for denied in [
+            "~/.ssh",
+            "~/.ssh/authorized_keys",
+            "~/.aws",
+            "~/.aws/credentials",
+            "~/.gnupg",
+            "~/.gnupg/gpg-agent.conf",
             "~/.nd7",
             "~/.nd7/run/once/block:1",
             "~/.local/state/nd7",
@@ -820,6 +903,31 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn block_profile_with_overrides_applies_policy_and_keeps_immutable_denies_last() {
+        let nd7_dir = PathBuf::from("/Users/tester/.nd7");
+        let run_dir = nd7_dir.join("run");
+        let owner_sock = run_dir.join("owner.sock");
+        let overrides = SandboxPolicyOverrides {
+            allow_write_paths: vec![PathBuf::from("/Users/tester/scratch")],
+            deny_write_paths: vec![PathBuf::from("/Users/tester/.aws")],
+            allow_network: false,
+            allow_keychain: false,
+            allow_ssh_agent: false,
+        };
+        let profile =
+            render_block_profile_with_overrides(&nd7_dir, &owner_sock, &run_dir, None, &overrides);
+        assert!(profile.contains("(deny network-outbound (remote ip))"));
+        assert!(profile.contains("Library/Keychains"));
+        assert!(profile.contains("/Users/tester/.aws"));
+        // Immutable floor denies must come AFTER user overrides (Seatbelt last-match-wins).
+        let custom_pos = profile.find("/Users/tester/.aws").unwrap();
+        let nd7_deny_pos = profile.find("/Users/tester/.nd7").unwrap();
+        let owner_sock_pos = profile.find("owner.sock").unwrap();
+        assert!(nd7_deny_pos > custom_pos);
+        assert!(owner_sock_pos > custom_pos);
     }
 
     #[cfg(target_os = "macos")]
@@ -1122,7 +1230,7 @@ mod tests {
             let run_dir = root.join(".nd7/run");
             fs::create_dir_all(&run_dir).unwrap();
             let owner_sock = run_dir.join("owner.sock");
-            let block_sock = run_dir.join("nd7d.sock");
+            let block_sock = run_dir.join("aimd.sock");
             let existing = root.join(".nd7/keep");
             fs::write(&existing, "ok").unwrap();
 
@@ -1145,7 +1253,7 @@ mod tests {
             assert!(!unlink.status.success());
             assert!(existing.exists());
 
-            // Connecting to owner.sock fails (direct and in grandchild), while nd7d.sock succeeds.
+            // Connecting to owner.sock fails (direct and in grandchild), while aimd.sock succeeds.
             assert!(!connects(&profile, &owner_sock));
             assert!(connects(&profile, &block_sock));
             let grandchild = crate::sandbox::spawn_with_profile(&profile, "/bin/sh", &[])

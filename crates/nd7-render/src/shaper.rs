@@ -50,13 +50,38 @@ impl ShaperFace {
     }
 }
 
+/// Explicit OpenType feature overrides used to suppress coding/contextual
+/// ligatures (`calt`, `liga`, `dlig`) on Latin runs when ligatures are disabled.
+const DISABLE_LIGATURE_FEATURES: [harfrust::Feature; 3] = [
+    harfrust::Feature {
+        tag: harfrust::Tag::new(b"calt"),
+        value: 0,
+        start: harfrust::Feature::GLOBAL_START,
+        end: harfrust::Feature::GLOBAL_END,
+    },
+    harfrust::Feature {
+        tag: harfrust::Tag::new(b"liga"),
+        value: 0,
+        start: harfrust::Feature::GLOBAL_START,
+        end: harfrust::Feature::GLOBAL_END,
+    },
+    harfrust::Feature {
+        tag: harfrust::Tag::new(b"dlig"),
+        value: 0,
+        start: harfrust::Feature::GLOBAL_START,
+        end: harfrust::Feature::GLOBAL_END,
+    },
+];
+
 /// Internal shaper interface implemented by the active shaping backend.
 pub(crate) trait TextShaper {
     /// Shape `text` with `face` at `font_size_px`, writing visual left-to-right
     /// glyphs into `out`.
     ///
     /// `script_tag` is an optional 4-byte ISO 15924 script tag (e.g. `"Arab"`,
-    /// `"Hebr"`, `"Deva"`, `"Thai"`, `"Latn"`).
+    /// `"Hebr"`, `"Deva"`, `"Thai"`, `"Latn"`). When `enable_ligatures` is
+    /// `false`, `calt`/`liga`/`dlig` are explicitly disabled.
+    #[allow(clippy::too_many_arguments)]
     fn shape(
         &mut self,
         face: &ShaperFace,
@@ -64,6 +89,7 @@ pub(crate) trait TextShaper {
         script_tag: Option<&str>,
         direction: Direction,
         font_size_px: f32,
+        enable_ligatures: bool,
         out: &mut Vec<ShapedGlyph>,
     );
 }
@@ -97,6 +123,7 @@ impl TextShaper for Shaper {
         script_tag: Option<&str>,
         direction: Direction,
         font_size_px: f32,
+        enable_ligatures: bool,
         out: &mut Vec<ShapedGlyph>,
     ) {
         out.clear();
@@ -117,11 +144,12 @@ impl TextShaper for Shaper {
         }
 
         let shaper_font = harfrust::ShaperFont::new(&face.font);
-        let _ = harfrust::shape(
-            &shaper_font,
-            &mut self.buffer,
-            harfrust::ShapeOptions::new(),
-        );
+        let options = if enable_ligatures {
+            harfrust::ShapeOptions::new()
+        } else {
+            harfrust::ShapeOptions::new().features(&DISABLE_LIGATURE_FEATURES)
+        };
+        let _ = harfrust::shape(&shaper_font, &mut self.buffer, options);
 
         let scale = font_size_px / f32::from(face.upem);
         let infos = self.buffer.glyph_infos();

@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -238,7 +238,7 @@ pub struct ServerState {
 #[derive(Default)]
 pub(crate) struct InnerState {
     sessions: Vec<SessionEntry>,
-    /// Fast token -> (BlockId, ProcessIdentity) lookup for `nd7d.sock` authentication.
+    /// Fast token -> (BlockId, ProcessIdentity) lookup for `aimd.sock` authentication.
     tokens: HashMap<String, (BlockId, ProcessIdentity)>,
     /// Creator lineage (`child -> creator`), retained so transitive creator checks work
     /// even if an intermediate block closes.
@@ -394,7 +394,60 @@ struct SpawnOpts {
     cols: Option<u16>,
     rows: Option<u16>,
     no_sandbox: bool,
+    sandbox_policy: Option<nd7_proto::methods::SandboxPolicySpec>,
+    env: BTreeMap<String, String>,
     token: String,
+}
+
+fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_sandbox_overrides(
+    spec: Option<nd7_proto::methods::SandboxPolicySpec>,
+    home: &Path,
+) -> nd7_core::policy::SandboxPolicyOverrides {
+    let Some(spec) = spec else {
+        return nd7_core::policy::SandboxPolicyOverrides::default();
+    };
+    nd7_core::policy::SandboxPolicyOverrides {
+        allow_write_paths: spec
+            .allow_write_paths
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .map(|p| nd7_core::policy::canonical_or_join(&expand_tilde(p, home)))
+            .collect(),
+        deny_write_paths: spec
+            .deny_write_paths
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .map(|p| nd7_core::policy::canonical_or_join(&expand_tilde(p, home)))
+            .collect(),
+        allow_network: spec.allow_network.unwrap_or(true),
+        allow_keychain: spec.allow_keychain.unwrap_or(true),
+        allow_ssh_agent: spec.allow_ssh_agent.unwrap_or(true),
+    }
+}
+
+fn check_sandbox_policy(
+    principal: Principal,
+    policy: &Option<nd7_proto::methods::SandboxPolicySpec>,
+) -> Result<(), RpcError> {
+    if policy.is_some() && principal != Principal::Owner {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            "sandbox_policy overrides are restricted to the owner principal",
+        ));
+    }
+    Ok(())
 }
 
 impl ServerState {
@@ -489,7 +542,7 @@ impl ServerState {
         let _ = self.event_tx.send(frame);
     }
 
-    /// Validates a block token on `nd7d.sock`, returning `(block_id, ProcessIdentity)`.
+    /// Validates a block token on `aimd.sock`, returning `(block_id, ProcessIdentity)`.
     pub fn lookup_token(&self, token: &str) -> Option<(BlockId, ProcessIdentity)> {
         let inner = self.inner.lock().expect("state lock poisoned");
         inner.tokens.get(token).copied()
@@ -559,6 +612,9 @@ impl ServerState {
             ));
         }
 
+        let sandbox_policy = resolve_sandbox_overrides(opts.sandbox_policy, &self.home);
+        let initial_grants = sandbox_policy.allow_write_paths.clone();
+
         let spec = SpawnSpec {
             block_id: opts.block_id,
             argv: opts.argv.unwrap_or_default(),
@@ -566,6 +622,8 @@ impl ServerState {
             cols: opts.cols.unwrap_or(DEFAULT_COLS),
             rows: opts.rows.unwrap_or(DEFAULT_ROWS),
             sandboxed: !opts.no_sandbox,
+            sandbox_policy,
+            env: opts.env,
             home: self.home.clone(),
             run_dir: self.run_dir.clone(),
             owner_sock: self.owner_sock.clone(),
@@ -606,12 +664,12 @@ impl ServerState {
         })?;
 
         if runtime.sandboxed {
-            let cmd_policy = self.block_command_policy_for(&cwd_path, Vec::new());
+            let cmd_policy = self.block_command_policy_for(&cwd_path, initial_grants);
             if let Err(e) =
                 write_block_policy_files(&self.run_dir, opts.block_id, runtime.pid(), &cmd_policy)
             {
                 eprintln!(
-                    "nd7d: failed to write command policy for {}: {e}",
+                    "aimd: failed to write command policy for {}: {e}",
                     opts.block_id
                 );
             }
@@ -657,6 +715,7 @@ impl ServerState {
         params: SessionCreateParams,
     ) -> Result<SessionCreateResult, RpcError> {
         check_no_sandbox(principal, params.no_sandbox)?;
+        check_sandbox_policy(principal, &params.sandbox_policy)?;
         let label = normalize_label(params.label)?;
 
         {
@@ -692,6 +751,8 @@ impl ServerState {
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
+            sandbox_policy: params.sandbox_policy,
+            env: params.env,
             token: token.clone(),
         })?;
         let proc_id = runtime.process_identity();
@@ -959,6 +1020,7 @@ impl ServerState {
         params: SessionNewWindowParams,
     ) -> Result<SessionNewWindowResult, RpcError> {
         check_no_sandbox(principal, params.no_sandbox)?;
+        check_sandbox_policy(principal, &params.sandbox_policy)?;
         let label = normalize_label(params.label)?;
 
         {
@@ -1020,6 +1082,8 @@ impl ServerState {
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
+            sandbox_policy: params.sandbox_policy,
+            env: params.env,
             token: token.clone(),
         })?;
         let proc_id = runtime.process_identity();
@@ -1097,6 +1161,7 @@ impl ServerState {
         params: SessionNewSplitParams,
     ) -> Result<SessionNewSplitResult, RpcError> {
         check_no_sandbox(principal, params.no_sandbox)?;
+        check_sandbox_policy(principal, &params.sandbox_policy)?;
         let label = normalize_label(params.label)?;
         let ratio = match params.ratio {
             Some(r) => {
@@ -1165,6 +1230,8 @@ impl ServerState {
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
+            sandbox_policy: params.sandbox_policy,
+            env: params.env,
             token: token.clone(),
         })?;
         let proc_id = runtime.process_identity();
@@ -1982,7 +2049,9 @@ impl ServerState {
         principal: Principal,
         params: BlockRespawnParams,
     ) -> Result<BlockView, RpcError> {
-        check_no_sandbox(principal, params.no_sandbox)?;
+        let requested_no_sandbox = params.no_sandbox || params.sandboxed == Some(false);
+        check_no_sandbox(principal, requested_no_sandbox)?;
+        check_sandbox_policy(principal, &params.sandbox_policy)?;
 
         let (prev_argv, prev_cwd, cols, rows, prev_sandboxed, token, creator) = {
             let inner = self.inner.lock().expect("state lock poisoned");
@@ -2013,10 +2082,10 @@ impl ServerState {
             })?
         };
 
-        let effective_no_sandbox = if params.no_sandbox {
-            true
-        } else {
-            !prev_sandboxed && principal == Principal::Owner
+        let effective_no_sandbox = match params.sandboxed {
+            Some(want_sandbox) => !want_sandbox,
+            None if params.no_sandbox => true,
+            None => !prev_sandboxed && principal == Principal::Owner,
         };
         let argv = params.argv.or(Some(prev_argv));
         let cwd = params.cwd.or(Some(prev_cwd));
@@ -2029,6 +2098,8 @@ impl ServerState {
             cols: Some(cols),
             rows: Some(rows),
             no_sandbox: effective_no_sandbox,
+            sandbox_policy: params.sandbox_policy,
+            env: params.env,
             token: token.clone(),
         })?;
         let new_proc_id = new_rt.process_identity();
@@ -2135,10 +2206,7 @@ impl ServerState {
             if params.state != prev_state {
                 block.state_change_seq += 1;
                 if prev_state == AgentAttentionState::Working
-                    && matches!(
-                        params.state,
-                        AgentAttentionState::Done | AgentAttentionState::Idle
-                    )
+                    && params.state == AgentAttentionState::Done
                 {
                     block.completion_seq += 1;
                 }
@@ -2210,10 +2278,7 @@ impl ServerState {
                     block.attention_state = new_state;
                     block.state_change_seq += 1;
                     if prev_state == AgentAttentionState::Working
-                        && matches!(
-                            new_state,
-                            AgentAttentionState::Done | AgentAttentionState::Idle
-                        )
+                        && new_state == AgentAttentionState::Done
                     {
                         block.completion_seq += 1;
                     }

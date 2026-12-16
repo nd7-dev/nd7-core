@@ -470,4 +470,100 @@ struct AimConfigTests {
         #expect(bad.warnings.count == 2)
         #expect(bad.config.menuBar.enabled)
     }
+
+    @Test func parsesAndRoundTripsSandboxAndLaunchers() {
+        // Defaults: shells & agents run unsandboxed; built-in launchers default to sandboxed.
+        let defaults = AimConfig()
+        #expect(!defaults.sandbox.enabled)
+        #expect(!defaults.sandbox.sandboxShells)
+        #expect(!defaults.sandbox.sandboxAgents)
+        #expect(defaults.sandbox.badgeMode == .sandboxedOnly)
+        #expect(!defaults.sandbox.shouldSandbox(isAgent: false))
+        #expect(!defaults.sandbox.shouldSandbox(isAgent: true, agentKey: "claude"))
+        #expect(defaults.launchers.map(\.id) == ["antigravity", "claude", "codex", "opencode", "gemini"])
+        #expect(defaults.launchers.allSatisfy { $0.sandboxed })
+
+        let toml = """
+        [sandbox]
+        enabled = true
+        sandbox_shells = false
+        sandbox_agents = true
+        badge_mode = "always"
+
+        [sandbox.agents]
+        antigravity = false
+        claude = true
+
+        [sandbox.policy]
+        allow_write_paths = ["~/scratch", "/tmp/shared"]
+        deny_write_paths = ["~/.aws"]
+        allow_network = false
+        allow_ssh_agent = false
+        allow_keychain = true
+
+        [sandbox.workspaces]
+        "~/code/untrusted" = true
+        "~/code/trusted" = false
+
+        [launchers.claude]
+        name = "Claude Work"
+        command = "claude"
+        args = ["--model", "sonnet"]
+        icon = "claude"
+        sandboxed = true
+        env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+
+        [launchers.claudep]
+        name = "Claude Personal"
+        command = "claude"
+        icon = "claude"
+        sandboxed = true
+        env = { CLAUDE_CONFIG_DIR = "~/.claude-p", ANTHROPIC_LOG = "warn" }
+        """
+
+        let parsed = AimConfig.parse(toml)
+        #expect(parsed.succeeded)
+        #expect(parsed.warnings.isEmpty)
+        #expect(parsed.config.sandbox.enabled)
+        #expect(!parsed.config.sandbox.sandboxShells)
+        #expect(parsed.config.sandbox.sandboxAgents)
+        #expect(parsed.config.sandbox.badgeMode == .always)
+        #expect(parsed.config.sandbox.agents["antigravity"] == false)
+        #expect(parsed.config.sandbox.agents["claude"] == true)
+        #expect(parsed.config.sandbox.policy.allowWritePaths == ["~/scratch", "/tmp/shared"])
+        #expect(parsed.config.sandbox.policy.denyWritePaths == ["~/.aws"])
+        #expect(!parsed.config.sandbox.policy.allowNetwork)
+        #expect(!parsed.config.sandbox.policy.allowSSHAgent)
+        #expect(parsed.config.sandbox.policy.allowKeychain)
+        #expect(parsed.config.sandbox.workspaces["~/code/untrusted"] == true)
+        #expect(parsed.config.sandbox.workspaces["~/code/trusted"] == false)
+
+        // Decision precedence: explicit override > workspace rule > per-agent > global.
+        let home = "/Users/tester"
+        #expect(!parsed.config.sandbox.shouldSandbox(isAgent: false, cwd: "/Users/tester/code/other", homeDirectory: home))
+        #expect(parsed.config.sandbox.shouldSandbox(isAgent: false, cwd: "/Users/tester/code/untrusted/app", homeDirectory: home))
+        #expect(!parsed.config.sandbox.shouldSandbox(isAgent: true, agentKey: "claude", cwd: "/Users/tester/code/trusted/repo", homeDirectory: home))
+        #expect(!parsed.config.sandbox.shouldSandbox(isAgent: true, agentKey: "agy", cwd: "/Users/tester/code/other", homeDirectory: home))
+        #expect(parsed.config.sandbox.shouldSandbox(isAgent: true, agentKey: "claude", cwd: "/Users/tester/code/other", homeDirectory: home))
+        #expect(parsed.config.sandbox.shouldSandbox(isAgent: false, cwd: "/Users/tester/code/trusted", explicitOverride: true, homeDirectory: home))
+
+        // Custom launchers including separate claude and claudep profiles with env expansion.
+        #expect(parsed.config.launchers.count == 2)
+        let claudeWork = parsed.config.launchers.first(where: { $0.id == "claude" })
+        let claudePersonal = parsed.config.launchers.first(where: { $0.id == "claudep" })
+        #expect(claudeWork?.name == "Claude Work")
+        #expect(claudeWork?.args == ["--model", "sonnet"])
+        #expect(claudeWork?.expandedEnv(homeDirectory: home)["CLAUDE_CONFIG_DIR"] == "/Users/tester/.claude-work")
+        #expect(claudePersonal?.name == "Claude Personal")
+        #expect(claudePersonal?.expandedEnv(homeDirectory: home)["CLAUDE_CONFIG_DIR"] == "/Users/tester/.claude-p")
+        #expect(claudePersonal?.expandedEnv(homeDirectory: home)["ANTHROPIC_LOG"] == "warn")
+
+        // Round-trip through updatingTOML preserves sandbox policy, workspaces, and launchers.
+        let updated = AimConfig.updatingTOML(AimConfig.defaultTemplate, with: parsed.config)
+        let reparsed = AimConfig.parse(updated)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(reparsed.config.sandbox == parsed.config.sandbox)
+        #expect(reparsed.config.launchers == parsed.config.launchers)
+    }
 }

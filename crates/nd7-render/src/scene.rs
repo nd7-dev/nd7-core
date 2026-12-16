@@ -19,6 +19,28 @@ use crate::layout::{
 
 /// Selection highlight overlay tint (linear RGBA, translucent blue).
 const SELECTION_BG: [f32; 4] = [0.12, 0.28, 0.68, 0.42];
+/// Search match highlight tints (passive amber, active bright orange).
+const SEARCH_MATCH_BG: [f32; 4] = [0.78, 0.56, 0.10, 0.34];
+const SEARCH_ACTIVE_BG: [f32; 4] = [0.95, 0.48, 0.08, 0.62];
+/// Hover underline tint for Cmd-clickable links.
+const LINK_UNDERLINE_COLOR: [f32; 4] = [0.43, 0.66, 0.99, 0.92];
+
+/// Viewport-relative highlight span emitted for terminal search matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub vp_row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub active: bool,
+}
+
+/// Viewport-relative underline span emitted for a Cmd-hovered URL or file path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoverUnderline {
+    pub vp_row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+}
 
 /// Where the cursor is drawn: its cell in the viewport and that cell's pixel rect.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,6 +161,9 @@ pub struct Scene {
     pub clear_color: [f64; 4],
     /// Default background opacity in `0.0..=1.0` (`1.0` = fully opaque).
     background_opacity: f32,
+    /// Whether OpenType programming ligatures (`calt`/`liga`) are enabled for
+    /// ASCII operator runs when supported by the primary font face.
+    ligatures: bool,
     pub rects: Vec<RectInstance>,
     pub glyphs: Vec<GlyphInstance>,
     /// Previous frame's flat buffers, swapped in on partial updates so clean rows
@@ -154,13 +179,17 @@ pub struct Scene {
     cache_cols: usize,
     cache_rows: usize,
     cache_padding: (f32, f32),
-    cache_font_gen: u64,
+    cache_font_gen: (u16, u64),
     cache_atlas_gen: (u64, u64),
     cache_default_bg: Rgb,
     cache_default_fg: Rgb,
     cache_translucent: bool,
+    cache_ligatures: bool,
     cache_assembled: bool,
     cache_cursor: (Option<RenderCursorViewport>, RenderCursorStyle, Rgb),
+    /// Length of `self.rects` right after `build()` completes (before ephemeral
+    /// search/hover-link overlay rects are appended).
+    base_rects_len: usize,
 }
 
 impl Default for Scene {
@@ -174,6 +203,7 @@ impl Scene {
         Self {
             clear_color: [0.0, 0.0, 0.0, 1.0],
             background_opacity: 1.0,
+            ligatures: true,
             rects: Vec::with_capacity(256),
             glyphs: Vec::with_capacity(2048),
             prev_rects: Vec::new(),
@@ -185,13 +215,15 @@ impl Scene {
             cache_cols: 0,
             cache_rows: 0,
             cache_padding: (0.0, 0.0),
-            cache_font_gen: 0,
+            cache_font_gen: (0, 0),
             cache_atlas_gen: (0, 0),
             cache_default_bg: Rgb::new(0, 0, 0),
             cache_default_fg: Rgb::new(0, 0, 0),
             cache_translucent: false,
+            cache_ligatures: false,
             cache_assembled: false,
             cache_cursor: (None, RenderCursorStyle::Block, Rgb::new(0, 0, 0)),
+            base_rects_len: 0,
         }
     }
 
@@ -202,6 +234,16 @@ impl Scene {
         } else {
             1.0
         };
+    }
+
+    /// Enable or disable OpenType programming ligatures (`calt`/`liga`) on ASCII runs.
+    /// Returns `true` if the setting changed.
+    pub fn set_ligatures(&mut self, enabled: bool) -> bool {
+        if self.ligatures == enabled {
+            return false;
+        }
+        self.ligatures = enabled;
+        true
     }
 
     /// Map a visual column on viewport row `vp_row` back to its logical grid
@@ -278,13 +320,14 @@ impl Scene {
         let cursor_rgb = colors.cursor.unwrap_or(default_fg);
 
         let state_ptr = (state as *const RenderState) as usize;
-        let font_gen = fonts.cache_generation();
+        let font_gen = (fonts.engine_id(), fonts.cache_generation());
         let mut start_atlas_gen = (
             atlas.mask_atlas().generation(),
             atlas.color_atlas().generation(),
         );
 
         let translucent = self.background_opacity < 1.0;
+        let active_ligatures = self.ligatures && fonts.has_programming_ligatures();
         let invalidate_all = state.dirty() == RenderDirty::Full
             || self.cache_state_ptr != state_ptr
             || self.cache_cols != vp_cols
@@ -294,7 +337,8 @@ impl Scene {
             || self.cache_atlas_gen != start_atlas_gen
             || self.cache_default_bg != default_bg
             || self.cache_default_fg != default_fg
-            || self.cache_translucent != translucent;
+            || self.cache_translucent != translucent
+            || self.cache_ligatures != active_ligatures;
 
         if self.row_layouts.len() < rows.len() {
             self.row_layouts.resize_with(rows.len(), RowLayout::default);
@@ -339,6 +383,7 @@ impl Scene {
                     || rm.block_cursor_col != wanted_block_col(r)
             });
             if !any_row_changed && self.cache_cursor == cur_key {
+                self.rects.truncate(self.base_rects_len);
                 return;
             }
         }
@@ -403,7 +448,7 @@ impl Scene {
 
                 let fast_para = rows[para_range.clone()]
                     .iter()
-                    .all(|r| row_is_fast_ltr(r, vp_cols));
+                    .all(|r| row_is_fast_ltr(r, vp_cols, active_ligatures));
 
                 if fast_para {
                     for row_idx in para_range.clone() {
@@ -459,10 +504,18 @@ impl Scene {
                         rm.glyph_range = g0..self.glyphs.len();
                     }
                 } else {
+                    let block_cursor_row_col = if effective_cursor_style == RenderCursorStyle::Block
+                    {
+                        resolved_cursor.map(|(r, head_col, _)| (r, head_col))
+                    } else {
+                        None
+                    };
                     self.layout.layout_paragraph(
                         rows,
                         para_range.clone(),
                         vp_cols,
+                        active_ligatures,
+                        block_cursor_row_col,
                         fonts,
                         atlas,
                         &mut self.row_layouts[para_range.clone()],
@@ -565,8 +618,51 @@ impl Scene {
         self.cache_default_bg = default_bg;
         self.cache_default_fg = default_fg;
         self.cache_translucent = translucent;
+        self.cache_ligatures = active_ligatures;
         self.cache_assembled = true;
         self.cache_cursor = cur_key;
+        self.base_rects_len = self.rects.len();
+    }
+
+    /// Replaces ephemeral overlay rects (search match highlights and hovered
+    /// link underline) on top of the current built frame without invalidating
+    /// per-row geometry caches.
+    pub fn apply_overlays(
+        &mut self,
+        highlights: &[HighlightSpan],
+        hover_link: Option<HoverUnderline>,
+        metrics: CellMetrics,
+        padding: (f32, f32),
+    ) {
+        self.rects.truncate(self.base_rects_len);
+        let cw = metrics.width_px;
+        let ch = metrics.height_px;
+        let (pad_x, pad_y) = padding;
+
+        for span in highlights {
+            if span.end_col < span.start_col {
+                continue;
+            }
+            let x = pad_x + f32::from(span.start_col) * cw;
+            let y = pad_y + f32::from(span.vp_row) * ch;
+            let w = f32::from(span.end_col - span.start_col + 1) * cw;
+            let color = if span.active {
+                SEARCH_ACTIVE_BG
+            } else {
+                SEARCH_MATCH_BG
+            };
+            push_rect(&mut self.rects, x, y, w, ch, color);
+        }
+
+        if let Some(link) = hover_link
+            && link.end_col >= link.start_col
+        {
+            let stroke = metrics.scale_factor.max(1.0).round();
+            let x = pad_x + f32::from(link.start_col) * cw;
+            let y = pad_y + f32::from(link.vp_row) * ch + (ch - stroke).max(0.0);
+            let w = f32::from(link.end_col - link.start_col + 1) * cw;
+            push_rect(&mut self.rects, x, y, w, stroke, LINK_UNDERLINE_COLOR);
+        }
     }
 }
 

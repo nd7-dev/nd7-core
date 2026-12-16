@@ -136,10 +136,10 @@ struct FocusableTextField: NSViewRepresentable {
         func claimFocus(on field: NSTextField, selectAll: Bool) {
             didComplete = false
             focusClaimedAt = CFAbsoluteTimeGetCurrent()
-            applyFocus(to: field, selectAll: selectAll)
+            applyFocus(to: field, selectAll: selectAll, forceSelection: true)
             DispatchQueue.main.async { [weak self, weak field] in
                 guard let self, let field, !self.didComplete else { return }
-                self.applyFocus(to: field, selectAll: selectAll)
+                self.applyFocus(to: field, selectAll: selectAll, forceSelection: false)
             }
             for delayMs in [60, 160] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
@@ -148,21 +148,36 @@ struct FocusableTextField: NSViewRepresentable {
                         return
                     }
                     if window.firstResponder !== field.currentEditor() {
-                        self.applyFocus(to: field, selectAll: selectAll)
+                        self.applyFocus(to: field, selectAll: selectAll, forceSelection: false)
                     }
                 }
             }
         }
 
-        private func applyFocus(to field: NSTextField, selectAll: Bool) {
+        private func applyFocus(
+            to field: NSTextField,
+            selectAll: Bool,
+            forceSelection: Bool = false
+        ) {
             guard let window = field.window else { return }
-            if window.firstResponder !== field.currentEditor() {
+            let gainedFocus = window.firstResponder !== field.currentEditor()
+            if gainedFocus {
                 window.makeFirstResponder(field)
             }
             if let editor = field.currentEditor() {
                 hasEverFocused = true
                 if selectAll {
-                    editor.selectAll(nil)
+                    if gainedFocus || forceSelection {
+                        editor.selectAll(nil)
+                    }
+                } else {
+                    let length = (editor.string as NSString).length
+                    let allSelected = length > 0
+                        && editor.selectedRange.location == 0
+                        && editor.selectedRange.length == length
+                    if gainedFocus || forceSelection || allSelected {
+                        editor.selectedRange = NSRange(location: length, length: 0)
+                    }
                 }
             }
         }
@@ -203,6 +218,10 @@ struct FocusableTextField: NSViewRepresentable {
             field.stringValue = text
             if let editor = field.currentEditor() as? NSTextView, editor.string != text {
                 editor.string = text
+                let length = (text as NSString).length
+                editor.selectedRange = selectAllOnFocus
+                    ? NSRange(location: 0, length: length)
+                    : NSRange(location: length, length: 0)
             }
         }
         if field.placeholderString != placeholder {

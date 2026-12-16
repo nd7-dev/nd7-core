@@ -124,6 +124,7 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
         copyOnSelect: Bool = false,
         optionAsAlt: Int32 = 2,
         macosEditingShortcuts: Bool = true,
+        ligatures: Bool = true,
         backgroundOpacity: Double = 1.0
     ) -> TerminalAppearance {
         let size = CGFloat(fontSize)
@@ -145,6 +146,7 @@ public struct AppTheme: Identifiable, Codable, Equatable, Sendable {
             copyOnSelect: copyOnSelect,
             optionAsAlt: optionAsAlt,
             macosEditingShortcuts: macosEditingShortcuts,
+            ligatures: ligatures,
             backgroundOpacity: backgroundOpacity
         )
     }

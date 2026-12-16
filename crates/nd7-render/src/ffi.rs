@@ -12,7 +12,10 @@ use nd7term::input::key::{Key, KeyAction, KeyEvent, OptionAsAlt};
 use nd7term::input::mouse::{MouseAction, MouseButton, MouseEvent, MousePosition};
 
 use crate::context::RenderContext;
-use crate::surface::{CellGridSize, FrameStats, Surface, SurfaceConfig, SurfaceHost};
+use crate::scene::HoverUnderline;
+use crate::surface::{
+    CellGridSize, FrameStats, LinkKind, SearchStatus, Surface, SurfaceConfig, SurfaceHost,
+};
 
 /// Opaque shared rendering context handle (GPU device, queue, pipelines, atlas, fonts).
 pub struct Nd7RenderContext {
@@ -193,6 +196,52 @@ pub struct Nd7FrameStats {
     pub rects_drawn: u32,
     pub glyphs_drawn: u32,
     pub atlas_glyphs: u32,
+}
+
+/// Terminal scrollback search match summary returned by `nd7_surface_search*`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Nd7SearchStatus {
+    pub total: u32,
+    pub current: u32,
+}
+
+impl From<SearchStatus> for Nd7SearchStatus {
+    fn from(s: SearchStatus) -> Self {
+        Self {
+            total: s.total,
+            current: s.current,
+        }
+    }
+}
+
+/// Link hit detected under a pixel coordinate by `nd7_surface_link_at_point`.
+///
+/// When `kind == 0`, no link was found (`utf8` is `NULL`, `utf8_len == 0`).
+/// Otherwise `kind == 1` (URL) or `kind == 2` (file path), and `utf8` MUST be
+/// released with [`nd7_bytes_free`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Nd7LinkHit {
+    pub utf8: *mut u8,
+    pub utf8_len: usize,
+    pub vp_row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub kind: u8,
+}
+
+impl Default for Nd7LinkHit {
+    fn default() -> Self {
+        Self {
+            utf8: std::ptr::null_mut(),
+            utf8_len: 0,
+            vp_row: 0,
+            start_col: 0,
+            end_col: 0,
+            kind: 0,
+        }
+    }
 }
 
 impl From<FrameStats> for Nd7FrameStats {
@@ -682,6 +731,21 @@ pub unsafe extern "C" fn nd7_surface_set_font_family(
     s.inner.set_font_family(family).into()
 }
 
+/// Enable or disable OpenType programming font ligatures (`calt`/`liga`) on
+/// ASCII operator runs.
+///
+/// # Safety
+/// `surface` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_set_ligatures(surface: *mut Nd7Surface, enabled: bool) {
+    if surface.is_null() {
+        return;
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &mut *surface };
+    s.inner.set_ligatures(enabled);
+}
+
 /// Deliver a keyboard event; encoded VT bytes are forwarded via `callbacks.write_pty`.
 ///
 /// # Safety
@@ -904,6 +968,168 @@ pub unsafe extern "C" fn nd7_surface_stats(surface: *const Nd7Surface) -> Nd7Fra
     // SAFETY: Pointer validated above.
     let s = unsafe { &*surface };
     s.inner.stats().into()
+}
+
+/// Return how many lines the viewport is scrolled above the bottom (`0` when pinned at bottom).
+///
+/// # Safety
+/// `surface` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_scroll_above_bottom(surface: *const Nd7Surface) -> u32 {
+    if surface.is_null() {
+        return 0;
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &*surface };
+    s.inner.scroll_lines_above_bottom().min(u32::MAX as usize) as u32
+}
+
+/// Jump the terminal viewport directly to the bottom of scrollback.
+///
+/// # Safety
+/// `surface` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_scroll_to_bottom(surface: *mut Nd7Surface) {
+    if surface.is_null() {
+        return;
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &mut *surface };
+    s.inner.scroll_to_bottom();
+}
+
+/// Return `true` when the active terminal program has enabled mouse reporting.
+///
+/// # Safety
+/// `surface` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_captures_mouse(surface: *const Nd7Surface) -> bool {
+    if surface.is_null() {
+        return false;
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &*surface };
+    s.inner.captures_mouse()
+}
+
+/// Search scrollback and active screen for `utf8` (`len` bytes).
+///
+/// # Safety
+/// `surface` must be valid; if `len > 0`, `utf8` must be valid for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_search(
+    surface: *mut Nd7Surface,
+    utf8: *const u8,
+    len: usize,
+    case_sensitive: bool,
+) -> Nd7SearchStatus {
+    if surface.is_null() {
+        return Nd7SearchStatus::default();
+    }
+    let query = if len == 0 || utf8.is_null() {
+        ""
+    } else {
+        // SAFETY: Caller guaranteed `utf8` points to `len` readable bytes.
+        let bytes = unsafe { slice::from_raw_parts(utf8, len) };
+        std::str::from_utf8(bytes).unwrap_or("")
+    };
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &mut *surface };
+    s.inner.search_set_query(query, case_sensitive).into()
+}
+
+/// Step to the next (`forward = true`) or previous (`forward = false`) search match.
+///
+/// # Safety
+/// `surface` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_search_step(
+    surface: *mut Nd7Surface,
+    forward: bool,
+) -> Nd7SearchStatus {
+    if surface.is_null() {
+        return Nd7SearchStatus::default();
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &mut *surface };
+    s.inner.search_step(forward).into()
+}
+
+/// Clear active search highlights and query.
+///
+/// # Safety
+/// `surface` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_search_clear(surface: *mut Nd7Surface) {
+    if surface.is_null() {
+        return;
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &mut *surface };
+    s.inner.search_clear();
+}
+
+/// Detect a Cmd-clickable URL or file path under physical pixel coordinates `(x_px, y_px)`.
+///
+/// If `kind != 0`, the returned `utf8` buffer MUST be freed with [`nd7_bytes_free`].
+///
+/// # Safety
+/// `surface` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_link_at_point(
+    surface: *const Nd7Surface,
+    x_px: f32,
+    y_px: f32,
+) -> Nd7LinkHit {
+    if surface.is_null() {
+        return Nd7LinkHit::default();
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &*surface };
+    let Some(hit) = s.inner.link_at_point(MousePosition { x: x_px, y: y_px }) else {
+        return Nd7LinkHit::default();
+    };
+    let mut boxed = hit.target.into_bytes().into_boxed_slice();
+    let len = boxed.len();
+    let ptr = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
+    Nd7LinkHit {
+        utf8: ptr,
+        utf8_len: len,
+        vp_row: hit.vp_row,
+        start_col: hit.start_col,
+        end_col: hit.end_col,
+        kind: match hit.kind {
+            LinkKind::Url => 1,
+            LinkKind::FilePath => 2,
+        },
+    }
+}
+
+/// Set or clear the hovered link underline overlay on the terminal surface.
+/// Returns `true` when the hover state changed and a re-render is needed.
+///
+/// # Safety
+/// `surface` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nd7_surface_set_hover_link(
+    surface: *mut Nd7Surface,
+    active: bool,
+    vp_row: u16,
+    start_col: u16,
+    end_col: u16,
+) -> bool {
+    if surface.is_null() {
+        return false;
+    }
+    // SAFETY: Pointer validated above.
+    let s = unsafe { &mut *surface };
+    let span = active.then_some(HoverUnderline {
+        vp_row,
+        start_col,
+        end_col,
+    });
+    s.inner.set_hover_link(span)
 }
 
 #[cfg(test)]

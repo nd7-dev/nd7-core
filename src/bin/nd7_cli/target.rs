@@ -80,7 +80,7 @@ impl From<ClientError> for TargetError {
     }
 }
 
-/// Fetches all full session views from `nd7d`.
+/// Fetches all full session views from `aimd`.
 pub fn load_all_sessions(client: &mut ControlClient) -> Result<Vec<SessionView>, TargetError> {
     let list: SessionListResult = client.call("session.list", &EmptyParams {})?;
     let mut views = Vec::with_capacity(list.sessions.len());

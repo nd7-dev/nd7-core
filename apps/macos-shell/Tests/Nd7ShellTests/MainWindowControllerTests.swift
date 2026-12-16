@@ -169,7 +169,15 @@ struct MainWindowControllerTests {
         #expect(has(key: "d", modifiers: [.command], action: #selector(MainWindowController.splitRightAction(_:))))
         #expect(has(key: "d", modifiers: [.shift, .command], action: #selector(MainWindowController.splitDownAction(_:))))
         #expect(has(key: "w", modifiers: [.command], action: #selector(MainWindowController.closePaneAction(_:))))
-        #expect(has(key: "k", modifiers: [.command], action: #selector(MainWindowController.toggleSwitcherAction(_:))))
+        #expect(has(key: "p", modifiers: [.command], action: #selector(MainWindowController.toggleSwitcherAction(_:))))
+        #expect(has(key: "p", modifiers: [.shift, .command], action: #selector(MainWindowController.toggleQuickActionsAction(_:))))
+        #expect(has(key: "k", modifiers: [.command], action: #selector(MainWindowController.clearTerminalAction(_:))))
+        #expect(has(key: "f", modifiers: [.command], action: #selector(MainWindowController.openFindAction(_:))))
+        #expect(has(key: ".", modifiers: [.command], action: #selector(MainWindowController.toggleActivityInboxAction(_:))))
+        #expect(has(key: ".", modifiers: [.option, .command], action: #selector(MainWindowController.jumpNextAttentionAction(_:))))
+        #expect(has(key: "[", modifiers: [.option, .command], action: #selector(MainWindowController.navigateBackAction(_:))))
+        #expect(has(key: "]", modifiers: [.option, .command], action: #selector(MainWindowController.navigateForwardAction(_:))))
+        #expect(has(key: "1", modifiers: [.command], action: #selector(MainWindowController.selectWindow1Action(_:))))
         #expect(has(key: ",", modifiers: [.command], action: #selector(MainWindowController.openSettingsAction(_:))))
         #expect(has(key: "+", modifiers: [.command], action: #selector(MainWindowController.increaseFontSizeAction(_:))))
         #expect(has(key: "\r", modifiers: [.shift, .command], action: #selector(MainWindowController.toggleZoomAction(_:))))
@@ -178,6 +186,55 @@ struct MainWindowControllerTests {
             modifiers: [.option, .command],
             action: #selector(MainWindowController.focusLeftAction(_:))
         ))
+    }
+
+    @Test func navigatesBackForwardAndSelectsWindowsByNumber() {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let first = shell.windows[0].id
+        let second = shell.windows[1].id
+        guard let third = shell.backend.newWindow(
+            in: shell.backend.sessions[0].id,
+            label: "Third",
+            workingDirectory: NSHomeDirectory(),
+            program: .shell
+        ) else {
+            Issue.record("expected third window")
+            return
+        }
+
+        // Start on first, navigate to second, then third.
+        shell.controller.show(second)
+        shell.controller.show(third)
+        #expect(shell.controller.window?.title == "Third")
+
+        // Back -> second, Back -> first.
+        shell.controller.navigateBackAction(nil)
+        #expect(shell.controller.window?.title == shell.windows[1].label)
+        shell.controller.navigateBackAction(nil)
+        #expect(shell.controller.window?.title == shell.windows[0].label)
+
+        // Forward -> second -> third.
+        shell.controller.navigateForwardAction(nil)
+        #expect(shell.controller.window?.title == shell.windows[1].label)
+        shell.controller.navigateForwardAction(nil)
+        #expect(shell.controller.window?.title == "Third")
+
+        // ⌘1 -> first, ⌘2 -> second, ⌘3 -> third.
+        shell.controller.selectWindow1Action(nil)
+        #expect(shell.controller.window?.title == shell.windows[0].label)
+        shell.controller.selectWindow2Action(nil)
+        #expect(shell.controller.window?.title == shell.windows[1].label)
+        shell.controller.selectWindow3Action(nil)
+        #expect(shell.controller.window?.title == "Third")
+
+        // Toggle Activity Inbox via ⌘.
+        #expect(shell.controller.sidebarState.mode == .sessions)
+        shell.controller.toggleActivityInboxAction(nil)
+        #expect(shell.controller.sidebarState.mode == .activity)
+        shell.controller.toggleActivityInboxAction(nil)
+        #expect(shell.controller.sidebarState.mode == .sessions)
+        _ = first
     }
 
     @Test func togglesTheWindowSwitcherOverlay() {

@@ -49,6 +49,195 @@ final class RailEditingState {
     }
 }
 
+/// Active sidebar presentation mode (`Sessions` tree vs. `Activity Inbox`).
+public enum SidebarDisplayMode: String, Equatable, Sendable {
+    case sessions
+    case activity
+}
+
+/// Shared observable UI state for the sidebar so `MainWindowController` can
+/// drive `⌘.` (Activity Inbox toggle), `⌥⌘F` (inline sidebar filter), live
+/// working timers, and per-window mute/unread badges.
+@Observable
+@MainActor
+public final class SidebarUIState {
+    public var mode: SidebarDisplayMode = .sessions
+    public var isFilterVisible: Bool = false
+    public var filterText: String = ""
+    public var filterFocusToken: Int = 0
+    public var workingSince: [BlockID: Date] = [:]
+    public var mutedWindowIDs: Set<WindowID> = []
+    public var unreadWindowIDs: Set<WindowID> = []
+
+    public init() {}
+
+    public func toggleMode() {
+        mode = (mode == .sessions) ? .activity : .sessions
+    }
+
+    public func openFilter() {
+        isFilterVisible = true
+        filterFocusToken += 1
+    }
+
+    public func closeFilter() {
+        filterText = ""
+        isFilterVisible = false
+    }
+}
+
+/// One window entry categorized into the Herdr/Rex-inspired Activity Inbox.
+public struct ActivityInboxEntry: Identifiable, Equatable, Sendable {
+    public var id: WindowID { windowID }
+    public let sessionID: SessionID
+    public let sessionLabel: String
+    public let windowID: WindowID
+    public let windowLabel: String
+    public let program: ProgramKind
+    public let pendingPermissionCount: Int
+    public let isBlocked: Bool
+    public let isWorking: Bool
+    public let isUnreadDone: Bool
+    public let workingSince: Date?
+    public let isMuted: Bool
+    public let directory: String
+
+    public init(
+        sessionID: SessionID,
+        sessionLabel: String,
+        windowID: WindowID,
+        windowLabel: String,
+        program: ProgramKind,
+        pendingPermissionCount: Int,
+        isBlocked: Bool,
+        isWorking: Bool,
+        isUnreadDone: Bool,
+        workingSince: Date?,
+        isMuted: Bool,
+        directory: String
+    ) {
+        self.sessionID = sessionID
+        self.sessionLabel = sessionLabel
+        self.windowID = windowID
+        self.windowLabel = windowLabel
+        self.program = program
+        self.pendingPermissionCount = pendingPermissionCount
+        self.isBlocked = isBlocked
+        self.isWorking = isWorking
+        self.isUnreadDone = isUnreadDone
+        self.workingSince = workingSince
+        self.isMuted = isMuted
+        self.directory = directory
+    }
+}
+
+/// Categorized buckets rendered by the sidebar Activity Inbox.
+public struct ActivityInboxSections: Equatable, Sendable {
+    public let needsYou: [ActivityInboxEntry]
+    public let working: [ActivityInboxEntry]
+    public let done: [ActivityInboxEntry]
+    public let idle: [ActivityInboxEntry]
+
+    public var totalCount: Int {
+        needsYou.count + working.count + done.count + idle.count
+    }
+}
+
+/// Pure categorization of all windows across sessions into the 4 Activity Inbox
+/// sections (`Needs You`, `Working`, `Done (Unread)`, `Idle`), with optional
+/// fuzzy filter matching on window label, session label, or working directory.
+public func buildActivityInboxSections(
+    sessions: [Session],
+    pendingPermissions: [PermissionRequest],
+    unreadWindowIDs: Set<WindowID>,
+    mutedWindowIDs: Set<WindowID>,
+    workingSince: [BlockID: Date],
+    filter: String = ""
+) -> ActivityInboxSections {
+    let trimmedFilter = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+    var needsYou: [ActivityInboxEntry] = []
+    var working: [ActivityInboxEntry] = []
+    var done: [ActivityInboxEntry] = []
+    var idle: [ActivityInboxEntry] = []
+
+    for session in sessions {
+        for window in session.windows {
+            let activeBlock = window.focusedBlock.flatMap { window.blocks[$0] }
+                ?? window.layout.leaves.first.flatMap { window.blocks[$0] }
+            let program = activeBlock?.program ?? .shell
+            let dir = abbreviateHomePath(activeBlock?.workingDirectory ?? "")
+
+            if !trimmedFilter.isEmpty {
+                let haystack = "\(window.label) \(session.label) \(dir)"
+                if fuzzyScore(query: trimmedFilter, candidate: haystack) == nil {
+                    continue
+                }
+            }
+
+            let pendingCount = pendingPermissions.filter {
+                $0.status == .pending && window.blocks[$0.blockID] != nil
+            }.count
+            let attention = AgentAttentionState.rollup(window.blocks.values.map(\.attentionState))
+            let isBusy = window.blocks.values.contains {
+                $0.attentionState == .unknown && !$0.isAtShellPrompt && $0.activity == .busy
+            }
+            let isBlocked = pendingCount > 0 || attention == .blocked
+            let isWorking = !isBlocked && (attention == .working || isBusy)
+            let isUnread = !isBlocked && !isWorking
+                && (unreadWindowIDs.contains(window.id) || attention == .done)
+            let earliestStart = window.blocks.keys.compactMap { workingSince[$0] }.min()
+
+            let entry = ActivityInboxEntry(
+                sessionID: session.id,
+                sessionLabel: session.label,
+                windowID: window.id,
+                windowLabel: window.label,
+                program: program,
+                pendingPermissionCount: pendingCount,
+                isBlocked: isBlocked,
+                isWorking: isWorking,
+                isUnreadDone: isUnread,
+                workingSince: earliestStart,
+                isMuted: mutedWindowIDs.contains(window.id),
+                directory: dir
+            )
+
+            if isBlocked {
+                needsYou.append(entry)
+            } else if isWorking {
+                working.append(entry)
+            } else if isUnread {
+                done.append(entry)
+            } else {
+                idle.append(entry)
+            }
+        }
+    }
+
+    return ActivityInboxSections(
+        needsYou: needsYou,
+        working: working,
+        done: done,
+        idle: idle
+    )
+}
+
+/// Compact elapsed duration label for active agent tasks (`"12s"`, `"1m 42s"`, `"1h 04m"`).
+public func formatElapsedDuration(_ interval: TimeInterval) -> String {
+    let total = max(0, Int(interval))
+    if total < 60 {
+        return "\(total)s"
+    }
+    let minutes = total / 60
+    let seconds = total % 60
+    if minutes < 60 {
+        return String(format: "%dm %02ds", minutes, seconds)
+    }
+    let hours = minutes / 60
+    let remMinutes = minutes % 60
+    return String(format: "%dh %02dm", hours, remMinutes)
+}
+
 /// Visual badge spec for one `ProgramKind`: verified BMP Nerd Font glyph,
 /// SF Symbol fallback (when no Nerd Font is installed), and signature tint.
 public struct ProgramBadgeStyle: Sendable {
@@ -182,6 +371,7 @@ struct SidebarView: View {
     let backend: any Nd7Backend
     let shown: ShownWindow
     let editing: RailEditingState
+    let uiState: SidebarUIState
     let settings: AppSettings
     let statsMonitor: SystemStatsMonitor
     let select: (WindowID) -> Void
@@ -190,19 +380,25 @@ struct SidebarView: View {
     let newWindow: () -> Void
     let newWindowInSession: (SessionID) -> Void
     let newSession: () -> Void
+    let newWindowWithLauncher: (SessionID?, AimConfig.PaneLauncher) -> Void
+    let newSessionWithLauncher: (AimConfig.PaneLauncher) -> Void
     let renameSession: (SessionID, String) -> Void
     let renameWindow: (WindowID, String) -> Void
     let moveSession: (SessionID, Int) -> Void
     let moveWindow: (WindowID, SessionID, Int?) -> Void
     let splitWindow: (WindowID, SplitAxis) -> Void
     let duplicateWindow: (SessionID, Nd7CoreModel.Window) -> Void
+    let toggleMuteWindow: (WindowID) -> Void
+    let markWindowUnread: (WindowID) -> Void
     let closeWindow: (WindowID, SessionID) -> Void
     let destroySession: (Session) -> Void
     let onFinishEditing: () -> Void
     let openSettings: () -> Void
+    let openSandboxSettings: () -> Void
 
     @Namespace private var selectionNamespace
     @State private var dragController = SidebarLiveDragController()
+    @State private var idleSectionExpanded = false
 
     private var motionMultiplier: Double {
         settings.animationStyle.durationMultiplier
@@ -271,13 +467,60 @@ struct SidebarView: View {
                 )
                 RailIconButton(
                     symbol: "command",
-                    help: "Switch Window (⌘K)",
+                    help: "Command Palette (⌘P)",
                     theme: theme,
                     action: toggleSwitcher
                 )
                 Menu {
-                    Button("New Window", action: newWindow)
-                    Button("New Session", action: newSession)
+                    Button {
+                        newWindow()
+                    } label: {
+                        Label("New Shell Window", systemImage: "terminal")
+                    }
+                    Button {
+                        newSession()
+                    } label: {
+                        Label("New Shell Session", systemImage: "rectangle.stack.badge.plus")
+                    }
+                    if !settings.launchers.isEmpty {
+                        Divider()
+                        Section("New Window with Agent") {
+                            ForEach(settings.launchers) { launcher in
+                                Button {
+                                    newWindowWithLauncher(nil, launcher)
+                                } label: {
+                                    Label {
+                                        Text(launcher.sandboxed ? "\(launcher.name) (Sandboxed)" : launcher.name)
+                                    } icon: {
+                                        Image(nsImage: ProgramIconRenderer.image(
+                                            for: launcher.icon,
+                                            size: 16,
+                                            darkMode: theme.isDark
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        Menu("New Session with Agent") {
+                            ForEach(settings.launchers) { launcher in
+                                Button {
+                                    newSessionWithLauncher(launcher)
+                                } label: {
+                                    Label {
+                                        Text(launcher.sandboxed ? "\(launcher.name) (Sandboxed)" : launcher.name)
+                                    } icon: {
+                                        Image(nsImage: ProgramIconRenderer.image(
+                                            for: launcher.icon,
+                                            size: 16,
+                                            darkMode: theme.isDark
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Configure Agents & Sandbox…", action: openSandboxSettings)
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 13, weight: .medium))
@@ -288,19 +531,123 @@ struct SidebarView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("New Window or Session")
+                .help("New Window, Agent, or Session")
             }
             .padding(.horizontal, 10)
             .frame(height: 28)
             .padding(.top, 1)
+            .padding(.bottom, 4)
+
+            let inboxSections = buildActivityInboxSections(
+                sessions: backend.sessions,
+                pendingPermissions: backend.pendingPermissions,
+                unreadWindowIDs: uiState.unreadWindowIDs,
+                mutedWindowIDs: uiState.mutedWindowIDs,
+                workingSince: uiState.workingSince,
+                filter: uiState.isFilterVisible ? uiState.filterText : ""
+            )
+
+            // Compact Sessions | Inbox mode toggle + inline filter button.
+            HStack(spacing: 4) {
+                HStack(spacing: 2) {
+                    SidebarModePill(
+                        title: "Sessions",
+                        badgeCount: 0,
+                        isSelected: uiState.mode == .sessions,
+                        theme: theme
+                    ) {
+                        uiState.mode = .sessions
+                    }
+                    SidebarModePill(
+                        title: "Inbox",
+                        badgeCount: inboxSections.needsYou.count,
+                        isSelected: uiState.mode == .activity,
+                        theme: theme
+                    ) {
+                        uiState.mode = .activity
+                    }
+                }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(theme.foregroundColor.opacity(theme.isDark ? 0.06 : 0.05))
+                )
+
+                RailIconButton(
+                    symbol: uiState.isFilterVisible ? "line.3.horizontal.decrease.circle.fill" : "magnifyingglass",
+                    help: "Filter Sidebar (⌥⌘F)",
+                    theme: theme
+                ) {
+                    if uiState.isFilterVisible {
+                        uiState.closeFilter()
+                        onFinishEditing()
+                    } else {
+                        uiState.openFilter()
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
             .padding(.bottom, 6)
 
+            if uiState.isFilterVisible {
+                SidebarFilterBar(
+                    uiState: uiState,
+                    theme: theme,
+                    onDismiss: {
+                        uiState.closeFilter()
+                        onFinishEditing()
+                    }
+                )
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
+            }
+
+            if uiState.mode == .activity {
+                ActivityInboxListView(
+                    sections: inboxSections,
+                    shownWindowID: shown.id,
+                    theme: theme,
+                    idleExpanded: $idleSectionExpanded,
+                    onSelect: select,
+                    onRename: { windowID in
+                        if let window = backend.sessions.flatMap(\.windows).first(where: { $0.id == windowID }) {
+                            uiState.mode = .sessions
+                            editing.beginRenaming(window: window)
+                        }
+                    },
+                    onToggleMute: toggleMuteWindow,
+                    onMarkUnread: markWindowUnread,
+                    onSplit: splitWindow,
+                    onClose: closeWindow
+                )
+            } else {
             // Session list directly on the back layer (transparent canvas),
             // wrapped in a named coordinate space for 120 fps Liquid Glass
             // direct-manipulation drag-and-drop with live spring reflow.
+            let activeFilter = uiState.isFilterVisible
+                ? uiState.filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            let filteredSessions: [Session] = activeFilter.isEmpty
+                ? displayedSessions
+                : displayedSessions.compactMap { session in
+                    let sessionMatches = fuzzyScore(query: activeFilter, candidate: session.label) != nil
+                    if sessionMatches {
+                        return session
+                    }
+                    let matchingWindows = session.windows.filter { window in
+                        let dir = window.focusedBlock
+                            .flatMap { window.blocks[$0]?.workingDirectory }
+                            .map { abbreviateHomePath($0) } ?? ""
+                        return fuzzyScore(query: activeFilter, candidate: "\(window.label) \(dir)") != nil
+                    }
+                    guard !matchingWindows.isEmpty else { return nil }
+                    var copy = session
+                    copy.windows = matchingWindows
+                    return copy
+                }
             let flatRows = dragController.buildFlatRows(
-                from: displayedSessions,
-                isSessionFolded: { settings.isSessionFolded($0) }
+                from: filteredSessions,
+                isSessionFolded: { activeFilter.isEmpty && settings.isSessionFolded($0) }
             )
             ZStack(alignment: .topLeading) {
                 ScrollView(.vertical, showsIndicators: false) {
@@ -336,6 +683,7 @@ struct SidebarView: View {
                                     showBusy: settings.showBusyIndicators,
                                     animationStyle: settings.animationStyle,
                                     theme: theme,
+                                    launchers: settings.launchers,
                                     isDropHighlighted: isFoldedDropTarget,
                                     editing: editing,
                                     onToggleFold: {
@@ -356,6 +704,16 @@ struct SidebarView: View {
                                             settings.setSessionFolded(session.id, folded: false)
                                         }
                                         newWindowInSession(session.id)
+                                    },
+                                    onNewWindowWithLauncher: { launcher in
+                                        if let foldAnimation {
+                                            withAnimation(foldAnimation) {
+                                                settings.setSessionFolded(session.id, folded: false)
+                                            }
+                                        } else {
+                                            settings.setSessionFolded(session.id, folded: false)
+                                        }
+                                        newWindowWithLauncher(session.id, launcher)
                                     },
                                     onCommitRename: { newLabel in
                                         renameSession(session.id, newLabel)
@@ -422,6 +780,8 @@ struct SidebarView: View {
                                 WindowRow(
                                     window: window,
                                     pendingPermissionCount: windowPendingCount,
+                                    isMuted: uiState.mutedWindowIDs.contains(window.id),
+                                    isUnread: uiState.unreadWindowIDs.contains(window.id),
                                     showBusy: settings.showBusyIndicators,
                                     animationStyle: settings.animationStyle,
                                     preferredFontFamily: settings.fontFamily,
@@ -498,6 +858,13 @@ struct SidebarView: View {
                                         duplicateWindow(sessionID, window)
                                     }
                                     Divider()
+                                    Button(uiState.mutedWindowIDs.contains(window.id) ? "Unmute Notifications" : "Mute Notifications") {
+                                        toggleMuteWindow(window.id)
+                                    }
+                                    Button("Mark as Unread") {
+                                        markWindowUnread(window.id)
+                                    }
+                                    Divider()
                                     Button("Close Window", role: .destructive) {
                                         closeWindow(window.id, sessionID)
                                     }
@@ -529,6 +896,7 @@ struct SidebarView: View {
                 proxy.size.height
             } action: { height in
                 dragController.containerHeight = height
+            }
             }
 
             SystemStatsFooterView(
@@ -565,10 +933,12 @@ private struct SessionHeaderRow: View {
     let showBusy: Bool
     let animationStyle: AimAnimationStyle
     let theme: AppTheme
+    let launchers: [AimConfig.PaneLauncher]
     let isDropHighlighted: Bool
     @Bindable var editing: RailEditingState
     let onToggleFold: () -> Void
     let onNewWindow: () -> Void
+    let onNewWindowWithLauncher: (AimConfig.PaneLauncher) -> Void
     let onCommitRename: (String) -> Void
     let onFinishEditing: () -> Void
     let onDestroy: () -> Void
@@ -696,19 +1066,47 @@ private struct SessionHeaderRow: View {
             }
 
             // Keep the add button permanently in layout so hovering never shifts
-            // row height or width; only opacity/hit-testing transitions.
-            Button(action: onNewWindow) {
+            // row height or width; click for shell, hold for agent launchers.
+            Menu {
+                Button {
+                    onNewWindow()
+                } label: {
+                    Label("New Shell Window", systemImage: "terminal")
+                }
+                if !launchers.isEmpty {
+                    Divider()
+                    ForEach(launchers) { launcher in
+                        Button {
+                            onNewWindowWithLauncher(launcher)
+                        } label: {
+                            Label {
+                                Text(launcher.sandboxed ? "\(launcher.name) (Sandboxed)" : launcher.name)
+                            } icon: {
+                                Image(nsImage: ProgramIconRenderer.image(
+                                    for: launcher.icon,
+                                    size: 16,
+                                    darkMode: theme.isDark
+                                ))
+                            }
+                        }
+                    }
+                }
+            } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(theme.foregroundColor.opacity(0.62))
                     .frame(width: 16, height: 16)
                     .contentShape(Rectangle())
+            } primaryAction: {
+                onNewWindow()
             }
-            .buttonStyle(.plain)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
             .opacity(showAddButton ? 1 : 0)
             .allowsHitTesting(showAddButton)
             .animation(hoverAnimation, value: showAddButton)
-            .help("New Window in \(session.label)")
+            .help("New Window in \(session.label) (hold for agents)")
         }
         .frame(height: 18)
         .padding(.horizontal, 8)
@@ -736,7 +1134,16 @@ private struct SessionHeaderRow: View {
             }
         }
         .contextMenu {
-            Button("New Window in Session", action: onNewWindow)
+            Button("New Shell Window in Session", action: onNewWindow)
+            if !launchers.isEmpty {
+                Menu("New Window with Agent") {
+                    ForEach(launchers) { launcher in
+                        Button(launcher.sandboxed ? "\(launcher.name) (Sandboxed)" : launcher.name) {
+                            onNewWindowWithLauncher(launcher)
+                        }
+                    }
+                }
+            }
             Button("Rename Session…") {
                 editing.beginRenaming(session: session)
             }
@@ -794,6 +1201,8 @@ private struct RailIconButton: View {
 private struct WindowRow: View {
     let window: Nd7CoreModel.Window
     let pendingPermissionCount: Int
+    let isMuted: Bool
+    let isUnread: Bool
     let showBusy: Bool
     let animationStyle: AimAnimationStyle
     let preferredFontFamily: String
@@ -849,6 +1258,12 @@ private struct WindowRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
+            if isMuted {
+                Image(systemName: "bell.slash.fill")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.38))
+                    .help("Notifications muted for this window")
+            }
             // Trailing slot hosting either the pending-permission badge,
             // attention/busy glyph, or the hover close button so hovering never
             // shifts row height or width.
@@ -885,11 +1300,11 @@ private struct WindowRow: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(theme.cursorColor)
                                 .symbolEffect(.variableColor.iterative)
-                        } else if attentionState == .done && !selected {
+                        } else if (attentionState == .done || isUnread) && !selected {
                             Circle()
                                 .fill(Color(red: 0.14, green: 0.63, blue: 0.28))
                                 .frame(width: 6, height: 6)
-                                .help("Completed")
+                                .help(isUnread ? "Unread" : "Completed")
                         }
                     }
                     .opacity(showCloseButton ? 0 : 1)
@@ -978,5 +1393,372 @@ private struct WindowRow: View {
     private var program: ProgramKind {
         let block = window.focusedBlock ?? window.layout.leaves.first
         return block.flatMap { window.blocks[$0] }?.program ?? .shell
+    }
+}
+
+private struct SidebarModePill: View {
+    let title: String
+    let badgeCount: Int
+    let isSelected: Bool
+    let theme: AppTheme
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.black.opacity(0.85))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 0.5)
+                        .background(
+                            Capsule()
+                                .fill(Color(red: 0.96, green: 0.66, blue: 0.19))
+                        )
+                }
+            }
+            .foregroundStyle(theme.foregroundColor.opacity(isSelected ? 0.94 : 0.56))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .fill(isSelected ? theme.sidebarSelectionColor : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct SidebarFilterBar: View {
+    @Bindable var uiState: SidebarUIState
+    let theme: AppTheme
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(theme.foregroundColor.opacity(0.45))
+
+            FocusableTextField(
+                text: $uiState.filterText,
+                placeholder: "Filter sessions & windows…",
+                font: .systemFont(ofSize: 11.5, weight: .regular),
+                textColor: theme.foregroundNSColor.withAlphaComponent(0.92),
+                focusToken: uiState.filterFocusToken,
+                selectAllOnFocus: true,
+                interceptArrows: false,
+                commitOnBlur: false,
+                onSubmit: {},
+                onEscape: onDismiss,
+                onBlur: {}
+            )
+            .frame(height: 17)
+
+            if !uiState.filterText.isEmpty {
+                Button {
+                    uiState.filterText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.45))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(theme.foregroundColor.opacity(theme.isDark ? 0.08 : 0.06))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(theme.foregroundColor.opacity(0.10), lineWidth: 0.75)
+                )
+        )
+    }
+}
+
+private struct ActivityInboxListView: View {
+    let sections: ActivityInboxSections
+    let shownWindowID: WindowID
+    let theme: AppTheme
+    @Binding var idleExpanded: Bool
+    let onSelect: (WindowID) -> Void
+    let onRename: (WindowID) -> Void
+    let onToggleMute: (WindowID) -> Void
+    let onMarkUnread: (WindowID) -> Void
+    let onSplit: (WindowID, SplitAxis) -> Void
+    let onClose: (WindowID, SessionID) -> Void
+
+    private var hasActiveEntries: Bool {
+        !sections.needsYou.isEmpty || !sections.working.isEmpty || !sections.done.isEmpty
+    }
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 6) {
+                if !sections.needsYou.isEmpty {
+                    ActivityInboxSectionHeader(
+                        title: "Needs You",
+                        count: sections.needsYou.count,
+                        accent: Color(red: 0.96, green: 0.66, blue: 0.19),
+                        theme: theme
+                    )
+                    ForEach(sections.needsYou) { entry in
+                        inboxRow(entry, now: nil)
+                    }
+                }
+
+                if !sections.working.isEmpty {
+                    ActivityInboxSectionHeader(
+                        title: "Working",
+                        count: sections.working.count,
+                        accent: theme.cursorColor,
+                        theme: theme
+                    )
+                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(sections.working) { entry in
+                                inboxRow(entry, now: context.date)
+                            }
+                        }
+                    }
+                }
+
+                if !sections.done.isEmpty {
+                    ActivityInboxSectionHeader(
+                        title: "Done",
+                        count: sections.done.count,
+                        accent: Color(red: 0.14, green: 0.63, blue: 0.28),
+                        theme: theme
+                    )
+                    ForEach(sections.done) { entry in
+                        inboxRow(entry, now: nil)
+                    }
+                }
+
+                if !sections.idle.isEmpty {
+                    let showIdle = idleExpanded || !hasActiveEntries
+                    Button {
+                        idleExpanded.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .rotationEffect(.degrees(showIdle ? 90 : 0))
+                            Text("IDLE")
+                                .font(.system(size: 10, weight: .semibold))
+                                .tracking(0.5)
+                            Text("\(sections.idle.count)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    Capsule()
+                                        .fill(theme.foregroundColor.opacity(0.08))
+                                )
+                            Spacer()
+                        }
+                        .foregroundStyle(theme.foregroundColor.opacity(0.45))
+                        .padding(.horizontal, 8)
+                        .padding(.top, 6)
+                        .padding(.bottom, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if showIdle {
+                        ForEach(sections.idle) { entry in
+                            inboxRow(entry, now: nil)
+                        }
+                    }
+                }
+
+                if sections.totalCount == 0 {
+                    VStack(spacing: 6) {
+                        Image(systemName: "tray")
+                            .font(.system(size: 20, weight: .light))
+                            .foregroundStyle(theme.foregroundColor.opacity(0.32))
+                        Text("No matching windows")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.foregroundColor.opacity(0.45))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 8)
+        }
+    }
+
+    @ViewBuilder
+    private func inboxRow(_ entry: ActivityInboxEntry, now: Date?) -> some View {
+        ActivityInboxRow(
+            entry: entry,
+            selected: entry.windowID == shownWindowID,
+            elapsedText: now.flatMap { current in
+                entry.workingSince.map { formatElapsedDuration(current.timeIntervalSince($0)) }
+            },
+            theme: theme,
+            onSelect: { onSelect(entry.windowID) }
+        )
+        .contextMenu {
+            Button("Rename Window…") { onRename(entry.windowID) }
+            Divider()
+            Button("Split Right") { onSplit(entry.windowID, .horizontal) }
+            Button("Split Down") { onSplit(entry.windowID, .vertical) }
+            Divider()
+            Button(entry.isMuted ? "Unmute Notifications" : "Mute Notifications") {
+                onToggleMute(entry.windowID)
+            }
+            Button("Mark as Unread") { onMarkUnread(entry.windowID) }
+            Divider()
+            Button("Close Window", role: .destructive) {
+                onClose(entry.windowID, entry.sessionID)
+            }
+        }
+    }
+}
+
+private struct ActivityInboxSectionHeader: View {
+    let title: String
+    let count: Int
+    let accent: Color
+    let theme: AppTheme
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(accent)
+                .frame(width: 6, height: 6)
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .semibold))
+                .tracking(0.5)
+                .foregroundStyle(theme.foregroundColor.opacity(0.55))
+            Text("\(count)")
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(accent)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(
+                    Capsule()
+                        .fill(accent.opacity(0.16))
+                )
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 1)
+    }
+}
+
+private struct ActivityInboxRow: View {
+    let entry: ActivityInboxEntry
+    let selected: Bool
+    let elapsedText: String?
+    let theme: AppTheme
+    let onSelect: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                ProgramIconView(program: entry.program, size: 18, darkMode: theme.isDark)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(entry.windowLabel)
+                            .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(theme.foregroundColor.opacity(selected ? 0.96 : 0.84))
+                            .lineLimit(1)
+                        if entry.isMuted {
+                            Image(systemName: "bell.slash.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(theme.foregroundColor.opacity(0.38))
+                        }
+                    }
+
+                    Text(subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.45))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 4)
+
+                if entry.pendingPermissionCount > 0 {
+                    HStack(spacing: 2) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        if entry.pendingPermissionCount > 1 {
+                            Text("\(entry.pendingPermissionCount)")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        }
+                    }
+                    .foregroundStyle(Color(red: 0.96, green: 0.66, blue: 0.19))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule()
+                            .fill(Color(red: 0.96, green: 0.66, blue: 0.19).opacity(0.18))
+                    )
+                } else if entry.isBlocked {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                } else if entry.isWorking {
+                    HStack(spacing: 4) {
+                        if let elapsedText {
+                            Text(elapsedText)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(theme.cursorColor.opacity(0.9))
+                        }
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.cursorColor)
+                            .symbolEffect(.variableColor.iterative)
+                    }
+                } else if entry.isUnreadDone {
+                    Circle()
+                        .fill(Color(red: 0.14, green: 0.63, blue: 0.28))
+                        .frame(width: 7, height: 7)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        selected
+                            ? theme.sidebarSelectionColor
+                            : (hovered ? theme.foregroundColor.opacity(0.055) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                selected ? theme.sidebarSelectionBorderColor : Color.clear,
+                                lineWidth: 0.75
+                            )
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+
+    private var subtitle: String {
+        if entry.directory.isEmpty {
+            return entry.sessionLabel
+        }
+        return "\(entry.sessionLabel) · \(entry.directory)"
     }
 }

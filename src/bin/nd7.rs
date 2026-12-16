@@ -193,7 +193,7 @@ fn record(inv: Invocation) -> Result<()> {
     let session_id = event.session_id.clone();
     SessionLog::open(&event.session_id)?.append(event)?;
 
-    // Best-effort ~2 ms attention hint to nd7d.sock when running inside a block.
+    // Best-effort ~2 ms attention hint to aimd.sock when running inside a block.
     // Strictly time-bounded (50 ms) and errors are swallowed so hooks never block or fail.
     mux::push_record_attention_hint(
         &hook_event_name,
@@ -260,7 +260,7 @@ fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-/// Execs `program` inside an already-confined `nd7d` block without attempting
+/// Execs `program` inside an already-confined `aimd` block without attempting
 /// a nested `sandbox_init`, applying agent flags when `program` resolves to
 /// `claude` or `codex`.
 #[cfg(target_os = "macos")]

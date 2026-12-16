@@ -1,4 +1,4 @@
-//! Dual Unix-socket server (`owner.sock` + `nd7d.sock`), JSON-RPC control
+//! Dual Unix-socket server (`owner.sock` + `aimd.sock`), JSON-RPC control
 //! plane, capability-checked event streaming, BLAKE3 audit logging, and
 //! batched binary data plane.
 
@@ -27,9 +27,8 @@ use nd7_proto::{
         SessionAttachResult, SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams,
         SessionDestroyResult, SessionFocusBlockParams, SessionFocusDirectionParams,
         SessionNewSplitParams, SessionNewWindowParams, SessionReorderParams,
-        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams,
-        SessionViewParams, SessionZoomBlockParams, WindowMoveParams, WindowSetLabelParams,
-        all_method_docs,
+        SessionResizePaneParams, SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams,
+        SessionZoomBlockParams, WindowMoveParams, WindowSetLabelParams, all_method_docs,
     },
     permissions::{
         PermissionCancelParams, PermissionIssueDelegateTokenParams, PermissionListParams,
@@ -96,7 +95,7 @@ pub fn unlink_if_matches(path: &Path, expected: SocketFileIdentity) -> io::Resul
     }
 }
 
-/// Bound listeners for `owner.sock` and `nd7d.sock`, cleaned up on drop only
+/// Bound listeners for `owner.sock` and `aimd.sock`, cleaned up on drop only
 /// when the on-disk `(dev, ino)` still matches the bound socket.
 pub struct SocketListeners {
     pub run_dir: PathBuf,
@@ -109,7 +108,7 @@ pub struct SocketListeners {
 }
 
 impl SocketListeners {
-    /// Creates `run_dir` (`0700`) and binds `owner.sock` (`0600`) and `nd7d.sock` (`0600`).
+    /// Creates `run_dir` (`0700`) and binds `owner.sock` (`0600`) and `aimd.sock` (`0600`).
     /// Refuses to overwrite a live socket; cleans up stale sockets left by a dead process.
     pub fn bind(run_dir: &Path) -> io::Result<Self> {
         if !run_dir.exists() {
@@ -121,7 +120,7 @@ impl SocketListeners {
         fs::set_permissions(run_dir, fs::Permissions::from_mode(0o700))?;
 
         let owner_sock = run_dir.join("owner.sock");
-        let block_sock = run_dir.join("nd7d.sock");
+        let block_sock = run_dir.join("aimd.sock");
 
         prepare_socket_path(&owner_sock)?;
         prepare_socket_path(&block_sock)?;
@@ -172,7 +171,7 @@ fn prepare_socket_path(path: &Path) -> io::Result<()> {
     match std::os::unix::net::UnixStream::connect(path) {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
-            format!("nd7d is already listening on {}", path.display()),
+            format!("aimd is already listening on {}", path.display()),
         )),
         Err(_) => {
             fs::remove_file(path)?;
@@ -181,7 +180,7 @@ fn prepare_socket_path(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Runs the `nd7d` accept loops until `server.stop` or `SIGINT`/`SIGTERM`,
+/// Runs the `aimd` accept loops until `server.stop` or `SIGINT`/`SIGTERM`,
 /// then terminates all blocks and removes both sockets.
 pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> io::Result<()> {
     let expected_uid = current_uid();
@@ -216,7 +215,7 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
                             let _ = handle_connection(stream, SocketKind::Owner, expected_uid, st).await;
                         });
                     }
-                    Err(e) => eprintln!("nd7d: owner.sock accept error: {e}"),
+                    Err(e) => eprintln!("aimd: owner.sock accept error: {e}"),
                 }
             }
             res = listeners.block_listener.accept() => {
@@ -227,7 +226,7 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
                             let _ = handle_connection(stream, SocketKind::Block, expected_uid, st).await;
                         });
                     }
-                    Err(e) => eprintln!("nd7d: nd7d.sock accept error: {e}"),
+                    Err(e) => eprintln!("aimd: aimd.sock accept error: {e}"),
                 }
             }
             _ = shutdown_rx.changed() => {
@@ -498,7 +497,7 @@ fn authenticate(
             let Some(tok) = token else {
                 return Err(RpcError::new(
                     ErrorCode::PermissionDenied,
-                    "missing ND7_TOKEN on nd7d.sock",
+                    "missing ND7_TOKEN on aimd.sock",
                 ));
             };
             if let Some(delegate_id) = state.lookup_delegate_token(tok) {
@@ -1079,7 +1078,7 @@ mod tests {
 
     #[test]
     fn unlink_if_matches_removes_own_file_and_spares_replaced_inode() {
-        let dir = std::env::temp_dir().join(format!("nd7d-sock-id-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aimd-sock-id-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

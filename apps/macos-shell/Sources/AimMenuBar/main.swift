@@ -418,7 +418,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
            runningVer != bundled
         {
             let updateItem = NSMenuItem(
-                title: "Update available: Restart nd7d to v\(bundled)…",
+                title: "Update available: Restart aimd to v\(bundled)…",
                 action: #selector(restartDaemonAction),
                 keyEquivalent: ""
             )
@@ -463,7 +463,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         menu.addItem(openItem)
 
         let restartItem = NSMenuItem(
-            title: snapshot.running ? "Restart nd7d Daemon…" : "Start nd7d Daemon",
+            title: snapshot.running ? "Restart aimd Daemon…" : "Start aimd Daemon",
             action: #selector(restartDaemonAction),
             keyEquivalent: ""
         )
@@ -472,7 +472,7 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
 
         if snapshot.running {
             let stopItem = NSMenuItem(
-                title: "Stop nd7d & End All Sessions…",
+                title: "Stop aimd & End All Sessions…",
                 action: #selector(stopDaemonAction),
                 keyEquivalent: ""
             )
@@ -507,12 +507,12 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         if snapshot.running {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Restart nd7d daemon?"
+            alert.messageText = "Restart aimd daemon?"
             let panes = snapshot.totalPanes
             alert.informativeText = panes > 0
-                ? "This will terminate \(panes) running \(panes == 1 ? "pane" : "panes") and start a fresh nd7d daemon."
-                : "This will stop and restart the background nd7d daemon."
-            alert.addButton(withTitle: "Restart nd7d")
+                ? "This will terminate \(panes) running \(panes == 1 ? "pane" : "panes") and start a fresh aimd daemon."
+                : "This will stop and restart the background aimd daemon."
+            alert.addButton(withTitle: "Restart aimd")
             alert.addButton(withTitle: "Cancel")
             if let destructive = alert.buttons.first {
                 destructive.hasDestructiveAction = true
@@ -545,10 +545,10 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     @objc private func stopDaemonAction() {
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = "Stop nd7d and end all sessions?"
+        alert.messageText = "Stop aimd and end all sessions?"
         let panes = snapshot.totalPanes
-        alert.informativeText = "This will terminate \(panes) running \(panes == 1 ? "pane" : "panes") and stop the background nd7d daemon."
-        alert.addButton(withTitle: "Stop nd7d")
+        alert.informativeText = "This will terminate \(panes) running \(panes == 1 ? "pane" : "panes") and stop the background aimd daemon."
+        alert.addButton(withTitle: "Stop aimd")
         alert.addButton(withTitle: "Cancel")
         if let destructive = alert.buttons.first {
             destructive.hasDestructiveAction = true

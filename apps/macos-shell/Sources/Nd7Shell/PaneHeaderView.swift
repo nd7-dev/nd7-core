@@ -29,20 +29,56 @@ public struct SandboxBadgeContent: Equatable, Sendable {
     }
 }
 
-/// The two honest sandbox states while blocks run allow-all (ADR-0013).
+/// The two legacy sandbox badge states (kept for compatibility).
 public func sandboxBadge(sandboxed: Bool) -> SandboxBadgeContent {
     if sandboxed {
         SandboxBadgeContent(
-            title: "allow-all (sandboxed)",
+            title: "sandboxed",
             symbol: "shield.lefthalf.filled",
             isWarning: false
         )
     } else {
         SandboxBadgeContent(
-            title: "unsandboxed (--no-sandbox)",
-            symbol: "exclamationmark.triangle.fill",
-            isWarning: true
+            title: "unsandboxed",
+            symbol: "shield.slash",
+            isWarning: false
         )
+    }
+}
+
+/// Computes the live pane header sandbox chip from both pane-level `nd7`
+/// confinement and live foreground process confinement (`sandbox_check`),
+/// respecting the user's `[sandbox] badge_mode` preference.
+public func sandboxBadge(
+    sandbox: SandboxState,
+    badgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly
+) -> SandboxBadgeContent? {
+    if badgeMode == .never {
+        return nil
+    }
+    if sandbox.sandboxed {
+        return SandboxBadgeContent(
+            title: "sandboxed",
+            symbol: "shield.lefthalf.filled",
+            isWarning: false
+        )
+    }
+    if sandbox.processSandboxed {
+        return SandboxBadgeContent(
+            title: "sandboxed (process)",
+            symbol: "shield.lefthalf.filled",
+            isWarning: false
+        )
+    }
+    switch badgeMode {
+    case .always:
+        return SandboxBadgeContent(
+            title: "unsandboxed",
+            symbol: "shield.slash",
+            isWarning: false
+        )
+    case .sandboxedOnly, .never:
+        return nil
     }
 }
 
@@ -65,6 +101,8 @@ public final class PaneHeaderView: NSView {
     public var onSplit: ((SplitAxis) -> Void)?
     public var onToggleZoom: (() -> Void)?
     public var onClose: (() -> Void)?
+    public var onToggleSandbox: ((Bool) -> Void)?
+    public var onOpenSandboxSettings: (() -> Void)?
     public var onDragBegin: (() -> Void)?
     public var onDragMove: ((NSPoint) -> Void)?
     public var onDragEnd: ((NSPoint) -> Void)?
@@ -110,6 +148,7 @@ public final class PaneHeaderView: NSView {
     private var rightPaddingConstraint: NSLayoutConstraint?
     private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
     private var currentProgram: ProgramKind = .shell
+    private var currentSandbox: SandboxState = SandboxState(sandboxed: false, projectRoot: "")
     private var emphasized = true
     private var showFocusBar = false
     private var dragOriginInWindow: NSPoint?
@@ -129,8 +168,17 @@ public final class PaneHeaderView: NSView {
         fatalError("PaneHeaderView is created in code, never from a nib")
     }
 
+    /// Whether the pane-zoom ("fullsize") button is currently shown (hidden on single-pane windows).
+    public var isZoomButtonVisible: Bool { !zoomButton.isHidden }
+
     /// Updates the header from the block model and window state.
-    public func configure(block: Block, isSandboxed: Bool, isZoomed: Bool) {
+    public func configure(
+        block: Block,
+        isSandboxed: Bool,
+        isZoomed: Bool,
+        canZoom: Bool = true,
+        badgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly
+    ) {
         currentProgram = block.program
         updateProgramIcon()
 
@@ -144,20 +192,37 @@ public final class PaneHeaderView: NSView {
             exitedBadge.isHidden = true
         }
 
-        let badge = sandboxBadge(sandboxed: isSandboxed)
-        badgeLabel.stringValue = badge.title
-        badgeIcon.image = NSImage(
-            systemSymbolName: badge.symbol,
-            accessibilityDescription: badge.title
-        )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+        var sandbox = block.sandbox
+        sandbox.sandboxed = isSandboxed
+        currentSandbox = sandbox
 
-        let accent = badge.isWarning ? NSColor.systemOrange : NSColor.secondaryLabelColor
-        badgeIcon.contentTintColor = accent
-        badgeLabel.textColor = badge.isWarning ? NSColor.systemOrange : NSColor.secondaryLabelColor
-        badgeGlass.tintColor = badge.isWarning
-            ? NSColor.systemOrange.withAlphaComponent(0.18)
-            : NSColor.white.withAlphaComponent(0.06)
+        if let badge = sandboxBadge(sandbox: sandbox, badgeMode: badgeMode) {
+            badgeGlass.isHidden = false
+            badgeLabel.stringValue = badge.title
+            badgeIcon.image = NSImage(
+                systemSymbolName: badge.symbol,
+                accessibilityDescription: badge.title
+            )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
 
+            if sandbox.isEffectivelySandboxed {
+                badgeIcon.contentTintColor = .systemGreen
+                badgeLabel.textColor = activeTheme.foregroundNSColor.withAlphaComponent(0.78)
+                badgeGlass.tintColor = NSColor.systemGreen.withAlphaComponent(0.14)
+                badgeGlass.toolTip = sandbox.sandboxed
+                    ? "Pane is running inside the ND7 Seatbelt sandbox. Click to change."
+                    : "Foreground process is running inside a macOS Seatbelt sandbox. Click to change."
+            } else {
+                badgeIcon.contentTintColor = .secondaryLabelColor
+                badgeLabel.textColor = .secondaryLabelColor
+                badgeGlass.tintColor = NSColor.white.withAlphaComponent(0.06)
+                badgeGlass.toolTip = "Pane is running unsandboxed. Click to respawn sandboxed or open settings."
+            }
+        } else {
+            badgeGlass.isHidden = true
+            badgeGlass.toolTip = nil
+        }
+
+        zoomButton.isHidden = !canZoom && !isZoomed
         let zoomSymbol = isZoomed
             ? "arrow.down.right.and.arrow.up.left"
             : "arrow.up.left.and.arrow.down.right"
@@ -314,6 +379,8 @@ public final class PaneHeaderView: NSView {
         badgeGlass.translatesAutoresizingMaskIntoConstraints = false
         badgeGlass.setContentHuggingPriority(.required, for: .horizontal)
         badgeGlass.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let badgeClick = NSClickGestureRecognizer(target: self, action: #selector(badgeClicked(_:)))
+        badgeGlass.addGestureRecognizer(badgeClick)
 
         splitRightButton.target = self
         splitRightButton.action = #selector(splitRightPressed)
@@ -417,6 +484,53 @@ public final class PaneHeaderView: NSView {
     @objc private func splitDownPressed() { onSplit?(.vertical) }
     @objc private func zoomPressed() { onToggleZoom?() }
     @objc private func closePressed() { onClose?() }
+
+    @objc private func badgeClicked(_ recognizer: NSClickGestureRecognizer) {
+        onClick?()
+        let menu = NSMenu(title: "Sandbox")
+        let statusText: String
+        if currentSandbox.sandboxed {
+            statusText = "Pane: Sandboxed (ND7 Seatbelt)"
+        } else if currentSandbox.processSandboxed {
+            statusText = "Process: Sandboxed (Seatbelt) · Shell: Unsandboxed"
+        } else {
+            statusText = "Pane: Unsandboxed"
+        }
+        let statusItem = NSMenuItem(title: statusText, action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        menu.addItem(statusItem)
+        menu.addItem(.separator())
+
+        let toggleTitle = currentSandbox.sandboxed
+            ? "Respawn Pane Unsandboxed"
+            : "Respawn Pane Sandboxed"
+        let toggleItem = NSMenuItem(
+            title: toggleTitle,
+            action: #selector(toggleSandboxFromMenu),
+            keyEquivalent: ""
+        )
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        let settingsItem = NSMenuItem(
+            title: "Sandbox & Agent Settings…",
+            action: #selector(openSandboxSettingsFromMenu),
+            keyEquivalent: ""
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        let anchor = NSPoint(x: 0, y: -4)
+        menu.popUp(positioning: nil, at: anchor, in: badgeGlass)
+    }
+
+    @objc private func toggleSandboxFromMenu() {
+        onToggleSandbox?(!currentSandbox.sandboxed)
+    }
+
+    @objc private func openSandboxSettingsFromMenu() {
+        onOpenSandboxSettings?()
+    }
 }
 
 /// One popped-up frosted-glass terminal window floating on top of the app's
@@ -440,11 +554,17 @@ final class PaneCardView: NSView {
 
     let header = PaneHeaderView()
     let approvalBanner = PaneApprovalBannerHost()
+    let findBar = PaneFindBarView()
+    var onJumpToBottom: (() -> Void)?
+
     private let contentContainer = NSView()
     private let surroundFillView = NSView()
     private let surroundMask = CAShapeLayer()
+    private let jumpToBottomGlass = NSGlassEffectView()
+    private let jumpToBottomButton = NSButton()
     private var terminalView: NSView?
     private var pendingPermissions: [PermissionRequest] = []
+    private var scrollLinesAboveBottom: Int = 0
     private var theme: AppTheme = ThemeCatalog.defaultTheme
     private var isFocusedState = false
     private var showRingState = false
@@ -474,9 +594,66 @@ final class PaneCardView: NSView {
         contentContainer.addSubview(surroundFillView)
         contentContainer.addSubview(header)
         contentContainer.addSubview(approvalBanner)
+        contentContainer.addSubview(findBar)
+        setUpJumpToBottomPill()
+        contentContainer.addSubview(jumpToBottomGlass)
         addSubview(contentContainer)
 
         applyTheme(theme, backgroundOpacity: backgroundOpacity)
+    }
+
+    private func setUpJumpToBottomPill() {
+        jumpToBottomButton.bezelStyle = .accessoryBarAction
+        jumpToBottomButton.isBordered = false
+        jumpToBottomButton.font = .systemFont(ofSize: 11, weight: .semibold)
+        jumpToBottomButton.title = "↓ Jump to bottom"
+        jumpToBottomButton.target = self
+        jumpToBottomButton.action = #selector(jumpToBottomPressed)
+        jumpToBottomButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let pillContainer = NSView()
+        pillContainer.addSubview(jumpToBottomButton)
+        NSLayoutConstraint.activate([
+            jumpToBottomButton.leadingAnchor.constraint(equalTo: pillContainer.leadingAnchor, constant: 10),
+            jumpToBottomButton.trailingAnchor.constraint(equalTo: pillContainer.trailingAnchor, constant: -10),
+            jumpToBottomButton.topAnchor.constraint(equalTo: pillContainer.topAnchor, constant: 4),
+            jumpToBottomButton.bottomAnchor.constraint(equalTo: pillContainer.bottomAnchor, constant: -4),
+        ])
+
+        jumpToBottomGlass.cornerRadius = 13
+        jumpToBottomGlass.contentView = pillContainer
+        jumpToBottomGlass.isHidden = true
+    }
+
+    @objc private func jumpToBottomPressed() {
+        onJumpToBottom?()
+    }
+
+    func setScrollLinesAboveBottom(_ lines: Int) {
+        let clamped = max(0, lines)
+        scrollLinesAboveBottom = clamped
+        let shouldShow = clamped > 3
+        if shouldShow {
+            updateJumpToBottomTitle()
+            jumpToBottomGlass.isHidden = false
+            layOutFloatingOverlays()
+        } else {
+            jumpToBottomGlass.isHidden = true
+        }
+    }
+
+    private func updateJumpToBottomTitle() {
+        let label = scrollLinesAboveBottom >= 100
+            ? "↓ Bottom (\(scrollLinesAboveBottom) lines)"
+            : "↓ Jump to bottom"
+        jumpToBottomButton.title = label
+        jumpToBottomButton.attributedTitle = NSAttributedString(
+            string: label,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: theme.foregroundNSColor.withAlphaComponent(0.92),
+            ]
+        )
     }
 
     @available(*, unavailable)
@@ -488,7 +665,8 @@ final class PaneCardView: NSView {
         guard terminalView !== view else { return }
         terminalView?.removeFromSuperview()
         terminalView = view
-        contentContainer.addSubview(view)
+        // Keep findBar and jumpToBottomGlass above the Metal surface.
+        contentContainer.addSubview(view, positioned: .below, relativeTo: findBar)
         layOutChildren()
     }
 
@@ -514,6 +692,16 @@ final class PaneCardView: NSView {
             .withAlphaComponent(CGFloat(clamped)).cgColor
         header.applyTheme(theme)
         approvalBanner.configure(requests: pendingPermissions, theme: theme)
+        findBar.applyTheme(theme)
+        jumpToBottomGlass.tintColor = theme.sidebarBackgroundNSColor.withAlphaComponent(theme.isDark ? 0.72 : 0.88)
+        jumpToBottomButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.92)
+        jumpToBottomButton.attributedTitle = NSAttributedString(
+            string: jumpToBottomButton.title,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: theme.foregroundNSColor.withAlphaComponent(0.92),
+            ]
+        )
         updateBorderAppearance()
         updateSurroundMask()
     }
@@ -642,7 +830,35 @@ final class PaneCardView: NSView {
             width: max(0, bounds.width - padX * 2),
             height: terminalHeight
         )
+        layOutFloatingOverlays()
         updateSurroundMask()
+    }
+
+    private func layOutFloatingOverlays() {
+        let headerHeight = headerVisible ? min(PaneHeaderView.height, bounds.height) : 0
+        let bannerHeight = approvalBanner.frame.height
+        let topChromeHeight = headerHeight + bannerHeight
+
+        let findWidth = min(338, max(200, bounds.width - 20))
+        let findHeight: CGFloat = 32
+        findBar.frame = NSRect(
+            x: max(10, bounds.width - findWidth - 10),
+            y: max(10, bounds.height - topChromeHeight - findHeight - 8),
+            width: findWidth,
+            height: findHeight
+        )
+
+        if !jumpToBottomGlass.isHidden {
+            let pillSize = jumpToBottomButton.fittingSize
+            let pillWidth = pillSize.width + 20
+            let pillHeight: CGFloat = 26
+            jumpToBottomGlass.frame = NSRect(
+                x: max(10, bounds.width - pillWidth - 12),
+                y: max(10, contentPadding + 8),
+                width: pillWidth,
+                height: pillHeight
+            )
+        }
     }
 
     private func updateSurroundMask() {

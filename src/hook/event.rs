@@ -22,8 +22,8 @@ pub const SCHEMA_VERSION: u16 = 0;
 /// Producer and evidence class for events built from Claude Code hooks.
 pub const SOURCE_CLAUDE_CODE: &str = "intent:claude-code";
 
-/// Producer and evidence class for audit events emitted by `nd7d`.
-pub const SOURCE_SERVER_ND7D: &str = "server:nd7d";
+/// Producer and evidence class for audit events emitted by `aimd`.
+pub const SOURCE_SERVER_AIMD: &str = "server:aimd";
 
 /// One frame of the session log.
 ///
@@ -86,7 +86,7 @@ pub fn hash_sealed_prefix(prefix: &[u8]) -> blake3::Hash {
     blake3::Hasher::new().update(prefix).update(b"}").finalize()
 }
 
-/// Event kinds of Phase 1 and `server:nd7d` (SCHEMA.md section 2).
+/// Event kinds of Phase 1 and `server:aimd` (SCHEMA.md section 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -98,11 +98,11 @@ pub enum Kind {
     TurnEnd,
     /// Any hook event without a dedicated kind. `body.raw` holds the payload.
     Hook,
-    /// Multiplexer RPC or data-plane handshake recorded by `nd7d`.
+    /// Multiplexer RPC or data-plane handshake recorded by `aimd`.
     ApiCall,
-    /// API-injected terminal input (`block.input`) recorded by `nd7d`.
+    /// API-injected terminal input (`block.input`) recorded by `aimd`.
     Input,
-    /// Block process spawn recorded by `nd7d`.
+    /// Block process spawn recorded by `aimd`.
     Spawn,
     /// Capability grant added or removed by the owner.
     GrantChange,
@@ -236,7 +236,7 @@ impl Event {
     }
 }
 
-/// Kind-specific body for `source: server:nd7d` audit frames (SCHEMA.md §2.1).
+/// Kind-specific body for `source: server:aimd` audit frames (SCHEMA.md §2.1).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(untagged)]
@@ -311,7 +311,7 @@ pub enum ServerBody {
     },
 }
 
-/// One server audit frame emitted by `nd7d`, sharing the exact envelope layout
+/// One server audit frame emitted by `aimd`, sharing the exact envelope layout
 /// of [`Event`] so `SessionLog::verify`, `nd7 verify`, and `nd7 ship` handle
 /// both unchanged.
 ///
@@ -333,7 +333,7 @@ pub struct ServerEvent {
 }
 
 impl ServerEvent {
-    /// Builds an unsealed `server:nd7d` audit frame; `seq`, `prev`, and `hash`
+    /// Builds an unsealed `server:aimd` audit frame; `seq`, `prev`, and `hash`
     /// are assigned by [`crate::session_log::SessionLog::append_server_event`].
     pub fn new(session_id: String, inv: Invocation, kind: Kind, body: ServerBody) -> Self {
         Self {
@@ -342,7 +342,7 @@ impl ServerEvent {
             seq: 0,
             ts: inv.ts,
             host: inv.host,
-            source: SOURCE_SERVER_ND7D.to_owned(),
+            source: SOURCE_SERVER_AIMD.to_owned(),
             kind,
             prev: String::new(),
             body,

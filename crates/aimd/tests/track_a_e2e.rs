@@ -16,24 +16,24 @@ use std::{
 
 use serde_json::Value;
 
-const ND7D: &str = env!("CARGO_BIN_EXE_nd7d");
+const AIMD: &str = env!("CARGO_BIN_EXE_aimd");
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn aim_bin() -> PathBuf {
-    let sibling = Path::new(ND7D).with_file_name("aim");
+    let sibling = Path::new(AIMD).with_file_name("aim");
     assert!(
         sibling.is_file(),
-        "expected `aim` binary next to `nd7d` at {} (build with `cargo build --workspace --bins`)",
+        "expected `aim` binary next to `aimd` at {} (build with `cargo build --workspace --bins`)",
         sibling.display()
     );
     sibling
 }
 
 fn nd7_bin() -> PathBuf {
-    let sibling = Path::new(ND7D).with_file_name("nd7");
+    let sibling = Path::new(AIMD).with_file_name("nd7");
     assert!(
         sibling.is_file(),
-        "expected `nd7` binary next to `nd7d` at {} (build with `cargo build --workspace --bins`)",
+        "expected `nd7` binary next to `aimd` at {} (build with `cargo build --workspace --bins`)",
         sibling.display()
     );
     sibling
@@ -61,7 +61,7 @@ impl TrackAEnv {
         cmd.args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", &self.state_dir)
-            .env("ND7D_BIN", ND7D)
+            .env("AIMD_BIN", AIMD)
             .env_remove("ND7_BLOCK")
             .env_remove("ND7_TOKEN")
             .env_remove("ND7_SERVER")
@@ -74,7 +74,7 @@ impl TrackAEnv {
             .args(args)
             .env("ND7_RUN_DIR", &self.run_dir)
             .env("ND7_STATE_DIR", &self.state_dir)
-            .env("ND7D_BIN", ND7D)
+            .env("AIMD_BIN", AIMD)
             .env_remove("ND7_BLOCK")
             .env_remove("ND7_TOKEN")
             .env_remove("ND7_SERVER")
@@ -331,6 +331,7 @@ fn five_state_attention_self_only_completion_seq_rollup_and_record_hints() {
     let env = TrackAEnv::new("attn");
     let _audit_id = env.start_server();
     let nd7 = nd7_bin();
+    let aim = aim_bin();
 
     // Create session with 2 blocks: `agent-a` (interactive shell) and `agent-b` (sleeper).
     let s = env.run(&["session", "new", "attn-s", "--json", "--", "/bin/sh"]);
@@ -364,10 +365,10 @@ fn five_state_attention_self_only_completion_seq_rollup_and_record_hints() {
 
     // Step 1: Self-only check + non-working transitions do NOT bump completion_seq.
     let step1 = format!(
-        r#"export ND7_RUN_DIR="{run_dir}" ND7_STATE_DIR="{state_dir}"; "{nd7}" block status idle >/dev/null 2>&1; echo "SELF_IDLE=$?"; "{nd7}" block status done >/dev/null 2>&1; echo "SELF_DONE_NO_WORK=$?"; "{nd7}" block status working -b "{blk_b}" >/dev/null 2>&1; echo "SIB_STATUS=$?"; printf 'ATTN1_%s\n' OK"#,
+        r#"export ND7_RUN_DIR="{run_dir}" ND7_STATE_DIR="{state_dir}"; "{aim}" block status idle >/dev/null 2>&1; echo "SELF_IDLE=$?"; "{aim}" block status done >/dev/null 2>&1; echo "SELF_DONE_NO_WORK=$?"; "{aim}" block status working -b "{blk_b}" >/dev/null 2>&1; echo "SIB_STATUS=$?"; printf 'ATTN1_%s\n' OK"#,
         run_dir = env.run_dir.display(),
         state_dir = env.state_dir.display(),
-        nd7 = nd7.display(),
+        aim = aim.display(),
     );
     assert!(
         env.run(&["send", "--submit", "-b", &blk_a, &step1])
@@ -519,4 +520,118 @@ fn capture_unwrapped_rejoins_soft_wrapped_lines() {
         unwrapped.contains(&long_line),
         "unwrapped capture must contain unbroken 130-char line:\n{unwrapped}"
     );
+}
+
+#[test]
+fn subagent_hooks_and_non_idle_stop_do_not_spam_parent_completions() {
+    let env = TrackAEnv::new("subagent");
+    let _audit_id = env.start_server();
+    let nd7 = nd7_bin();
+
+    // Create a block bound to an Antigravity root session in a scratch workspace dir.
+    let work_dir = env.state_dir.join("ocr-books");
+    fs::create_dir_all(&work_dir).unwrap();
+    let work_cwd = fs::canonicalize(&work_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let s = env.run(&[
+        "session", "new", "ocr-s", "--cwd", &work_cwd, "--json", "--", "/bin/sh",
+    ]);
+    assert!(s.status.success(), "stderr: {}", stderr(&s));
+    let blk_id = serde_json::from_str::<Value>(&stdout(&s)).unwrap()["block_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let run_external_hook = |payload: &str| {
+        let mut child = Command::new(&nd7)
+            .arg("record")
+            .env("ND7_RUN_DIR", &env.run_dir)
+            .env("XDG_STATE_HOME", &env.state_dir)
+            .env_remove("ND7_BLOCK")
+            .env_remove("ND7_TOKEN")
+            .env_remove("ND7_SERVER")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn nd7 record");
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+    };
+
+    // Bind the block to Antigravity root conversation `root-ocr` via internal hook.
+    let bind_cmd = format!(
+        r#"printf '%s' '{{"conversationId":"root-ocr","rootConversationId":"root-ocr","cwd":"{work_cwd}","hookEventName":"PreInvocation"}}' | "{nd7}" record; printf 'BIND_OK\n'"#,
+        nd7 = nd7.display()
+    );
+    assert!(
+        env.run(&["send", "--submit", "-b", &blk_id, &bind_cmd])
+            .status
+            .success()
+    );
+    env.wait_capture_contains(&blk_id, "BIND_OK");
+
+    // Root finishes turn while background tasks are still running (`fullyIdle: false`):
+    // must NOT bump completion_seq or transition to Done yet.
+    run_external_hook(&format!(
+        r#"{{"conversationId":"root-ocr","rootConversationId":"root-ocr","cwd":"{work_cwd}","hookEventName":"Stop","fullyIdle":false}}"#
+    ));
+    let mid: Value = serde_json::from_str(&stdout(
+        &env.run(&["block", "inspect", "-b", &blk_id, "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(mid["attention_state"], "working");
+    assert_eq!(mid["completion_seq"], 0);
+
+    // Root becomes fully idle -> completes once (`completion_seq == 1`).
+    run_external_hook(&format!(
+        r#"{{"conversationId":"root-ocr","rootConversationId":"root-ocr","cwd":"{work_cwd}","hookEventName":"Stop","fullyIdle":true}}"#
+    ));
+    let done: Value = serde_json::from_str(&stdout(
+        &env.run(&["block", "inspect", "-b", &blk_id, "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(done["attention_state"], "done");
+    assert_eq!(done["completion_seq"], 1);
+    assert_eq!(done["agent_session_id"], "root-ocr");
+
+    // Now 3 subagents run PreInvocation + PreToolUse + Stop in the exact same `cwd`:
+    // none of them may hijack `agent_session_id`, flip state, or bump `completion_seq`!
+    for sub in ["sub-1", "sub-2", "sub-3"] {
+        run_external_hook(&format!(
+            r#"{{"conversationId":"{sub}","rootConversationId":"root-ocr","cwd":"{work_cwd}","hookEventName":"PreInvocation"}}"#
+        ));
+        run_external_hook(&format!(
+            r#"{{"conversationId":"{sub}","rootConversationId":"root-ocr","cwd":"{work_cwd}","hookEventName":"PreToolUse","toolCall":{{"id":"t1","name":"read_file","args":{{}}}}}}"#
+        ));
+        run_external_hook(&format!(
+            r#"{{"conversationId":"{sub}","rootConversationId":"root-ocr","cwd":"{work_cwd}","hookEventName":"Stop","fullyIdle":true}}"#
+        ));
+    }
+
+    // Also an unrelated root conversation in the same directory must NOT hijack a bound block.
+    run_external_hook(&format!(
+        r#"{{"conversationId":"other-conv","rootConversationId":"other-conv","cwd":"{work_cwd}","hookEventName":"PreInvocation"}}"#
+    ));
+    run_external_hook(&format!(
+        r#"{{"conversationId":"other-conv","rootConversationId":"other-conv","cwd":"{work_cwd}","hookEventName":"Stop","fullyIdle":true}}"#
+    ));
+
+    let after: Value = serde_json::from_str(&stdout(
+        &env.run(&["block", "inspect", "-b", &blk_id, "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(after["attention_state"], "done");
+    assert_eq!(after["completion_seq"], 1);
+    assert_eq!(after["agent_session_id"], "root-ocr");
 }

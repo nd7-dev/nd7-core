@@ -1,4 +1,4 @@
-//! Hash-chained BLAKE3 server audit log (`source: server:nd7d`) backed by
+//! Hash-chained BLAKE3 server audit log (`source: server:aimd`) backed by
 //! `nd7_core::session_log::SessionLog`.
 
 use std::{path::Path, sync::Mutex};
@@ -18,16 +18,16 @@ use serde_json::{Map, Value, json};
 
 use crate::state::Principal;
 
-/// Per-daemon hash-chained audit log under session ID `nd7d-<uuidv7>`.
+/// Per-daemon hash-chained audit log under session ID `aimd-<uuidv7>`.
 pub struct AuditLog {
     session_id: String,
     log: Mutex<SessionLog>,
 }
 
 impl AuditLog {
-    /// Opens a fresh server audit log under `state_root/sessions/nd7d-<uuidv7>/`.
+    /// Opens a fresh server audit log under `state_root/sessions/aimd-<uuidv7>/`.
     pub fn open_in(state_root: &Path) -> Result<Self, String> {
-        let session_id = format!("nd7d-{}", SessionId::new_v7().uuid_string());
+        let session_id = format!("aimd-{}", SessionId::new_v7().uuid_string());
         let log = SessionLog::open_in(state_root, &session_id)
             .map_err(|e| format!("open audit log {session_id}: {e}"))?;
         Ok(Self {
@@ -36,7 +36,7 @@ impl AuditLog {
         })
     }
 
-    /// Returns this server instance's audit session ID (`nd7d-<uuidv7>`).
+    /// Returns this server instance's audit session ID (`aimd-<uuidv7>`).
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -45,7 +45,7 @@ impl AuditLog {
         let event = ServerEvent::new(self.session_id.clone(), Invocation::now(), kind, body);
         let guard = self.log.lock().expect("audit log lock poisoned");
         if let Err(e) = guard.append_server_event(event) {
-            eprintln!("nd7d: audit log append failed: {e}");
+            eprintln!("aimd: audit log append failed: {e}");
         }
     }
 

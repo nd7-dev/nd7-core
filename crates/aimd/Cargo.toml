@@ -1,6 +1,6 @@
 [package]
-name = "nd7d"
-version = "0.1.0-canary.4"
+name = "aimd"
+version = "0.1.0-canary.5"
 edition = "2024"
 license = "MIT"
 description = "Persistent terminal multiplexer daemon with per-block Seatbelt sandboxing"
@@ -8,11 +8,11 @@ repository = "https://github.com/nd7-dev/nd7-core"
 homepage = "https://nd7.dev"
 
 [lib]
-name = "nd7d"
+name = "aimd"
 path = "src/lib.rs"
 
 [[bin]]
-name = "nd7d"
+name = "aimd"
 path = "src/main.rs"
 
 [dependencies]
