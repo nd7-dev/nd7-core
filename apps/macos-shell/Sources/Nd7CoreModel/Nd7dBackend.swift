@@ -62,7 +62,14 @@ public final class Nd7dBackend: Nd7Backend {
         label: "dev.nd7.control.remote", qos: .userInitiated, attributes: .concurrent
     )
     @ObservationIgnored private var replacedWindowIDs: [WindowID: WindowID] = [:]
-    @ObservationIgnored private var pendingSplits: [BlockID: (sessionID: SessionID, windowID: WindowID, anchorBlock: BlockID, axis: SplitAxis, block: Block)] = [:]
+    @ObservationIgnored private var pendingSplits: [BlockID: (
+        sessionID: SessionID,
+        windowID: WindowID,
+        anchorBlock: BlockID,
+        axis: SplitAxis,
+        block: Block,
+        existingBlockIDs: Set<BlockID>
+    )] = [:]
     @ObservationIgnored private var pendingWindows: [WindowID: (sessionID: SessionID, window: Window, existingWindowIDs: Set<WindowID>, explicitLabel: String?)] = [:]
     @ObservationIgnored private var pendingRemoteSessions: [SessionID: (host: String, placeholderWindowID: WindowID, existingSessionIDs: Set<SessionID>)] = [:]
     @ObservationIgnored private var connectingDataStreams: Set<BlockID> = []
@@ -689,6 +696,10 @@ public final class Nd7dBackend: Nd7Backend {
 
             let sessionID = sessions[place.session].id
             let windowID = sessions[place.session].windows[place.window].id
+            let existingBlockIDs = Set(
+                sessions[place.session].windows[place.window].blocks.keys
+                    .filter { !Self.isPendingID($0.rawValue) }
+            )
             let placeholderBlkID = BlockID(rawValue: "pending-blk-\(UUID().uuidString)")
             let placeholderBlock = Block(
                 id: placeholderBlkID,
@@ -709,7 +720,8 @@ public final class Nd7dBackend: Nd7Backend {
                 windowID: windowID,
                 anchorBlock: block,
                 axis: axis,
-                block: placeholderBlock
+                block: placeholderBlock,
+                existingBlockIDs: existingBlockIDs
             )
 
             let sockPath = socketPath
@@ -2519,6 +2531,9 @@ public final class Nd7dBackend: Nd7Backend {
                             from: view
                         )
                         mapped.host = host
+                        if host != nil {
+                            self.reconcilePendingPlaceholders(into: &mapped)
+                        }
                         return mapped
                     }
                     if host == nil {
@@ -2589,47 +2604,7 @@ public final class Nd7dBackend: Nd7Backend {
                 from: view
             )
             mapped.host = resolvedHost
-            // Preserve any in-flight optimistic splits or windows for this session
-            // if an unrelated live event arrived before the remote RPC returned.
-            for (placeholderBlkID, pending) in pendingSplits where pending.sessionID == sid {
-                if let winIdx = mapped.windows.firstIndex(where: { $0.id == pending.windowID }),
-                   mapped.windows[winIdx].blocks[pending.anchorBlock] != nil,
-                   mapped.windows[winIdx].blocks[placeholderBlkID] == nil
-                {
-                    let prevNonPendingCount = sessions[idx].windows
-                        .first(where: { $0.id == pending.windowID })?
-                        .blocks.values.filter { !$0.isPending }.count ?? 0
-                    if mapped.windows[winIdx].blocks.count <= prevNonPendingCount {
-                        mapped.windows[winIdx].blocks[placeholderBlkID] = pending.block
-                        mapped.windows[winIdx].layout = mapped.windows[winIdx].layout.splitting(
-                            pending.anchorBlock, with: placeholderBlkID, axis: pending.axis
-                        )
-                        mapped.windows[winIdx].focusedBlock = placeholderBlkID
-                    }
-                }
-            }
-            var claimedArrivedWindowIDs: Set<WindowID> = []
-            for (placeholderWinID, pendingWin) in Array(pendingWindows) where pendingWin.sessionID == sid {
-                // If the real remote window already arrived over the live event stream
-                // before `session.new_window`'s RPC reply returned, hand off to it
-                // immediately instead of re-appending the `Shell` placeholder alongside it.
-                if let arrivedIdx = mapped.windows.firstIndex(where: {
-                    !Self.isPendingID($0.id.rawValue)
-                        && !pendingWin.existingWindowIDs.contains($0.id)
-                        && !claimedArrivedWindowIDs.contains($0.id)
-                }) {
-                    let realWinID = mapped.windows[arrivedIdx].id
-                    claimedArrivedWindowIDs.insert(realWinID)
-                    pendingWindows.removeValue(forKey: placeholderWinID)
-                    replacedWindowIDs[placeholderWinID] = realWinID
-                    if let explicitLabel = pendingWin.explicitLabel {
-                        windowLabels[realWinID] = explicitLabel
-                        mapped.windows[arrivedIdx].label = explicitLabel
-                    }
-                } else if !mapped.windows.contains(where: { $0.id == pendingWin.window.id }) {
-                    mapped.windows.append(pendingWin.window)
-                }
-            }
+            reconcilePendingPlaceholders(into: &mapped)
             let previousBlocks = Set(sessions[idx].windows.flatMap(\.layout.leaves))
             sessions[idx] = mapped
             // Only close data streams for blocks that do not exist in ANY live
@@ -2662,6 +2637,60 @@ public final class Nd7dBackend: Nd7Backend {
                 }
             }
             sessions.append(mapped)
+        }
+    }
+
+    private func reconcilePendingPlaceholders(into mapped: inout Session) {
+        let sid = mapped.id
+        var claimedArrivedBlockIDs: Set<BlockID> = []
+        for (placeholderBlkID, pending) in Array(pendingSplits) where pending.sessionID == sid {
+            guard let winIdx = mapped.windows.firstIndex(where: { $0.id == pending.windowID }),
+                  mapped.windows[winIdx].blocks[pending.anchorBlock] != nil
+            else {
+                pendingSplits.removeValue(forKey: placeholderBlkID)
+                continue
+            }
+            // If the real remote split block already arrived over the live event
+            // stream before `session.new_split`'s RPC reply returned, consume the
+            // pending entry so subsequent live events never re-inject a phantom pane.
+            if let arrivedBlockID = mapped.windows[winIdx].blocks.keys.first(where: {
+                !Self.isPendingID($0.rawValue)
+                    && !pending.existingBlockIDs.contains($0)
+                    && !claimedArrivedBlockIDs.contains($0)
+            }) {
+                claimedArrivedBlockIDs.insert(arrivedBlockID)
+                pendingSplits.removeValue(forKey: placeholderBlkID)
+            } else if mapped.windows[winIdx].blocks[placeholderBlkID] == nil {
+                mapped.windows[winIdx].blocks[placeholderBlkID] = pending.block
+                mapped.windows[winIdx].layout = mapped.windows[winIdx].layout.splitting(
+                    pending.anchorBlock, with: placeholderBlkID, axis: pending.axis
+                )
+                mapped.windows[winIdx].focusedBlock = placeholderBlkID
+                mapped.windows[winIdx].zoomedBlock = nil
+            }
+        }
+
+        var claimedArrivedWindowIDs: Set<WindowID> = []
+        for (placeholderWinID, pendingWin) in Array(pendingWindows) where pendingWin.sessionID == sid {
+            // If the real remote window already arrived over the live event stream
+            // before `session.new_window`'s RPC reply returned, hand off to it
+            // immediately instead of re-appending the `Shell` placeholder alongside it.
+            if let arrivedIdx = mapped.windows.firstIndex(where: {
+                !Self.isPendingID($0.id.rawValue)
+                    && !pendingWin.existingWindowIDs.contains($0.id)
+                    && !claimedArrivedWindowIDs.contains($0.id)
+            }) {
+                let realWinID = mapped.windows[arrivedIdx].id
+                claimedArrivedWindowIDs.insert(realWinID)
+                pendingWindows.removeValue(forKey: placeholderWinID)
+                replacedWindowIDs[placeholderWinID] = realWinID
+                if let explicitLabel = pendingWin.explicitLabel {
+                    windowLabels[realWinID] = explicitLabel
+                    mapped.windows[arrivedIdx].label = explicitLabel
+                }
+            } else if !mapped.windows.contains(where: { $0.id == pendingWin.window.id }) {
+                mapped.windows.append(pendingWin.window)
+            }
         }
     }
 
