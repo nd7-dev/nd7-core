@@ -478,8 +478,16 @@ impl SshMuxTransport {
                 "oversized ping response",
             ));
         }
-        let mut resp_buf = vec![0u8; len];
-        stream.read_exact(&mut resp_buf).await?;
+        let mut resp_buf = Vec::with_capacity(len.min(64 * 1024));
+        if len > 0 {
+            stream.take(len as u64).read_to_end(&mut resp_buf).await?;
+            if resp_buf.len() != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated ping response",
+                ));
+            }
+        }
         let _resp: Response = serde_json::from_slice(&resp_buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
@@ -608,5 +616,45 @@ mod tests {
         let mut rest = Vec::new();
         cursor.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"PAYLOAD");
+    }
+
+    #[tokio::test]
+    async fn ping_once_rejects_truncated_large_response_without_upfront_alloc() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let transport = SshMuxTransport::from_io(client_io, None, false);
+
+        // Mock yamux server that reads the ping request and replies with a 16 MiB
+        // claimed length prefix followed by 5 bytes + EOF.
+        let server_task = tokio::spawn(async move {
+            let mut conn = yamux::Connection::new(
+                server_io.compat(),
+                yamux::Config::default(),
+                yamux::Mode::Server,
+            );
+            while let Some(Ok(stream)) = poll_fn(|cx| conn.poll_next_inbound(cx)).await {
+                tokio::spawn(async move {
+                    let mut s = stream.compat();
+                    let mut len_buf = [0u8; 4];
+                    if s.read_exact(&mut len_buf).await.is_ok() {
+                        let req_len = u32::from_be_bytes(len_buf) as usize;
+                        let mut req_body = vec![0u8; req_len];
+                        let _ = s.read_exact(&mut req_body).await;
+                        let claimed =
+                            (nd7_proto::control::MAX_CONTROL_FRAME_BYTES as u32).to_be_bytes();
+                        let _ = s.write_all(&claimed).await;
+                        let _ = s.write_all(b"short").await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let err = transport
+            .ping_once()
+            .await
+            .expect_err("truncated ping response must fail");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        transport.close().await;
+        let _ = server_task.await;
     }
 }
