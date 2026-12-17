@@ -33,7 +33,8 @@ use nd7_proto::{
         EmptyParams, HelpAllResult, HostAddParams, HostConnectionState, HostDoctorCheck,
         HostDoctorResult, HostListResult, HostRemoveParams, HostRemoveResult, HostSessionsEntry,
         HostSessionsParams, HostSessionsResult, HostStatusView, HostTransportKind,
-        ServerVersionResult, SessionAttachParams, SessionListResult, SessionViewParams,
+        RemoteIssueTicketResult, ServerVersionResult, SessionAttachParams, SessionListResult,
+        SessionViewParams,
     },
 };
 use rand_core::OsRng;
@@ -306,8 +307,16 @@ impl RemoteHub {
     ) -> Result<HostStatusView, RpcError> {
         let rec = self.ensure_host_record(name, ad_hoc).await?;
         let canonical = rec.lock().await.shadow.name.clone();
-        self.install_connected_transport(&rec, &canonical, transport, resume_cred)
-            .await;
+        self.install_connected_transport(
+            &rec,
+            &canonical,
+            transport,
+            resume_cred,
+            None,
+            None,
+            None,
+        )
+        .await;
         Ok(rec.lock().await.shadow.to_status_view())
     }
 
@@ -632,29 +641,16 @@ impl RemoteHub {
             }
         };
 
-        let still_present = self.is_record_current(&name, rec).await;
-        let gen_matches = rec.lock().await.generation == start_gen;
-        if !still_present || !gen_matches {
-            outcome.transport.close().await;
-            return Err(RpcError::new(
-                ErrorCode::NotFound,
-                format!("host `{name}` was removed or reconfigured while connecting"),
-            ));
-        }
-
-        {
-            let mut g = rec.lock().await;
-            g.udp_blocked_hint = outcome.udp_blocked;
-            if let Some(ref boot) = outcome.bootstrap_info {
-                g.shadow.server_version = Some(boot.server_version.clone());
-                g.shadow.os = Some(boot.os.clone());
-                g.shadow.arch = Some(boot.arch.clone());
-                g.shadow.linger_enabled = boot.linger_enabled;
-            }
-        }
-
         let installed = self
-            .install_connected_transport(rec, &name, outcome.transport, outcome.resume_cred)
+            .install_connected_transport(
+                rec,
+                &name,
+                outcome.transport,
+                outcome.resume_cred,
+                Some(start_gen),
+                Some(outcome.udp_blocked),
+                outcome.bootstrap_info,
+            )
             .await;
         if !installed {
             return Err(RpcError::new(
@@ -1017,17 +1013,16 @@ impl RemoteHub {
             .await
         {
             let t = RemoteTransport::Quic(quic);
-            let still_present = self.is_record_current(&name, &rec).await;
-            let gen_matches = rec.lock().await.generation == start_gen;
-            if !still_present || !gen_matches {
-                t.close().await;
-                return Err(RpcError::new(
-                    ErrorCode::NotFound,
-                    format!("host `{name}` was removed or reconfigured during resume"),
-                ));
-            }
             let installed = self
-                .install_connected_transport(&rec, &name, t.clone(), Some(rotated))
+                .install_connected_transport(
+                    &rec,
+                    &name,
+                    t.clone(),
+                    Some(rotated),
+                    Some(start_gen),
+                    None,
+                    None,
+                )
                 .await;
             if !installed {
                 return Err(RpcError::new(
@@ -1292,25 +1287,41 @@ impl RemoteHub {
             .is_some_and(|cur| Arc::ptr_eq(cur, rec))
     }
 
-    /// Installs `transport` on `rec` if `rec` is still registered in `self.hosts`.
-    /// Returns `true` if installed and still current, or `false` if aborted due to
-    /// concurrent removal/reconfiguration.
+    /// Atomically installs `transport` (plus optional `udp_blocked_hint` and
+    /// `bootstrap_info`) on `rec` iff `rec` is still the current entry in
+    /// `self.hosts` AND `expected_gen` (when supplied) still matches `rec.generation`.
+    /// Returns `true` if installed and still current, or `false` (closing `transport`)
+    /// if aborted due to concurrent removal, disconnect, or target reconfiguration.
+    #[allow(clippy::too_many_arguments)]
     async fn install_connected_transport(
         self: &Arc<Self>,
         rec: &Arc<Mutex<HostRecord>>,
         host_name: &str,
         transport: RemoteTransport,
         resume_cred: Option<CachedResumeCredential>,
+        expected_gen: Option<u64>,
+        udp_blocked_hint: Option<bool>,
+        bootstrap_info: Option<RemoteIssueTicketResult>,
     ) -> bool {
-        if !self.is_record_current(host_name, rec).await {
-            transport.close().await;
-            return false;
-        }
         let kind = transport.kind();
         let rtt = transport.rtt_ms();
         let cur_task = tokio::task::try_id();
         let installed_gen = {
+            // Lock order strictly matches `host_add` / `host_sessions`: `self.hosts` -> `rec`.
+            let map = self.hosts.read().await;
+            let still_current = map.get(host_name).is_some_and(|cur| Arc::ptr_eq(cur, rec));
+            if !still_current {
+                drop(map);
+                transport.close().await;
+                return false;
+            }
             let mut g = rec.lock().await;
+            drop(map);
+            if expected_gen.is_some_and(|eg| g.generation != eg) {
+                drop(g);
+                transport.close().await;
+                return false;
+            }
             let gen_id = g.bump_generation();
             if let Some(old_ev) = g.event_task.take()
                 && cur_task != Some(old_ev.id())
@@ -1324,6 +1335,15 @@ impl RemoteHub {
             }
             if let Some(old_t) = g.transport.take() {
                 old_t.close().await;
+            }
+            if let Some(udp_blocked) = udp_blocked_hint {
+                g.udp_blocked_hint = udp_blocked;
+            }
+            if let Some(boot) = bootstrap_info {
+                g.shadow.server_version = Some(boot.server_version);
+                g.shadow.os = Some(boot.os);
+                g.shadow.arch = Some(boot.arch);
+                g.shadow.linger_enabled = boot.linger_enabled;
             }
             if g.shadow.last_seen_ms.is_some() {
                 g.shadow.reconnect_count = g.shadow.reconnect_count.saturating_add(1);
@@ -1345,10 +1365,12 @@ impl RemoteHub {
         // `host.list` / `host.sessions` queries see fresh state right away.
         let _ = refresh_shadow_snapshot(&transport, rec).await;
 
-        // Re-verify record presence and generation before spawning the event loop so
-        // removed/disconnected/reconfigured hosts never leak a background task.
-        let still_present = self.is_record_current(host_name, rec).await;
+        // Re-verify record presence and generation atomically before spawning the
+        // event loop so removed/disconnected/reconfigured hosts never leak a task.
+        let map = self.hosts.read().await;
+        let still_present = map.get(host_name).is_some_and(|cur| Arc::ptr_eq(cur, rec));
         let mut g = rec.lock().await;
+        drop(map);
         if !still_present || g.generation != installed_gen {
             if !still_present && g.generation == installed_gen {
                 g.bump_generation();
@@ -2170,5 +2192,99 @@ mod tests {
                 .expect_err("invalid quic_host must fail");
             assert_eq!(err.code, ErrorCode::InvalidParams);
         }
+    }
+
+    #[tokio::test]
+    async fn install_connected_transport_rejects_stale_expected_gen_atomically() {
+        let tmp = TempDirGuard::new("stale-gen-install");
+        let config_path = hosts_config_in_dir(&tmp.0);
+        let hub = RemoteHub::new_with_config_path(tmp.0.clone(), config_path);
+
+        hub.host_add(HostAddParams {
+            name: "gpu1".to_owned(),
+            ssh_target: "ubuntu@gpu1".to_owned(),
+            autoconnect: false,
+            quic_port: Some(4433),
+            quic_host: None,
+            tags: vec![],
+        })
+        .await
+        .expect("host_add");
+
+        let rec = hub.hosts.read().await.get("gpu1").cloned().unwrap();
+        let start_gen = rec.lock().await.generation;
+
+        // Simulate a concurrent `host.disconnect` bumping generation before install runs.
+        hub.disconnect_host("gpu1").await.expect("disconnect_host");
+        let after_disconnect_gen = rec.lock().await.generation;
+        assert!(after_disconnect_gen > start_gen);
+
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let mux = SshMuxTransport::from_io(client_io, None, false);
+        let transport = RemoteTransport::SshMux(Arc::clone(&mux));
+        let boot = RemoteIssueTicketResult {
+            quic_port: 4433,
+            cert_spki_sha256: "deadbeef".to_owned(),
+            bootstrap_token: "tok".to_owned(),
+            remote_addrs: vec![],
+            expires_in_secs: 60,
+            server_version: "9.9.9-stale".to_owned(),
+            protocol_version: 1,
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            linger_enabled: Some(true),
+        };
+
+        let installed = hub
+            .install_connected_transport(
+                &rec,
+                "gpu1",
+                transport,
+                None,
+                Some(start_gen),
+                Some(true),
+                Some(boot),
+            )
+            .await;
+        assert!(
+            !installed,
+            "stale expected_gen must reject transport installation"
+        );
+        assert!(
+            mux.is_closed(),
+            "rejected transport must be closed immediately"
+        );
+        {
+            let g = rec.lock().await;
+            assert!(g.transport.is_none());
+            assert_eq!(g.shadow.state, HostConnectionState::Disconnected);
+            assert!(!g.udp_blocked_hint, "stale metadata must not overwrite host");
+            assert!(g.shadow.server_version.is_none());
+            assert_eq!(g.generation, after_disconnect_gen);
+        }
+
+        // Now install with the matching current generation and verify success.
+        let (client_io2, server_io2) = tokio::io::duplex(4096);
+        drop(server_io2);
+        let mux2 = SshMuxTransport::from_io(client_io2, None, false);
+        let transport2 = RemoteTransport::SshMux(Arc::clone(&mux2));
+        let installed_ok = hub
+            .install_connected_transport(
+                &rec,
+                "gpu1",
+                transport2,
+                None,
+                Some(after_disconnect_gen),
+                Some(true),
+                None,
+            )
+            .await;
+        assert!(installed_ok, "matching expected_gen must install cleanly");
+        {
+            let g = rec.lock().await;
+            assert!(g.udp_blocked_hint);
+            assert!(g.generation > after_disconnect_gen);
+        }
+        hub.disconnect_host("gpu1").await.expect("cleanup disconnect");
     }
 }
