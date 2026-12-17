@@ -46,6 +46,7 @@ fn deny_default_blocks_exec() {
     // `(deny default)` denies process-exec too, so the child never reaches the
     // program: execvp fails with EPERM and `spawn()` reports it to the parent.
     let err = spawn_with_profile("(version 1)\n(deny default)", "/bin/sh", &[])
+        .unwrap()
         .args(["-c", "echo ok"])
         .spawn()
         .unwrap_err();
@@ -57,6 +58,7 @@ fn deny_default_blocks_exec() {
 #[test]
 fn invalid_profile_reports_libsandbox_error() {
     let err = spawn_with_profile("(version 1)\n(this is not sbpl", "/bin/sh", &[])
+        .unwrap()
         .args(["-c", "echo ok"])
         .spawn()
         .unwrap_err();
@@ -79,6 +81,7 @@ fn write_allowed_only_under_project_param() {
     let other = canonical(&root.join("other"));
 
     let inside = spawn_with_profile(PROJECT_ONLY, "/bin/sh", &[("PROJ", &proj)])
+        .unwrap()
         .args(["-c", r#"echo hi > "$1/inside""#, "_", &proj])
         .output()
         .unwrap();
@@ -89,6 +92,7 @@ fn write_allowed_only_under_project_param() {
     );
 
     let outside = spawn_with_profile(PROJECT_ONLY, "/bin/sh", &[("PROJ", &proj)])
+        .unwrap()
         .args(["-c", r#"echo hi > "$1/outside""#, "_", &other])
         .output()
         .unwrap();
@@ -112,6 +116,7 @@ fn children_inherit_the_sandbox() {
     let other = canonical(&root.join("other"));
 
     let out = spawn_with_profile(PROJECT_ONLY, "/bin/sh", &[("PROJ", &proj)])
+        .unwrap()
         .args([
             "-c",
             r#"/bin/sh -c "echo hi > \"$1/outside\"" _ "$1""#,
@@ -142,6 +147,7 @@ fn params_are_data_not_code() {
     let proj = canonical(&dir);
 
     let out = spawn_with_profile(PROJECT_ONLY, "/bin/sh", &[("PROJ", &proj)])
+        .unwrap()
         .args(["-c", r#"echo hi > "$1/inside""#, "_", &proj])
         .output()
         .unwrap();
@@ -171,12 +177,14 @@ fn network_filter_by_port() {
     );
 
     let ok = spawn_with_profile(&profile, "/usr/bin/nc", &[("PROJ", &proj)])
+        .unwrap()
         .args(["-z", "127.0.0.1", &allowed_port.to_string()])
         .output()
         .unwrap();
     assert!(ok.status.success(), "stderr: {}", stderr(&ok));
 
     let blocked = spawn_with_profile(&profile, "/usr/bin/nc", &[("PROJ", &proj)])
+        .unwrap()
         .args(["-z", "127.0.0.1", &denied_port.to_string()])
         .output()
         .unwrap();
@@ -186,8 +194,8 @@ fn network_filter_by_port() {
 }
 
 #[test]
-#[should_panic]
-fn too_many_params_panics() {
+fn too_many_params_returns_invalid_input() {
     let params: Vec<(&str, &str)> = (0..9).map(|_| ("K", "v")).collect();
-    spawn_with_profile("(version 1)\n(allow default)", "/bin/sh", &params);
+    let err = spawn_with_profile("(version 1)\n(allow default)", "/bin/sh", &params).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
