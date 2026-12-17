@@ -4,8 +4,8 @@
 //! transient remote network drops:
 //! - Buffers up to 4 KiB of outbound `0x02` keystrokes while `Reconnecting`
 //! - Coalesces `0x03` resize frames (replaying only the latest size on reconnect)
-//! - Tracks `last_seq` so reconnects use the remote's 64 KiB gapless delta ring
-//!   before falling back to a zstd `0x05` VT snapshot
+//! - Tracks exact `last_seq` when unambiguous (before paced/batched output) and
+//!   falls back cleanly to a zstd `0x05` VT snapshot resync otherwise
 //! - Emits optional `0x08 FRAME_LINK_STATUS` JSON frames when negotiated.
 
 use std::{io, sync::Arc, time::Duration};
@@ -28,11 +28,21 @@ use super::RemoteHub;
 
 const INPUT_BUFFER_MAX_BYTES: usize = 4096;
 const RECONNECT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const RECONNECT_MAX_DURATION: Duration = Duration::from_secs(60);
+const MAX_FRAME_INITIAL_RESERVE: usize = 64 * 1024;
 
 enum ClientEvent {
     Input(Vec<u8>),
     Resize(Vec<u8>),
     Closed,
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Proxies a `data.attach` stream for a remote `host` through [`RemoteHub`],
@@ -69,7 +79,7 @@ where
             }
         };
 
-    let mut tracked_seq = initial_ack.snapshot_seq;
+    let mut tracked_seq = Some(initial_ack.snapshot_seq);
 
     // 2. Forward the `data.attach` ack and initial snapshot/delta to the local client.
     let ack_resp = Response::ok(
@@ -85,88 +95,25 @@ where
     )
     .await?;
 
-    let (mut local_reader, mut local_writer) = tokio::io::split(local_stream);
+    let (local_reader, mut local_writer) = tokio::io::split(local_stream);
     let (client_tx, mut client_rx) = mpsc::channel::<ClientEvent>(64);
-
-    // Reader task for local client -> hub (`0x02` input / `0x03` resize).
-    let local_read_task = tokio::spawn(async move {
-        let mut buf = Vec::with_capacity(4096);
-        loop {
-            match read_data_frame_async(&mut local_reader, &mut buf).await {
-                Ok(Some(FRAME_INPUT)) => {
-                    if client_tx
-                        .send(ClientEvent::Input(buf.clone()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Some(FRAME_RESIZE)) => {
-                    if client_tx
-                        .send(ClientEvent::Resize(buf.clone()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => {
-                    let _ = client_tx.send(ClientEvent::Closed).await;
-                    break;
-                }
-            }
-        }
-    });
+    let _local_read_guard = spawn_local_reader(local_reader, client_tx);
 
     let mut pending_input: Vec<u8> = Vec::new();
     let mut latest_resize: Option<Vec<u8>> = None;
 
     'outer: loop {
         // Pump bidirectional frames while this remote stream is healthy.
-        let mut remote_buf = Vec::with_capacity(16 * 1024);
-        let stream_broken = loop {
-            tokio::select! {
-                ev = client_rx.recv() => {
-                    match ev {
-                        Some(ClientEvent::Input(bytes)) => {
-                            if write_data_frame_async(&mut remote_stream, FRAME_INPUT, &bytes).await.is_err() {
-                                buffer_input(&mut pending_input, &bytes);
-                                break true;
-                            }
-                        }
-                        Some(ClientEvent::Resize(bytes)) => {
-                            latest_resize = Some(bytes.clone());
-                            if write_data_frame_async(&mut remote_stream, FRAME_RESIZE, &bytes).await.is_err() {
-                                break true;
-                            }
-                        }
-                        Some(ClientEvent::Closed) | None => break false,
-                    }
-                }
-                rf = read_data_frame_async(&mut remote_stream, &mut remote_buf) => {
-                    match rf {
-                        Ok(Some(ft)) => {
-                            // Advance local seq estimate when output arrives; on reconnect
-                            // remote either serves delta or falls back cleanly to snapshot.
-                            if matches!(ft, FRAME_PTY_OUTPUT | FRAME_PTY_OUTPUT_ZSTD) {
-                                tracked_seq = tracked_seq.saturating_add(1);
-                            }
-                            if write_adapted_frame(
-                                &mut local_writer,
-                                ft,
-                                &remote_buf,
-                                client_accepts_zstd,
-                            ).await.is_err() {
-                                break false;
-                            }
-                        }
-                        Ok(None) | Err(_) => break true,
-                    }
-                }
-            }
-        };
+        let stream_broken = pump_remote_stream(
+            &mut local_writer,
+            &mut client_rx,
+            remote_stream,
+            client_accepts_zstd,
+            &mut tracked_seq,
+            &mut pending_input,
+            &mut latest_resize,
+        )
+        .await;
 
         if !stream_broken {
             break 'outer;
@@ -174,9 +121,13 @@ where
 
         // Remote stream dropped: keep local client open, buffer typing, and splice on recovery!
         let mut attempt = 0u32;
+        let reconnect_deadline = tokio::time::Instant::now() + RECONNECT_MAX_DURATION;
         hub.trigger_reconnect(&host).await;
 
         loop {
+            if tokio::time::Instant::now() >= reconnect_deadline {
+                break 'outer;
+            }
             attempt = attempt.saturating_add(1);
             if client_accepts_link_status {
                 let status = LinkStatusPayload {
@@ -196,14 +147,15 @@ where
                 }
             }
 
-            // On attempt #1 try immediate Tier-2 Zero-SSH resume (0 ms delay);
+            // On attempt #1 try immediate Tier-2 Zero-SSH resume (5 ms delay);
             // on subsequent attempts drain client typing/resizes during the backoff window.
             let wait_ms = if attempt == 1 {
                 5
             } else {
                 RECONNECT_POLL_INTERVAL.as_millis() as u64
             };
-            let wait_until = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            let wait_until = (tokio::time::Instant::now() + Duration::from_millis(wait_ms))
+                .min(reconnect_deadline);
             loop {
                 tokio::select! {
                     ev = client_rx.recv() => {
@@ -226,25 +178,67 @@ where
                     _ = tokio::time::sleep_until(wait_until) => break,
                 }
             }
+            if tokio::time::Instant::now() >= reconnect_deadline {
+                break 'outer;
+            }
 
-            // Attempt re-attach using `tracked_seq` for gapless delta or zstd resync.
-            match open_remote_attach(&hub, &host, &params, Some(tracked_seq)).await {
+            // Attempt re-attach while remaining immediately responsive to local pane close,
+            // typing/resizes, and the 60 s wall-clock reconnect budget.
+            let attach_res = {
+                let attach_fut = open_remote_attach(&hub, &host, &params, tracked_seq);
+                tokio::pin!(attach_fut);
+                loop {
+                    tokio::select! {
+                        res = &mut attach_fut => break Some(res),
+                        ev = client_rx.recv() => {
+                            match ev {
+                                Some(ClientEvent::Input(bytes)) => {
+                                    if bytes.contains(&0x03) {
+                                        pending_input.clear();
+                                    }
+                                    buffer_input(&mut pending_input, &bytes);
+                                }
+                                Some(ClientEvent::Resize(bytes)) => {
+                                    if ResizePayload::decode(&bytes).is_ok() {
+                                        latest_resize = Some(bytes);
+                                    }
+                                }
+                                Some(ClientEvent::Closed) | None => break None,
+                            }
+                        }
+                        _ = tokio::time::sleep_until(reconnect_deadline) => break None,
+                    }
+                }
+            };
+            let Some(attach_res) = attach_res else {
+                break 'outer;
+            };
+
+            match attach_res {
                 Ok((mut new_remote, new_ack, ft, payload)) => {
-                    tracked_seq = new_ack.snapshot_seq;
-
-                    // Replay coalesced latest resize & buffered keystrokes first.
-                    if let Some(ref resize_bytes) = latest_resize {
-                        let _ = write_data_frame_async(&mut new_remote, FRAME_RESIZE, resize_bytes)
-                            .await;
+                    // Replay coalesced latest resize & buffered keystrokes before clearing.
+                    if let Some(ref resize_bytes) = latest_resize
+                        && write_data_frame_async(&mut new_remote, FRAME_RESIZE, resize_bytes)
+                            .await
+                            .is_err()
+                    {
+                        continue;
                     }
                     if !pending_input.is_empty() {
-                        let _ =
-                            write_data_frame_async(&mut new_remote, FRAME_INPUT, &pending_input)
-                                .await;
-                        pending_input.clear();
+                        match write_data_frame_async(&mut new_remote, FRAME_INPUT, &pending_input)
+                            .await
+                        {
+                            Ok(()) => pending_input.clear(),
+                            Err(_) => {
+                                // Keep `pending_input` intact and retry reconnect.
+                                continue;
+                            }
+                        }
                     }
 
-                    // If server sent a full snapshot (delta overflowed), prefix reset if needed.
+                    tracked_seq = Some(new_ack.snapshot_seq);
+
+                    // Forward the resync snapshot or delta to the local client.
                     if write_adapted_frame(&mut local_writer, ft, &payload, client_accepts_zstd)
                         .await
                         .is_err()
@@ -281,9 +275,8 @@ where
                     break 'outer;
                 }
                 Err(_) => {
-                    // Transient transport failure; keep splicing.
-                    if attempt >= 400 {
-                        // ~60s unreachable: notify disconnected and exit cleanly.
+                    // Transient transport failure; keep splicing until deadline.
+                    if tokio::time::Instant::now() >= reconnect_deadline {
                         break 'outer;
                     }
                 }
@@ -291,8 +284,152 @@ where
         }
     }
 
-    local_read_task.abort();
     Ok(())
+}
+
+/// Runs a single bidirectional splice session between `local_stream` and `remote_stream`
+/// without reconnect orchestration. Exposed for cancel-safety chaos testing.
+pub async fn splice_bidirectional_once<L, R>(
+    local_stream: L,
+    remote_stream: R,
+    client_accepts_zstd: bool,
+) -> io::Result<()>
+where
+    L: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (local_reader, mut local_writer) = tokio::io::split(local_stream);
+    let (client_tx, mut client_rx) = mpsc::channel::<ClientEvent>(64);
+    let _local_read_guard = spawn_local_reader(local_reader, client_tx);
+    let mut tracked_seq = None;
+    let mut pending_input = Vec::new();
+    let mut latest_resize = None;
+    let _ = pump_remote_stream(
+        &mut local_writer,
+        &mut client_rx,
+        remote_stream,
+        client_accepts_zstd,
+        &mut tracked_seq,
+        &mut pending_input,
+        &mut latest_resize,
+    )
+    .await;
+    Ok(())
+}
+
+fn spawn_local_reader<R>(
+    mut local_reader: R,
+    client_tx: mpsc::Sender<ClientEvent>,
+) -> AbortOnDrop
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    AbortOnDrop(tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(4096);
+        loop {
+            match read_data_frame_async(&mut local_reader, &mut buf).await {
+                Ok(Some(FRAME_INPUT)) => {
+                    let payload = std::mem::take(&mut buf);
+                    if client_tx.send(ClientEvent::Input(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(FRAME_RESIZE)) => {
+                    let payload = std::mem::take(&mut buf);
+                    if client_tx.send(ClientEvent::Resize(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    let _ = client_tx.send(ClientEvent::Closed).await;
+                    break;
+                }
+            }
+        }
+    }))
+}
+
+async fn pump_remote_stream<W, R>(
+    local_writer: &mut W,
+    client_rx: &mut mpsc::Receiver<ClientEvent>,
+    remote_stream: R,
+    client_accepts_zstd: bool,
+    tracked_seq: &mut Option<u64>,
+    pending_input: &mut Vec<u8>,
+    latest_resize: &mut Option<Vec<u8>>,
+) -> bool
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut remote_reader, mut remote_writer) = tokio::io::split(remote_stream);
+    let (remote_tx, mut remote_rx) = mpsc::channel::<(u8, Vec<u8>)>(64);
+    let _remote_read_guard = AbortOnDrop(tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(16 * 1024);
+        loop {
+            match read_data_frame_async(&mut remote_reader, &mut buf).await {
+                Ok(Some(ft)) => {
+                    let payload = std::mem::take(&mut buf);
+                    if remote_tx.send((ft, payload)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }));
+
+    loop {
+        tokio::select! {
+            ev = client_rx.recv() => {
+                match ev {
+                    Some(ClientEvent::Input(bytes)) => {
+                        if write_data_frame_async(&mut remote_writer, FRAME_INPUT, &bytes).await.is_err() {
+                            buffer_input(pending_input, &bytes);
+                            return true;
+                        }
+                    }
+                    Some(ClientEvent::Resize(bytes)) => {
+                        *latest_resize = Some(bytes.clone());
+                        if write_data_frame_async(&mut remote_writer, FRAME_RESIZE, &bytes).await.is_err() {
+                            return true;
+                        }
+                    }
+                    Some(ClientEvent::Closed) | None => return false,
+                }
+            }
+            rf = remote_rx.recv() => {
+                match rf {
+                    Some((ft, payload)) => {
+                        // Remote WAN streams use pacing/batching (multiple PTY seqs per frame)
+                        // and snapshot/viewport resyncs without per-frame wire seqs; once any
+                        // output/resync frame arrives, clear `tracked_seq` so reconnects request
+                        // a clean snapshot instead of duplicating already-rendered PTY bytes.
+                        if matches!(
+                            ft,
+                            FRAME_PTY_OUTPUT
+                                | FRAME_PTY_OUTPUT_ZSTD
+                                | FRAME_VT_SNAPSHOT
+                                | FRAME_VT_SNAPSHOT_ZSTD
+                                | FRAME_VT_VIEWPORT_ZSTD
+                        ) {
+                            *tracked_seq = None;
+                        }
+                        if write_adapted_frame(
+                            local_writer,
+                            ft,
+                            &payload,
+                            client_accepts_zstd,
+                        ).await.is_err() {
+                            return false;
+                        }
+                    }
+                    None => return true,
+                }
+            }
+        }
+    }
 }
 
 fn buffer_input(pending: &mut Vec<u8>, bytes: &[u8]) {
@@ -432,8 +569,16 @@ async fn read_control_response<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::R
             "control frame too large",
         ));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
+    let mut buf = Vec::with_capacity(len.min(MAX_FRAME_INITIAL_RESERVE));
+    if len > 0 {
+        reader.take(len as u64).read_to_end(&mut buf).await?;
+        if buf.len() != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated control frame payload",
+            ));
+        }
+    }
     serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
@@ -475,9 +620,16 @@ async fn read_data_frame_async<R: AsyncReadExt + Unpin>(
         ));
     }
     reader.read_exact(&mut header[4..5]).await?;
-    buf.resize(payload_len, 0);
+    buf.clear();
+    buf.reserve(payload_len.min(MAX_FRAME_INITIAL_RESERVE));
     if payload_len > 0 {
-        reader.read_exact(buf).await?;
+        reader.take(payload_len as u64).read_to_end(buf).await?;
+        if buf.len() != payload_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated data frame payload",
+            ));
+        }
     }
     Ok(Some(header[4]))
 }
