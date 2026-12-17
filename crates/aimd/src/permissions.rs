@@ -590,6 +590,20 @@ fn open_url_outside_sandbox(url: &str) {
 }
 
 impl ServerState {
+    pub(crate) fn write_block_policy_before_spawn_locked(
+        &self,
+        block_id: BlockId,
+        policy: &BlockCommandPolicy,
+    ) -> io::Result<String> {
+        let _policy_io = self.policy_io_lock.lock().expect("policy_io_lock poisoned");
+        write_block_policy_before_spawn(&self.run_dir, block_id, policy)
+    }
+
+    pub(crate) fn cleanup_block_policy_files_locked(&self, block_id: BlockId, pid: Option<u32>) {
+        let _policy_io = self.policy_io_lock.lock().expect("policy_io_lock poisoned");
+        cleanup_block_policy_files(&self.run_dir, block_id, pid);
+    }
+
     pub(crate) fn block_command_policy_for(
         &self,
         cwd: &Path,
@@ -958,6 +972,7 @@ impl ServerState {
                     rec.cooldown_key.clone(),
                 )
             };
+            let is_resolving = inner.permissions.resolving.contains(&params.request_id);
             if status.is_terminal() {
                 let view = inner
                     .permissions
@@ -967,7 +982,7 @@ impl ServerState {
                     .view
                     .clone();
                 ((view, None, 0), None)
-            } else if deadline_ms <= now {
+            } else if deadline_ms <= now && !is_resolving {
                 inner.permissions.denied_cooldowns.insert(cooldown_key, now);
                 let rec = inner
                     .permissions
@@ -988,7 +1003,11 @@ impl ServerState {
                     .get(&params.request_id)
                     .expect("request present");
                 let view = rec.view.clone();
-                let remaining = view.deadline_ms.saturating_sub(now).max(1);
+                let remaining = if is_resolving {
+                    view.deadline_ms.saturating_sub(now).max(1000)
+                } else {
+                    view.deadline_ms.saturating_sub(now).max(1)
+                };
                 let wait_ms = params.wait_ms.unwrap_or(remaining).min(remaining);
                 ((view, Some(rec.watch_tx.subscribe()), wait_ms), None)
             }
@@ -1041,11 +1060,11 @@ impl ServerState {
         }
         let view = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
-            let (updated, cooldown_key) = {
+            {
                 let rec = inner
                     .permissions
                     .requests
-                    .get_mut(&params.request_id)
+                    .get(&params.request_id)
                     .ok_or_else(|| {
                         RpcError::new(
                             ErrorCode::NotFound,
@@ -1069,6 +1088,22 @@ impl ServerState {
                         ),
                     ));
                 }
+            }
+            if inner.permissions.resolving.contains(&params.request_id) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "permission request {} is currently being resolved",
+                        params.request_id
+                    ),
+                ));
+            }
+            let (updated, cooldown_key) = {
+                let rec = inner
+                    .permissions
+                    .requests
+                    .get_mut(&params.request_id)
+                    .expect("request verified present");
                 rec.view.status = PermissionStatus::Cancelled;
                 rec.view.channel = Some(PermissionChannel::Server);
                 rec.view.approver = Some(match principal {
@@ -1209,7 +1244,6 @@ impl ServerState {
                 canonical_target: String,
                 expires_at_ms: u64,
                 meta: OnceGrantMeta,
-                policy: BlockCommandPolicy,
             },
             WriteActive {
                 block_id: BlockId,
@@ -1218,7 +1252,6 @@ impl ServerState {
                 canonical_target: String,
                 effective_scope: PermissionScope,
                 expires_at_ms: Option<u64>,
-                policy: BlockCommandPolicy,
             },
         }
 
@@ -1320,20 +1353,15 @@ impl ServerState {
                         ) {
                             return Err(RpcError::new(ErrorCode::PermissionDenied, why));
                         }
-                        let (_, _, block_cwd) =
-                            inner.find_block_meta(block_id).ok_or_else(|| {
-                                RpcError::new(
-                                    ErrorCode::NotFound,
-                                    format!("requesting block no longer exists: {block_id}"),
-                                )
-                            })?;
-                        let mut current_grants =
-                            inner.permissions.active_write_paths_for(block_id, now);
+                        if inner.find_block_meta(block_id).is_none() {
+                            return Err(RpcError::new(
+                                ErrorCode::NotFound,
+                                format!("requesting block no longer exists: {block_id}"),
+                            ));
+                        }
                         match effective_scope {
                             PermissionScope::Once => {
                                 let exp = now.saturating_add(once_claim_window_ms());
-                                let policy =
-                                    self.block_command_policy_for(&block_cwd, current_grants);
                                 let meta = OnceGrantMeta {
                                     request_id: params.request_id.to_string(),
                                     grant_id: grant_id.to_string(),
@@ -1351,14 +1379,10 @@ impl ServerState {
                                     canonical_target,
                                     expires_at_ms: exp,
                                     meta,
-                                    policy,
                                 }
                             }
                             PermissionScope::Ttl { ttl_seconds } => {
                                 let exp = now.saturating_add(ttl_seconds.saturating_mul(1000));
-                                current_grants.push(target_path.clone());
-                                let policy =
-                                    self.block_command_policy_for(&block_cwd, current_grants);
                                 inner.permissions.resolving.insert(params.request_id);
                                 ResolvePlan::WriteActive {
                                     block_id,
@@ -1367,13 +1391,9 @@ impl ServerState {
                                     canonical_target,
                                     effective_scope,
                                     expires_at_ms: Some(exp),
-                                    policy,
                                 }
                             }
                             PermissionScope::Session => {
-                                current_grants.push(target_path.clone());
-                                let policy =
-                                    self.block_command_policy_for(&block_cwd, current_grants);
                                 inner.permissions.resolving.insert(params.request_id);
                                 ResolvePlan::WriteActive {
                                     block_id,
@@ -1382,7 +1402,6 @@ impl ServerState {
                                     canonical_target,
                                     effective_scope,
                                     expires_at_ms: None,
-                                    policy,
                                 }
                             }
                             PermissionScope::Unknown => {
@@ -1503,7 +1522,8 @@ impl ServerState {
             }
         };
 
-        // Perform any filesystem writes for WriteAccess strictly OUTSIDE `self.inner.lock()`.
+        // Perform any filesystem writes for WriteAccess strictly OUTSIDE `self.inner.lock()`,
+        // serialized under `self.policy_io_lock` (lock order: `policy_io_lock -> inner`).
         let (view, post_audit) = match plan {
             ResolvePlan::Immediate(view, post) => (view, post),
             ResolvePlan::WriteOnce {
@@ -1514,8 +1534,39 @@ impl ServerState {
                 canonical_target,
                 expires_at_ms,
                 meta,
-                policy,
             } => {
+                let _policy_io = self.policy_io_lock.lock().expect("policy_io_lock poisoned");
+                let policy = {
+                    let mut inner = self.inner.lock().expect("state lock poisoned");
+                    let Some((_, _, block_cwd)) = inner.find_block_meta(block_id) else {
+                        inner.permissions.resolving.remove(&params.request_id);
+                        return Err(RpcError::new(
+                            ErrorCode::NotFound,
+                            format!("requesting block no longer exists: {block_id}"),
+                        ));
+                    };
+                    match inner.permissions.requests.get(&params.request_id) {
+                        None => {
+                            inner.permissions.resolving.remove(&params.request_id);
+                            return Err(RpcError::new(
+                                ErrorCode::NotFound,
+                                format!("permission request not found: {}", params.request_id),
+                            ));
+                        }
+                        Some(rec) if rec.view.status.is_terminal() => {
+                            let st = rec.view.status;
+                            inner.permissions.resolving.remove(&params.request_id);
+                            return Err(RpcError::new(
+                                ErrorCode::InvalidParams,
+                                format!("permission request {} is already {st}", params.request_id),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                    let current_grants =
+                        inner.permissions.active_write_paths_for(block_id, now_ms());
+                    self.block_command_policy_for(&block_cwd, current_grants)
+                };
                 let write_res = write_once_grant_files(
                     &self.run_dir,
                     block_id,
@@ -1534,51 +1585,67 @@ impl ServerState {
                         ));
                     }
                 };
-                let commit_res = {
+                let (commit_res, block_removed) = {
                     let mut inner = self.inner.lock().expect("state lock poisoned");
                     inner.permissions.resolving.remove(&params.request_id);
                     if !inner.block_exists(block_id) {
-                        Err(RpcError::new(
-                            ErrorCode::NotFound,
-                            format!("requesting block no longer exists: {block_id}"),
-                        ))
+                        (
+                            Err(RpcError::new(
+                                ErrorCode::NotFound,
+                                format!("requesting block no longer exists: {block_id}"),
+                            )),
+                            true,
+                        )
                     } else {
-                        inner.permissions.pending_once_write_grants.insert(
-                            grant_id,
-                            PendingOnceWriteGrant {
-                                request_id: params.request_id,
+                        let req_err = match inner.permissions.requests.get(&params.request_id) {
+                            None => Some(RpcError::new(
+                                ErrorCode::NotFound,
+                                format!("permission request not found: {}", params.request_id),
+                            )),
+                            Some(rec) if rec.view.status.is_terminal() => Some(RpcError::new(
+                                ErrorCode::InvalidParams,
+                                format!(
+                                    "permission request {} is already {}",
+                                    rec.view.request_id, rec.view.status
+                                ),
+                            )),
+                            Some(_) => None,
+                        };
+                        if let Some(err) = req_err {
+                            (Err(err), false)
+                        } else {
+                            inner.permissions.pending_once_write_grants.insert(
                                 grant_id,
-                                block_id,
-                                session_id,
-                                target_path,
-                                canonical_target: canonical_target.clone(),
-                                sb_path: sb_path.clone(),
-                                json_path: json_path.clone(),
-                                expires_at_ms,
-                                policy_hash: hash.clone(),
-                            },
-                        );
-                        let rec = inner
-                            .permissions
-                            .requests
-                            .get_mut(&params.request_id)
-                            .ok_or_else(|| {
-                                RpcError::new(
-                                    ErrorCode::NotFound,
-                                    format!("permission request not found: {}", params.request_id),
-                                )
-                            })?;
-                        rec.view.status = PermissionStatus::Approved;
-                        rec.view.granted_scope = Some(PermissionScope::Once);
-                        rec.view.grant_id = Some(grant_id);
-                        rec.view.expires_at_ms = Some(expires_at_ms);
-                        rec.view.note = note.clone();
-                        rec.view.channel = Some(channel);
-                        rec.view.approver = Some(approver.clone());
-                        let updated = rec.view.clone();
-                        let _ = rec.watch_tx.send(updated.clone());
-                        inner.permissions.prune_resolved_history();
-                        Ok(updated)
+                                PendingOnceWriteGrant {
+                                    request_id: params.request_id,
+                                    grant_id,
+                                    block_id,
+                                    session_id,
+                                    target_path,
+                                    canonical_target: canonical_target.clone(),
+                                    sb_path: sb_path.clone(),
+                                    json_path: json_path.clone(),
+                                    expires_at_ms,
+                                    policy_hash: hash.clone(),
+                                },
+                            );
+                            let rec = inner
+                                .permissions
+                                .requests
+                                .get_mut(&params.request_id)
+                                .expect("request verified present and non-terminal");
+                            rec.view.status = PermissionStatus::Approved;
+                            rec.view.granted_scope = Some(PermissionScope::Once);
+                            rec.view.grant_id = Some(grant_id);
+                            rec.view.expires_at_ms = Some(expires_at_ms);
+                            rec.view.note = note.clone();
+                            rec.view.channel = Some(channel);
+                            rec.view.approver = Some(approver.clone());
+                            let updated = rec.view.clone();
+                            let _ = rec.watch_tx.send(updated.clone());
+                            inner.permissions.prune_resolved_history();
+                            (Ok(updated), false)
+                        }
                     }
                 };
                 let updated = match commit_res {
@@ -1586,6 +1653,9 @@ impl ServerState {
                     Err(err) => {
                         let _ = fs::remove_file(&sb_path);
                         let _ = fs::remove_file(&json_path);
+                        if block_removed {
+                            cleanup_block_policy_files(&self.run_dir, block_id, None);
+                        }
                         return Err(err);
                     }
                 };
@@ -1607,8 +1677,40 @@ impl ServerState {
                 canonical_target,
                 effective_scope,
                 expires_at_ms,
-                policy,
             } => {
+                let _policy_io = self.policy_io_lock.lock().expect("policy_io_lock poisoned");
+                let policy = {
+                    let mut inner = self.inner.lock().expect("state lock poisoned");
+                    let Some((_, _, block_cwd)) = inner.find_block_meta(block_id) else {
+                        inner.permissions.resolving.remove(&params.request_id);
+                        return Err(RpcError::new(
+                            ErrorCode::NotFound,
+                            format!("requesting block no longer exists: {block_id}"),
+                        ));
+                    };
+                    match inner.permissions.requests.get(&params.request_id) {
+                        None => {
+                            inner.permissions.resolving.remove(&params.request_id);
+                            return Err(RpcError::new(
+                                ErrorCode::NotFound,
+                                format!("permission request not found: {}", params.request_id),
+                            ));
+                        }
+                        Some(rec) if rec.view.status.is_terminal() => {
+                            let st = rec.view.status;
+                            inner.permissions.resolving.remove(&params.request_id);
+                            return Err(RpcError::new(
+                                ErrorCode::InvalidParams,
+                                format!("permission request {} is already {st}", params.request_id),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                    let mut current_grants =
+                        inner.permissions.active_write_paths_for(block_id, now_ms());
+                    current_grants.push(target_path.clone());
+                    self.block_command_policy_for(&block_cwd, current_grants)
+                };
                 let hash = match update_block_policy_file(&self.run_dir, block_id, &policy) {
                     Ok(h) => h,
                     Err(e) => {
@@ -1620,68 +1722,129 @@ impl ServerState {
                         ));
                     }
                 };
-                let (updated, refresh_policy) = {
+                enum ActiveCommit {
+                    Committed {
+                        updated: PermissionRequestView,
+                        refresh: Option<BlockCommandPolicy>,
+                    },
+                    BlockRemoved(RpcError),
+                    RequestInvalid {
+                        err: RpcError,
+                        rollback_policy: BlockCommandPolicy,
+                    },
+                }
+                let commit = {
                     let mut inner = self.inner.lock().expect("state lock poisoned");
                     inner.permissions.resolving.remove(&params.request_id);
-                    let Some((_, _, block_cwd)) = inner.find_block_meta(block_id) else {
-                        return Err(RpcError::new(
-                            ErrorCode::NotFound,
-                            format!("requesting block no longer exists: {block_id}"),
-                        ));
-                    };
-                    inner
-                        .permissions
-                        .active_write_grants
-                        .entry(block_id)
-                        .or_default()
-                        .push(ActiveWriteGrant {
-                            grant_id,
-                            request_id: params.request_id,
-                            path: target_path,
-                            canonical_target: canonical_target.clone(),
-                            scope: effective_scope,
-                            expires_at_ms,
-                        });
-                    let latest_grants = inner.permissions.active_write_paths_for(block_id, now_ms());
-                    let refresh = if latest_grants != policy.grants {
-                        Some(self.block_command_policy_for(&block_cwd, latest_grants))
-                    } else {
-                        None
-                    };
-                    let rec = inner
-                        .permissions
-                        .requests
-                        .get_mut(&params.request_id)
-                        .ok_or_else(|| {
-                            RpcError::new(
+                    if let Some((_, _, block_cwd)) = inner.find_block_meta(block_id) {
+                        let req_err = match inner.permissions.requests.get(&params.request_id) {
+                            None => Some(RpcError::new(
                                 ErrorCode::NotFound,
                                 format!("permission request not found: {}", params.request_id),
-                            )
-                        })?;
-                    rec.view.status = PermissionStatus::Approved;
-                    rec.view.granted_scope = Some(effective_scope);
-                    rec.view.grant_id = Some(grant_id);
-                    rec.view.expires_at_ms = expires_at_ms;
-                    rec.view.note = note.clone();
-                    rec.view.channel = Some(channel);
-                    rec.view.approver = Some(approver.clone());
-                    let updated = rec.view.clone();
-                    if refresh.is_none() {
-                        let _ = rec.watch_tx.send(updated.clone());
+                            )),
+                            Some(rec) if rec.view.status.is_terminal() => Some(RpcError::new(
+                                ErrorCode::InvalidParams,
+                                format!(
+                                    "permission request {} is already {}",
+                                    rec.view.request_id, rec.view.status
+                                ),
+                            )),
+                            Some(_) => None,
+                        };
+                        if let Some(err) = req_err {
+                            let live_grants =
+                                inner.permissions.active_write_paths_for(block_id, now_ms());
+                            ActiveCommit::RequestInvalid {
+                                err,
+                                rollback_policy: self
+                                    .block_command_policy_for(&block_cwd, live_grants),
+                            }
+                        } else {
+                            inner
+                                .permissions
+                                .active_write_grants
+                                .entry(block_id)
+                                .or_default()
+                                .push(ActiveWriteGrant {
+                                    grant_id,
+                                    request_id: params.request_id,
+                                    path: target_path,
+                                    canonical_target: canonical_target.clone(),
+                                    scope: effective_scope,
+                                    expires_at_ms,
+                                });
+                            let latest_grants =
+                                inner.permissions.active_write_paths_for(block_id, now_ms());
+                            let refresh = if latest_grants != policy.grants {
+                                Some(self.block_command_policy_for(&block_cwd, latest_grants))
+                            } else {
+                                None
+                            };
+                            let rec = inner
+                                .permissions
+                                .requests
+                                .get_mut(&params.request_id)
+                                .expect("request verified present and non-terminal");
+                            rec.view.status = PermissionStatus::Approved;
+                            rec.view.granted_scope = Some(effective_scope);
+                            rec.view.grant_id = Some(grant_id);
+                            rec.view.expires_at_ms = expires_at_ms;
+                            rec.view.note = note.clone();
+                            rec.view.channel = Some(channel);
+                            rec.view.approver = Some(approver.clone());
+                            let updated = rec.view.clone();
+                            if refresh.is_none() {
+                                let _ = rec.watch_tx.send(updated.clone());
+                            }
+                            inner.permissions.prune_resolved_history();
+                            ActiveCommit::Committed { updated, refresh }
+                        }
+                    } else {
+                        ActiveCommit::BlockRemoved(RpcError::new(
+                            ErrorCode::NotFound,
+                            format!("requesting block no longer exists: {block_id}"),
+                        ))
                     }
-                    inner.permissions.prune_resolved_history();
-                    (updated, refresh)
                 };
-                let final_hash = if let Some(refresh) = refresh_policy {
-                    let h = update_block_policy_file(&self.run_dir, block_id, &refresh)
-                        .unwrap_or(hash);
-                    let inner = self.inner.lock().expect("state lock poisoned");
-                    if let Some(rec) = inner.permissions.requests.get(&params.request_id) {
-                        let _ = rec.watch_tx.send(updated.clone());
+                let (updated, final_hash) = match commit {
+                    ActiveCommit::BlockRemoved(err) => {
+                        cleanup_block_policy_files(&self.run_dir, block_id, None);
+                        return Err(err);
                     }
-                    h
-                } else {
-                    hash
+                    ActiveCommit::RequestInvalid {
+                        err,
+                        rollback_policy,
+                    } => {
+                        let _ =
+                            update_block_policy_file(&self.run_dir, block_id, &rollback_policy);
+                        return Err(err);
+                    }
+                    ActiveCommit::Committed { updated, refresh } => {
+                        let h = if let Some(refresh) = refresh {
+                            let still_exists = self
+                                .inner
+                                .lock()
+                                .expect("state lock poisoned")
+                                .block_exists(block_id);
+                            if still_exists {
+                                let h =
+                                    update_block_policy_file(&self.run_dir, block_id, &refresh)
+                                        .unwrap_or(hash);
+                                let inner = self.inner.lock().expect("state lock poisoned");
+                                if let Some(rec) = inner.permissions.requests.get(&params.request_id)
+                                {
+                                    let _ = rec.watch_tx.send(updated.clone());
+                                }
+                                h
+                            } else {
+                                cleanup_block_policy_files(&self.run_dir, block_id, None);
+                                hash
+                            }
+                        } else {
+                            hash
+                        };
+                        (updated, h)
+                    }
                 };
                 (
                     updated,
@@ -1789,9 +1952,13 @@ impl ServerState {
                 .expect("grant verified present")
         };
 
-        // Ensure files are cleaned up defensively if still on disk.
-        let _ = fs::remove_file(&removed.sb_path);
-        let _ = fs::remove_file(&removed.json_path);
+        // Ensure files are cleaned up defensively if still on disk, serialized
+        // against concurrent `sweep_permission_expirations` rewrites.
+        {
+            let _policy_io = self.policy_io_lock.lock().expect("policy_io_lock poisoned");
+            let _ = fs::remove_file(&removed.sb_path);
+            let _ = fs::remove_file(&removed.json_path);
+        }
 
         self.audit.record_permission_consumed(
             &removed.request_id.to_string(),
@@ -2001,27 +2168,34 @@ impl ServerState {
         let mut timed_out_requests: Vec<PermissionRequestView> = Vec::new();
         let mut expired_write_grants: Vec<(BlockId, Option<SessionId>, ActiveWriteGrant, String)> =
             Vec::new();
+        let mut affected_write_blocks: Vec<(BlockId, Option<SessionId>, Vec<ActiveWriteGrant>)> =
+            Vec::new();
         let mut expired_timed_block_grants: Vec<TimedBlockGrant> = Vec::new();
         let mut expired_once_write_grants: Vec<PendingOnceWriteGrant> = Vec::new();
         let mut expired_once_block_grants: Vec<OnceBlockGrant> = Vec::new();
-        let mut pending_block_policy_writes: Vec<(BlockId, String)> = Vec::new();
-        let mut pending_once_sb_rewrites: Vec<(PathBuf, String)> = Vec::new();
         let mut pending_file_removals: Vec<PathBuf> = Vec::new();
 
         {
             let mut inner = self.inner.lock().expect("state lock poisoned");
 
-            // 1. Pending requests past deadline -> Timeout (and record cooldown).
+            // 1. Pending requests past deadline -> Timeout (skipping requests currently
+            //    mid-resolution so off-lock policy writes are never raced by sweep).
             let mut timeout_cooldowns: Vec<(BlockId, String, String)> = Vec::new();
-            for rec in inner.permissions.requests.values_mut() {
-                if rec.view.status == PermissionStatus::Pending && rec.view.deadline_ms <= now {
-                    rec.view.status = PermissionStatus::Timeout;
-                    rec.view.channel = Some(PermissionChannel::Server);
-                    rec.view.approver = Some("server".to_owned());
-                    let updated = rec.view.clone();
-                    let _ = rec.watch_tx.send(updated.clone());
-                    timeout_cooldowns.push(rec.cooldown_key.clone());
-                    timed_out_requests.push(updated);
+            {
+                let perms = &mut inner.permissions;
+                for (req_id, rec) in &mut perms.requests {
+                    if rec.view.status == PermissionStatus::Pending
+                        && rec.view.deadline_ms <= now
+                        && !perms.resolving.contains(req_id)
+                    {
+                        rec.view.status = PermissionStatus::Timeout;
+                        rec.view.channel = Some(PermissionChannel::Server);
+                        rec.view.approver = Some("server".to_owned());
+                        let updated = rec.view.clone();
+                        let _ = rec.watch_tx.send(updated.clone());
+                        timeout_cooldowns.push(rec.cooldown_key.clone());
+                        timed_out_requests.push(updated);
+                    }
                 }
             }
             for key in timeout_cooldowns {
@@ -2031,9 +2205,9 @@ impl ServerState {
                 inner.permissions.prune_resolved_history();
             }
 
-            // 2. Expired TTL write grants -> remove, render updated policy.sb AND
-            //    re-render every remaining unclaimed `Once` `.sb` for the same block
-            //    so revoked TTL paths are immediately stripped (written outside lock).
+            // 2. Expired TTL write grants -> remove from in-memory table; policy.sb and
+            //    unclaimed `Once` `.sb` rewrites are rendered and written below under
+            //    `policy_io_lock` after re-reading live grants and verifying `block_exists`.
             let mut affected_blocks: Vec<(BlockId, Vec<ActiveWriteGrant>)> = Vec::new();
             for (&bid, grants) in &mut inner.permissions.active_write_grants {
                 let mut expired = Vec::new();
@@ -2055,35 +2229,8 @@ impl ServerState {
                 .retain(|_, v| !v.is_empty());
 
             for (bid, expired_list) in affected_blocks {
-                let meta = inner.find_block_meta(bid);
-                let sid = meta.as_ref().map(|(s, _, _)| *s);
-                let remaining = inner.permissions.active_write_paths_for(bid, now);
-                let hash = if let Some((_, _, cwd)) = meta {
-                    let policy = self.block_command_policy_for(&cwd, remaining);
-                    let rendered = policy.render();
-                    let h = profile_hash(&rendered);
-                    pending_block_policy_writes.push((bid, rendered));
-
-                    // Re-render every remaining unexpired `Once` grant `.sb` for `bid`
-                    // so it no longer embeds the expired TTL write path.
-                    for once_grant in inner.permissions.pending_once_write_grants.values_mut() {
-                        if once_grant.block_id == bid && once_grant.expires_at_ms > now {
-                            let once_rendered = policy
-                                .render_with_extra_grants(std::slice::from_ref(
-                                    &once_grant.target_path,
-                                ));
-                            once_grant.policy_hash = profile_hash(&once_rendered);
-                            pending_once_sb_rewrites
-                                .push((once_grant.sb_path.clone(), once_rendered));
-                        }
-                    }
-                    h
-                } else {
-                    "removed".to_owned()
-                };
-                for g in expired_list {
-                    expired_write_grants.push((bid, sid, g, hash.clone()));
-                }
+                let sid = inner.find_block_meta(bid).map(|(s, _, _)| s);
+                affected_write_blocks.push((bid, sid, expired_list));
             }
 
             // 3. Expired TTL block capability grants.
@@ -2148,18 +2295,56 @@ impl ServerState {
             });
         }
 
-        // Execute all file writes & removals strictly OUTSIDE `self.inner.lock()`.
-        for (bid, rendered) in pending_block_policy_writes {
-            let block_dir = self.run_dir.join("blocks").join(bid.to_string());
-            let _ = write_atomic_private(&block_dir.join("policy.sb"), rendered.as_bytes());
-        }
-        for (sb_path, rendered) in pending_once_sb_rewrites {
-            if sb_path.is_file() {
-                let _ = write_atomic_private(&sb_path, rendered.as_bytes());
+        // Execute all file writes & removals strictly OUTSIDE `self.inner.lock()`,
+        // serialized under `self.policy_io_lock` (lock order: `policy_io_lock -> inner`).
+        if !affected_write_blocks.is_empty() || !pending_file_removals.is_empty() {
+            let _policy_io = self.policy_io_lock.lock().expect("policy_io_lock poisoned");
+            for (bid, fallback_sid, expired_list) in affected_write_blocks {
+                // Re-read current live `active_write_paths_for` AND verify `block_exists`
+                // right before writing so sweeps can never clobber a concurrently approved
+                // grant or recreate a closed block's directory.
+                let fresh_now = now_ms();
+                let write_plan = {
+                    let mut inner = self.inner.lock().expect("state lock poisoned");
+                    if let Some((live_sid, _, cwd)) = inner.find_block_meta(bid) {
+                        let remaining = inner.permissions.active_write_paths_for(bid, fresh_now);
+                        let policy = self.block_command_policy_for(&cwd, remaining);
+                        let rendered = policy.render();
+                        let h = profile_hash(&rendered);
+                        let mut once_rewrites = Vec::new();
+                        for once_grant in inner.permissions.pending_once_write_grants.values_mut() {
+                            if once_grant.block_id == bid && once_grant.expires_at_ms > fresh_now {
+                                let once_rendered = policy.render_with_extra_grants(
+                                    std::slice::from_ref(&once_grant.target_path),
+                                );
+                                once_grant.policy_hash = profile_hash(&once_rendered);
+                                once_rewrites.push((once_grant.sb_path.clone(), once_rendered));
+                            }
+                        }
+                        Some((live_sid, rendered, h, once_rewrites))
+                    } else {
+                        None
+                    }
+                };
+                let (sid, hash) = if let Some((live_sid, rendered, h, once_rewrites)) = write_plan {
+                    let block_dir = self.run_dir.join("blocks").join(bid.to_string());
+                    let _ = write_atomic_private(&block_dir.join("policy.sb"), rendered.as_bytes());
+                    for (sb_path, once_rendered) in once_rewrites {
+                        if sb_path.is_file() {
+                            let _ = write_atomic_private(&sb_path, once_rendered.as_bytes());
+                        }
+                    }
+                    (Some(live_sid), h)
+                } else {
+                    (fallback_sid, "removed".to_owned())
+                };
+                for g in expired_list {
+                    expired_write_grants.push((bid, sid, g, hash.clone()));
+                }
             }
-        }
-        for path in pending_file_removals {
-            let _ = fs::remove_file(&path);
+            for path in pending_file_removals {
+                let _ = fs::remove_file(&path);
+            }
         }
 
         // Emit events & audit frames outside the lock.
@@ -2325,12 +2510,15 @@ impl ServerState {
                 .retain(|g| !ids.contains(&g.target_block) && !ids.contains(&g.grantee_block));
         }
 
-        for g in &expired_once_write {
-            let _ = fs::remove_file(&g.sb_path);
-            let _ = fs::remove_file(&g.json_path);
-        }
-        for &(bid, pid) in blocks {
-            cleanup_block_policy_files(&self.run_dir, bid, pid);
+        {
+            let _policy_io = self.policy_io_lock.lock().expect("policy_io_lock poisoned");
+            for g in &expired_once_write {
+                let _ = fs::remove_file(&g.sb_path);
+                let _ = fs::remove_file(&g.json_path);
+            }
+            for &(bid, pid) in blocks {
+                cleanup_block_policy_files(&self.run_dir, bid, pid);
+            }
         }
 
         for view in cancelled {
@@ -2396,5 +2584,513 @@ fn validate_scope(scope: PermissionScope) -> Result<(), RpcError> {
             ErrorCode::InvalidParams,
             "unknown or unsupported permission scope",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use nd7_proto::{id::SessionId, methods::SessionCreateParams};
+
+    use super::*;
+    use crate::audit::AuditLog;
+
+    struct TestEnv {
+        root: PathBuf,
+        home: PathBuf,
+        state: Arc<ServerState>,
+        session_id: SessionId,
+        block_id: BlockId,
+    }
+
+    impl TestEnv {
+        fn new(tag: &str) -> Self {
+            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = env::temp_dir().join(format!(
+                "aimd-perm-df4-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let home = root.join("home");
+            let run_dir = root.join("run");
+            let state_dir = root.join("state");
+            let cwd = root.join("project");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&run_dir).unwrap();
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::create_dir_all(&cwd).unwrap();
+
+            let owner_sock = run_dir.join("owner.sock");
+            let block_sock = run_dir.join("aimd.sock");
+            let audit = Arc::new(AuditLog::open_in(&state_dir).expect("open isolated audit log"));
+            let state = ServerState::new(
+                home.clone(),
+                run_dir,
+                state_dir,
+                owner_sock,
+                block_sock,
+                PathBuf::from("/usr/bin/true"),
+                None,
+                audit,
+            );
+            let created = state
+                .session_create(
+                    Principal::Owner,
+                    SessionCreateParams {
+                        label: Some(format!("df4-{tag}")),
+                        cwd: Some(cwd.to_string_lossy().into_owned()),
+                        argv: Some(vec!["/bin/sleep".to_owned(), "60".to_owned()]),
+                        cols: Some(80),
+                        rows: Some(24),
+                        no_sandbox: true,
+                        sandbox_policy: None,
+                        env: BTreeMap::new(),
+                    },
+                )
+                .expect("create isolated test session");
+            Self {
+                root,
+                home,
+                state,
+                session_id: created.session.id,
+                block_id: created.block_id,
+            }
+        }
+
+        fn make_target_dir(&self, name: &str) -> PathBuf {
+            let p = self.root.join("targets").join(name);
+            fs::create_dir_all(&p).unwrap();
+            canonical_or_join(&p)
+        }
+
+        fn request_write(&self, target: &Path, scope: PermissionScope) -> PermissionRequestId {
+            let (view, _, _) = self
+                .state
+                .permission_request(
+                    Principal::Block(self.block_id),
+                    PermissionRequestParams {
+                        block: Some(self.block_id),
+                        kind: PermissionKind::WriteAccess {
+                            path: target.to_string_lossy().into_owned(),
+                        },
+                        scope,
+                        reason: format!("test grant for {}", target.display()),
+                        timeout_seconds: Some(60),
+                        wait: false,
+                        wait_ms: None,
+                    },
+                )
+                .expect("permission_request");
+            view.request_id
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            let _ = self.state.session_destroy(Principal::Owner, self.session_id);
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn df4_1_resolving_guards_cancel_wait_and_sweep() {
+        let env = TestEnv::new("resolving-guard");
+        let target = env.make_target_dir("dir-a");
+        let req_id = env.request_write(&target, PermissionScope::Session);
+
+        // Simulate an in-flight off-lock resolve whose request deadline just passed.
+        {
+            let mut inner = env.state.inner.lock().unwrap();
+            inner.permissions.resolving.insert(req_id);
+            inner
+                .permissions
+                .requests
+                .get_mut(&req_id)
+                .unwrap()
+                .view
+                .deadline_ms = now_ms().saturating_sub(5_000);
+        }
+
+        // 1. `permission_cancel` must reject with InvalidParams while resolving.
+        let cancel_err = env
+            .state
+            .permission_cancel(Principal::Owner, PermissionCancelParams { request_id: req_id })
+            .expect_err("cancel must fail while request is resolving");
+        assert_eq!(cancel_err.code, ErrorCode::InvalidParams);
+
+        // 2. `permission_wait` must skip timing out while resolving and return a waiter.
+        let (wait_view, waiter, wait_ms) = env
+            .state
+            .permission_wait(
+                Principal::Block(env.block_id),
+                PermissionWaitParams {
+                    request_id: req_id,
+                    wait_ms: Some(50),
+                },
+            )
+            .expect("permission_wait");
+        assert_eq!(wait_view.status, PermissionStatus::Pending);
+        assert!(waiter.is_some());
+        assert_eq!(wait_ms, 50);
+
+        // 3. `sweep_permission_expirations` must skip timing out while resolving.
+        env.state.sweep_permission_expirations();
+        {
+            let inner = env.state.inner.lock().unwrap();
+            assert_eq!(
+                inner.permissions.requests.get(&req_id).unwrap().view.status,
+                PermissionStatus::Pending
+            );
+        }
+
+        // 4. Once removed from `resolving`, sweep times it out normally.
+        {
+            let mut inner = env.state.inner.lock().unwrap();
+            inner.permissions.resolving.remove(&req_id);
+        }
+        env.state.sweep_permission_expirations();
+        {
+            let inner = env.state.inner.lock().unwrap();
+            assert_eq!(
+                inner.permissions.requests.get(&req_id).unwrap().view.status,
+                PermissionStatus::Timeout
+            );
+        }
+    }
+
+    #[test]
+    fn df4_1_write_once_and_write_active_abort_if_terminal_or_block_removed() {
+        // Case A: Request transitions to terminal while resolve waits on policy_io_lock.
+        {
+            let env = TestEnv::new("terminal-race");
+            let target_once = env.make_target_dir("once-dir");
+            let target_active = env.make_target_dir("active-dir");
+            let req_once = env.request_write(&target_once, PermissionScope::Once);
+            let req_active = env.request_write(&target_active, PermissionScope::Session);
+
+            for (req_id, scope) in [
+                (req_once, PermissionScope::Once),
+                (req_active, PermissionScope::Session),
+            ] {
+                let io_guard = env.state.policy_io_lock.lock().unwrap();
+                let st = Arc::clone(&env.state);
+                let worker = thread::spawn(move || {
+                    st.permission_resolve(
+                        Principal::Owner,
+                        PermissionResolveParams {
+                            request_id: req_id,
+                            decision: PermissionDecision::Approved,
+                            scope: Some(scope),
+                            note: None,
+                            channel: Some(PermissionChannel::Cli),
+                        },
+                    )
+                });
+
+                // Wait deterministically for worker to enter `resolving` and block on policy_io_lock.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !env.state.inner.lock().unwrap().permissions.resolving.contains(&req_id) {
+                    assert!(Instant::now() < deadline, "worker never entered resolving");
+                    thread::yield_now();
+                }
+
+                // Mark request terminal while holding policy_io_lock (order: policy_io_lock -> inner).
+                {
+                    let mut inner = env.state.inner.lock().unwrap();
+                    inner
+                        .permissions
+                        .requests
+                        .get_mut(&req_id)
+                        .unwrap()
+                        .view
+                        .status = PermissionStatus::Cancelled;
+                }
+                drop(io_guard);
+
+                let err = worker
+                    .join()
+                    .unwrap()
+                    .expect_err("resolve must abort when request became terminal");
+                assert_eq!(err.code, ErrorCode::InvalidParams);
+
+                let inner = env.state.inner.lock().unwrap();
+                assert!(!inner.permissions.resolving.contains(&req_id));
+                assert!(inner.permissions.active_write_grants.is_empty());
+                assert!(inner.permissions.pending_once_write_grants.is_empty());
+            }
+        }
+
+        // Case B: Block disappears while WriteActive / WriteOnce resolve waits on policy_io_lock.
+        {
+            let env = TestEnv::new("block-removed-race");
+            let target = env.make_target_dir("gone-dir");
+            let req_id = env.request_write(&target, PermissionScope::Session);
+            let block_dir = env.state.run_dir.join("blocks").join(env.block_id.to_string());
+            let _ = fs::remove_dir_all(&block_dir);
+
+            let io_guard = env.state.policy_io_lock.lock().unwrap();
+            let st = Arc::clone(&env.state);
+            let worker = thread::spawn(move || {
+                st.permission_resolve(
+                    Principal::Owner,
+                    PermissionResolveParams {
+                        request_id: req_id,
+                        decision: PermissionDecision::Approved,
+                        scope: Some(PermissionScope::Session),
+                        note: None,
+                        channel: Some(PermissionChannel::Cli),
+                    },
+                )
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !env.state.inner.lock().unwrap().permissions.resolving.contains(&req_id) {
+                assert!(Instant::now() < deadline, "worker never entered resolving");
+                thread::yield_now();
+            }
+
+            {
+                let mut inner = env.state.inner.lock().unwrap();
+                inner.drop_sessions_for_test();
+            }
+            drop(io_guard);
+
+            let err = worker
+                .join()
+                .unwrap()
+                .expect_err("resolve must fail when block was removed");
+            assert_eq!(err.code, ErrorCode::NotFound);
+            assert!(
+                !block_dir.exists(),
+                "removed block's policy directory must not be recreated"
+            );
+            let inner = env.state.inner.lock().unwrap();
+            assert!(!inner.permissions.resolving.contains(&req_id));
+            assert!(inner.permissions.active_write_grants.is_empty());
+        }
+    }
+
+    #[test]
+    fn df4_4_sweep_preserves_concurrent_approval_and_never_recreates_closed_block() {
+        let env = TestEnv::new("sweep-serialize");
+        let dir_expired = env.make_target_dir("expired-dir");
+        let dir_keep = env.make_target_dir("keep-dir");
+        let block_dir = env.state.run_dir.join("blocks").join(env.block_id.to_string());
+        let policy_path = block_dir.join("policy.sb");
+
+        // Seed an expired TTL write grant on the live block.
+        {
+            let mut inner = env.state.inner.lock().unwrap();
+            inner
+                .permissions
+                .active_write_grants
+                .entry(env.block_id)
+                .or_default()
+                .push(ActiveWriteGrant {
+                    grant_id: PermissionGrantId::new_v7(),
+                    request_id: PermissionRequestId::new_v7(),
+                    path: dir_expired.clone(),
+                    canonical_target: dir_expired.to_string_lossy().into_owned(),
+                    scope: PermissionScope::Ttl { ttl_seconds: 1 },
+                    expires_at_ms: Some(now_ms().saturating_sub(1_000)),
+                });
+        }
+
+        // Hold `policy_io_lock` so sweep executes phase 1 (removes expired grant under `inner`),
+        // then pauses before phase 2 (`policy.sb` write).
+        let io_guard = env.state.policy_io_lock.lock().unwrap();
+        let st = Arc::clone(&env.state);
+        let sweeper = thread::spawn(move || {
+            st.sweep_permission_expirations();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !env
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .permissions
+            .active_write_grants
+            .is_empty()
+        {
+            assert!(Instant::now() < deadline, "sweep phase 1 did not run");
+            thread::yield_now();
+        }
+
+        // Simulate a concurrent approval committing `dir_keep` BEFORE sweep writes `policy.sb`.
+        {
+            let mut inner = env.state.inner.lock().unwrap();
+            inner
+                .permissions
+                .active_write_grants
+                .entry(env.block_id)
+                .or_default()
+                .push(ActiveWriteGrant {
+                    grant_id: PermissionGrantId::new_v7(),
+                    request_id: PermissionRequestId::new_v7(),
+                    path: dir_keep.clone(),
+                    canonical_target: dir_keep.to_string_lossy().into_owned(),
+                    scope: PermissionScope::Session,
+                    expires_at_ms: None,
+                });
+        }
+        drop(io_guard);
+        sweeper.join().unwrap();
+
+        let rendered = fs::read_to_string(&policy_path).expect("policy.sb written");
+        assert!(
+            rendered.contains(&dir_keep.to_string_lossy().into_owned()),
+            "sweep must re-read live grants and preserve concurrently approved dir_keep"
+        );
+        assert!(
+            !rendered.contains(&dir_expired.to_string_lossy().into_owned()),
+            "expired dir must be stripped from policy.sb"
+        );
+
+        // Now verify sweep NEVER recreates `<run_dir>/blocks/<block_id>` after block close.
+        let dir_expired_2 = env.make_target_dir("expired-dir-2");
+        let _ = fs::remove_dir_all(&block_dir);
+        {
+            let mut inner = env.state.inner.lock().unwrap();
+            inner
+                .permissions
+                .active_write_grants
+                .entry(env.block_id)
+                .or_default()
+                .push(ActiveWriteGrant {
+                    grant_id: PermissionGrantId::new_v7(),
+                    request_id: PermissionRequestId::new_v7(),
+                    path: dir_expired_2.clone(),
+                    canonical_target: dir_expired_2.to_string_lossy().into_owned(),
+                    scope: PermissionScope::Ttl { ttl_seconds: 1 },
+                    expires_at_ms: Some(now_ms().saturating_sub(1_000)),
+                });
+        }
+
+        let io_guard2 = env.state.policy_io_lock.lock().unwrap();
+        let st2 = Arc::clone(&env.state);
+        let sweeper2 = thread::spawn(move || {
+            st2.sweep_permission_expirations();
+        });
+
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while env
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .permissions
+            .active_write_grants
+            .get(&env.block_id)
+            .is_some_and(|v| v.iter().any(|g| g.path == dir_expired_2))
+        {
+            assert!(Instant::now() < deadline2, "sweep2 phase 1 did not run");
+            thread::yield_now();
+        }
+
+        // Block closes before sweep2 acquires policy_io_lock and writes policy.sb.
+        {
+            let mut inner = env.state.inner.lock().unwrap();
+            inner.drop_sessions_for_test();
+        }
+        drop(io_guard2);
+        sweeper2.join().unwrap();
+
+        assert!(
+            !block_dir.exists(),
+            "sweep must never recreate policy directory for a closed block"
+        );
+    }
+
+    #[test]
+    fn df4_1_and_4_concurrent_resolve_sweep_cancel_stress_no_deadlock_or_clobber() {
+        let env = TestEnv::new("stress");
+        let mut keep_targets = Vec::new();
+        for i in 0..8 {
+            keep_targets.push(env.make_target_dir(&format!("keep-{i}")));
+        }
+        let policy_path = env
+            .state
+            .run_dir
+            .join("blocks")
+            .join(env.block_id.to_string())
+            .join("policy.sb");
+
+        // Pre-seed 8 Session requests to be resolved concurrently with sweeps & cancels.
+        // Submit via owner (bypassing pending cap by resolving in waves of 4).
+        for wave in 0..2 {
+            let mut wave_reqs = Vec::new();
+            for j in 0..4 {
+                let idx = wave * 4 + j;
+                wave_reqs.push(env.request_write(&keep_targets[idx], PermissionScope::Session));
+            }
+            // Seed a few already-expired TTL grants so sweeps actively rewrite policy.sb.
+            {
+                let mut inner = env.state.inner.lock().unwrap();
+                for k in 0..3 {
+                    let exp_dir = env.make_target_dir(&format!("exp-{wave}-{k}"));
+                    inner
+                        .permissions
+                        .active_write_grants
+                        .entry(env.block_id)
+                        .or_default()
+                        .push(ActiveWriteGrant {
+                            grant_id: PermissionGrantId::new_v7(),
+                            request_id: PermissionRequestId::new_v7(),
+                            path: exp_dir.clone(),
+                            canonical_target: exp_dir.to_string_lossy().into_owned(),
+                            scope: PermissionScope::Ttl { ttl_seconds: 1 },
+                            expires_at_ms: Some(now_ms().saturating_sub(100)),
+                        });
+                }
+            }
+
+            let mut handles = Vec::new();
+            for req_id in wave_reqs {
+                let st = Arc::clone(&env.state);
+                handles.push(thread::spawn(move || {
+                    st.permission_resolve(
+                        Principal::Owner,
+                        PermissionResolveParams {
+                            request_id: req_id,
+                            decision: PermissionDecision::Approved,
+                            scope: Some(PermissionScope::Session),
+                            note: None,
+                            channel: Some(PermissionChannel::Cli),
+                        },
+                    )
+                    .expect("approve wave request");
+                }));
+            }
+            for _ in 0..4 {
+                let st = Arc::clone(&env.state);
+                handles.push(thread::spawn(move || {
+                    for _ in 0..10 {
+                        st.sweep_permission_expirations();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+
+        let rendered = fs::read_to_string(&policy_path).expect("policy.sb exists");
+        for target in &keep_targets {
+            assert!(
+                rendered.contains(&target.to_string_lossy().into_owned()),
+                "final policy.sb missing concurrently approved grant {}",
+                target.display()
+            );
+        }
+        assert!(env.state.inner.lock().unwrap().permissions.resolving.is_empty());
+        let _ = &env.home;
     }
 }

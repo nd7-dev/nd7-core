@@ -39,8 +39,7 @@ use crate::{
     audit::AuditLog,
     peer::ProcessIdentity,
     permissions::{
-        ConsumedOnceBlockGrant, PermissionStore, cleanup_block_policy_files, now_ms,
-        remove_pid_marker, write_block_policy_before_spawn, write_pid_marker,
+        ConsumedOnceBlockGrant, PermissionStore, now_ms, remove_pid_marker, write_pid_marker,
     },
     pty::{
         BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, MAX_COLS, MAX_ROWS,
@@ -258,6 +257,9 @@ pub struct ServerState {
     snapshot_dirty_gen: AtomicU64,
     discard_snapshot_on_stop: AtomicBool,
     saved_vt_seqs: Mutex<HashMap<BlockId, u64>>,
+    /// Serializes all off-lock `policy.sb` / `once` / block policy directory I/O.
+    /// Strict lock order: ALWAYS acquire `policy_io_lock` BEFORE `inner` (never `inner -> policy_io_lock`).
+    pub(crate) policy_io_lock: Mutex<()>,
     pub(crate) inner: Mutex<InnerState>,
     next_seq: AtomicU64,
     next_runtime_gen: AtomicU64,
@@ -444,6 +446,11 @@ impl InnerState {
             }
         }
         self.creators.retain(|bid, _| reachable.contains(bid));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drop_sessions_for_test(&mut self) {
+        self.sessions.clear();
     }
 }
 
@@ -706,6 +713,7 @@ impl ServerState {
             snapshot_dirty_gen: AtomicU64::new(0),
             discard_snapshot_on_stop: AtomicBool::new(false),
             saved_vt_seqs: Mutex::new(HashMap::new()),
+            policy_io_lock: Mutex::new(()),
             inner: Mutex::new(InnerState::default()),
             next_seq: AtomicU64::new(1),
             next_runtime_gen: AtomicU64::new(1),
@@ -1026,7 +1034,7 @@ impl ServerState {
                 let Some(final_layout) = valid_layout else {
                     // Clean up any spawned blocks from rejected window without committing tokens/summary.
                     for (bid, entry) in blocks {
-                        cleanup_block_policy_files(&self.run_dir, bid, Some(entry.runtime.pid()));
+                        self.cleanup_block_policy_files_locked(bid, Some(entry.runtime.pid()));
                         entry.runtime.terminate();
                     }
                     continue;
@@ -1300,7 +1308,7 @@ impl ServerState {
         if will_sandbox {
             let cmd_policy = self.block_command_policy_for(&cwd_path, initial_grants);
             if let Err(e) =
-                write_block_policy_before_spawn(&self.run_dir, opts.block_id, &cmd_policy)
+                self.write_block_policy_before_spawn_locked(opts.block_id, &cmd_policy)
             {
                 eprintln!(
                     "aimd: failed to write command policy for {}: {e}",
@@ -1313,7 +1321,7 @@ impl ServerState {
             Ok(rt) => rt,
             Err(e) => {
                 if will_sandbox {
-                    cleanup_block_policy_files(&self.run_dir, opts.block_id, None);
+                    self.cleanup_block_policy_files_locked(opts.block_id, None);
                 }
                 return Err(RpcError::new(
                     ErrorCode::Internal,
@@ -1474,7 +1482,7 @@ impl ServerState {
             }
         };
         if let Some((rejected_session, err)) = commit_err {
-            cleanup_block_policy_files(&self.run_dir, block_id, Some(spawned_pid));
+            self.cleanup_block_policy_files_locked(block_id, Some(spawned_pid));
             drop(rejected_session);
             return Err(err);
         }
@@ -1857,7 +1865,7 @@ impl ServerState {
         let view = match commit_res {
             Ok(v) => v,
             Err((rt, err)) => {
-                cleanup_block_policy_files(&self.run_dir, block_id, Some(rt.pid()));
+                self.cleanup_block_policy_files_locked(block_id, Some(rt.pid()));
                 rt.terminate();
                 return Err(err);
             }
@@ -2080,7 +2088,7 @@ impl ServerState {
         let (view, window_id) = match commit_res {
             Ok(pair) => pair,
             Err((rt, err)) => {
-                cleanup_block_policy_files(&self.run_dir, new_block_id, Some(rt.pid()));
+                self.cleanup_block_policy_files_locked(new_block_id, Some(rt.pid()));
                 rt.terminate();
                 return Err(err);
             }
@@ -3019,7 +3027,7 @@ impl ServerState {
             Ok(v) => v,
             Err((rt, block_gone, err)) => {
                 if block_gone {
-                    cleanup_block_policy_files(&self.run_dir, params.block, Some(rt.pid()));
+                    self.cleanup_block_policy_files_locked(params.block, Some(rt.pid()));
                 } else {
                     remove_pid_marker(&self.run_dir, rt.pid());
                 }
