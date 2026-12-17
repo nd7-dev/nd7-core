@@ -1826,20 +1826,18 @@ impl ServerState {
                                 .lock()
                                 .expect("state lock poisoned")
                                 .block_exists(block_id);
-                            if still_exists {
-                                let h =
-                                    update_block_policy_file(&self.run_dir, block_id, &refresh)
-                                        .unwrap_or(hash);
-                                let inner = self.inner.lock().expect("state lock poisoned");
-                                if let Some(rec) = inner.permissions.requests.get(&params.request_id)
-                                {
-                                    let _ = rec.watch_tx.send(updated.clone());
-                                }
-                                h
+                            let h = if still_exists {
+                                update_block_policy_file(&self.run_dir, block_id, &refresh)
+                                    .unwrap_or(hash)
                             } else {
                                 cleanup_block_policy_files(&self.run_dir, block_id, None);
                                 hash
+                            };
+                            let inner = self.inner.lock().expect("state lock poisoned");
+                            if let Some(rec) = inner.permissions.requests.get(&params.request_id) {
+                                let _ = rec.watch_tx.send(updated.clone());
                             }
+                            h
                         } else {
                             hash
                         };
