@@ -421,11 +421,26 @@ struct PaneHeaderTests {
         )
         let prompt = PaneSandboxPromptDescriptor(block: agentBlock)!
 
-        // Setting the unsandboxed-agent prompt displays it directly below the header.
+        // Setting the unsandboxed-agent prompt displays it directly below the header,
+        // never overlapping `header` and never letting its NSHostingView overflow `bounds`.
+        card.header.configure(
+            block: agentBlock,
+            isSandboxed: false,
+            isZoomed: false,
+            canZoom: false,
+            badgeMode: .sandboxedOnly
+        )
         card.setSandboxPrompt(prompt)
         #expect(!card.sandboxPromptBanner.isHidden)
         #expect(card.sandboxPromptBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
+        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
         #expect(card.approvalBanner.isHidden)
+
+        // Repeated layout pass at the same size must keep the hosting view pinned to bounds.
+        card.setFrameSize(NSSize(width: 640, height: 400))
+        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
 
         // Incoming permission approval request takes priority over the sandbox prompt banner.
         let req = PermissionRequest(
@@ -441,14 +456,22 @@ struct PaneHeaderTests {
         card.setPendingPermissions([req])
         #expect(!card.approvalBanner.isHidden)
         #expect(card.approvalBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
+        #expect(card.approvalBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.approvalBanner.subviews.first?.frame == card.approvalBanner.bounds)
         #expect(card.sandboxPromptBanner.isHidden)
         #expect(card.sandboxPromptBanner.frame == .zero)
+
+        // Repeated layout pass at the same size must keep approval hosting view pinned to bounds too.
+        card.setFrameSize(NSSize(width: 640, height: 400))
+        #expect(card.approvalBanner.subviews.first?.frame == card.approvalBanner.bounds)
 
         // Clearing the permission request restores the sandbox prompt banner cleanly.
         card.setPendingPermissions([])
         #expect(card.approvalBanner.isHidden)
         #expect(!card.sandboxPromptBanner.isHidden)
         #expect(card.sandboxPromptBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
+        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
 
         // Shrinking below the minimum height hides the banner, and growing restores it.
         card.setFrameSize(NSSize(width: 640, height: 120))
@@ -456,5 +479,7 @@ struct PaneHeaderTests {
         card.setFrameSize(NSSize(width: 640, height: 400))
         #expect(!card.sandboxPromptBanner.isHidden)
         #expect(card.sandboxPromptBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
+        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
     }
 }

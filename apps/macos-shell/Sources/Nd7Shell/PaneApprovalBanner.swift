@@ -88,6 +88,11 @@ struct PaneApprovalBannerView: View {
             Rectangle()
                 .fill(Self.amber.opacity(theme.isDark ? 0.11 : 0.09))
         )
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Self.amber.opacity(0.22))
+                .frame(height: 1)
+        }
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(Self.amber.opacity(0.32))
@@ -332,6 +337,7 @@ final class PaneApprovalBannerHost: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = true
         isHidden = true
     }
 
@@ -372,7 +378,9 @@ final class PaneApprovalBannerHost: NSView {
         } else {
             let hosted = NSHostingView(rootView: view)
             hosted.translatesAutoresizingMaskIntoConstraints = true
-            hosted.autoresizingMask = [.width, .height]
+            hosted.autoresizingMask = []
+            hosted.sizingOptions = []
+            hosted.safeAreaRegions = []
             hosted.frame = bounds
             addSubview(hosted)
             hostingView = hosted
@@ -382,11 +390,19 @@ final class PaneApprovalBannerHost: NSView {
     }
 
     func preferredHeight(forWidth width: CGFloat) -> CGFloat {
-        guard !isHidden, let hostingView else { return 0 }
+        guard hasPendingRequest, let hostingView else { return 0 }
         let safeWidth = max(240, width)
+        let savedFrame = hostingView.frame
+        defer { hostingView.frame = savedFrame }
         hostingView.frame = NSRect(x: 0, y: 0, width: safeWidth, height: 140)
+        hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize.height
         return min(150, max(82, fitting.isFinite ? fitting : 96))
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        hostingView?.frame = bounds
     }
 
     override func layout() {
