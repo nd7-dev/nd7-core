@@ -496,3 +496,144 @@ fn legacy_snapshot_without_explicit_no_sandbox_restores_unsandboxed_blocks_unsan
         "legacy unsandboxed block must remain unsandboxed across upgrade"
     );
 }
+
+#[test]
+fn block_respawn_sandboxes_unsandboxed_pane_and_resumes_active_claude_in_shell_wrapper() {
+    let mut daemon = PersistDaemon::new("respawn-resume");
+    let work_dir = daemon.root.join("project");
+    let bin_dir = daemon.root.join("bin");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    let work_dir_str = fs::canonicalize(&work_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let bin_dir_str = fs::canonicalize(&bin_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Fake `claude` binary that records whether it was invoked with `--resume`,
+    // prints its env + args, and exits cleanly when given `--resume` so we also
+    // verify the shell wrapper drops cleanly into an interactive login shell.
+    let fake_claude = PathBuf::from(&bin_dir_str).join("claude");
+    fs::write(
+        &fake_claude,
+        "#!/bin/sh\nif echo \"$*\" | grep -q -- '--resume'; then\n  echo \"RESPAWN_CLAUDE_RESUMED args=[$*] cfg=[$CLAUDE_CONFIG_DIR] cwd=[$(pwd)]\"\n  exit 0\nelse\n  echo \"INITIAL_CLAUDE_STARTED\"\n  trap 'echo OLD_CLAUDE_FLUSHED; exit 0' TERM HUP\n  while true; do sleep 1; done\nfi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    daemon.extra_path = Some(PathBuf::from(&bin_dir_str));
+
+    daemon.start(&[]);
+    let mut owner = daemon.owner();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        "/tmp/claude-respawn-cfg".to_owned(),
+    );
+    let created: SessionCreateResult = owner
+        .call(
+            "session.create",
+            &SessionCreateParams {
+                label: Some("Plain Shell".to_owned()),
+                cwd: Some(work_dir_str.clone()),
+                argv: None, // Plain login shell (user runs `claude` manually inside)
+                cols: Some(120),
+                rows: Some(30),
+                no_sandbox: true,
+                sandbox_policy: None,
+                env,
+            },
+        )
+        .expect("session.create");
+    assert!(!created.session.windows[0].blocks[0].sandboxed);
+
+    // Simulate the user typing `claude` inside their plain unsandboxed shell.
+    let _: serde_json::Value = owner
+        .call(
+            "block.input",
+            &nd7_proto::methods::BlockInputParams {
+                block: created.block_id,
+                parts: vec![
+                    nd7_proto::methods::InputPart::Paste {
+                        text: format!("{}/claude", bin_dir_str),
+                    },
+                    nd7_proto::methods::InputPart::Key {
+                        key: "Enter".to_owned(),
+                    },
+                ],
+            },
+        )
+        .expect("block.input");
+    daemon.wait_capture_contains(created.block_id, "INITIAL_CLAUDE_STARTED");
+
+    // Simulate Claude's Aim hook reporting agent + session ID.
+    let _: serde_json::Value = owner
+        .call(
+            "block.report_status",
+            &BlockReportStatusParams {
+                block: created.block_id,
+                state: AgentAttentionState::Working,
+                agent: Some("claude".to_owned()),
+                agent_session_id: Some("sess-respawn-42".to_owned()),
+            },
+        )
+        .expect("block.report_status");
+
+    // Turn the unsandboxed pane into a sandboxed pane via `block.respawn`.
+    let respawned: nd7_proto::layout::BlockView = owner
+        .call(
+            "block.respawn",
+            &nd7_proto::methods::BlockRespawnParams {
+                block: created.block_id,
+                argv: None,
+                cwd: None,
+                no_sandbox: false,
+                sandboxed: Some(true),
+                sandbox_policy: None,
+                env: BTreeMap::new(),
+            },
+        )
+        .expect("block.respawn");
+
+    #[cfg(target_os = "macos")]
+    assert!(respawned.sandboxed, "respawned block must now be sandboxed");
+    assert_eq!(respawned.agent_name.as_deref(), Some("claude"));
+    assert_eq!(respawned.agent_session_id.as_deref(), Some("sess-respawn-42"));
+
+    // Verify scrollback preservation, `--resume sess-respawn-42`, preserved env, and cwd.
+    let cap = daemon.wait_capture_contains(created.block_id, "RESPAWN_CLAUDE_RESUMED");
+    let flat: String = cap.lines().collect();
+    assert!(cap.contains("INITIAL_CLAUDE_STARTED"), "scrollback lost:\n{cap}");
+    assert!(flat.contains("--resume sess-respawn-42"), "flat:\n{flat}");
+    assert!(
+        flat.contains("cfg=[/tmp/claude-respawn-cfg]"),
+        "safe_env lost:\n{flat}"
+    );
+    assert!(
+        flat.contains(&format!("cwd=[{work_dir_str}]")),
+        "cwd lost:\n{flat}"
+    );
+
+    // Since our fake `claude --resume` exited 0, the shell wrapper should drop
+    // cleanly into an interactive login shell instead of closing the pane!
+    let _: serde_json::Value = owner
+        .call(
+            "block.input",
+            &nd7_proto::methods::BlockInputParams {
+                block: created.block_id,
+                parts: vec![
+                    nd7_proto::methods::InputPart::Paste {
+                        text: "echo SHELL_STILL_ALIVE_AFTER_CLAUDE".to_owned(),
+                    },
+                    nd7_proto::methods::InputPart::Key {
+                        key: "Enter".to_owned(),
+                    },
+                ],
+            },
+        )
+        .expect("block.input after claude exit");
+    daemon.wait_capture_contains(created.block_id, "SHELL_STILL_ALIVE_AFTER_CLAUDE");
+}

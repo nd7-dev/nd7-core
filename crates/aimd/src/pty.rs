@@ -14,7 +14,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -206,6 +206,10 @@ pub struct SpawnSpec {
     pub block_id: BlockId,
     pub runtime_gen: u64,
     pub argv: Vec<String>,
+    /// Optional override stored as `BlockRuntime::raw_argv` (for example,
+    /// `Some(vec![])` when wrapping an auto-resumed agent inside an interactive
+    /// login shell so later respawns treat the pane as a plain shell).
+    pub raw_argv_override: Option<Vec<String>>,
     pub cwd: PathBuf,
     pub cols: u16,
     pub rows: u16,
@@ -245,6 +249,7 @@ pub struct BlockRuntime {
     foreground: Mutex<ForegroundSnapshot>,
     output_tx: broadcast::Sender<(u64, Bytes)>,
     exit_rx: watch::Receiver<ExitState>,
+    suppress_exit: Arc<AtomicBool>,
     /// Resolved argv actually launched (for `BlockView`).
     pub argv: Vec<String>,
     /// Original user-supplied argv before agent flag injection (used by `block.respawn`).
@@ -277,7 +282,10 @@ impl BlockRuntime {
         let stdout_fd = dup_inheritable(slave_fd.as_raw_fd())?;
         let stderr_fd = dup_inheritable(slave_fd.as_raw_fd())?;
 
-        let raw_argv = spec.argv.clone();
+        let raw_argv = spec
+            .raw_argv_override
+            .clone()
+            .unwrap_or_else(|| spec.argv.clone());
         let (program, args, display_argv) = resolve_spawn_argv(&spec)?;
 
         let (mut cmd, effective_sandboxed, policy_hash) = build_command(&program, &spec)?;
@@ -428,6 +436,8 @@ impl BlockRuntime {
         let term_reader = Arc::clone(&terminal);
         let title_reader = Arc::clone(&title);
         let output_tx_reader = output_tx.clone();
+        let suppress_exit = Arc::new(AtomicBool::new(false));
+        let suppress_exit_reader = Arc::clone(&suppress_exit);
         let block_id = spec.block_id;
         if let Err(e) = thread::Builder::new()
             .name(format!("aimd-pty-{pid}"))
@@ -438,6 +448,7 @@ impl BlockRuntime {
                     reply_fd,
                     notify_r,
                     exit_code_slot,
+                    suppress_exit_reader,
                     term_reader,
                     title_reader,
                     output_tx_reader,
@@ -476,6 +487,7 @@ impl BlockRuntime {
             foreground: Mutex::new(initial_snapshot),
             output_tx,
             exit_rx,
+            suppress_exit,
             argv: display_argv,
             raw_argv,
             cwd: spec.cwd,
@@ -521,6 +533,30 @@ impl BlockRuntime {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns the live foreground process working directory if valid,
+    /// falling back to the initial spawn `cwd`.
+    pub fn effective_cwd(&self) -> PathBuf {
+        if let Some(live) = self
+            .foreground_snapshot()
+            .foreground
+            .and_then(|fg| fg.cwd)
+            .filter(|p| !p.is_empty())
+        {
+            let candidate = PathBuf::from(live);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+        self.cwd.clone()
+    }
+
+    /// Suppresses `on_exit` callback delivery for this runtime (used when
+    /// intentionally terminating an old runtime before spawning its replacement
+    /// in `block.respawn`).
+    pub fn suppress_exit_notifications(&self) {
+        self.suppress_exit.store(true, Ordering::Release);
     }
 
     /// Re-inspects the PTY's foreground process group and returns `Some(snapshot)`
@@ -755,6 +791,13 @@ impl BlockRuntime {
 
     /// Terminates the block's process group cleanly (`SIGTERM`, then `SIGKILL` if needed).
     pub fn terminate(&self) {
+        self.terminate_with_grace(Duration::from_millis(150));
+    }
+
+    /// Terminates the block's process group, allowing up to `grace` for a clean
+    /// exit (e.g. flushing an active coding agent's transcript before `--resume`)
+    /// before escalating to `SIGKILL`.
+    pub fn terminate_with_grace(&self, grace: Duration) {
         if self.exit_state().exited {
             return;
         }
@@ -766,11 +809,12 @@ impl BlockRuntime {
                 libc::kill(-pgid, libc::SIGTERM);
                 libc::kill(pgid, libc::SIGTERM);
             }
-            for _ in 0..10 {
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
                 if self.exit_state().exited {
                     return;
                 }
-                thread::sleep(std::time::Duration::from_millis(15));
+                thread::sleep(Duration::from_millis(15));
             }
             if !self.exit_state().exited {
                 unsafe {
@@ -858,6 +902,7 @@ fn pty_reader_loop(
     reply_fd: OwnedFd,
     notify_r: OwnedFd,
     exit_code_slot: Arc<AtomicI32>,
+    suppress_exit: Arc<AtomicBool>,
     terminal: Arc<Mutex<TerminalState>>,
     title: Arc<Mutex<Option<String>>>,
     output_tx: broadcast::Sender<(u64, Bytes)>,
@@ -1026,7 +1071,9 @@ fn pty_reader_loop(
                 exited: true,
                 exit_code: code,
             });
-            if let Some(cb) = on_exit.take() {
+            if !suppress_exit.load(Ordering::Acquire)
+                && let Some(cb) = on_exit.take()
+            {
                 cb(block_id, code);
             }
         }
@@ -1276,6 +1323,7 @@ mod tests {
                 "-p".to_owned(),
                 "hi".to_owned(),
             ],
+            raw_argv_override: None,
             cwd: dir.clone(),
             cols: 80,
             rows: 24,
