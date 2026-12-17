@@ -5,10 +5,158 @@
 //! first non-flag script path are ever extracted. Arbitrary CLI arguments and
 //! flags are never exposed because they can contain secrets or tokens.
 
+use std::collections::BTreeMap;
 use std::os::unix::io::RawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nd7_proto::layout::ProcessInfo;
+
+/// Exact in-memory launch image of a live process captured directly from the
+/// kernel (`KERN_PROCARGS2` on macOS, `/proc/<pid>` on Linux) right before an
+/// in-place sandbox respawn.
+///
+/// Security invariant: this struct is strictly ephemeral and in-memory inside
+/// `aimd` for a single respawn call; it must NEVER be serialized to snapshots,
+/// logged to audit records, or exposed over RPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveProcessLaunch {
+    pub pid: u32,
+    pub exec_path: PathBuf,
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// Internal Aim/nd7 environment variables that `aimd` injects itself on every
+/// spawn and must not be carried over verbatim from a captured process image.
+fn is_internal_aim_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "ND7_TOKEN"
+            | "ND7_BLOCK"
+            | "ND7_SERVER"
+            | "ND7_RUN_DIR"
+            | "ND7_SANDBOX"
+            | "ND7_SESSION"
+            | "ND7_WINDOW"
+            | "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "_"
+    )
+}
+
+/// Captures the exact `(exec_path, argv, env)` of a live same-UID process from
+/// the kernel for in-place sandbox respawn (preserving custom binary locations,
+/// wrapper env like `claudep`'s `CLAUDE_CONFIG_DIR`, `PATH`, and CLI flags).
+pub fn inspect_process_launch(pid: u32) -> Option<LiveProcessLaunch> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::inspect_process_launch_macos(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::inspect_process_launch_linux(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Parses a macOS `KERN_PROCARGS2` buffer into `(exec_path, argv, env)`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_procargs2_launch(
+    pid: u32,
+    buf: &[u8],
+    fallback_exec_path: Option<PathBuf>,
+) -> Option<LiveProcessLaunch> {
+    if buf.len() < std::mem::size_of::<i32>() {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut pos = 4usize;
+
+    // 1. NUL-terminated exec_path.
+    let exec_start = pos;
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    let raw_exec = std::str::from_utf8(&buf[exec_start..pos]).ok().unwrap_or("");
+    let exec_path = if !raw_exec.is_empty() && Path::new(raw_exec).is_absolute() {
+        PathBuf::from(raw_exec)
+    } else {
+        fallback_exec_path?
+    };
+
+    // Skip trailing NUL padding after exec_path.
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+
+    // 2. `argc` NUL-terminated argv strings.
+    let max_args = (argc as usize).min(256);
+    let mut argv = Vec::with_capacity(max_args);
+    for _ in 0..max_args {
+        if pos >= buf.len() {
+            break;
+        }
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[start..pos]) {
+            argv.push(s.to_owned());
+        }
+        if pos < buf.len() {
+            pos += 1;
+        }
+    }
+
+    // Skip any alignment NULs between argv and envp.
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+
+    // 3. NUL-terminated `KEY=VALUE` environment strings.
+    let mut env = BTreeMap::new();
+    let mut env_count = 0usize;
+    while pos < buf.len() && env_count < 1024 {
+        if buf[pos] == 0 {
+            break;
+        }
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        if let Ok(entry) = std::str::from_utf8(&buf[start..pos])
+            && let Some((k, v)) = entry.split_once('=')
+            && !k.is_empty()
+            && !k.contains('\0')
+            && !v.contains('\0')
+            && !is_internal_aim_env_key(k)
+        {
+            env.insert(k.to_owned(), v.to_owned());
+            env_count += 1;
+        }
+        if pos < buf.len() {
+            pos += 1;
+        }
+    }
+
+    Some(LiveProcessLaunch {
+        pid,
+        exec_path,
+        argv,
+        env,
+    })
+}
 
 /// Snapshot of a block's live foreground process and intermediate ancestors
 /// between `foreground` and the block's root process (exclusive).
@@ -419,6 +567,42 @@ mod macos {
         extract_safe_argv0_and_script(exec_name, &args)
     }
 
+    pub fn inspect_process_launch_macos(pid: u32) -> Option<LiveProcessLaunch> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut size: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size < std::mem::size_of::<i32>() {
+            return None;
+        }
+        let cap = size.min(256 * 1024);
+        let mut buf = vec![0u8; cap];
+        let mut actual = cap;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut actual,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || actual < std::mem::size_of::<i32>() {
+            return None;
+        }
+        let fallback = proc_path(pid).map(PathBuf::from);
+        parse_procargs2_launch(pid, &buf[..actual], fallback)
+    }
+
     pub fn inspect_pid_with_ppid(pid: u32) -> Option<(ProcessInfo, u32)> {
         let bsd = bsd_info(pid)?;
         let path = proc_path(pid);
@@ -575,6 +759,39 @@ mod linux {
         ProcTable::scan().pick_foreground_pid(target_pgrp)
     }
 
+    pub fn inspect_process_launch_linux(pid: u32) -> Option<LiveProcessLaunch> {
+        let exec_path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        if !exec_path.is_absolute() {
+            return None;
+        }
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let argv: Vec<String> = cmdline
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .take(256)
+            .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_owned))
+            .collect();
+
+        let mut env = BTreeMap::new();
+        if let Ok(raw_env) = fs::read(format!("/proc/{pid}/environ")) {
+            for entry in raw_env.split(|&b| b == 0).take(1024) {
+                if let Ok(s) = std::str::from_utf8(entry)
+                    && let Some((k, v)) = s.split_once('=')
+                    && !k.is_empty()
+                    && !is_internal_aim_env_key(k)
+                {
+                    env.insert(k.to_owned(), v.to_owned());
+                }
+            }
+        }
+        Some(LiveProcessLaunch {
+            pid,
+            exec_path,
+            argv,
+            env,
+        })
+    }
+
     pub fn inspect_pid_with_ppid(pid: u32) -> Option<(ProcessInfo, u32)> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let (ppid, _pgrp) = parse_linux_stat_ppid_pgrp(&stat)?;
@@ -716,6 +933,45 @@ mod tests {
         assert!(info.path.is_some());
         assert!(info.cwd.is_some());
         assert!(ppid > 0);
+
+        let launch = inspect_process_launch(pid).expect("inspect self launch");
+        assert_eq!(launch.pid, pid);
+        assert!(launch.exec_path.is_absolute());
+        assert!(!launch.argv.is_empty());
+        assert!(launch.env.contains_key("PATH"));
+        assert!(!launch.env.contains_key("ND7_TOKEN"));
+    }
+
+    #[test]
+    fn parse_procargs2_launch_captures_exec_argv_and_env_while_stripping_internal_nd7_keys() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3i32.to_ne_bytes());
+        buf.extend_from_slice(b"/Users/me/.local/share/claude/versions/2.1.351\0\0\0");
+        buf.extend_from_slice(b"claude\0--model\0opus\0");
+        buf.extend_from_slice(b"\0");
+        buf.extend_from_slice(b"CLAUDE_CONFIG_DIR=/Users/me/.claude-p\0");
+        buf.extend_from_slice(b"PATH=/opt/homebrew/bin:/usr/bin\0");
+        buf.extend_from_slice(b"ND7_TOKEN=secret-do-not-copy\0");
+        buf.extend_from_slice(b"ND7_BLOCK=block:old\0");
+        buf.extend_from_slice(b"\0");
+
+        let parsed = parse_procargs2_launch(42, &buf, None).expect("parsed");
+        assert_eq!(parsed.pid, 42);
+        assert_eq!(
+            parsed.exec_path,
+            PathBuf::from("/Users/me/.local/share/claude/versions/2.1.351")
+        );
+        assert_eq!(parsed.argv, vec!["claude", "--model", "opus"]);
+        assert_eq!(
+            parsed.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/Users/me/.claude-p")
+        );
+        assert_eq!(
+            parsed.env.get("PATH").map(String::as_str),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        assert!(!parsed.env.contains_key("ND7_TOKEN"));
+        assert!(!parsed.env.contains_key("ND7_BLOCK"));
     }
 
     #[cfg(target_os = "linux")]
