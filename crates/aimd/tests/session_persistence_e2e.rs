@@ -27,6 +27,8 @@ struct PersistDaemon {
     run_dir: PathBuf,
     state_dir: PathBuf,
     extra_path: Option<PathBuf>,
+    override_path: Option<String>,
+    override_home: bool,
     child: Option<Child>,
 }
 
@@ -50,6 +52,8 @@ impl PersistDaemon {
             run_dir,
             state_dir,
             extra_path: None,
+            override_path: None,
+            override_home: false,
             child: None,
         }
     }
@@ -74,7 +78,12 @@ impl PersistDaemon {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-        if let Some(ref extra) = self.extra_path {
+        if self.override_home {
+            cmd.env("HOME", &self.root);
+        }
+        if let Some(ref forced) = self.override_path {
+            cmd.env("PATH", forced);
+        } else if let Some(ref extra) = self.extra_path {
             let orig = std::env::var("PATH").unwrap_or_default();
             cmd.env("PATH", format!("{}:{orig}", extra.display()));
         }
@@ -528,11 +537,14 @@ fn block_respawn_sandboxes_unsandboxed_pane_and_resumes_active_claude_in_shell_w
     daemon.start(&[]);
     let mut owner = daemon.owner();
 
+    let claude_cfg_dir = daemon.root.join("claude-respawn-cfg");
+    let claude_proj_dir = claude_cfg_dir.join("projects/-test");
+    fs::create_dir_all(&claude_proj_dir).unwrap();
+    fs::write(claude_proj_dir.join("sess-respawn-42.jsonl"), "{}\n").unwrap();
+    let claude_cfg_str = claude_cfg_dir.to_string_lossy().into_owned();
+
     let mut env = BTreeMap::new();
-    env.insert(
-        "CLAUDE_CONFIG_DIR".to_owned(),
-        "/tmp/claude-respawn-cfg".to_owned(),
-    );
+    env.insert("CLAUDE_CONFIG_DIR".to_owned(), claude_cfg_str.clone());
     let created: SessionCreateResult = owner
         .call(
             "session.create",
@@ -609,7 +621,7 @@ fn block_respawn_sandboxes_unsandboxed_pane_and_resumes_active_claude_in_shell_w
     assert!(cap.contains("INITIAL_CLAUDE_STARTED"), "scrollback lost:\n{cap}");
     assert!(flat.contains("--resume sess-respawn-42"), "flat:\n{flat}");
     assert!(
-        flat.contains("cfg=[/tmp/claude-respawn-cfg]"),
+        flat.contains(&format!("cfg=[{claude_cfg_str}]")),
         "safe_env lost:\n{flat}"
     );
     assert!(
@@ -636,4 +648,122 @@ fn block_respawn_sandboxes_unsandboxed_pane_and_resumes_active_claude_in_shell_w
         )
         .expect("block.input after claude exit");
     daemon.wait_capture_contains(created.block_id, "SHELL_STILL_ALIVE_AFTER_CLAUDE");
+}
+
+#[test]
+fn block_respawn_resolves_live_claude_under_bare_launchd_path_and_launches_fresh_on_zero_token_session()
+{
+    let mut daemon = PersistDaemon::new("respawn-zero-token");
+    let work_dir = daemon.root.join("project-zero");
+    let local_bin = daemon.root.join(".local/bin");
+    let empty_claude_cfg = daemon.root.join("empty-claude-cfg");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(empty_claude_cfg.join("projects")).unwrap();
+    let work_dir_str = work_dir
+        .canonicalize()
+        .unwrap_or(work_dir)
+        .to_string_lossy()
+        .into_owned();
+
+    // Place fake `claude` ONLY in `<HOME>/.local/bin/claude` and force `aimd` to run
+    // with bare macOS launchd PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), reproducing GUI `aimd`.
+    let fake_claude = local_bin.join("claude");
+    let marker = daemon.root.join("started-once");
+    fs::write(
+        &fake_claude,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then\n  echo \"ZERO_TOKEN_CLAUDE_RELAUNCHED args=[$*]\"\n  exit 0\nelse\n  touch '{}'\n  echo \"INITIAL_ZERO_TOKEN_CLAUDE\"\n  trap 'exit 0' TERM HUP\n  while true; do sleep 1; done\nfi\n",
+            marker.display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    daemon.override_path = Some(format!(
+        "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+        local_bin.display()
+    ));
+
+    daemon.start(&[]);
+    let mut owner = daemon.owner();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        empty_claude_cfg.to_string_lossy().into_owned(),
+    );
+    let created: SessionCreateResult = owner
+        .call(
+            "session.create",
+            &SessionCreateParams {
+                label: Some("Zero Token".to_owned()),
+                cwd: Some(work_dir_str),
+                argv: None,
+                cols: Some(120),
+                rows: Some(30),
+                no_sandbox: true,
+                sandbox_policy: None,
+                env,
+            },
+        )
+        .expect("session.create");
+
+    // Start the off-PATH `claude` inside the unsandboxed shell.
+    let _: serde_json::Value = owner
+        .call(
+            "block.input",
+            &nd7_proto::methods::BlockInputParams {
+                block: created.block_id,
+                parts: vec![
+                    nd7_proto::methods::InputPart::Paste {
+                        text: fake_claude.to_string_lossy().into_owned(),
+                    },
+                    nd7_proto::methods::InputPart::Key {
+                        key: "Enter".to_owned(),
+                    },
+                ],
+            },
+        )
+        .expect("block.input");
+    daemon.wait_capture_contains(created.block_id, "INITIAL_ZERO_TOKEN_CLAUDE");
+
+    // SessionStart hook reported a session ID, but no `.jsonl` transcript exists on disk yet (0 tokens).
+    let _: serde_json::Value = owner
+        .call(
+            "block.report_status",
+            &BlockReportStatusParams {
+                block: created.block_id,
+                state: AgentAttentionState::Working,
+                agent: Some("claude".to_owned()),
+                agent_session_id: Some("sess-zero-token-99".to_owned()),
+            },
+        )
+        .expect("block.report_status");
+
+    let respawned: nd7_proto::layout::BlockView = owner
+        .call(
+            "block.respawn",
+            &nd7_proto::methods::BlockRespawnParams {
+                block: created.block_id,
+                argv: None,
+                cwd: None,
+                no_sandbox: false,
+                sandboxed: Some(true),
+                sandbox_policy: None,
+                env: BTreeMap::new(),
+            },
+        )
+        .expect("block.respawn");
+
+    #[cfg(target_os = "macos")]
+    assert!(respawned.sandboxed);
+
+    // Must resolve the live foreground `claude` binary under bare launchd PATH
+    // and launch fresh WITHOUT `--resume` since no `.jsonl` transcript exists yet.
+    let cap = daemon.wait_capture_contains(created.block_id, "ZERO_TOKEN_CLAUDE_RELAUNCHED");
+    assert!(
+        !cap.contains("--resume"),
+        "0-token Claude session must not pass --resume when no transcript exists:\n{cap}"
+    );
 }

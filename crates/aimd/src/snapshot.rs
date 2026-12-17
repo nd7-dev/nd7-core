@@ -638,6 +638,111 @@ pub fn resolve_binary_on_absolute_path(name: &str, path_env: Option<&str>) -> Op
     None
 }
 
+/// Maps a normalized agent name to `(cli_binary_name, resume_flag, nd7_core::agent_config::Agent)`.
+fn agent_resume_spec(agent_name: &str) -> Option<(&'static str, &'static str, nd7_core::agent_config::Agent)> {
+    match agent_name.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => Some(("claude", "--resume", nd7_core::agent_config::Agent::Claude)),
+        "codex" => Some(("codex", "resume", nd7_core::agent_config::Agent::Codex)),
+        "gemini" => Some(("gemini", "--resume", nd7_core::agent_config::Agent::Gemini)),
+        "opencode" => Some(("opencode", "--session", nd7_core::agent_config::Agent::OpenCode)),
+        "antigravity" | "agy" => Some(("agy", "--resume", nd7_core::agent_config::Agent::Antigravity)),
+        _ => None,
+    }
+}
+
+/// Resolves a coding agent executable path, checking in priority order:
+/// 1. Verified absolute paths reported by the live foreground process tree (`preferred_paths`)
+///    whose binary matches the agent (so a live `~/.local/bin/claude` always resolves even when
+///    `aimd` was started by `launchd` with a minimal GUI `PATH`).
+/// 2. Absolute directories in `path_env` (`PATH`).
+/// 3. Standard user & Homebrew bin directories under `home` and `/opt/homebrew/bin`, `/usr/local/bin`.
+pub fn resolve_agent_binary(
+    agent_name: &str,
+    path_env: Option<&str>,
+    home: Option<&Path>,
+    preferred_paths: &[&str],
+) -> Option<PathBuf> {
+    let (bin_name, _, expected_agent) = agent_resume_spec(agent_name)?;
+
+    for raw in preferred_paths {
+        let p = Path::new(raw);
+        if !p.is_absolute() || !is_executable_file(p) {
+            continue;
+        }
+        let file_matches = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == bin_name)
+            || nd7_core::agent_config::agent_of(raw) == Some(expected_agent);
+        if file_matches {
+            return Some(p.to_path_buf());
+        }
+    }
+
+    if let Some(found) = resolve_binary_on_absolute_path(bin_name, path_env) {
+        return Some(found);
+    }
+
+    let mut fallback_dirs: Vec<PathBuf> = Vec::with_capacity(10);
+    if let Some(h) = home {
+        for rel in [
+            ".local/bin",
+            ".opencode/bin",
+            ".bun/bin",
+            ".cargo/bin",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".asdf/shims",
+            ".mise/shims",
+        ] {
+            fallback_dirs.push(h.join(rel));
+        }
+    }
+    fallback_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    fallback_dirs.push(PathBuf::from("/usr/local/bin"));
+
+    for dir in fallback_dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(bin_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns `true` if a saved Claude Code transcript (`<session_id>.jsonl`) exists
+/// under `<claude_config_dir>/projects/*/` (honoring `CLAUDE_CONFIG_DIR` in `env`
+/// or the process environment, falling back to `<home>/.claude`).
+pub fn claude_transcript_exists(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    session_id: &str,
+) -> bool {
+    if !is_valid_agent_session_id(session_id) {
+        return false;
+    }
+    let config_dir = env
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|raw| nd7_core::agent_config::expand_tilde(Path::new(raw), home))
+        .unwrap_or_else(|| nd7_core::agent_config::claude_config_dir(home));
+    let projects_dir = config_dir.join("projects");
+    let Ok(entries) = fs::read_dir(&projects_dir) else {
+        return false;
+    };
+    let filename = format!("{session_id}.jsonl");
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(&filename);
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -653,18 +758,23 @@ pub fn build_agent_resume_argv(
     session_id: &str,
     path_env: Option<&str>,
 ) -> Option<Vec<String>> {
+    build_agent_resume_argv_with_home(agent_name, session_id, path_env, None, &[])
+}
+
+/// Like [`build_agent_resume_argv`], also checking verified live foreground paths
+/// and standard user/Homebrew bin directories under `home`.
+pub fn build_agent_resume_argv_with_home(
+    agent_name: &str,
+    session_id: &str,
+    path_env: Option<&str>,
+    home: Option<&Path>,
+    preferred_paths: &[&str],
+) -> Option<Vec<String>> {
     if !is_valid_agent_session_id(session_id) {
         return None;
     }
-    let (bin_name, flag): (&str, &str) = match agent_name.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => ("claude", "--resume"),
-        "codex" => ("codex", "resume"),
-        "gemini" => ("gemini", "--resume"),
-        "opencode" => ("opencode", "--session"),
-        "antigravity" | "agy" => ("agy", "--resume"),
-        _ => return None,
-    };
-    let resolved = resolve_binary_on_absolute_path(bin_name, path_env)?;
+    let (_, flag, _) = agent_resume_spec(agent_name)?;
+    let resolved = resolve_agent_binary(agent_name, path_env, home, preferred_paths)?;
     Some(vec![
         resolved.to_string_lossy().into_owned(),
         flag.to_owned(),
@@ -672,34 +782,88 @@ pub fn build_agent_resume_argv(
     ])
 }
 
-/// Wraps a coding agent resume command inside an interactive login shell
-/// fallback (`/bin/sh -c '"$@"; exec "$0" -l' <login_shell> <bin> <args...>`)
-/// so panes that originally started as a plain shell immediately resume the
-/// agent under the new confinement and drop cleanly back into the user's login
-/// shell at the same `cwd` when the agent exits.
+/// Returns `true` when `shell` is a POSIX-compatible shell that supports
+/// `<shell> -l -c '<script>' <shell> <args...>` cleanly.
+fn is_posix_login_shell(shell: &Path) -> bool {
+    matches!(
+        shell.file_name().and_then(|n| n.to_str()),
+        Some("zsh" | "bash" | "sh" | "dash" | "ksh" | "mksh")
+    )
+}
+
+/// Wraps a coding agent resume command inside the user's login shell so:
+/// 1. The agent inherits the user's login-shell `PATH` and profile (even when
+///    `aimd` was started by `launchd` with a bare `/usr/bin:/bin` `PATH`).
+/// 2. For Claude Code, if `<session_id>.jsonl` does not exist on disk yet (a
+///    brand-new 0-token session toggled into the sandbox before the first turn),
+///    it launches a fresh sandboxed `claude` session instead of failing with
+///    `No conversation found with session ID`.
+/// 3. When the agent exits, `exec "$0" -l` drops cleanly into an interactive
+///    login shell at the same `cwd`.
 ///
-/// Zero shell interpolation is used: `<login_shell>`, `<bin>`, and every agent
-/// argument are passed as literal `execve` `argv` slots (`$0` and `"$@"`).
+/// Zero shell interpolation is used: `<login_shell>`, `<bin>`, `<session_id>`,
+/// and every agent argument are passed as literal `execve` `argv` slots.
 pub fn build_shell_wrapped_agent_resume_argv(
     agent_name: &str,
     session_id: &str,
     path_env: Option<&str>,
     home: &Path,
     nd7_bin: &Path,
+    preferred_paths: &[&str],
 ) -> Option<Vec<String>> {
-    let resume = build_agent_resume_argv(agent_name, session_id, path_env)?;
-    let bin = resume.first()?.clone();
-    let user_args = &resume[1..];
-    let final_args = match nd7_core::agent_config::agent_of(&bin) {
-        Some(agent) => nd7_core::agent_config::apply_agent_args(agent, home, nd7_bin, user_args),
-        None => user_args.to_vec(),
-    };
+    if !is_valid_agent_session_id(session_id) {
+        return None;
+    }
+    let (_, flag, agent_kind) = agent_resume_spec(agent_name)?;
+    let resolved = resolve_agent_binary(agent_name, path_env, Some(home), preferred_paths)?;
+    let bin = resolved.to_string_lossy().into_owned();
     let shell = nd7_core::session::login_shell().ok()?;
+    let shell_str = shell.to_string_lossy().into_owned();
+
+    let (runner, runner_flags): (String, &[&str]) = if is_posix_login_shell(&shell) {
+        (shell_str.clone(), &["-l", "-c"])
+    } else {
+        ("/bin/sh".to_owned(), &["-c"])
+    };
+
+    if agent_kind == nd7_core::agent_config::Agent::Claude {
+        // Apply `nd7` Claude args (hooks/settings) without duplicating `--resume`,
+        // then check at runtime whether `<session_id>.jsonl` exists under
+        // `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/` so both active
+        // conversations (`--resume`) and fresh 0-token sessions launch cleanly.
+        let extra_args = nd7_core::agent_config::apply_agent_args(agent_kind, home, nd7_bin, &[]);
+        const CLAUDE_WRAPPER: &str = concat!(
+            r#"[ -n "$ZSH_VERSION" ] && setopt nullglob; "#,
+            r#"_nd7_b="$1"; _nd7_s="$2"; shift 2; "#,
+            r#"_nd7_d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"; "#,
+            r#"_nd7_found=0; "#,
+            r#"for _nd7_p in "$_nd7_d"/*/"$_nd7_s.jsonl"; do [ -f "$_nd7_p" ] && _nd7_found=1 && break; done; "#,
+            r#"if [ "$_nd7_found" = 1 ]; then "$_nd7_b" --resume "$_nd7_s" "$@"; else "$_nd7_b" "$@"; fi; "#,
+            r#"exec "$0" -l"#,
+        );
+        let mut wrapped = Vec::with_capacity(6 + extra_args.len());
+        wrapped.push(runner);
+        for f in runner_flags {
+            wrapped.push((*f).to_owned());
+        }
+        wrapped.push(CLAUDE_WRAPPER.to_owned());
+        wrapped.push(shell_str);
+        wrapped.push(bin);
+        wrapped.push(session_id.to_owned());
+        wrapped.extend(extra_args);
+        return Some(wrapped);
+    }
+
+    let user_args = [flag.to_owned(), session_id.to_owned()];
+    let final_args =
+        nd7_core::agent_config::apply_agent_args(agent_kind, home, nd7_bin, &user_args);
     let mut wrapped = Vec::with_capacity(5 + final_args.len());
-    wrapped.push("/bin/sh".to_owned());
-    wrapped.push("-c".to_owned());
+    wrapped.push(runner);
+    for f in runner_flags {
+        wrapped.push((*f).to_owned());
+    }
     wrapped.push("\"$@\"; exec \"$0\" -l".to_owned());
-    wrapped.push(shell.to_string_lossy().into_owned());
+    wrapped.push(shell_str);
     wrapped.push(bin);
     wrapped.extend(final_args);
     Some(wrapped)
@@ -974,14 +1138,111 @@ mod tests {
             Some(&path_env),
             &bin_dir,
             &bin_dir.join("nd7"),
+            &[],
         )
         .unwrap();
-        assert_eq!(wrapped[0], "/bin/sh");
-        assert_eq!(wrapped[1], "-c");
-        assert_eq!(wrapped[2], "\"$@\"; exec \"$0\" -l");
-        assert!(wrapped[4].ends_with("/claude"));
-        assert!(wrapped.iter().any(|a| a == "--resume"));
+        assert!(wrapped.iter().any(|a| a == "-c"));
+        assert!(wrapped.iter().any(|a| a.ends_with("/claude")));
         assert!(wrapped.iter().any(|a| a == "sess-uuid-99"));
+
+        let codex_path = bin_dir.join("codex");
+        fs::write(&codex_path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let codex_wrapped = build_shell_wrapped_agent_resume_argv(
+            "codex",
+            "sess-codex-1",
+            Some(&path_env),
+            &bin_dir,
+            &bin_dir.join("nd7"),
+            &[],
+        )
+        .unwrap();
+        assert!(codex_wrapped.iter().any(|a| a == "\"$@\"; exec \"$0\" -l"));
+        assert!(codex_wrapped.iter().any(|a| a == "resume"));
+        assert!(codex_wrapped.iter().any(|a| a == "sess-codex-1"));
         let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[test]
+    fn resolve_agent_binary_finds_home_local_bin_and_preferred_live_path_under_bare_launchd_path() {
+        let fake_home = temp_dir("launchd-home");
+        let local_bin = fake_home.join(".local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        let claude_bin = local_bin.join("claude");
+        fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Bare macOS launchd PATH has no ~/.local/bin.
+        let bare_path = "/usr/bin:/bin:/usr/sbin:/sbin";
+        let resolved =
+            resolve_agent_binary("claude", Some(bare_path), Some(&fake_home), &[]).unwrap();
+        assert_eq!(resolved, claude_bin);
+
+        // Preferred live foreground executable path takes precedence over fallback dirs.
+        let custom_dir = temp_dir("live-claude");
+        let live_claude = custom_dir.join("claude");
+        fs::write(&live_claude, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&live_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        let live_str = live_claude.to_string_lossy().into_owned();
+        let preferred = resolve_agent_binary(
+            "claude",
+            Some(bare_path),
+            Some(&fake_home),
+            &[live_str.as_str()],
+        )
+        .unwrap();
+        assert_eq!(preferred, live_claude);
+
+        // Non-matching binary in preferred_paths (e.g. /bin/sh) must be ignored.
+        let ignored = resolve_agent_binary(
+            "claude",
+            Some(bare_path),
+            Some(&fake_home),
+            &["/bin/sh"],
+        )
+        .unwrap();
+        assert_eq!(ignored, claude_bin);
+
+        let _ = fs::remove_dir_all(&fake_home);
+        let _ = fs::remove_dir_all(&custom_dir);
+    }
+
+    #[test]
+    fn claude_transcript_exists_detects_saved_jsonl_and_handles_zero_token_sessions() {
+        let fake_home = temp_dir("claude-transcripts");
+        let project_dir = fake_home.join(".claude/projects/-Users-test-repo");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join("saved-uuid-1.jsonl"), "{}\n").unwrap();
+
+        let empty_env = BTreeMap::new();
+        assert!(claude_transcript_exists(
+            &fake_home,
+            &empty_env,
+            "saved-uuid-1"
+        ));
+        assert!(!claude_transcript_exists(
+            &fake_home,
+            &empty_env,
+            "fresh-zero-token-uuid"
+        ));
+
+        // Honors CLAUDE_CONFIG_DIR override in env.
+        let alt_cfg = fake_home.join(".claude-alt");
+        let alt_proj = alt_cfg.join("projects/-Users-test-repo");
+        fs::create_dir_all(&alt_proj).unwrap();
+        fs::write(alt_proj.join("alt-uuid-2.jsonl"), "{}\n").unwrap();
+        let mut alt_env = BTreeMap::new();
+        alt_env.insert(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            alt_cfg.to_string_lossy().into_owned(),
+        );
+        assert!(claude_transcript_exists(&fake_home, &alt_env, "alt-uuid-2"));
+        assert!(!claude_transcript_exists(
+            &fake_home,
+            &alt_env,
+            "saved-uuid-1"
+        ));
+
+        let _ = fs::remove_dir_all(&fake_home);
     }
 }

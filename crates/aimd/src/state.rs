@@ -49,8 +49,9 @@ use crate::{
     remote::{RemoteHub, quic::QuicServerManager},
     snapshot::{
         PersistedBlock, PersistedSession, PersistedState, PersistedWindow, RestorePolicy,
-        SNAPSHOT_SCHEMA_VERSION, SaveStats, SnapshotStore, build_agent_resume_argv,
-        build_shell_wrapped_agent_resume_argv, filter_safe_env, sanitize_persisted_state,
+        SNAPSHOT_SCHEMA_VERSION, SaveStats, SnapshotStore, build_agent_resume_argv_with_home,
+        build_shell_wrapped_agent_resume_argv, claude_transcript_exists, filter_safe_env,
+        resolve_agent_binary, sanitize_persisted_state,
     },
     tree,
 };
@@ -988,7 +989,13 @@ impl ServerState {
                     let resume_argv = if policy.restore_agents {
                         pb.agent_name.as_deref().and_then(|agent| {
                             pb.agent_session_id.as_deref().and_then(|asid| {
-                                build_agent_resume_argv(agent, asid, path_env.as_deref())
+                                build_agent_resume_argv_with_home(
+                                    agent,
+                                    asid,
+                                    path_env.as_deref(),
+                                    Some(&self.home),
+                                    &[],
+                                )
                             })
                         })
                     } else {
@@ -3002,47 +3009,128 @@ impl ServerState {
             None => !prev_sandboxed && principal == Principal::Owner,
         };
 
+        // Preserve safe environment variables (e.g. CLAUDE_CONFIG_DIR, CODEX_HOME)
+        // across respawn while letting explicit `params.env` override them.
+        let mut merged_env = prev_safe_env;
+        merged_env.extend(params.env);
+        let safe_env = filter_safe_env(&merged_env);
+
+        // Collect live executable paths from the foreground process tree so
+        // agent binaries installed outside launchd's minimal PATH (such as
+        // `~/.local/bin/claude`) resolve reliably on respawn.
+        let mut live_exec_paths: Vec<String> = Vec::new();
+        if let Some(ref fg) = fg_snap.foreground {
+            if let Some(ref p) = fg.invoked_path {
+                live_exec_paths.push(p.clone());
+            }
+            if let Some(ref p) = fg.script {
+                live_exec_paths.push(p.clone());
+            }
+            if let Some(ref p) = fg.path {
+                live_exec_paths.push(p.clone());
+            }
+        }
+        for anc in &fg_snap.ancestors {
+            if let Some(ref p) = anc.invoked_path {
+                live_exec_paths.push(p.clone());
+            }
+            if let Some(ref p) = anc.script {
+                live_exec_paths.push(p.clone());
+            }
+            if let Some(ref p) = anc.path {
+                live_exec_paths.push(p.clone());
+            }
+        }
+        let live_exec_refs: Vec<&str> = live_exec_paths.iter().map(String::as_str).collect();
+
         // Auto-resume an actively running coding agent (Claude, Codex, Gemini,
         // OpenCode, Antigravity) when no explicit `argv` was passed and a valid
         // `agent_session_id` has been recorded for this block.
         let path_env = std::env::var("PATH").ok();
+        let can_resume_agent = params.argv.is_none()
+            && prev_agent_name
+                .as_deref()
+                .zip(prev_agent_session_id.as_deref())
+                .is_some_and(|(agent, _)| {
+                    is_agent_active_for_resume(agent, &prev_argv, &fg_snap)
+                        && resolve_agent_binary(
+                            agent,
+                            path_env.as_deref(),
+                            Some(&self.home),
+                            &live_exec_refs,
+                        )
+                        .is_some()
+                });
+
+        // When resuming an active coding agent, cleanly stop the old process
+        // BEFORE checking transcripts / spawning `--resume` so the old agent
+        // flushes its transcript to disk and never races with the resumed process.
+        let mut terminated_old_before_spawn = false;
+        if can_resume_agent {
+            prev_runtime.suppress_exit_notifications();
+            remove_pid_marker(&self.run_dir, prev_runtime.pid());
+            prev_runtime.terminate_with_grace(std::time::Duration::from_millis(1500));
+            terminated_old_before_spawn = true;
+        }
+
         let mut resumed_agent = false;
         let mut raw_argv_override: Option<Vec<String>> = None;
         let argv: Option<Vec<String>> = if let Some(explicit_argv) = params.argv {
             Some(explicit_argv)
-        } else if let (Some(agent), Some(asid)) = (
-            prev_agent_name.as_deref(),
-            prev_agent_session_id.as_deref(),
-        ) {
-            if is_agent_active_for_resume(agent, &prev_argv, &fg_snap) {
-                let candidate = if prev_argv.is_empty() {
-                    // Pane started as a plain shell where the user ran the agent:
-                    // wrap `<agent> --resume <id>` inside an interactive login
-                    // shell so exiting the agent drops back to a sandboxed shell.
-                    let wrapped = build_shell_wrapped_agent_resume_argv(
+        } else if can_resume_agent
+            && let (Some(agent), Some(asid)) = (
+                prev_agent_name.as_deref(),
+                prev_agent_session_id.as_deref(),
+            )
+        {
+            let candidate = if prev_argv.is_empty() {
+                // Pane started as a plain shell where the user ran the agent:
+                // wrap `<agent> --resume <id>` (with fresh-session fallback for
+                // 0-token Claude panes) inside the user's login shell so exiting
+                // the agent drops back to a sandboxed shell.
+                let wrapped = build_shell_wrapped_agent_resume_argv(
+                    agent,
+                    asid,
+                    path_env.as_deref(),
+                    &self.home,
+                    &self.nd7_bin,
+                    &live_exec_refs,
+                );
+                if wrapped.is_some() {
+                    raw_argv_override = Some(Vec::new());
+                }
+                wrapped
+            } else {
+                let is_claude = matches!(
+                    agent.trim().to_ascii_lowercase().as_str(),
+                    "claude" | "claude-code"
+                );
+                let direct = if is_claude && !claude_transcript_exists(&self.home, &merged_env, asid)
+                {
+                    resolve_agent_binary(
+                        agent,
+                        path_env.as_deref(),
+                        Some(&self.home),
+                        &live_exec_refs,
+                    )
+                    .map(|p| vec![p.to_string_lossy().into_owned()])
+                } else {
+                    build_agent_resume_argv_with_home(
                         agent,
                         asid,
                         path_env.as_deref(),
-                        &self.home,
-                        &self.nd7_bin,
-                    );
-                    if wrapped.is_some() {
-                        raw_argv_override = Some(Vec::new());
-                    }
-                    wrapped
-                } else {
-                    let direct = build_agent_resume_argv(agent, asid, path_env.as_deref());
-                    if direct.is_some() {
-                        raw_argv_override = Some(prev_argv.clone());
-                    }
-                    direct
+                        Some(&self.home),
+                        &live_exec_refs,
+                    )
                 };
-                if let Some(resume_argv) = candidate {
-                    resumed_agent = true;
-                    Some(resume_argv)
-                } else {
-                    (!prev_argv.is_empty()).then_some(prev_argv)
+                if direct.is_some() {
+                    raw_argv_override = Some(prev_argv.clone());
                 }
+                direct
+            };
+            if let Some(resume_argv) = candidate {
+                resumed_agent = true;
+                Some(resume_argv)
             } else {
                 (!prev_argv.is_empty()).then_some(prev_argv)
             }
@@ -3067,23 +3155,6 @@ impl ServerState {
         };
         let saved_policy = effective_policy.clone();
         let explicit_no_sandbox = principal == Principal::Owner && effective_no_sandbox;
-
-        // Preserve safe environment variables (e.g. CLAUDE_CONFIG_DIR, CODEX_HOME)
-        // across respawn while letting explicit `params.env` override them.
-        let mut merged_env = prev_safe_env;
-        merged_env.extend(params.env);
-        let safe_env = filter_safe_env(&merged_env);
-
-        // When resuming an active coding agent, cleanly stop the old process
-        // BEFORE spawning `--resume` so the old agent flushes its transcript to
-        // disk and never races with the resumed process.
-        let mut terminated_old_before_spawn = false;
-        if resumed_agent {
-            prev_runtime.suppress_exit_notifications();
-            remove_pid_marker(&self.run_dir, prev_runtime.pid());
-            prev_runtime.terminate_with_grace(std::time::Duration::from_millis(1500));
-            terminated_old_before_spawn = true;
-        }
 
         let new_rt = self.spawn_block_runtime(SpawnOpts {
             block_id: params.block,
