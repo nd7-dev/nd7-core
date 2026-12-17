@@ -1695,6 +1695,22 @@ private struct SandboxSettingsPane: View {
                 .labelsHidden()
                 .frame(width: 175)
             }
+            Divider().opacity(0.25)
+            Toggle(
+                isOn: Binding(
+                    get: { settings.sandboxConfig.promptOnUnsandboxedAgent },
+                    set: { settings.sandboxConfig.promptOnUnsandboxedAgent = $0 }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Offer to sandbox coding agents")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Show a compact banner when an unsandboxed pane starts Claude, Codex, OpenCode, Gemini, or Antigravity.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
         }
 
         SettingsCard(title: "Per-Agent Sandbox Defaults") {
