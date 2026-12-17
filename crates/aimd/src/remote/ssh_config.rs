@@ -4,18 +4,23 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
-    io::{self, Write},
-    net::{IpAddr, Ipv6Addr},
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+
+const SSH_G_TIMEOUT: Duration = Duration::from_secs(3);
+const SSH_G_MAX_STDOUT_BYTES: usize = 64 * 1024;
 
 /// Persisted remote host entry in `~/.config/aim/hosts.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,9 +57,24 @@ pub struct ResolvedSshTarget {
     pub has_proxy: bool,
 }
 
-/// Validates an SSH target string (`host`, `user@host`, `ssh://user@host:22`, etc.)
-/// to strictly block OpenSSH option-injection (`-oProxyCommand=...`) and control chars.
-pub fn validate_ssh_target(raw: &str) -> Result<String, String> {
+fn is_safe_ssh_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+fn parse_nonzero_port(port_str: &str, raw: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid SSH target `{raw}`: invalid port `{port_str}`"));
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| format!("invalid SSH target `{raw}`: port `{port_str}` out of range"))?;
+    if port == 0 {
+        return Err(format!("invalid SSH target `{raw}`: port must be 1..=65535"));
+    }
+    Ok(port)
+}
+
+fn parse_ssh_target_parts(raw: &str) -> Result<(Option<String>, String, Option<u16>), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("SSH target must not be empty".to_owned());
@@ -62,34 +82,117 @@ pub fn validate_ssh_target(raw: &str) -> Result<String, String> {
     if trimmed.len() > 256 {
         return Err("SSH target exceeds 256 bytes".to_owned());
     }
-    if trimmed.starts_with('-') {
+    if trimmed.bytes().any(|b| b < 0x21 || b == 0x7f) {
         return Err(format!(
-            "invalid SSH target `{trimmed}`: must not start with '-'"
+            "invalid SSH target `{trimmed}`: contains whitespace or control characters"
         ));
     }
-    if trimmed.bytes().any(|b| {
-        b < 0x21
-            || b == 0x7f
-            || matches!(b, b';' | b'|' | b'&' | b'$' | b'`' | b'\'' | b'"' | b'\\')
-    }) {
-        return Err(format!(
-            "invalid SSH target `{trimmed}`: contains whitespace, control, or shell metacharacters"
-        ));
-    }
-    // Strip optional `ssh://` scheme into `user@host` or `host` (if no port/path).
-    let normalized = if let Some(rest) = trimmed.strip_prefix("ssh://") {
+
+    let (had_scheme, rest) = if let Some(rest) = trimmed.strip_prefix("ssh://") {
         let rest = rest.trim_end_matches('/');
-        if rest.is_empty() || rest.starts_with('-') || rest.contains('/') {
+        if rest.is_empty() || rest.contains('/') {
             return Err(format!("invalid ssh:// target `{trimmed}`"));
         }
-        rest.to_owned()
+        (true, rest)
     } else {
-        trimmed.to_owned()
+        if trimmed.contains("://") || trimmed.contains('/') {
+            return Err(format!(
+                "invalid SSH target `{trimmed}`: unsupported scheme or path"
+            ));
+        }
+        (false, trimmed)
     };
-    if normalized.starts_with('-') {
-        return Err(format!(
-            "invalid SSH target `{trimmed}`: must not start with '-'"
-        ));
+
+    let (user_opt, host_port) = match rest.split_once('@') {
+        Some((user, hp)) => {
+            if user.is_empty()
+                || user.starts_with('-')
+                || !user.bytes().all(is_safe_ssh_token_byte)
+            {
+                return Err(format!(
+                    "invalid SSH target `{trimmed}`: invalid username `{user}`"
+                ));
+            }
+            (Some(user.to_owned()), hp)
+        }
+        None => (None, rest),
+    };
+
+    if host_port.is_empty() {
+        return Err(format!("invalid SSH target `{trimmed}`: missing host"));
+    }
+
+    let (host, port_opt) = if host_port.starts_with('[') {
+        let Some(close) = host_port.find(']') else {
+            return Err(format!(
+                "invalid SSH target `{trimmed}`: unclosed IPv6 bracket"
+            ));
+        };
+        let inner = &host_port[1..close];
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return Err(format!(
+                "invalid SSH target `{trimmed}`: invalid IPv6 address"
+            ));
+        }
+        let after = &host_port[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            Some(parse_nonzero_port(port_str, trimmed)?)
+        } else {
+            return Err(format!(
+                "invalid SSH target `{trimmed}`: invalid suffix after IPv6 address"
+            ));
+        };
+        (host_port[..=close].to_owned(), port)
+    } else {
+        if host_port.contains('[') || host_port.contains(']') {
+            return Err(format!(
+                "invalid SSH target `{trimmed}`: misplaced IPv6 bracket"
+            ));
+        }
+        if !had_scheme && host_port.parse::<Ipv6Addr>().is_ok() {
+            (host_port.to_owned(), None)
+        } else {
+            let (host_str, port) = match host_port.split_once(':') {
+                Some((h, port_str)) => (h, Some(parse_nonzero_port(port_str, trimmed)?)),
+                None => (host_port, None),
+            };
+            if host_str.is_empty() || host_str.starts_with('-') || host_str.starts_with('.') {
+                return Err(format!(
+                    "invalid SSH target `{trimmed}`: invalid host `{host_str}`"
+                ));
+            }
+            if host_str.parse::<Ipv4Addr>().is_err()
+                && !host_str.bytes().all(is_safe_ssh_token_byte)
+            {
+                return Err(format!(
+                    "invalid SSH target `{trimmed}`: host `{host_str}` contains disallowed characters"
+                ));
+            }
+            (host_str.to_owned(), port)
+        }
+    };
+
+    Ok((user_opt, host, port_opt))
+}
+
+/// Validates an SSH target string (`[ssh://][user@]host[:port]`) structurally to
+/// strictly block OpenSSH option-injection (`-oProxyCommand=...`, `user@-o...`),
+/// shell/`%` metacharacters, and control chars. Preserves `ssh://` when `:port`
+/// is present so `ssh -G` and `ssh` honor the explicit port.
+pub fn validate_ssh_target(raw: &str) -> Result<String, String> {
+    let (user_opt, host, port_opt) = parse_ssh_target_parts(raw)?;
+    let user_prefix = match user_opt {
+        Some(u) => format!("{u}@"),
+        None => String::new(),
+    };
+    let normalized = match port_opt {
+        Some(port) => format!("ssh://{user_prefix}{host}:{port}"),
+        None => format!("{user_prefix}{host}"),
+    };
+    if normalized.len() > 256 {
+        return Err("SSH target exceeds 256 bytes".to_owned());
     }
     Ok(normalized)
 }
@@ -206,10 +309,20 @@ pub fn build_remote_aimd_command(aimd_subcommand_args: &str) -> String {
     )
 }
 
-/// Resolves effective SSH hostname, port, user, and proxy configuration via
-/// local `ssh -G -- <target>` (no network I/O).
-pub fn resolve_ssh_config(target: &str) -> ResolvedSshTarget {
-    let fallback = ResolvedSshTarget {
+fn fallback_resolved_target(target: &str) -> ResolvedSshTarget {
+    if let Ok((user, host, port)) = parse_ssh_target_parts(target) {
+        let hostname = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
+        return ResolvedSshTarget {
+            hostname,
+            port,
+            user,
+            has_proxy: false,
+        };
+    }
+    ResolvedSshTarget {
         hostname: target
             .rsplit_once('@')
             .map(|(_, h)| h)
@@ -218,21 +331,127 @@ pub fn resolve_ssh_config(target: &str) -> ResolvedSshTarget {
         port: None,
         user: target.rsplit_once('@').map(|(u, _)| u.to_owned()),
         has_proxy: false,
-    };
+    }
+}
+
+/// Resolves effective SSH hostname, port, user, and proxy configuration via
+/// local `ssh -G -- <target>` (no network I/O), enforcing a 3-second timeout so
+/// a hanging `Match exec` in `~/.ssh/config` never wedges a thread permanently.
+pub fn resolve_ssh_config(target: &str) -> ResolvedSshTarget {
+    let fallback = fallback_resolved_target(target);
 
     let Ok(clean) = validate_ssh_target(target) else {
         return fallback;
     };
 
-    let output = Command::new("ssh").args(["-G", "--", &clean]).output();
-    let Ok(out) = output else {
+    let Ok(mut child) = Command::new("ssh")
+        .args(["-G", "--", &clean])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
         return fallback;
     };
-    if !out.status.success() {
+
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = stdout_pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(SSH_G_MAX_STDOUT_BYTES as u64).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + SSH_G_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let Some(status) = status else {
+        return fallback;
+    };
+    if !status.success() {
         return fallback;
     }
 
-    parse_ssh_g_output(&String::from_utf8_lossy(&out.stdout), fallback)
+    let stdout_bytes = reader_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    parse_ssh_g_output(&String::from_utf8_lossy(&stdout_bytes), fallback)
+}
+
+/// Async version of [`resolve_ssh_config`] using `tokio::process::Command` with
+/// `kill_on_drop(true)` and a 3-second timeout so hanging `Match exec` blocks
+/// are terminated immediately without wedging a blocking thread pool worker.
+pub async fn resolve_ssh_config_async(target: &str) -> ResolvedSshTarget {
+    let fallback = fallback_resolved_target(target);
+
+    let Ok(clean) = validate_ssh_target(target) else {
+        return fallback;
+    };
+
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.args(["-G", "--", &clean])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return fallback;
+    };
+
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return fallback;
+    };
+
+    let run = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout_pipe.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < SSH_G_MAX_STDOUT_BYTES {
+                        let take = n.min(SSH_G_MAX_STDOUT_BYTES - buf.len());
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        let status = child.wait().await?;
+        Ok::<_, io::Error>((status, buf))
+    };
+
+    match tokio::time::timeout(SSH_G_TIMEOUT, run).await {
+        Ok(Ok((status, stdout_bytes))) if status.success() => {
+            parse_ssh_g_output(&String::from_utf8_lossy(&stdout_bytes), fallback)
+        }
+        Ok(Ok(_)) | Ok(Err(_)) => fallback,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            fallback
+        }
+    }
 }
 
 /// Pure parser for `ssh -G` output (unit-testable without spawning `ssh`).
@@ -439,10 +658,16 @@ mod tests {
     #[test]
     fn rejects_ssh_option_injection_and_metacharacters() {
         assert!(validate_ssh_target("-oProxyCommand=id").is_err());
+        assert!(validate_ssh_target("user@-oProxyCommand=id").is_err());
+        assert!(validate_ssh_target("-user@gpu1").is_err());
         assert!(validate_ssh_target("ssh://-oEvil").is_err());
         assert!(validate_ssh_target("host;rm -rf /").is_err());
         assert!(validate_ssh_target("host\nid").is_err());
         assert!(validate_ssh_target("host $(id)").is_err());
+        assert!(validate_ssh_target("host%h").is_err());
+        assert!(validate_ssh_target("host<a").is_err());
+        assert!(validate_ssh_target("host:0").is_err());
+        assert!(validate_ssh_target("host:65536").is_err());
         assert!(validate_ssh_target("").is_err());
 
         assert_eq!(validate_ssh_target("gpu1").unwrap(), "gpu1");
@@ -453,6 +678,18 @@ mod tests {
         assert_eq!(
             validate_ssh_target("ssh://alice@gpu1.internal").unwrap(),
             "alice@gpu1.internal"
+        );
+        assert_eq!(
+            validate_ssh_target("ssh://alice@gpu1.internal:2222").unwrap(),
+            "ssh://alice@gpu1.internal:2222"
+        );
+        assert_eq!(
+            validate_ssh_target("alice@gpu1.internal:2222").unwrap(),
+            "ssh://alice@gpu1.internal:2222"
+        );
+        assert_eq!(
+            validate_ssh_target("ssh://[2001:db8::1]:2222").unwrap(),
+            "ssh://[2001:db8::1]:2222"
         );
     }
 

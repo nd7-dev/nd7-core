@@ -111,8 +111,10 @@ public enum AimHostsConfig {
         return .success(trimmed)
     }
 
-    /// Validates an SSH target string (`host`, `user@host`, `ssh://user@host`, etc.),
-    /// blocking OpenSSH option-injection (`-oProxyCommand=...`), control chars, and shell metacharacters.
+    /// Validates an SSH target string (`[ssh://][user@]host[:port]`) structurally to
+    /// strictly block OpenSSH option-injection (`-oProxyCommand=...`, `user@-o...`),
+    /// shell/`%` metacharacters, and control chars. Preserves `ssh://` when `:port`
+    /// is present so `ssh -G` and `ssh` honor the explicit port.
     /// Matches `validate_ssh_target` in `crates/aimd/src/remote/ssh_config.rs`.
     public static func validateSSHTarget(_ raw: String) -> Result<String, AimHostValidationError> {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -123,45 +125,157 @@ public enum AimHostsConfig {
         if bytes.count > 256 {
             return .failure(AimHostValidationError("SSH target exceeds 256 bytes"))
         }
-        if trimmed.hasPrefix("-") {
-            return .failure(
-                AimHostValidationError("invalid SSH target `\(trimmed)`: must not start with '-'")
-            )
-        }
-        let forbidden: Set<UInt8> = [
-            UInt8(ascii: ";"),
-            UInt8(ascii: "|"),
-            UInt8(ascii: "&"),
-            UInt8(ascii: "$"),
-            UInt8(ascii: "`"),
-            UInt8(ascii: "'"),
-            UInt8(ascii: "\""),
-            UInt8(ascii: "\\"),
-        ]
-        if bytes.contains(where: { $0 < 0x21 || $0 == 0x7F || forbidden.contains($0) }) {
+        if bytes.contains(where: { $0 < 0x21 || $0 == 0x7F }) {
             return .failure(
                 AimHostValidationError(
-                    "invalid SSH target `\(trimmed)`: contains whitespace, control, or shell metacharacters"
+                    "invalid SSH target `\(trimmed)`: contains whitespace or control characters"
                 )
             )
         }
-        let normalized: String
-        if trimmed.hasPrefix("ssh://") {
-            var rest = String(trimmed.dropFirst("ssh://".count))
-            while rest.hasSuffix("/") {
-                rest.removeLast()
+
+        let isSafeTokenByte: (UInt8) -> Bool = { b in
+            (b >= 0x30 && b <= 0x39) // 0-9
+                || (b >= 0x41 && b <= 0x5A) // A-Z
+                || (b >= 0x61 && b <= 0x7A) // a-z
+                || b == 0x2E // '.'
+                || b == 0x5F // '_'
+                || b == 0x2D // '-'
+        }
+
+        let parseNonZeroPort: (String) -> Result<UInt16, AimHostValidationError> = { portStr in
+            let pBytes = Array(portStr.utf8)
+            guard !pBytes.isEmpty,
+                  pBytes.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let port = UInt16(portStr),
+                  port > 0
+            else {
+                return .failure(
+                    AimHostValidationError("invalid SSH target `\(trimmed)`: invalid port `\(portStr)`")
+                )
             }
-            if rest.isEmpty || rest.hasPrefix("-") || rest.contains("/") {
+            return .success(port)
+        }
+
+        let hadScheme: Bool
+        let rest: String
+        if trimmed.hasPrefix("ssh://") {
+            var r = String(trimmed.dropFirst("ssh://".count))
+            while r.hasSuffix("/") {
+                r.removeLast()
+            }
+            if r.isEmpty || r.contains("/") {
                 return .failure(AimHostValidationError("invalid ssh:// target `\(trimmed)`"))
             }
-            normalized = rest
+            hadScheme = true
+            rest = r
         } else {
-            normalized = trimmed
+            if trimmed.contains("://") || trimmed.contains("/") {
+                return .failure(
+                    AimHostValidationError("invalid SSH target `\(trimmed)`: unsupported scheme or path")
+                )
+            }
+            hadScheme = false
+            rest = trimmed
         }
-        if normalized.hasPrefix("-") {
-            return .failure(
-                AimHostValidationError("invalid SSH target `\(trimmed)`: must not start with '-'")
-            )
+
+        let userOpt: String?
+        let hostPort: String
+        if let atIdx = rest.firstIndex(of: "@") {
+            let user = String(rest[..<atIdx])
+            let hp = String(rest[rest.index(after: atIdx)...])
+            let uBytes = Array(user.utf8)
+            if uBytes.isEmpty || user.hasPrefix("-") || !uBytes.allSatisfy(isSafeTokenByte) {
+                return .failure(
+                    AimHostValidationError("invalid SSH target `\(trimmed)`: invalid username `\(user)`")
+                )
+            }
+            userOpt = user
+            hostPort = hp
+        } else {
+            userOpt = nil
+            hostPort = rest
+        }
+
+        if hostPort.isEmpty {
+            return .failure(AimHostValidationError("invalid SSH target `\(trimmed)`: missing host"))
+        }
+
+        let host: String
+        let portOpt: UInt16?
+        if hostPort.hasPrefix("[") {
+            guard let closeIdx = hostPort.firstIndex(of: "]") else {
+                return .failure(
+                    AimHostValidationError("invalid SSH target `\(trimmed)`: unclosed IPv6 bracket")
+                )
+            }
+            let inner = String(hostPort[hostPort.index(after: hostPort.startIndex)..<closeIdx])
+            guard isValidIPv6(inner) else {
+                return .failure(
+                    AimHostValidationError("invalid SSH target `\(trimmed)`: invalid IPv6 address")
+                )
+            }
+            let after = String(hostPort[hostPort.index(after: closeIdx)...])
+            if after.isEmpty {
+                portOpt = nil
+            } else if after.hasPrefix(":") {
+                switch parseNonZeroPort(String(after.dropFirst())) {
+                case .success(let p): portOpt = p
+                case .failure(let err): return .failure(err)
+                }
+            } else {
+                return .failure(
+                    AimHostValidationError("invalid SSH target `\(trimmed)`: invalid suffix after IPv6 address")
+                )
+            }
+            host = String(hostPort[...closeIdx])
+        } else {
+            if hostPort.contains("[") || hostPort.contains("]") {
+                return .failure(
+                    AimHostValidationError("invalid SSH target `\(trimmed)`: misplaced IPv6 bracket")
+                )
+            }
+            if !hadScheme && isValidIPv6(hostPort) {
+                host = hostPort
+                portOpt = nil
+            } else {
+                let hostStr: String
+                if let colonIdx = hostPort.firstIndex(of: ":") {
+                    hostStr = String(hostPort[..<colonIdx])
+                    let portStr = String(hostPort[hostPort.index(after: colonIdx)...])
+                    switch parseNonZeroPort(portStr) {
+                    case .success(let p): portOpt = p
+                    case .failure(let err): return .failure(err)
+                    }
+                } else {
+                    hostStr = hostPort
+                    portOpt = nil
+                }
+                let hBytes = Array(hostStr.utf8)
+                if hBytes.isEmpty || hostStr.hasPrefix("-") || hostStr.hasPrefix(".") {
+                    return .failure(
+                        AimHostValidationError("invalid SSH target `\(trimmed)`: invalid host `\(hostStr)`")
+                    )
+                }
+                if !isValidIPv4(hostStr) && !hBytes.allSatisfy(isSafeTokenByte) {
+                    return .failure(
+                        AimHostValidationError(
+                            "invalid SSH target `\(trimmed)`: host `\(hostStr)` contains disallowed characters"
+                        )
+                    )
+                }
+                host = hostStr
+            }
+        }
+
+        let userPrefix = userOpt.map { "\($0)@" } ?? ""
+        let normalized: String
+        if let port = portOpt {
+            normalized = "ssh://\(userPrefix)\(host):\(port)"
+        } else {
+            normalized = "\(userPrefix)\(host)"
+        }
+        if normalized.utf8.count > 256 {
+            return .failure(AimHostValidationError("SSH target exceeds 256 bytes"))
         }
         return .success(normalized)
     }

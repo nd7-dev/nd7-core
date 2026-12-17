@@ -7,12 +7,41 @@ use std::{
 };
 
 use nd7_proto::{PROTOCOL_VERSION, methods::RemoteIssueTicketResult};
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+};
 
 use super::ssh_config::{ResolvedSshTarget, build_remote_aimd_command, validate_ssh_target};
 
 /// Single-line sentinel emitted by `aimd remote-accept` on stdout.
 pub const AIM_BOOTSTRAP_PREFIX: &str = "AIM_BOOTSTRAP_V1 ";
+/// Maximum bytes captured from stdout or stderr of one-shot `ssh` bootstrap.
+const MAX_BOOTSTRAP_STREAM_BYTES: usize = 64 * 1024;
+/// Maximum number of untrusted `ticket.remote_addrs` entries considered.
+pub const MAX_TICKET_REMOTE_ADDRS: usize = 16;
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Reads up to `limit` bytes from `reader`, then drains any remaining bytes to EOF
+/// without allocating further so the child process never receives `SIGPIPE`.
+async fn read_bounded_and_drain<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if captured.len() < limit {
+            let take = n.min(limit - captured.len());
+            captured.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(captured)
+}
 
 /// Runs a hardened one-shot `ssh -T` command executing `aimd remote-accept` on
 /// `ssh_target` and parses the returned QUIC bootstrap ticket.
@@ -45,16 +74,48 @@ pub async fn run_ssh_bootstrap(
     .stderr(Stdio::piped())
     .kill_on_drop(true);
 
-    let output = tokio::time::timeout(Duration::from_secs(12), cmd.output())
-        .await
-        .map_err(|_| format!("SSH bootstrap timed out for {target}"))?
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("failed to spawn ssh for {target}: {e}"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing ssh bootstrap stdout".to_owned())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "missing ssh bootstrap stderr".to_owned())?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let io_and_wait = async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_bounded_and_drain(stdout_pipe, MAX_BOOTSTRAP_STREAM_BYTES),
+            read_bounded_and_drain(stderr_pipe, MAX_BOOTSTRAP_STREAM_BYTES),
+            child.wait()
+        );
+        let status = status_res?;
+        Ok::<_, std::io::Error>((
+            out_res.unwrap_or_default(),
+            err_res.unwrap_or_default(),
+            status,
+        ))
+    };
 
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
+    let (stdout_bytes, stderr_bytes, status) =
+        match tokio::time::timeout(Duration::from_secs(12), io_and_wait).await {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(e)) => return Err(format!("SSH bootstrap wait failed for {target}: {e}")),
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(format!("SSH bootstrap timed out for {target}"));
+            }
+        };
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+
+    if !status.success() {
+        let code = status.code().unwrap_or(-1);
         let detail = stderr.trim();
         return Err(format!(
             "SSH bootstrap failed for {target} (exit {code}){}",
@@ -111,9 +172,40 @@ pub fn parse_bootstrap_stdout(stdout: &str) -> Result<RemoteIssueTicketResult, S
 /// 2. Public unicast IPs & Tailscale/CGNAT (`100.64.0.0/10`) from DNS + `remote_addrs`
 /// 3. Remaining DNS-resolved IPs of `ssh -G`'s `hostname`
 /// 4. Private LAN IPs (`192.168/10/172.16-31`) — with `172.17-31` Docker ranges last.
+///
+/// Rejects loopback, multicast, and broadcast addresses supplied via untrusted
+/// `ticket.remote_addrs` and caps `ticket.remote_addrs` to [`MAX_TICKET_REMOTE_ADDRS`].
 pub fn resolve_udp_candidates(
     resolved_ssh: &ResolvedSshTarget,
     explicit_quic_host: Option<&str>,
+    ticket: &RemoteIssueTicketResult,
+) -> Vec<SocketAddr> {
+    let explicit_ips = explicit_quic_host
+        .filter(|h| !h.trim().is_empty())
+        .map(resolve_host_ips)
+        .unwrap_or_default();
+    let ssh_ips = resolve_host_ips(&resolved_ssh.hostname);
+    build_udp_candidates(&explicit_ips, &ssh_ips, ticket)
+}
+
+/// Async version of [`resolve_udp_candidates`] that executes DNS lookups off
+/// Tokio worker threads via `tokio::net::lookup_host`.
+pub async fn resolve_udp_candidates_async(
+    resolved_ssh: &ResolvedSshTarget,
+    explicit_quic_host: Option<&str>,
+    ticket: &RemoteIssueTicketResult,
+) -> Vec<SocketAddr> {
+    let explicit_ips = match explicit_quic_host.filter(|h| !h.trim().is_empty()) {
+        Some(host) => resolve_host_ips_async(host).await,
+        None => Vec::new(),
+    };
+    let ssh_ips = resolve_host_ips_async(&resolved_ssh.hostname).await;
+    build_udp_candidates(&explicit_ips, &ssh_ips, ticket)
+}
+
+fn build_udp_candidates(
+    explicit_ips: &[IpAddr],
+    ssh_ips: &[IpAddr],
     ticket: &RemoteIssueTicketResult,
 ) -> Vec<SocketAddr> {
     let port = ticket.quic_port;
@@ -122,8 +214,13 @@ pub fn resolve_udp_candidates(
     let mut lan: Vec<SocketAddr> = Vec::new();
     let mut container_bridge: Vec<SocketAddr> = Vec::new();
 
-    let mut classify = |ip: IpAddr, is_explicit: bool| {
-        if ip.is_unspecified() || is_link_local(ip) {
+    let mut classify = |ip: IpAddr, is_explicit: bool, allow_loopback: bool| {
+        if ip.is_unspecified()
+            || is_link_local(ip)
+            || ip.is_multicast()
+            || is_ipv4_broadcast(ip)
+            || (!allow_loopback && ip.is_loopback())
+        {
             return;
         }
         let addr = SocketAddr::new(ip, port);
@@ -154,19 +251,17 @@ pub fn resolve_udp_candidates(
         }
     };
 
-    if let Some(host) = explicit_quic_host.filter(|h| !h.trim().is_empty()) {
-        for ip in resolve_host_ips(host) {
-            classify(ip, true);
-        }
+    for &ip in explicit_ips {
+        classify(ip, true, true);
     }
 
-    for ip in resolve_host_ips(&resolved_ssh.hostname) {
-        classify(ip, false);
+    for &ip in ssh_ips {
+        classify(ip, false, true);
     }
 
-    for raw in &ticket.remote_addrs {
+    for raw in ticket.remote_addrs.iter().take(MAX_TICKET_REMOTE_ADDRS) {
         if let Ok(ip) = raw.parse::<IpAddr>() {
-            classify(ip, false);
+            classify(ip, false, false);
         }
     }
 
@@ -178,6 +273,10 @@ pub fn resolve_udp_candidates(
     out.extend(lan);
     out.extend(container_bridge);
     out
+}
+
+fn is_ipv4_broadcast(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
 }
 
 fn is_tailscale_cgnat(v4: std::net::Ipv4Addr) -> bool {
@@ -193,12 +292,32 @@ fn resolve_host_ips(host: &str) -> Vec<IpAddr> {
     let Ok(iter) = (trimmed, 0u16).to_socket_addrs() else {
         return Vec::new();
     };
+    sort_v4_then_v6(iter.map(|sa| sa.ip()))
+}
+
+async fn resolve_host_ips_async(host: &str) -> Vec<IpAddr> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return vec![ip];
+    }
+    let lookup = tokio::time::timeout(
+        DNS_LOOKUP_TIMEOUT,
+        tokio::net::lookup_host((trimmed, 0u16)),
+    )
+    .await;
+    let Ok(Ok(iter)) = lookup else {
+        return Vec::new();
+    };
+    sort_v4_then_v6(iter.map(|sa| sa.ip()))
+}
+
+fn sort_v4_then_v6(iter: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
-    for sa in iter {
-        match sa.ip() {
-            IpAddr::V4(ip) => v4.push(IpAddr::V4(ip)),
-            IpAddr::V6(ip) => v6.push(IpAddr::V6(ip)),
+    for ip in iter {
+        match ip {
+            IpAddr::V4(_) => v4.push(ip),
+            IpAddr::V6(_) => v6.push(ip),
         }
     }
     v4.extend(v6);

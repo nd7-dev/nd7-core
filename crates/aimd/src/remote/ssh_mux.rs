@@ -37,8 +37,30 @@ use super::ssh_config::{build_remote_aimd_command, validate_ssh_target};
 /// Allows the client to skip any stray shell profile/MOTD lines safely.
 pub const AIMUX_PREAMBLE: &[u8] = b"AIMUX01\n";
 const MAX_PREAMBLE_SKIP_BYTES: usize = 64 * 1024;
+const MAX_STDERR_CAPTURE_BYTES: usize = 8 * 1024;
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MUX_PING_INTERVAL: Duration = Duration::from_secs(2);
 const MUX_PING_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
 
 /// Combines an independent `AsyncRead` and `AsyncWrite` (such as child `stdout` + `stdin`)
 /// into one bidirectional `tokio::io::AsyncRead + AsyncWrite` stream.
@@ -89,6 +111,7 @@ pub struct SshMuxTransport {
     rtt_ms: Arc<AtomicU32>,
     driver_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     watchdog_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    stderr_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     child: tokio::sync::Mutex<Option<Child>>,
 }
 
@@ -134,15 +157,45 @@ impl SshMuxTransport {
             .take()
             .ok_or_else(|| "missing ssh stdout".to_owned())?;
         let stderr = child.stderr.take();
-
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(err_r) = stderr {
-                let mut limited = err_r.take(8192);
-                let _ = limited.read_to_end(&mut buf).await;
+        let stderr_capture = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stderr_capture_bg = Arc::clone(&stderr_capture);
+        let mut stderr_guard = AbortOnDrop::new(tokio::spawn(async move {
+            if let Some(mut err_r) = stderr {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match err_r.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut cap = stderr_capture_bg
+                                .lock()
+                                .expect("stderr capture lock poisoned");
+                            if cap.len() < MAX_STDERR_CAPTURE_BYTES {
+                                let remaining = MAX_STDERR_CAPTURE_BYTES - cap.len();
+                                cap.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
             }
-            String::from_utf8_lossy(&buf).trim().to_owned()
-        });
+        }));
+
+        let collect_stderr = |stderr_guard: &mut AbortOnDrop,
+                              stderr_capture: &Arc<std::sync::Mutex<Vec<u8>>>| {
+            let handle = stderr_guard.take();
+            let capture = Arc::clone(stderr_capture);
+            async move {
+                if let Some(mut h) = handle {
+                    if tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut h)
+                        .await
+                        .is_err()
+                    {
+                        h.abort();
+                    }
+                }
+                let bytes = capture.lock().expect("stderr capture lock poisoned").clone();
+                String::from_utf8_lossy(&bytes).trim().to_owned()
+            }
+        };
 
         let preamble_res =
             tokio::time::timeout(Duration::from_secs(10), read_until_preamble(&mut stdout)).await;
@@ -150,7 +203,8 @@ impl SshMuxTransport {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 let _ = child.kill().await;
-                let stderr_msg = stderr_task.await.unwrap_or_default();
+                let _ = child.wait().await;
+                let stderr_msg = collect_stderr(&mut stderr_guard, &stderr_capture).await;
                 let detail = if stderr_msg.is_empty() {
                     e.to_string()
                 } else {
@@ -160,7 +214,8 @@ impl SshMuxTransport {
             }
             Err(_) => {
                 let _ = child.kill().await;
-                let stderr_msg = stderr_task.await.unwrap_or_default();
+                let _ = child.wait().await;
+                let stderr_msg = collect_stderr(&mut stderr_guard, &stderr_capture).await;
                 let detail = if stderr_msg.is_empty() {
                     "timed out waiting for aimd remote-stdio preamble".to_owned()
                 } else {
@@ -171,13 +226,25 @@ impl SshMuxTransport {
         }
 
         let io = DuplexIo::new(stdout, stdin);
-        let transport = Self::from_io(io, Some(child), true);
+        let transport = Self::from_io_inner(io, Some(child), stderr_guard.take(), true);
         Ok(transport)
     }
 
     /// Wraps any bidirectional `AsyncRead + AsyncWrite` in a `yamux` client transport.
     /// Used both by [`Self::connect_ssh`] and by local chaos/unit tests.
     pub fn from_io<S>(io: S, child: Option<Child>, enable_watchdog: bool) -> Arc<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::from_io_inner(io, child, None, enable_watchdog)
+    }
+
+    fn from_io_inner<S>(
+        io: S,
+        child: Option<Child>,
+        stderr_handle: Option<tokio::task::JoinHandle<()>>,
+        enable_watchdog: bool,
+    ) -> Arc<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -229,6 +296,13 @@ impl SshMuxTransport {
                                 let _ = reply_tx.send(Ok(stream));
                                 made_progress = true;
                             }
+                            Poll::Ready(Err(yamux::ConnectionError::TooManyStreams)) => {
+                                let _ = reply_tx.send(Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "SSH mux stream limit reached (TooManyStreams)",
+                                )));
+                                made_progress = true;
+                            }
                             Poll::Ready(Err(e)) => {
                                 let _ = reply_tx.send(Err(io::Error::other(e.to_string())));
                                 return Poll::Ready(());
@@ -262,6 +336,7 @@ impl SshMuxTransport {
             rtt_ms,
             driver_handle: tokio::sync::Mutex::new(Some(driver_handle)),
             watchdog_handle: tokio::sync::Mutex::new(None),
+            stderr_handle: tokio::sync::Mutex::new(stderr_handle),
             child: tokio::sync::Mutex::new(child),
         });
 
@@ -364,11 +439,21 @@ impl SshMuxTransport {
 
     pub async fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Some(wd) = self.watchdog_handle.lock().await.take() {
+        let cur_task = tokio::task::try_id();
+        if let Some(wd) = self.watchdog_handle.lock().await.take()
+            && cur_task != Some(wd.id())
+        {
             wd.abort();
         }
-        if let Some(driver) = self.driver_handle.lock().await.take() {
+        if let Some(driver) = self.driver_handle.lock().await.take()
+            && cur_task != Some(driver.id())
+        {
             driver.abort();
+        }
+        if let Some(stderr_h) = self.stderr_handle.lock().await.take()
+            && cur_task != Some(stderr_h.id())
+        {
+            stderr_h.abort();
         }
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;

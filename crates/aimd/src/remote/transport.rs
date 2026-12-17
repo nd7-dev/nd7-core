@@ -14,9 +14,9 @@ use nd7_proto::methods::{HostTransportKind, RemoteIssueTicketResult};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
-    bootstrap::{resolve_udp_candidates, run_ssh_bootstrap},
+    bootstrap::{resolve_udp_candidates_async, run_ssh_bootstrap},
     quic::{CachedResumeCredential, QuicTransport},
-    ssh_config::resolve_ssh_config,
+    ssh_config::resolve_ssh_config_async,
     ssh_mux::SshMuxTransport,
 };
 
@@ -169,10 +169,7 @@ pub async fn connect_smart(
     udp_blocked_hint: bool,
     client_key: &SigningKey,
 ) -> Result<ConnectOutcome, String> {
-    let target_owned = ssh_target.to_owned();
-    let resolved = tokio::task::spawn_blocking(move || resolve_ssh_config(&target_owned))
-        .await
-        .map_err(|e| format!("ssh -G join error: {e}"))?;
+    let resolved = resolve_ssh_config_async(ssh_target).await;
 
     // Fast-path 1: Tier-2 Zero-SSH QUIC Resume using cached 24h in-memory credential!
     // Even if SSH uses ProxyJump, direct QUIC (e.g. Tailscale/public IP) bypasses the
@@ -219,7 +216,7 @@ pub async fn connect_smart(
         }
     };
 
-    let candidates = resolve_udp_candidates(&resolved, quic_host, &ticket);
+    let candidates = resolve_udp_candidates_async(&resolved, quic_host, &ticket).await;
     if candidates.is_empty() {
         let mux = SshMuxTransport::connect_ssh(ssh_target).await?;
         return Ok(ConnectOutcome {

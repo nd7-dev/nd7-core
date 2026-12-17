@@ -41,12 +41,12 @@ use tokio::{
 };
 
 use self::{
-    bootstrap::{resolve_udp_candidates, run_ssh_bootstrap},
+    bootstrap::{resolve_udp_candidates_async, run_ssh_bootstrap},
     quic::CachedResumeCredential,
     shadow::{ShadowHostState, now_epoch_ms},
     ssh_config::{
         HostConfigEntry, default_hosts_config_path, discover_ssh_config_hosts, load_hosts_config,
-        normalize_request_host, resolve_ssh_config, save_hosts_config, validate_host_alias,
+        normalize_request_host, resolve_ssh_config_async, save_hosts_config, validate_host_alias,
         validate_quic_host, validate_ssh_target, with_hosts_config_lock,
     },
     ssh_mux::SshMuxTransport,
@@ -607,10 +607,7 @@ impl RemoteHub {
         };
 
         let mut checks = Vec::new();
-        let target_c = ssh_target.clone();
-        let resolved = tokio::task::spawn_blocking(move || resolve_ssh_config(&target_c))
-            .await
-            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let resolved = resolve_ssh_config_async(&ssh_target).await;
 
         checks.push(HostDoctorCheck {
             name: "ssh_config".into(),
@@ -663,7 +660,8 @@ impl RemoteHub {
                     });
                 }
 
-                let candidates = resolve_udp_candidates(&resolved, quic_host.as_deref(), &ticket);
+                let candidates =
+                    resolve_udp_candidates_async(&resolved, quic_host.as_deref(), &ticket).await;
                 let start = Instant::now();
                 match race_quic_bootstrap(
                     &candidates,
