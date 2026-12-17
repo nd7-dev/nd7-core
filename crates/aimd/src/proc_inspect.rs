@@ -158,8 +158,9 @@ fn parse_procargs2_launch(
     })
 }
 
-/// Snapshot of a block's live foreground process and intermediate ancestors
-/// between `foreground` and the block's root process (exclusive).
+/// Snapshot of a block's live foreground process and ancestors up to and
+/// including the block's root process (so root coding agents keep their
+/// identity even while child MCP servers or subprocesses are at the leaf).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForegroundSnapshot {
     pub generation: u64,
@@ -200,7 +201,7 @@ impl Default for ProcPollContext {
 }
 
 /// Inspects the live foreground process group of `master_fd` and walks its
-/// ancestors up to (but excluding) `root_pid`.
+/// ancestors up to and including `root_pid`.
 pub fn inspect_foreground(
     master_fd: RawFd,
     root_pid: u32,
@@ -379,14 +380,18 @@ mod macos {
         if fg_pid != root_pid {
             let mut visited = vec![fg_pid];
             for _ in 0..16 {
-                if cur_ppid <= 1 || cur_ppid == root_pid || visited.contains(&cur_ppid) {
+                if cur_ppid <= 1 || visited.contains(&cur_ppid) {
                     break;
                 }
+                let reached_root = cur_ppid == root_pid;
                 visited.push(cur_ppid);
                 let Some((info, next_ppid)) = inspect_pid_with_ppid(cur_ppid) else {
                     break;
                 };
                 ancestors.push(info);
+                if reached_root {
+                    break;
+                }
                 cur_ppid = next_ppid;
             }
         }
@@ -740,14 +745,18 @@ mod linux {
         if fg_pid != root_pid {
             let mut visited = vec![fg_pid];
             for _ in 0..16 {
-                if cur_ppid <= 1 || cur_ppid == root_pid || visited.contains(&cur_ppid) {
+                if cur_ppid <= 1 || visited.contains(&cur_ppid) {
                     break;
                 }
+                let reached_root = cur_ppid == root_pid;
                 visited.push(cur_ppid);
                 let Some((info, next_ppid)) = inspect_pid_with_ppid(cur_ppid) else {
                     break;
                 };
                 ancestors.push(info);
+                if reached_root {
+                    break;
+                }
                 cur_ppid = next_ppid;
             }
         }
