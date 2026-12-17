@@ -3336,6 +3336,7 @@ impl ServerState {
         };
 
         if !terminated_old_before_spawn || old_rt.runtime_gen() != prev_runtime.runtime_gen() {
+            old_rt.suppress_exit_notifications();
             remove_pid_marker(&self.run_dir, old_rt.pid());
             old_rt.terminate();
         }

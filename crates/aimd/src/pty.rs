@@ -1168,7 +1168,9 @@ fn pty_reader_loop(
             exited: true,
             exit_code: code,
         });
-        if let Some(cb) = on_exit.take() {
+        if !suppress_exit.load(Ordering::Acquire)
+            && let Some(cb) = on_exit.take()
+        {
             cb(block_id, code);
         }
     }
@@ -1597,5 +1599,54 @@ mod tests {
         client.feed(&viewport_raw);
         let client_text = client.format_text(true, false);
         assert!(client_text.contains("[04999]"));
+    }
+
+    #[test]
+    fn suppress_exit_notifications_never_invokes_on_exit_even_on_eof_before_waitpid() {
+        let on_exit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dir = std::env::temp_dir().join(format!("aimd-pty-suppress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..10u64 {
+            let calls = Arc::clone(&on_exit_calls);
+            let spec = SpawnSpec {
+                block_id: BlockId::new_v7(),
+                runtime_gen: i + 1,
+                argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                raw_argv_override: None,
+                cwd: dir.clone(),
+                cols: 80,
+                rows: 24,
+                sandboxed: false,
+                sandbox_policy: SandboxPolicyOverrides::default(),
+                home: dir.clone(),
+                env: BTreeMap::new(),
+                token: format!("tok-{i}"),
+                state_dir: dir.clone(),
+                owner_sock: dir.join("owner.sock"),
+                block_sock: dir.join("aimd.sock"),
+                run_dir: dir.clone(),
+                nd7_bin: dir.join("nd7"),
+                nd7_exec_bin: None,
+                initial_vt: None,
+            };
+            let rt = BlockRuntime::spawn(
+                spec,
+                Box::new(move |_bid, _code| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }),
+                Box::new(|_bid, _state, _agent| {}),
+            )
+            .expect("spawn sleep");
+            rt.suppress_exit_notifications();
+            rt.terminate_with_grace(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            on_exit_calls.load(Ordering::SeqCst),
+            0,
+            "suppressed runtime termination must never emit on_exit"
+        );
     }
 }
