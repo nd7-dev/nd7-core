@@ -772,6 +772,8 @@ struct Nd7dIntegrationTests {
         #expect(parts.first == resourcesBin.standardizedFileURL.path)
         #expect(!parts.contains(macOSDir.standardizedFileURL.path))
         #expect(parts.contains("/usr/local/bin"))
+        #expect(parts.contains("/opt/homebrew/bin"))
+        #expect(parts.contains(where: { $0.hasSuffix("/.local/bin") }))
     }
 
     @Test func liveDaemonRestartPreservesSessionsAndReattachesDataStreams() async throws {

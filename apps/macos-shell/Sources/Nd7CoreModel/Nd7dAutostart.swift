@@ -133,6 +133,22 @@ public enum Nd7dLocator {
         if !parts.contains(preferredDir) {
             parts.insert(preferredDir, at: 0)
         }
+        // macOS GUI apps inherit a minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`)
+        // from launchd, omitting `~/.local/bin`, Homebrew, and user agent bins.
+        // Append standard absolute tool directories when missing so `aimd` can
+        // resolve user-installed CLIs (`claude`, `codex`, `gemini`, `opencode`, `agy`).
+        let home = passwdHomeDirectory()
+        let standardDirs = [
+            "\(home)/.local/bin",
+            "\(home)/.opencode/bin",
+            "\(home)/.bun/bin",
+            "\(home)/.cargo/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+        for dir in standardDirs where !parts.contains(dir) {
+            parts.append(dir)
+        }
         return parts.joined(separator: ":")
     }
 
