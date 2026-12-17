@@ -79,6 +79,10 @@ where
             }
         };
 
+    // Keep the host marked active so the ad-hoc idle reaper never tears down
+    // the transport while this spliced terminal pane stream is open.
+    let _active_stream_guard = hub.acquire_active_stream_guard(&host).await;
+
     let mut tracked_seq = Some(initial_ack.snapshot_seq);
 
     // 2. Forward the `data.attach` ack and initial snapshot/delta to the local client.

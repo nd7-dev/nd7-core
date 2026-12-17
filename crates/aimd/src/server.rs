@@ -618,12 +618,14 @@ where
                                 .forward_session_attach(&host, req.id, params, out_tx.clone())
                                 .await
                             {
-                                Ok((resp, handle)) => {
-                                    if send_json(&out_tx, &resp).await.is_err() {
-                                        handle.abort();
+                                Ok(maybe_handle) => {
+                                    if out_tx.is_closed() {
+                                        if let Some(handle) = maybe_handle {
+                                            handle.abort();
+                                        }
                                         break;
                                     }
-                                    event_task = Some(handle);
+                                    event_task = maybe_handle;
                                 }
                                 Err(err) => {
                                     let _ = send_json(&out_tx, &Response::err(req.id, err)).await;

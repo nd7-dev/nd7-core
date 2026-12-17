@@ -24,7 +24,8 @@ use std::{
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use nd7_proto::{
     PROTOCOL_VERSION,
-    methods::{RemoteIssueTicketResult, RemoteRevokeAllResult},
+    control::{MAX_CONTROL_FRAME_BYTES, Request, Response},
+    methods::{EmptyParams, RemoteIssueTicketResult, RemoteRevokeAllResult},
 };
 use quinn::{
     ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig,
@@ -1182,6 +1183,54 @@ impl QuicTransport {
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
         Ok(QuicBiStream::new(recv, send))
+    }
+
+    /// Sends a lightweight `server.version` RPC over a fresh QUIC bidi stream to
+    /// verify end-to-end reachability (e.g. after RFC 9000 socket migration).
+    pub async fn ping_once(&self) -> io::Result<u32> {
+        if self.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "QUIC transport is closed",
+            ));
+        }
+        let start = Instant::now();
+        let mut stream = self.open_stream().await?;
+        let req = Request {
+            id: 1,
+            method: "server.version".to_owned(),
+            params: serde_json::to_value(EmptyParams {}).unwrap_or_default(),
+            token: None,
+            host: None,
+        };
+        let bytes = serde_json::to_vec(&req).map_err(io::Error::other)?;
+        let header = (bytes.len() as u32).to_be_bytes();
+        stream.write_all(&header).await?;
+        stream.write_all(&bytes).await?;
+        stream.flush().await?;
+
+        let mut resp_len = [0u8; 4];
+        stream.read_exact(&mut resp_len).await?;
+        let len = u32::from_be_bytes(resp_len) as usize;
+        if len > MAX_CONTROL_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized QUIC ping response",
+            ));
+        }
+        let mut resp_buf = Vec::with_capacity(len.min(64 * 1024));
+        if len > 0 {
+            stream.take(len as u64).read_to_end(&mut resp_buf).await?;
+            if resp_buf.len() != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated QUIC ping response",
+                ));
+            }
+        }
+        let _resp: Response = serde_json::from_slice(&resp_buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
     }
 
     /// **Tier-1 RFC 9000 Connection Migration:** rebinds the local UDP socket to

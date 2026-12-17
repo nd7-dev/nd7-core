@@ -14,7 +14,10 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -57,6 +60,42 @@ use self::{
 };
 
 const AD_HOC_IDLE_REAP: Duration = Duration::from_secs(30 * 60);
+const MAX_SKIPPED_RPC_FRAMES: usize = 256;
+const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const SHADOW_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FRAME_INITIAL_RESERVE: usize = 64 * 1024;
+
+/// RAII guard tracking an active long-lived stream (`data.attach`, `session.attach`,
+/// or `file.upload`) so idle reaping never tears down a host with open panes/streams.
+pub struct ActiveStreamGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Returns `true` for read-only / idempotent RPC methods that may safely be retried
+/// after writing to a remote stream if the transport drops before a reply arrives.
+pub fn is_idempotent_rpc_method(method: &str) -> bool {
+    matches!(
+        method,
+        "server.version"
+            | "help.all"
+            | "help.method"
+            | "session.list"
+            | "session.view"
+            | "block.get"
+            | "block.capture"
+            | "block.list"
+            | "window.list"
+            | "window.get"
+            | "host.list"
+            | "host.sessions"
+            | "host.doctor"
+    )
+}
 
 struct HostRecord {
     shadow: ShadowHostState,
@@ -64,6 +103,9 @@ struct HostRecord {
     resume_cred: Option<CachedResumeCredential>,
     udp_blocked_hint: bool,
     last_activity: Instant,
+    generation: u64,
+    connect_lock: Arc<Mutex<()>>,
+    active_streams: Arc<AtomicUsize>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     reconnect_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -76,9 +118,23 @@ impl HostRecord {
             resume_cred: None,
             udp_blocked_hint: false,
             last_activity: Instant::now(),
+            generation: 0,
+            connect_lock: Arc::new(Mutex::new(())),
+            active_streams: Arc::new(AtomicUsize::new(0)),
             event_task: None,
             reconnect_task: None,
         }
+    }
+
+    fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn has_active_reconnect(&self) -> bool {
+        self.reconnect_task
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
     }
 }
 
@@ -90,6 +146,7 @@ pub struct RemoteHub {
     client_key: SigningKey,
     hosts: RwLock<BTreeMap<String, Arc<Mutex<HostRecord>>>>,
     wake_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    reaper_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl RemoteHub {
@@ -121,21 +178,25 @@ impl RemoteHub {
             client_key: SigningKey::generate(&mut OsRng),
             hosts: RwLock::new(initial),
             wake_task: Mutex::new(None),
+            reaper_task: Mutex::new(None),
         })
     }
 
     /// Starts background sleep/wake + network-interface monitoring and triggers
     /// autoconnect for hosts with `autoconnect = true`.
     pub fn start_background_tasks(self: &Arc<Self>) {
-        let hub_wake = Arc::clone(self);
+        let hub_wake = Arc::downgrade(self);
         let wake_handle = spawn_network_wake_watcher(move |_reason| {
-            let hub = Arc::clone(&hub_wake);
-            tokio::spawn(async move {
-                hub.handle_network_or_wake_event().await;
-            });
+            if let Some(hub) = hub_wake.upgrade() {
+                tokio::spawn(async move {
+                    hub.handle_network_or_wake_event().await;
+                });
+            }
         });
         if let Ok(mut guard) = self.wake_task.try_lock() {
-            *guard = Some(wake_handle);
+            if let Some(old) = guard.replace(wake_handle) {
+                old.abort();
+            }
         }
 
         // Autoconnect configured hosts asynchronously.
@@ -159,14 +220,22 @@ impl RemoteHub {
             }
         });
 
-        // Periodic idle reaper for ad-hoc hosts with 0 recent activity.
-        let hub_reap = Arc::clone(self);
-        tokio::spawn(async move {
+        // Periodic idle reaper for ad-hoc hosts with 0 active streams and 0 recent activity.
+        let weak_reap = Arc::downgrade(self);
+        let reaper_handle = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(hub_reap) = weak_reap.upgrade() else {
+                    break;
+                };
                 hub_reap.reap_idle_ad_hoc().await;
             }
         });
+        if let Ok(mut guard) = self.reaper_task.try_lock() {
+            if let Some(old) = guard.replace(reaper_handle) {
+                old.abort();
+            }
+        }
     }
 
     /// Stops all remote transports and background tasks cleanly on daemon shutdown.
@@ -174,9 +243,13 @@ impl RemoteHub {
         if let Some(h) = self.wake_task.lock().await.take() {
             h.abort();
         }
+        if let Some(h) = self.reaper_task.lock().await.take() {
+            h.abort();
+        }
         let recs: Vec<Arc<Mutex<HostRecord>>> = self.hosts.read().await.values().cloned().collect();
         for rec in recs {
             let mut g = rec.lock().await;
+            g.bump_generation();
             if let Some(h) = g.event_task.take() {
                 h.abort();
             }
@@ -189,6 +262,20 @@ impl RemoteHub {
             g.shadow.state = HostConnectionState::Disconnected;
             g.shadow.transport = HostTransportKind::None;
         }
+    }
+
+    /// Acquires an RAII guard marking an active stream on `raw_host`, preventing
+    /// the ad-hoc idle reaper from tearing down the host while the stream is open.
+    pub async fn acquire_active_stream_guard(&self, raw_host: &str) -> Option<ActiveStreamGuard> {
+        let key = normalize_request_host(raw_host).unwrap_or_else(|_| raw_host.to_owned());
+        let rec = self.hosts.read().await.get(&key).cloned()?;
+        let counter = {
+            let mut g = rec.lock().await;
+            g.last_activity = Instant::now();
+            Arc::clone(&g.active_streams)
+        };
+        counter.fetch_add(1, Ordering::AcqRel);
+        Some(ActiveStreamGuard(counter))
     }
 
     pub fn client_signing_key(&self) -> &SigningKey {
@@ -204,8 +291,22 @@ impl RemoteHub {
         transport: RemoteTransport,
         resume_cred: Option<CachedResumeCredential>,
     ) -> Result<HostStatusView, RpcError> {
-        let rec = self.ensure_host_record(name, false).await?;
-        self.install_connected_transport(&rec, name, transport, resume_cred)
+        self.attach_direct_transport_with_mode(name, transport, resume_cred, false)
+            .await
+    }
+
+    /// Like [`Self::attach_direct_transport`], allowing tests to mark the host record
+    /// as `ad_hoc` (for idle-reaper testing).
+    pub async fn attach_direct_transport_with_mode(
+        self: &Arc<Self>,
+        name: &str,
+        transport: RemoteTransport,
+        resume_cred: Option<CachedResumeCredential>,
+        ad_hoc: bool,
+    ) -> Result<HostStatusView, RpcError> {
+        let rec = self.ensure_host_record(name, ad_hoc).await?;
+        let canonical = rec.lock().await.shadow.name.clone();
+        self.install_connected_transport(&rec, &canonical, transport, resume_cred)
             .await;
         Ok(rec.lock().await.shadow.to_status_view())
     }
@@ -220,8 +321,13 @@ impl RemoteHub {
         };
         let mut g = rec.lock().await;
         if let Some(t) = g.transport.take() {
+            g.bump_generation();
             t.close().await;
-            g.shadow.state = HostConnectionState::Reconnecting;
+            g.shadow.state = if g.has_active_reconnect() {
+                HostConnectionState::Reconnecting
+            } else {
+                HostConnectionState::Disconnected
+            };
             g.shadow.transport = HostTransportKind::None;
             return true;
         }
@@ -277,18 +383,30 @@ impl RemoteHub {
                         g.shadow.rtt_ms = Some(rtt);
                     }
                     if closed && g.shadow.state == HostConnectionState::Connected {
-                        g.shadow.state = HostConnectionState::Reconnecting;
+                        g.shadow.state = if g.has_active_reconnect() {
+                            HostConnectionState::Reconnecting
+                        } else {
+                            HostConnectionState::Disconnected
+                        };
                     }
                 }
                 out_map.insert(name.clone(), g.shadow.to_status_view());
             }
         }
-        let ignored_ssh_hosts = load_hosts_config(&self.config_path)
-            .map(|c| c.ignored_ssh_hosts)
-            .unwrap_or_default();
+        let config_path = self.config_path.clone();
+        let home = self.home.clone();
+        let (ignored_ssh_hosts, discovered_aliases) = tokio::task::spawn_blocking(move || {
+            let ignored = load_hosts_config(&config_path)
+                .map(|c| c.ignored_ssh_hosts)
+                .unwrap_or_default();
+            let discovered = discover_ssh_config_hosts(&home);
+            (ignored, discovered)
+        })
+        .await
+        .unwrap_or_default();
         // Merge read-only `~/.ssh/config` discovered aliases not yet in `hosts.toml`
         // and not explicitly hidden by the user.
-        for alias in discover_ssh_config_hosts(&self.home) {
+        for alias in discovered_aliases {
             if ignored_ssh_hosts.contains(&alias) {
                 continue;
             }
@@ -346,12 +464,26 @@ impl RemoteHub {
             let mut map = self.hosts.write().await;
             if let Some(existing) = map.get(&name).cloned() {
                 let mut g = existing.lock().await;
-                if g.shadow.ssh_target != ssh_target
+                let target_changed = g.shadow.ssh_target != ssh_target
                     || g.shadow.quic_host != quic_host
-                    || g.shadow.quic_port != params.quic_port
-                {
+                    || g.shadow.quic_port != params.quic_port;
+                if target_changed {
+                    g.bump_generation();
+                    if let Some(h) = g.event_task.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = g.reconnect_task.take() {
+                        h.abort();
+                    }
+                    if let Some(t) = g.transport.take() {
+                        t.close().await;
+                    }
                     g.resume_cred = None;
                     g.udp_blocked_hint = false;
+                    g.shadow.state = HostConnectionState::Disconnected;
+                    g.shadow.transport = HostTransportKind::None;
+                    g.shadow.rtt_ms = None;
+                    g.shadow.last_error = None;
                 }
                 g.shadow.ssh_target = ssh_target;
                 g.shadow.autoconnect = params.autoconnect;
@@ -418,6 +550,7 @@ impl RemoteHub {
         drop(_cfg_guard);
         if let Some(rec) = removed_mem {
             let mut g = rec.lock().await;
+            g.bump_generation();
             if let Some(h) = g.event_task.take() {
                 h.abort();
             }
@@ -443,7 +576,16 @@ impl RemoteHub {
         raw_host: &str,
     ) -> Result<HostStatusView, RpcError> {
         let rec = self.ensure_host_record(raw_host, true).await?;
-        let (name, ssh_target, quic_port, quic_host, cached_resume, udp_blocked) = {
+        let connect_lock = rec.lock().await.connect_lock.clone();
+        let _flight = connect_lock.lock().await;
+        self.connect_host_locked(&rec).await
+    }
+
+    async fn connect_host_locked(
+        self: &Arc<Self>,
+        rec: &Arc<Mutex<HostRecord>>,
+    ) -> Result<HostStatusView, RpcError> {
+        let (name, ssh_target, quic_port, quic_host, cached_resume, udp_blocked, start_gen) = {
             let mut g = rec.lock().await;
             if let Some(ref t) = g.transport
                 && !t.is_closed()
@@ -459,6 +601,7 @@ impl RemoteHub {
                 g.shadow.quic_host.clone(),
                 g.resume_cred.clone(),
                 g.udp_blocked_hint,
+                g.generation,
             )
         };
 
@@ -475,29 +618,27 @@ impl RemoteHub {
             Ok(o) => o,
             Err(err_msg) => {
                 let mut g = rec.lock().await;
-                g.shadow.state = if err_msg.to_ascii_lowercase().contains("permission denied")
-                    || err_msg.to_ascii_lowercase().contains("auth")
-                {
-                    HostConnectionState::AuthFailed
-                } else {
-                    HostConnectionState::Disconnected
-                };
-                g.shadow.last_error = Some(err_msg.clone());
+                if g.generation == start_gen {
+                    g.shadow.state = if err_msg.to_ascii_lowercase().contains("permission denied")
+                        || err_msg.to_ascii_lowercase().contains("auth")
+                    {
+                        HostConnectionState::AuthFailed
+                    } else {
+                        HostConnectionState::Disconnected
+                    };
+                    g.shadow.last_error = Some(err_msg.clone());
+                }
                 return Err(RpcError::new(ErrorCode::Internal, err_msg));
             }
         };
 
-        let still_present = self
-            .hosts
-            .read()
-            .await
-            .get(&name)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &rec));
-        if !still_present {
+        let still_present = self.is_record_current(&name, rec).await;
+        let gen_matches = rec.lock().await.generation == start_gen;
+        if !still_present || !gen_matches {
             outcome.transport.close().await;
             return Err(RpcError::new(
                 ErrorCode::NotFound,
-                format!("host `{name}` was removed while connecting"),
+                format!("host `{name}` was removed or reconfigured while connecting"),
             ));
         }
 
@@ -512,29 +653,13 @@ impl RemoteHub {
             }
         }
 
-        self.install_connected_transport(&rec, &name, outcome.transport, outcome.resume_cred)
+        let installed = self
+            .install_connected_transport(rec, &name, outcome.transport, outcome.resume_cred)
             .await;
-
-        let still_present_after_install = self
-            .hosts
-            .read()
-            .await
-            .get(&name)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &rec));
-        if !still_present_after_install {
-            let mut g = rec.lock().await;
-            if let Some(h) = g.event_task.take() {
-                h.abort();
-            }
-            if let Some(h) = g.reconnect_task.take() {
-                h.abort();
-            }
-            if let Some(t) = g.transport.take() {
-                t.close().await;
-            }
+        if !installed {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
-                format!("host `{name}` was removed while connecting"),
+                format!("host `{name}` was removed or reconfigured while connecting"),
             ));
         }
 
@@ -552,6 +677,7 @@ impl RemoteHub {
             ));
         };
         let mut g = rec.lock().await;
+        g.bump_generation();
         if let Some(h) = g.event_task.take() {
             h.abort();
         }
@@ -572,23 +698,30 @@ impl RemoteHub {
         let Some(rec) = self.hosts.read().await.get(&key).cloned() else {
             return self.connect_host(&key).await;
         };
-        let transport = {
+        let (transport, probe_gen) = {
             let mut g = rec.lock().await;
             g.udp_blocked_hint = false;
-            g.transport.clone()
+            (g.transport.clone(), g.generation)
         };
         if let Some(t) = transport {
             if t.probe_or_migrate().await.is_ok() {
                 let mut g = rec.lock().await;
-                if let Some(rtt) = t.rtt_ms() {
-                    g.shadow.rtt_ms = Some(rtt);
+                if g.generation == probe_gen {
+                    if let Some(rtt) = t.rtt_ms() {
+                        g.shadow.rtt_ms = Some(rtt);
+                    }
+                    g.shadow.last_seen_ms = Some(now_epoch_ms());
                 }
-                g.shadow.last_seen_ms = Some(now_epoch_ms());
                 return Ok(g.shadow.to_status_view());
             }
             let mut g = rec.lock().await;
-            if let Some(old) = g.transport.take() {
-                old.close().await;
+            if g.generation == probe_gen {
+                g.bump_generation();
+                if let Some(old) = g.transport.take() {
+                    old.close().await;
+                }
+                g.shadow.state = HostConnectionState::Disconnected;
+                g.shadow.transport = HostTransportKind::None;
             }
         }
         self.connect_host(&key).await
@@ -850,8 +983,31 @@ impl RemoteHub {
             return Ok(stream);
         }
 
+        // Single-flight connect lock across Tier-2 resume and full connect so
+        // concurrent splicers/RPCs reuse the winning transport instead of racing
+        // and invalidating rotating resume tokens.
+        let connect_lock = rec.lock().await.connect_lock.clone();
+        let _flight = connect_lock.lock().await;
+
+        // Re-check whether another caller already reconnected while we waited.
+        let (name, cached_resume, start_gen, existing_after_lock) = {
+            let mut g = rec.lock().await;
+            g.last_activity = Instant::now();
+            (
+                g.shadow.name.clone(),
+                g.resume_cred.clone(),
+                g.generation,
+                g.transport.clone(),
+            )
+        };
+        if let Some(t) = existing_after_lock
+            && !t.is_closed()
+            && let Ok(stream) = t.open_stream().await
+        {
+            return Ok(stream);
+        }
+
         // Attempt fast Tier-2 Zero-SSH QUIC Resume if we hold a cached credential!
-        let cached_resume = rec.lock().await.resume_cred.clone();
         if let Some(cred) = cached_resume
             && let Ok((quic, rotated)) = self::quic::QuicTransport::connect_resume(
                 &cred,
@@ -860,17 +1016,33 @@ impl RemoteHub {
             )
             .await
         {
-            let name = rec.lock().await.shadow.name.clone();
             let t = RemoteTransport::Quic(quic);
-            self.install_connected_transport(&rec, &name, t.clone(), Some(rotated))
+            let still_present = self.is_record_current(&name, &rec).await;
+            let gen_matches = rec.lock().await.generation == start_gen;
+            if !still_present || !gen_matches {
+                t.close().await;
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("host `{name}` was removed or reconfigured during resume"),
+                ));
+            }
+            let installed = self
+                .install_connected_transport(&rec, &name, t.clone(), Some(rotated))
                 .await;
+            if !installed {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("host `{name}` was removed or reconfigured during resume"),
+                ));
+            }
             if let Ok(stream) = t.open_stream().await {
                 return Ok(stream);
             }
         }
 
-        // Full smart connect (SSH bootstrap -> Happy Eyeballs QUIC vs SSH-Mux).
-        self.connect_host(raw_host).await?;
+        // Full smart connect (SSH bootstrap -> Happy Eyeballs QUIC vs SSH-Mux)
+        // while holding `_flight` so we remain strictly single-flight.
+        self.connect_host_locked(&rec).await?;
         let t = rec.lock().await.transport.clone().ok_or_else(|| {
             RpcError::new(
                 ErrorCode::Internal,
@@ -892,7 +1064,14 @@ impl RemoteHub {
         req.host = None;
         req.token = None;
 
-        let max_attempts = if req.method == "server.stop" { 1 } else { 2 };
+        // Only idempotent/read-only methods may be retried after writing to the
+        // remote stream; non-idempotent mutations (`session.create`, `block.input`,
+        // `server.stop`, etc.) are NEVER re-executed after write.
+        let max_attempts = if is_idempotent_rpc_method(&req.method) {
+            2
+        } else {
+            1
+        };
         for attempt in 0..max_attempts {
             let mut stream = match self.open_host_stream(raw_host).await {
                 Ok(s) => s,
@@ -927,7 +1106,7 @@ impl RemoteHub {
                     return resp;
                 }
                 Err(e) if attempt + 1 < max_attempts => {
-                    // Stale connection; drop it and retry once seamlessly.
+                    // Stale connection on a read-only/idempotent RPC; drop and retry once.
                     self.mark_transport_broken(raw_host, &e.to_string()).await;
                     continue;
                 }
@@ -949,16 +1128,18 @@ impl RemoteHub {
         )
     }
 
-    /// Proxies a `session.attach` subscription to `raw_host` and forwards incoming
-    /// `EventFrame`s onto `out_tx`.
+    /// Proxies a `session.attach` subscription to `raw_host`, writing the initial
+    /// `Response` ack onto `out_tx` BEFORE spawning the event-forwarding loop so
+    /// events can never overtake the ack and error responses never spawn a task.
     pub async fn forward_session_attach(
         self: &Arc<Self>,
         raw_host: &str,
         req_id: u64,
         params: SessionAttachParams,
         out_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    ) -> Result<(Response, tokio::task::JoinHandle<()>), RpcError> {
+    ) -> Result<Option<tokio::task::JoinHandle<()>>, RpcError> {
         let mut stream = self.open_host_stream(raw_host).await?;
+        let active_guard = self.acquire_active_stream_guard(raw_host).await;
         let remote_req = Request {
             id: req_id,
             method: "session.attach".to_owned(),
@@ -967,8 +1148,9 @@ impl RemoteHub {
             token: None,
             host: None,
         };
-        write_json_frame(&mut stream, &remote_req)
+        tokio::time::timeout(REMOTE_RPC_TIMEOUT, write_json_frame(&mut stream, &remote_req))
             .await
+            .map_err(|_| RpcError::new(ErrorCode::Internal, "remote attach write timed out"))?
             .map_err(|e| {
                 RpcError::new(
                     ErrorCode::Internal,
@@ -976,13 +1158,17 @@ impl RemoteHub {
                 )
             })?;
 
-        let first_msg: ServerMessage = read_json_frame(&mut stream).await.map_err(|e| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!("remote attach read failed: {e}"),
-            )
-        })?;
-        let resp = match first_msg {
+        let first_msg: ServerMessage =
+            tokio::time::timeout(REMOTE_RPC_TIMEOUT, read_json_frame(&mut stream))
+                .await
+                .map_err(|_| RpcError::new(ErrorCode::Internal, "remote attach read timed out"))?
+                .map_err(|e| {
+                    RpcError::new(
+                        ErrorCode::Internal,
+                        format!("remote attach read failed: {e}"),
+                    )
+                })?;
+        let mut resp = match first_msg {
             ServerMessage::Response(r) => r,
             ServerMessage::Event(_) => {
                 return Err(RpcError::new(
@@ -991,8 +1177,21 @@ impl RemoteHub {
                 ));
             }
         };
+        resp.id = req_id;
+
+        let ack_bytes = serde_json::to_vec(&resp)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("serialize ack failed: {e}")))?;
+        if out_tx.send(ack_bytes).await.is_err() {
+            return Ok(None);
+        }
+
+        if resp.error.is_some() {
+            // Remote rejected `session.attach`: drop `stream` without spawning a task.
+            return Ok(None);
+        }
 
         let task = tokio::spawn(async move {
+            let _active_guard = active_guard;
             let mut buf = Vec::with_capacity(4096);
             while let Ok(Some(raw)) = read_raw_control_frame(&mut stream, &mut buf).await {
                 if out_tx.send(raw).await.is_err() {
@@ -1000,7 +1199,7 @@ impl RemoteHub {
                 }
             }
         });
-        Ok((resp, task))
+        Ok(Some(task))
     }
 
     pub fn trigger_reconnect<'a>(
@@ -1014,32 +1213,68 @@ impl RemoteHub {
                 return;
             };
             let mut g = rec.lock().await;
+            g.bump_generation();
             if let Some(t) = g.transport.take() {
                 t.close().await;
             }
             g.shadow.state = HostConnectionState::Reconnecting;
             g.shadow.transport = HostTransportKind::None;
-            if g.reconnect_task.as_ref().is_some_and(|h| !h.is_finished()) {
+            if g.has_active_reconnect() {
                 return;
             }
             let hub = Arc::clone(self);
+            let rec_c = Arc::clone(&rec);
             let host_name = g.shadow.name.clone();
             g.reconnect_task = Some(tokio::spawn(async move {
-                let delays = [250u64, 500, 1000, 2000, 5000];
-                for (idx, ms) in delays.iter().enumerate() {
-                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                let mut delay_ms = 250u64;
+                let mut attempt = 0u32;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    attempt = attempt.saturating_add(1);
+
+                    // Stop cleanly if the host was removed, manually disconnected, or
+                    // already reconnected by another caller.
+                    if !hub.is_record_current(&host_name, &rec_c).await {
+                        return;
+                    }
+                    let (already_connected, is_autoconnect) = {
+                        let g = rec_c.lock().await;
+                        let connected = g.transport.as_ref().is_some_and(|t| !t.is_closed());
+                        (connected, g.shadow.autoconnect)
+                    };
+                    if already_connected {
+                        return;
+                    }
+
                     if hub.connect_host(&host_name).await.is_ok() {
                         return;
                     }
-                    if idx == delays.len() - 1 {
-                        // Keep retrying slowly for autoconnect hosts; ad-hoc hosts stop after backoff.
-                        let auto = hub.hosts.read().await.get(&host_name).cloned();
-                        if let Some(r) = auto
-                            && !r.lock().await.shadow.autoconnect
+
+                    // Non-autoconnect hosts stop after 5 bounded attempts and transition
+                    // cleanly to `Disconnected` (never stuck in `Reconnecting`).
+                    if !is_autoconnect && attempt >= 5 {
+                        let mut g = rec_c.lock().await;
+                        if g.transport.as_ref().is_none_or(|t| t.is_closed())
+                            && g.shadow.state == HostConnectionState::Reconnecting
                         {
-                            return;
+                            g.shadow.state = HostConnectionState::Disconnected;
+                            g.shadow.transport = HostTransportKind::None;
+                        }
+                        return;
+                    }
+
+                    // Keep reporting `Reconnecting` while actively retrying
+                    // (preserving `AuthFailed` if authentication failed).
+                    {
+                        let mut g = rec_c.lock().await;
+                        if g.transport.as_ref().is_none_or(|t| t.is_closed())
+                            && g.shadow.state == HostConnectionState::Disconnected
+                        {
+                            g.shadow.state = HostConnectionState::Reconnecting;
                         }
                     }
+
+                    delay_ms = (delay_ms.saturating_mul(2)).min(30_000);
                 }
             }));
         })
@@ -1049,21 +1284,42 @@ impl RemoteHub {
     // Internal lifecycle & Shadow Cache sync
     // ========================================================================
 
+    async fn is_record_current(&self, name: &str, rec: &Arc<Mutex<HostRecord>>) -> bool {
+        self.hosts
+            .read()
+            .await
+            .get(name)
+            .is_some_and(|cur| Arc::ptr_eq(cur, rec))
+    }
+
+    /// Installs `transport` on `rec` if `rec` is still registered in `self.hosts`.
+    /// Returns `true` if installed and still current, or `false` if aborted due to
+    /// concurrent removal/reconfiguration.
     async fn install_connected_transport(
         self: &Arc<Self>,
         rec: &Arc<Mutex<HostRecord>>,
         host_name: &str,
         transport: RemoteTransport,
         resume_cred: Option<CachedResumeCredential>,
-    ) {
+    ) -> bool {
+        if !self.is_record_current(host_name, rec).await {
+            transport.close().await;
+            return false;
+        }
         let kind = transport.kind();
         let rtt = transport.rtt_ms();
-        {
+        let cur_task = tokio::task::try_id();
+        let installed_gen = {
             let mut g = rec.lock().await;
-            if let Some(old_ev) = g.event_task.take() {
+            let gen_id = g.bump_generation();
+            if let Some(old_ev) = g.event_task.take()
+                && cur_task != Some(old_ev.id())
+            {
                 old_ev.abort();
             }
-            if let Some(old_rc) = g.reconnect_task.take() {
+            if let Some(old_rc) = g.reconnect_task.take()
+                && cur_task != Some(old_rc.id())
+            {
                 old_rc.abort();
             }
             if let Some(old_t) = g.transport.take() {
@@ -1082,30 +1338,64 @@ impl RemoteHub {
             g.shadow.last_seen_ms = Some(now_epoch_ms());
             g.shadow.last_error = None;
             g.last_activity = Instant::now();
-        }
+            gen_id
+        };
 
         // Populate initial version + session snapshot before returning so immediate
         // `host.list` / `host.sessions` queries see fresh state right away.
         let _ = refresh_shadow_snapshot(&transport, rec).await;
 
-        // Spawn background `session.attach` event subscriber keeping ShadowCache live.
+        // Re-verify record presence and generation before spawning the event loop so
+        // removed/disconnected/reconfigured hosts never leak a background task.
+        let still_present = self.is_record_current(host_name, rec).await;
+        let mut g = rec.lock().await;
+        if !still_present || g.generation != installed_gen {
+            if !still_present && g.generation == installed_gen {
+                g.bump_generation();
+                if let Some(old_ev) = g.event_task.take() {
+                    old_ev.abort();
+                }
+                if let Some(old_rc) = g.reconnect_task.take()
+                    && cur_task != Some(old_rc.id())
+                {
+                    old_rc.abort();
+                }
+                if let Some(t) = g.transport.take() {
+                    t.close().await;
+                }
+            }
+            return false;
+        }
+
+        // Abort any prior event task before overwriting and spawn the live subscriber.
+        if let Some(old_ev) = g.event_task.take()
+            && cur_task != Some(old_ev.id())
+        {
+            old_ev.abort();
+        }
         let hub = Arc::clone(self);
         let rec_c = Arc::clone(rec);
         let name_owned = host_name.to_owned();
         let ev_handle = tokio::spawn(async move {
-            run_shadow_event_loop(hub, rec_c, name_owned, transport).await;
+            run_shadow_event_loop(hub, rec_c, name_owned, transport, installed_gen).await;
         });
-        rec.lock().await.event_task = Some(ev_handle);
+        g.event_task = Some(ev_handle);
+        true
     }
 
     async fn mark_transport_broken(&self, raw_host: &str, reason: &str) {
         let key = normalize_request_host(raw_host).unwrap_or_else(|_| raw_host.to_owned());
         if let Some(rec) = self.hosts.read().await.get(&key).cloned() {
             let mut g = rec.lock().await;
+            g.bump_generation();
             if let Some(t) = g.transport.take() {
                 t.close().await;
             }
-            g.shadow.state = HostConnectionState::Reconnecting;
+            g.shadow.state = if g.has_active_reconnect() {
+                HostConnectionState::Reconnecting
+            } else {
+                HostConnectionState::Disconnected
+            };
             g.shadow.transport = HostTransportKind::None;
             g.shadow.last_error = Some(reason.to_owned());
         }
@@ -1136,15 +1426,25 @@ impl RemoteHub {
     }
 
     async fn reap_idle_ad_hoc(&self) {
+        self.reap_idle_ad_hoc_with_threshold(AD_HOC_IDLE_REAP).await;
+    }
+
+    /// Reaps ad-hoc hosts idle for at least `idle_after` with zero active streams.
+    pub async fn reap_idle_ad_hoc_with_threshold(&self, idle_after: Duration) {
         let recs: Vec<Arc<Mutex<HostRecord>>> = self.hosts.read().await.values().cloned().collect();
         for rec in recs {
             let mut g = rec.lock().await;
             if g.shadow.ad_hoc
                 && !g.shadow.autoconnect
                 && g.transport.is_some()
-                && g.last_activity.elapsed() >= AD_HOC_IDLE_REAP
+                && g.active_streams.load(Ordering::Acquire) == 0
+                && g.last_activity.elapsed() >= idle_after
             {
+                g.bump_generation();
                 if let Some(h) = g.event_task.take() {
+                    h.abort();
+                }
+                if let Some(h) = g.reconnect_task.take() {
                     h.abort();
                 }
                 if let Some(t) = g.transport.take() {
@@ -1158,6 +1458,18 @@ impl RemoteHub {
 }
 
 async fn refresh_shadow_snapshot(
+    transport: &RemoteTransport,
+    rec: &Arc<Mutex<HostRecord>>,
+) -> io::Result<()> {
+    tokio::time::timeout(
+        SHADOW_REFRESH_TIMEOUT,
+        refresh_shadow_snapshot_inner(transport, rec),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shadow snapshot refresh timed out"))?
+}
+
+async fn refresh_shadow_snapshot_inner(
     transport: &RemoteTransport,
     rec: &Arc<Mutex<HostRecord>>,
 ) -> io::Result<()> {
@@ -1221,53 +1533,92 @@ async fn run_shadow_event_loop(
     rec: Arc<Mutex<HostRecord>>,
     host_name: String,
     transport: RemoteTransport,
+    expected_gen: u64,
 ) {
-    let Ok(mut stream) = transport.open_stream().await else {
-        return;
-    };
-    let req = Request {
-        id: 1,
-        method: "session.attach".to_owned(),
-        params: serde_json::to_value(SessionAttachParams {
-            session: None,
-            all: true,
-        })
-        .unwrap_or_default(),
-        token: None,
-        host: None,
-    };
-    if write_json_frame(&mut stream, &req).await.is_err() {
-        return;
+    let setup_ok = async {
+        let mut stream = transport.open_stream().await.ok()?;
+        let req = Request {
+            id: 1,
+            method: "session.attach".to_owned(),
+            params: serde_json::to_value(SessionAttachParams {
+                session: None,
+                all: true,
+            })
+            .unwrap_or_default(),
+            token: None,
+            host: None,
+        };
+        tokio::time::timeout(SHADOW_REFRESH_TIMEOUT, write_json_frame(&mut stream, &req))
+            .await
+            .ok()?
+            .ok()?;
+        let ServerMessage::Response(ack) =
+            tokio::time::timeout(SHADOW_REFRESH_TIMEOUT, read_json_frame::<_, ServerMessage>(&mut stream))
+                .await
+                .ok()?
+                .ok()?
+        else {
+            return None;
+        };
+        if ack.error.is_some() {
+            return None;
+        }
+        if let Some(val) = ack.result
+            && let Ok(attach_res) =
+                serde_json::from_value::<nd7_proto::methods::SessionAttachResult>(val)
+        {
+            let mut g = rec.lock().await;
+            if g.generation != expected_gen {
+                return None;
+            }
+            g.shadow.last_event_seq = attach_res.current_seq;
+        }
+        Some(stream)
     }
-    let Ok(ServerMessage::Response(ack)) = read_json_frame::<_, ServerMessage>(&mut stream).await
-    else {
-        return;
-    };
-    if let Some(val) = ack.result
-        && let Ok(attach_res) =
-            serde_json::from_value::<nd7_proto::methods::SessionAttachResult>(val)
-    {
-        rec.lock().await.shadow.last_event_seq = attach_res.current_seq;
-    }
+    .await;
 
-    while let Ok(msg) = read_json_frame::<_, ServerMessage>(&mut stream).await {
-        if let ServerMessage::Event(ev) = msg {
-            let needs_refresh = rec.lock().await.shadow.observe_event(&ev);
-            if needs_refresh {
-                let _ = refresh_shadow_snapshot(&transport, &rec).await;
+    if let Some(mut stream) = setup_ok {
+        while let Ok(msg) = read_json_frame::<_, ServerMessage>(&mut stream).await {
+            if let ServerMessage::Event(ev) = msg {
+                let (still_current, needs_refresh) = {
+                    let mut g = rec.lock().await;
+                    if g.generation != expected_gen {
+                        (false, false)
+                    } else {
+                        (true, g.shadow.observe_event(&ev))
+                    }
+                };
+                if !still_current {
+                    return;
+                }
+                if needs_refresh {
+                    let _ = refresh_shadow_snapshot(&transport, &rec).await;
+                }
             }
         }
     }
 
-    // Event stream ended: if this transport is still the active one, mark reconnecting.
+    // Event stream ended (or failed setup): only act if this record is still
+    // registered and still on `expected_gen`, so stale loops can NEVER tear down
+    // a newer healthy transport or leak state on removed hosts.
+    if !hub.is_record_current(&host_name, &rec).await {
+        return;
+    }
     let should_reconnect = {
         let mut g = rec.lock().await;
-        let still_active = g.transport.as_ref().is_some_and(|t| t.is_closed());
-        if still_active || g.shadow.state == HostConnectionState::Connected {
+        if g.generation != expected_gen {
+            return;
+        }
+        g.bump_generation();
+        if let Some(t) = g.transport.take() {
+            t.close().await;
+        }
+        g.shadow.transport = HostTransportKind::None;
+        if g.shadow.autoconnect {
             g.shadow.state = HostConnectionState::Reconnecting;
-            g.shadow.transport = HostTransportKind::None;
-            g.shadow.autoconnect
+            true
         } else {
+            g.shadow.state = HostConnectionState::Disconnected;
             false
         }
     };
@@ -1277,15 +1628,29 @@ async fn run_shadow_event_loop(
 }
 
 async fn send_and_recv_rpc(stream: &mut BoxedStream, req: &Request) -> io::Result<Response> {
-    write_json_frame(stream, req).await?;
-    loop {
-        let msg: ServerMessage = read_json_frame(stream).await?;
-        match msg {
-            ServerMessage::Response(resp) if resp.id == req.id => return Ok(resp),
-            ServerMessage::Response(_) => continue,
-            ServerMessage::Event(_) => continue,
+    tokio::time::timeout(REMOTE_RPC_TIMEOUT, async {
+        write_json_frame(stream, req).await?;
+        let mut skipped = 0usize;
+        loop {
+            let msg: ServerMessage = read_json_frame(stream).await?;
+            match msg {
+                ServerMessage::Response(resp) if resp.id == req.id => return Ok(resp),
+                ServerMessage::Response(_) | ServerMessage::Event(_) => {
+                    skipped += 1;
+                    if skipped > MAX_SKIPPED_RPC_FRAMES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "exceeded {MAX_SKIPPED_RPC_FRAMES} unexpected frames awaiting RPC response"
+                            ),
+                        ));
+                    }
+                }
+            }
         }
-    }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "remote RPC timed out"))?
 }
 
 async fn write_json_frame<W: AsyncWriteExt + Unpin, T: Serialize>(
@@ -1330,8 +1695,17 @@ async fn read_raw_control_frame<R: AsyncReadExt + Unpin>(
             format!("control frame size {len} exceeds max {MAX_CONTROL_FRAME_BYTES}"),
         ));
     }
-    buf.resize(len, 0);
-    r.read_exact(buf).await?;
+    buf.clear();
+    buf.reserve(len.min(MAX_FRAME_INITIAL_RESERVE));
+    if len > 0 {
+        r.take(len as u64).read_to_end(buf).await?;
+        if buf.len() != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated control frame payload",
+            ));
+        }
+    }
     Ok(Some(buf.clone()))
 }
 
@@ -1350,45 +1724,26 @@ where
     req.host = None;
     req.token = None;
 
-    // 1. Open remote stream and forward the initial `file.upload` JSON handshake,
-    //    retrying once transparently if a cached transport was stale.
-    let mut remote_stream: Option<BoxedStream> = None;
-    let mut ready_resp: Option<Response> = None;
-    for attempt in 0..2 {
-        let mut s = match hub.open_host_stream(&host).await {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
-                return Ok(());
-            }
-        };
-        match send_and_recv_rpc(&mut s, &req).await {
-            Ok(mut resp) => {
-                resp.id = orig_id;
-                remote_stream = Some(s);
-                ready_resp = Some(resp);
-                break;
-            }
-            Err(e) if attempt == 0 => {
-                hub.mark_transport_broken(&host, &e.to_string()).await;
-                continue;
-            }
-            Err(e) => {
-                hub.mark_transport_broken(&host, &e.to_string()).await;
-                let err = RpcError::new(
-                    ErrorCode::Internal,
-                    format!("remote file.upload to `{host}` failed: {e}"),
-                );
-                let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
-                return Ok(());
-            }
+    // 1. Open remote stream and forward the initial `file.upload` JSON handshake.
+    let mut remote_stream = match hub.open_host_stream(&host).await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+            return Ok(());
         }
-    }
-
-    let (mut remote_stream, ready_resp) = match (remote_stream, ready_resp) {
-        (Some(s), Some(r)) => (s, r),
-        _ => {
-            let err = RpcError::new(ErrorCode::Internal, "remote file.upload retry exhausted");
+    };
+    let _active_guard = hub.acquire_active_stream_guard(&host).await;
+    let ready_resp = match send_and_recv_rpc(&mut remote_stream, &req).await {
+        Ok(mut resp) => {
+            resp.id = orig_id;
+            resp
+        }
+        Err(e) => {
+            hub.mark_transport_broken(&host, &e.to_string()).await;
+            let err = RpcError::new(
+                ErrorCode::Internal,
+                format!("remote file.upload to `{host}` failed: {e}"),
+            );
             let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
             return Ok(());
         }
@@ -1485,7 +1840,9 @@ async fn probe_file_upload_support(mut stream: BoxedStream) -> bool {
         token: None,
         host: None,
     };
-    let Ok(resp) = send_and_recv_rpc(&mut stream, &req).await else {
+    let Ok(Ok(resp)) =
+        tokio::time::timeout(PROBE_TIMEOUT, send_and_recv_rpc(&mut stream, &req)).await
+    else {
         return false;
     };
     let Some(val) = resp.result else {

@@ -68,13 +68,39 @@ impl RemoteTransport {
         }
     }
 
-    /// Triggers Tier-1 QUIC UDP socket rebind (RFC 9000 connection migration) or
+    /// Triggers Tier-1 QUIC UDP socket rebind (RFC 9000 connection migration)
+    /// followed by a short end-to-end `server.version` reachability probe, or
     /// an immediate liveness ping on SSH-Mux.
     pub async fn probe_or_migrate(&self) -> io::Result<()> {
+        const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
         match self {
-            RemoteTransport::Quic(q) => q.migrate_socket(),
+            RemoteTransport::Quic(q) => {
+                if q.is_closed() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "QUIC transport is closed",
+                    ));
+                }
+                q.migrate_socket()?;
+                tokio::time::timeout(PROBE_TIMEOUT, q.ping_once())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "QUIC post-migration liveness probe timed out",
+                        )
+                    })??;
+                Ok(())
+            }
             RemoteTransport::SshMux(m) => {
-                m.ping_once().await?;
+                tokio::time::timeout(PROBE_TIMEOUT, m.ping_once())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "SSH-Mux liveness probe timed out",
+                        )
+                    })??;
                 Ok(())
             }
         }
