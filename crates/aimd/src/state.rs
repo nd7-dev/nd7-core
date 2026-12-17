@@ -796,7 +796,7 @@ impl ServerState {
                             cols,
                             rows,
                             sandboxed: b.runtime.sandboxed,
-                            explicit_no_sandbox: b.explicit_no_sandbox,
+                            explicit_no_sandbox: Some(b.explicit_no_sandbox),
                             sandbox_policy: b.sandbox_policy.clone(),
                             safe_env: b.safe_env.clone(),
                             agent_name: b.agent_name.clone(),
@@ -961,7 +961,11 @@ impl ServerState {
                     let safe_env = filter_safe_env(&pb.safe_env);
                     let (cols, rows) = clamp_terminal_dims(pb.cols, pb.rows);
                     let sanitized_policy = pb.sandbox_policy.map(sanitize_sandbox_policy_spec);
-                    let explicit_no_sandbox = !pb.sandboxed && pb.explicit_no_sandbox;
+                    // Legacy snapshots (pre-canary.13) omit `explicit_no_sandbox` (`None`);
+                    // preserve their recorded `sandboxed: false` so upgrades don't forcibly
+                    // sandbox plain terminal panes. Newer snapshots always write `Some(bool)`.
+                    let explicit_no_sandbox =
+                        !pb.sandboxed && pb.explicit_no_sandbox.unwrap_or(true);
                     let spawn_res = self.spawn_block_runtime(SpawnOpts {
                         block_id: pb.id,
                         creator: None,

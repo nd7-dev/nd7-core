@@ -366,7 +366,11 @@ fn fuzz_snapshot_json_sanitize_and_concurrent_save_5000_iters() {
                             _ => (rng.next_u64() % 800) as u16,
                         },
                         sandboxed: rng.next_bool(),
-                        explicit_no_sandbox: rng.next_bool(),
+                        explicit_no_sandbox: match rng.next_usize(3) {
+                            0 => None,
+                            1 => Some(false),
+                            _ => Some(true),
+                        },
                         sandbox_policy: Some(SandboxPolicySpec {
                             allow_write_paths: vec![
                                 "/tmp/a\0b".to_owned(),
@@ -550,7 +554,7 @@ fn fuzz_snapshot_json_sanitize_and_concurrent_save_5000_iters() {
                                 cols: 80,
                                 rows: 24,
                                 sandboxed: true,
-                                explicit_no_sandbox: false,
+                                explicit_no_sandbox: Some(false),
                                 sandbox_policy: None,
                                 safe_env: BTreeMap::new(),
                                 agent_name: None,

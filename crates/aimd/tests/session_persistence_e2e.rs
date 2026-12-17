@@ -428,3 +428,71 @@ fn sigkill_crash_recovers_from_snapshot_and_resumes_coding_agent() {
     );
     assert!(!flat.contains("must-not-persist"), "secret leaked:\n{flat}");
 }
+
+#[test]
+fn legacy_snapshot_without_explicit_no_sandbox_restores_unsandboxed_blocks_unsandboxed() {
+    let mut daemon = PersistDaemon::new("legacy");
+    let work_dir = daemon.root.join("legacy-work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let work_dir_str = std::fs::canonicalize(&work_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    daemon.start(&[]);
+    let mut owner = daemon.owner();
+    let created: SessionCreateResult = owner
+        .call(
+            "session.create",
+            &SessionCreateParams {
+                label: Some("Plain".to_owned()),
+                cwd: Some(work_dir_str),
+                argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()]),
+                cols: Some(80),
+                rows: Some(24),
+                no_sandbox: true,
+                sandbox_policy: None,
+                env: BTreeMap::new(),
+            },
+        )
+        .expect("session.create");
+    let snap: ServerSnapshotResult = owner
+        .call("server.snapshot", &EmptyParams {})
+        .expect("server.snapshot");
+    drop(owner);
+    daemon.stop_graceful(false);
+
+    // Strip `explicit_no_sandbox` from state.json to simulate a pre-canary.13 snapshot.
+    let snap_path = std::path::PathBuf::from(&snap.path);
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snap_path).unwrap()).unwrap();
+    let block_obj = json["sessions"][0]["windows"][0]["blocks"][0]
+        .as_object_mut()
+        .unwrap();
+    assert_eq!(block_obj.get("sandboxed"), Some(&serde_json::json!(false)));
+    assert_eq!(
+        block_obj.remove("explicit_no_sandbox"),
+        Some(serde_json::json!(true))
+    );
+    std::fs::write(&snap_path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+    daemon.start(&[]);
+    let mut owner = daemon.owner();
+    let view: SessionView = owner
+        .call(
+            "session.view",
+            &SessionViewParams {
+                session: created.session.id,
+            },
+        )
+        .expect("session.view");
+    let restored = view.windows[0]
+        .blocks
+        .iter()
+        .find(|b| b.id == created.block_id)
+        .unwrap();
+    assert!(
+        !restored.sandboxed,
+        "legacy unsandboxed block must remain unsandboxed across upgrade"
+    );
+}

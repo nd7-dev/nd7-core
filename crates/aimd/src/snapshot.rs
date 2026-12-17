@@ -198,11 +198,12 @@ pub struct PersistedBlock {
     pub cols: u16,
     pub rows: u16,
     pub sandboxed: bool,
-    /// Explicitly records that the owner intentionally created this block with
-    /// `--no-sandbox` so restore never silently downgrades confinement when a
-    /// snapshot omits or tampers with `sandboxed`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub explicit_no_sandbox: bool,
+    /// Explicitly records whether the owner intentionally created this block with
+    /// `--no-sandbox`. `None` indicates a legacy snapshot written before this
+    /// field existed, which falls back to `!sandboxed` so upgrades do not
+    /// forcibly sandbox pre-existing unsandboxed terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_no_sandbox: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_policy: Option<SandboxPolicySpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -213,10 +214,6 @@ pub struct PersistedBlock {
     pub agent_session_id: Option<String>,
     #[serde(default)]
     pub has_vt: bool,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 /// Summary returned after writing a snapshot to disk.
@@ -781,7 +778,7 @@ mod tests {
                         cols: 100,
                         rows: 32,
                         sandboxed: true,
-                        explicit_no_sandbox: false,
+                        explicit_no_sandbox: Some(false),
                         sandbox_policy: None,
                         safe_env: BTreeMap::from([(
                             "CLAUDE_CONFIG_DIR".to_owned(),
