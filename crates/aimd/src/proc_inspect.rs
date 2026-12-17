@@ -366,10 +366,12 @@ mod macos {
         }
 
         let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
-        let fg_pid = if pgrp > 0 {
-            pick_foreground_pid(pgrp as u32).unwrap_or(pgrp as u32)
+        let (fg_pid, pgrp_members) = if pgrp > 0 {
+            let members = list_pgrp_pids(pgrp as u32);
+            let fg = pick_foreground_pid_from_members(pgrp as u32, &members).unwrap_or(pgrp as u32);
+            (fg, members)
         } else {
-            root_pid
+            (root_pid, Vec::new())
         };
 
         let Some((foreground, mut cur_ppid)) = inspect_pid_with_ppid(fg_pid) else {
@@ -377,22 +379,54 @@ mod macos {
         };
 
         let mut ancestors = Vec::new();
-        if fg_pid != root_pid {
-            let mut visited = vec![fg_pid];
+        let mut visited = vec![fg_pid];
+        let mut reached_root = fg_pid == root_pid;
+        if !reached_root {
             for _ in 0..16 {
                 if cur_ppid <= 1 || visited.contains(&cur_ppid) {
                     break;
                 }
-                let reached_root = cur_ppid == root_pid;
+                let is_root = cur_ppid == root_pid;
                 visited.push(cur_ppid);
                 let Some((info, next_ppid)) = inspect_pid_with_ppid(cur_ppid) else {
                     break;
                 };
                 ancestors.push(info);
-                if reached_root {
+                if is_root {
+                    reached_root = true;
                     break;
                 }
                 cur_ppid = next_ppid;
+            }
+        }
+
+        // If `fg_pid` was reparented (e.g. an MCP server like `playwright-mcp`
+        // or `mcp-grafana` whose `npx`/`sh` launcher exited, leaving `ppid == 1`
+        // while staying in the foreground process group), also inspect sibling
+        // members of `pgrp` and `root_pid` so the owning coding agent is never
+        // lost from `ancestors`.
+        if !reached_root {
+            let mut extras = pgrp_members;
+            extras.sort_unstable();
+            let mut inspected = 0usize;
+            for pid in extras {
+                if inspected >= 8 {
+                    break;
+                }
+                if pid <= 1 || visited.contains(&pid) {
+                    continue;
+                }
+                visited.push(pid);
+                if let Some((info, _)) = inspect_pid_with_ppid(pid) {
+                    ancestors.push(info);
+                    inspected += 1;
+                }
+            }
+            if root_pid > 1 && !visited.contains(&root_pid) {
+                visited.push(root_pid);
+                if let Some((info, _)) = inspect_pid_with_ppid(root_pid) {
+                    ancestors.push(info);
+                }
             }
         }
 
@@ -402,22 +436,25 @@ mod macos {
     /// macOS `<sys/proc_info.h>` constant: list PIDs belonging to a process group.
     const PROC_PGRP_ONLY: u32 = 2;
 
-    fn pick_foreground_pid(pgrp: u32) -> Option<u32> {
+    fn list_pgrp_pids(pgrp: u32) -> Vec<u32> {
         let mut pids = vec![0i32; 64];
         let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
         let rc = unsafe {
             libc::proc_listpids(PROC_PGRP_ONLY, pgrp, pids.as_mut_ptr().cast(), buf_bytes)
         };
         if rc <= 0 {
-            return Some(pgrp);
+            return Vec::new();
         }
         let count = ((rc as usize) / std::mem::size_of::<i32>()).min(pids.len());
-        let live: Vec<u32> = pids[..count]
+        pids[..count]
             .iter()
             .copied()
             .filter(|&p| p > 0)
             .map(|p| p as u32)
-            .collect();
+            .collect()
+    }
+
+    fn pick_foreground_pid_from_members(pgrp: u32, live: &[u32]) -> Option<u32> {
         if live.is_empty() {
             return Some(pgrp);
         }
@@ -428,7 +465,7 @@ mod macos {
         // Prefer a leaf process in the foreground process group (one that is not
         // the parent of another process in the same pgrp), falling back to pgrp.
         let mut parents = Vec::with_capacity(live.len());
-        for &pid in &live {
+        for &pid in live {
             if let Some(ppid) = bsd_ppid(pid) {
                 parents.push(ppid);
             }
@@ -727,14 +764,24 @@ mod linux {
         }
 
         let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
-        let fg_pid = if pgrp > 0 {
-            match table {
-                Some(t) => t.pick_foreground_pid(pgrp as u32),
-                None => pick_foreground_pid(pgrp as u32),
-            }
-            .unwrap_or(pgrp as u32)
+        let (fg_pid, pgrp_members) = if pgrp > 0 {
+            let owned_table;
+            let t = match table {
+                Some(existing) => existing,
+                None => {
+                    owned_table = ProcTable::scan();
+                    &owned_table
+                }
+            };
+            let members: Vec<u32> = t
+                .by_pgrp
+                .get(&(pgrp as u32))
+                .map(|m| m.iter().map(|&(pid, _)| pid).collect())
+                .unwrap_or_default();
+            let fg = t.pick_foreground_pid(pgrp as u32).unwrap_or(pgrp as u32);
+            (fg, members)
         } else {
-            root_pid
+            (root_pid, Vec::new())
         };
 
         let Some((foreground, mut cur_ppid)) = inspect_pid_with_ppid(fg_pid) else {
@@ -742,30 +789,53 @@ mod linux {
         };
 
         let mut ancestors = Vec::new();
-        if fg_pid != root_pid {
-            let mut visited = vec![fg_pid];
+        let mut visited = vec![fg_pid];
+        let mut reached_root = fg_pid == root_pid;
+        if !reached_root {
             for _ in 0..16 {
                 if cur_ppid <= 1 || visited.contains(&cur_ppid) {
                     break;
                 }
-                let reached_root = cur_ppid == root_pid;
+                let is_root = cur_ppid == root_pid;
                 visited.push(cur_ppid);
                 let Some((info, next_ppid)) = inspect_pid_with_ppid(cur_ppid) else {
                     break;
                 };
                 ancestors.push(info);
-                if reached_root {
+                if is_root {
+                    reached_root = true;
                     break;
                 }
                 cur_ppid = next_ppid;
             }
         }
 
-        (Some(foreground), ancestors)
-    }
+        if !reached_root {
+            let mut extras = pgrp_members;
+            extras.sort_unstable();
+            let mut inspected = 0usize;
+            for pid in extras {
+                if inspected >= 8 {
+                    break;
+                }
+                if pid <= 1 || visited.contains(&pid) {
+                    continue;
+                }
+                visited.push(pid);
+                if let Some((info, _)) = inspect_pid_with_ppid(pid) {
+                    ancestors.push(info);
+                    inspected += 1;
+                }
+            }
+            if root_pid > 1 && !visited.contains(&root_pid) {
+                visited.push(root_pid);
+                if let Some((info, _)) = inspect_pid_with_ppid(root_pid) {
+                    ancestors.push(info);
+                }
+            }
+        }
 
-    fn pick_foreground_pid(target_pgrp: u32) -> Option<u32> {
-        ProcTable::scan().pick_foreground_pid(target_pgrp)
+        (Some(foreground), ancestors)
     }
 
     pub fn inspect_process_launch_linux(pid: u32) -> Option<LiveProcessLaunch> {
