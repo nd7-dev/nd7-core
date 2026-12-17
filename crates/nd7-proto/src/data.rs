@@ -112,12 +112,15 @@ pub fn decompress_frame_payload(compressed: &[u8], max_bytes: usize) -> io::Resu
     let limit = max_bytes.min(MAX_DATA_FRAME_BYTES);
     let mut decoder = zstd::stream::read::Decoder::new(compressed)?;
     // Cap zstd's internal window allocation so a tiny crafted frame with a huge
-    // windowLog cannot allocate 128 MiB+ before emitting output.
+    // windowLog cannot allocate 128 MiB+ before emitting output, while keeping
+    // the RFC 8878 §3.1.1.1.2 minimum of 8 MiB (windowLog 23) so standard
+    // streaming encoders (e.g. `zstd::stream::encode_all`, `ZSTD_compressStream`)
+    // interoperate cleanly on 256 KiB `file.upload` chunks.
     let window_log = limit
         .max(1024)
         .next_power_of_two()
         .trailing_zeros()
-        .clamp(10, 25);
+        .clamp(23, 25);
     decoder.window_log_max(window_log)?;
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];

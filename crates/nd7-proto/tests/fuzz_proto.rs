@@ -18,8 +18,8 @@ use nd7_proto::{
     },
     data::{
         FRAME_FILE_CHUNK, FRAME_FILE_CHUNK_ZSTD, FRAME_FILE_END, FRAME_PTY_OUTPUT,
-        MAX_DATA_FRAME_BYTES, compress_frame_payload, decompress_frame_payload, read_data_frame,
-        write_data_frame,
+        MAX_DATA_FRAME_BYTES, MAX_FILE_CHUNK_BYTES, compress_frame_payload,
+        decompress_frame_payload, read_data_frame, write_data_frame,
     },
     id::{BlockId, SplitId},
     layout::{DEFAULT_MAX_LAYOUT_DEPTH, LayoutNode, SplitDirection},
@@ -251,6 +251,22 @@ fn fuzz_zstd_window_cap_and_12k_mutations() {
             io::ErrorKind::InvalidData,
             "expected InvalidData rejecting crafted {label} zstd bomb, got {err:?}"
         );
+    }
+
+    // Regression DF4-3: standard streaming zstd encoders (`zstd::stream::encode_all` /
+    // `ZSTD_compressStream`) omit Frame_Content_Size and declare the compression level's
+    // default windowLog (up to 23 / 8 MiB per RFC 8878 §3.1.1.1.2). Must succeed on
+    // 256 KiB `file.upload` chunks across levels 1, 3, and 10 while 128 MiB / 2 GiB
+    // window bombs still fail with InvalidData.
+    let streaming_payload: Vec<u8> = (0..MAX_FILE_CHUNK_BYTES)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 4)) & 0xFF) as u8)
+        .collect();
+    for level in [1, 3, 10] {
+        let compressed = zstd::stream::encode_all(&streaming_payload[..], level)
+            .expect("streaming zstd encode");
+        let decoded = decompress_frame_payload(&compressed, MAX_FILE_CHUNK_BYTES)
+            .unwrap_or_else(|e| panic!("streaming zstd level {level} failed: {e}"));
+        assert_eq!(decoded, streaming_payload);
     }
 
     // Valid compressed frames of varying sizes round-trip cleanly under exact limits.
