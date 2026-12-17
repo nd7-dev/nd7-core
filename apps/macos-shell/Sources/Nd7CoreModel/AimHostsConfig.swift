@@ -272,7 +272,13 @@ public enum AimHostsConfig {
         if let port = portOpt {
             normalized = "ssh://\(userPrefix)\(host):\(port)"
         } else {
-            normalized = "\(userPrefix)\(host)"
+            let unbracketedHost: String
+            if host.hasPrefix("[") && host.hasSuffix("]") {
+                unbracketedHost = String(host.dropFirst().dropLast())
+            } else {
+                unbracketedHost = host
+            }
+            normalized = "\(userPrefix)\(unbracketedHost)"
         }
         if normalized.utf8.count > 256 {
             return .failure(AimHostValidationError("SSH target exceeds 256 bytes"))

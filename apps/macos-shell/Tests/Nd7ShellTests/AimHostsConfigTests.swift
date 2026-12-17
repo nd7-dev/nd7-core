@@ -175,6 +175,12 @@ struct AimHostsConfigTests {
         #expect(AimHostsConfig.validateSSHTarget("ssh://alice@gpu1.internal:2222") == .success("ssh://alice@gpu1.internal:2222"))
         #expect(AimHostsConfig.validateSSHTarget("alice@gpu1.internal:2222") == .success("ssh://alice@gpu1.internal:2222"))
         #expect(AimHostsConfig.validateSSHTarget("ssh://[2001:db8::1]:2222") == .success("ssh://[2001:db8::1]:2222"))
+        #expect(AimHostsConfig.validateSSHTarget("[2001:db8::1]:2222") == .success("ssh://[2001:db8::1]:2222"))
+        #expect(AimHostsConfig.validateSSHTarget("alice@[2001:db8::1]:2222") == .success("ssh://alice@[2001:db8::1]:2222"))
+        #expect(AimHostsConfig.validateSSHTarget("[2001:db8::1]") == .success("2001:db8::1"))
+        #expect(AimHostsConfig.validateSSHTarget("ssh://[2001:db8::1]") == .success("2001:db8::1"))
+        #expect(AimHostsConfig.validateSSHTarget("alice@[2001:db8::1]") == .success("alice@2001:db8::1"))
+        #expect(AimHostsConfig.validateSSHTarget("ssh://alice@[2001:db8::1]") == .success("alice@2001:db8::1"))
         #expect(AimHostsConfig.validateSSHTarget("alice@2001:db8::1") == .success("alice@2001:db8::1"))
 
         #expect((try? AimHostsConfig.validateSSHTarget("").get()) == nil)

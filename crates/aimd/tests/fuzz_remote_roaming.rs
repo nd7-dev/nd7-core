@@ -159,6 +159,22 @@ fn fuzz_ssh_config_validators_and_parsers_20000_iters() {
         "ssh://[2001:db8::1]:2222"
     );
     assert_eq!(
+        validate_ssh_target("[2001:db8::1]").unwrap(),
+        "2001:db8::1"
+    );
+    assert_eq!(
+        validate_ssh_target("ssh://[2001:db8::1]").unwrap(),
+        "2001:db8::1"
+    );
+    assert_eq!(
+        validate_ssh_target("alice@[2001:db8::1]").unwrap(),
+        "alice@2001:db8::1"
+    );
+    assert_eq!(
+        validate_ssh_target("ssh://alice@[2001:db8::1]").unwrap(),
+        "alice@2001:db8::1"
+    );
+    assert_eq!(
         validate_ssh_target("ssh://alice@gpu1.internal").unwrap(),
         "alice@gpu1.internal"
     );
@@ -210,6 +226,13 @@ fn fuzz_ssh_config_validators_and_parsers_20000_iters() {
                 assert!(
                     !host_part.starts_with('-'),
                     "host part starts with '-': {norm:?}"
+                );
+            }
+            // Portless targets must never retain IPv6 brackets (OpenSSH rejects `[ipv6]` without `ssh://`).
+            if !norm.starts_with("ssh://") {
+                assert!(
+                    !norm.contains('[') && !norm.contains(']'),
+                    "portless normalized target retained IPv6 brackets: {norm:?}"
                 );
             }
             // Idempotency invariant.

@@ -189,7 +189,13 @@ pub fn validate_ssh_target(raw: &str) -> Result<String, String> {
     };
     let normalized = match port_opt {
         Some(port) => format!("ssh://{user_prefix}{host}:{port}"),
-        None => format!("{user_prefix}{host}"),
+        None => {
+            let unbracketed = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&host);
+            format!("{user_prefix}{unbracketed}")
+        }
     };
     if normalized.len() > 256 {
         return Err("SSH target exceeds 256 bytes".to_owned());
@@ -690,6 +696,34 @@ mod tests {
         assert_eq!(
             validate_ssh_target("ssh://[2001:db8::1]:2222").unwrap(),
             "ssh://[2001:db8::1]:2222"
+        );
+        assert_eq!(
+            validate_ssh_target("[2001:db8::1]:2222").unwrap(),
+            "ssh://[2001:db8::1]:2222"
+        );
+        assert_eq!(
+            validate_ssh_target("alice@[2001:db8::1]:2222").unwrap(),
+            "ssh://alice@[2001:db8::1]:2222"
+        );
+        assert_eq!(
+            validate_ssh_target("[2001:db8::1]").unwrap(),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            validate_ssh_target("ssh://[2001:db8::1]").unwrap(),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            validate_ssh_target("alice@[2001:db8::1]").unwrap(),
+            "alice@2001:db8::1"
+        );
+        assert_eq!(
+            validate_ssh_target("ssh://alice@[2001:db8::1]").unwrap(),
+            "alice@2001:db8::1"
+        );
+        assert_eq!(
+            validate_ssh_target("alice@2001:db8::1").unwrap(),
+            "alice@2001:db8::1"
         );
     }
 
