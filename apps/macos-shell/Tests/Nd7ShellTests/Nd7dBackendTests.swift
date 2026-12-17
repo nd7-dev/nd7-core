@@ -1072,6 +1072,55 @@ struct Nd7dIntegrationTests {
         ])
     }
 
+    @Test func dataStreamEventCoalescerMergesConsecutiveOutputsAndPreservesFIFOOrdering() async throws {
+        var batches: [[DataStreamEventCoalescer.Event]] = []
+        let coalescer = DataStreamEventCoalescer(maxCoalescedBytes: 32) { events in
+            batches.append(events)
+        }
+
+        let status = RemoteHostLinkStatus(
+            state: "connected",
+            host: "jupiter",
+            transport: "quic",
+            rttMs: 10,
+            attempt: 0,
+            message: nil
+        )
+
+        // Enqueue multiple frames before yielding @MainActor so they coalesce into one batch.
+        coalescer.enqueue(.output(Data("\r\u{1B}[2K".utf8)))
+        coalescer.enqueue(.output(Data("[restarting] 65%".utf8)))
+        // Next chunk pushes past 32-byte cap -> starts a fresh `.output` entry in the same batch.
+        coalescer.enqueue(.output(Data("01234567890123456789".utf8)))
+        // Non-output events must never reorder relative to surrounding outputs.
+        coalescer.enqueue(.snapshot(Data("SNAP".utf8)))
+        coalescer.enqueue(.output(Data("after-1".utf8)))
+        coalescer.enqueue(.output(Data("-2".utf8)))
+        coalescer.enqueue(.linkStatus(status))
+        coalescer.enqueue(.close)
+
+        try await waitUntil(timeoutSeconds: 2.0) {
+            !batches.isEmpty
+        }
+
+        #expect(batches.count == 1)
+        #expect(batches[0] == [
+            .output(Data("\r\u{1B}[2K[restarting] 65%".utf8)),
+            .output(Data("01234567890123456789".utf8)),
+            .snapshot(Data("SNAP".utf8)),
+            .output(Data("after-1-2".utf8)),
+            .linkStatus(status),
+            .close,
+        ])
+
+        // Subsequent events after drain must schedule a new main-actor turn (no stranding).
+        coalescer.enqueue(.output(Data("next-turn".utf8)))
+        try await waitUntil(timeoutSeconds: 2.0) {
+            batches.count == 2
+        }
+        #expect(batches[1] == [.output(Data("next-turn".utf8))])
+    }
+
     private func waitUntil(
         timeoutSeconds: Double,
         condition: @escaping @MainActor () -> Bool

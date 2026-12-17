@@ -1628,55 +1628,51 @@ public final class Nd7dBackend: Nd7Backend {
         let streamID = UUID()
 
         let makeStream: @Sendable () throws -> Nd7dDataStream = { [weak self] in
-            try Nd7dDataStream(
+            let coalescer = DataStreamEventCoalescer { [weak self] events in
+                guard let self else { return }
+                for event in events {
+                    guard self.dataStreams[block]?.id == streamID else { return }
+                    switch event {
+                    case .snapshot(let data):
+                        self.clearStaleLinkStatusIfConnected(for: block)
+                        if isReattach, !data.starts(with: Data("\u{1B}c".utf8)) {
+                            var resetSnapshot = Self.resyncResetPrefix
+                            resetSnapshot.append(data)
+                            self.emit(resetSnapshot, from: block)
+                        } else {
+                            self.emit(data, from: block)
+                        }
+                    case .output(let data):
+                        self.handleLiveOutput(data, from: block)
+                    case .linkStatus(let status):
+                        guard !self.disconnected else { continue }
+                        self.blockLinkStatus[block] = status
+                        if status.state == "connected" {
+                            self.refreshRemoteHosts()
+                        }
+                    case .close:
+                        self.handleDataStreamClose(for: block, streamID: streamID)
+                        return
+                    }
+                }
+            }
+            return try Nd7dDataStream(
                 id: streamID,
                 socketPath: sockPath,
                 blockID: block,
                 host: targetHost,
                 autoStart: false,
-                onSnapshot: { [weak self] data in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            guard let self, self.dataStreams[block]?.id == streamID else { return }
-                            self.clearStaleLinkStatusIfConnected(for: block)
-                            if isReattach, !data.starts(with: Data("\u{1B}c".utf8)) {
-                                var resetSnapshot = Self.resyncResetPrefix
-                                resetSnapshot.append(data)
-                                self.emit(resetSnapshot, from: block)
-                            } else {
-                                self.emit(data, from: block)
-                            }
-                        }
-                    }
+                onSnapshot: { data in
+                    coalescer.enqueue(.snapshot(data))
                 },
-                onOutput: { [weak self] data in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            guard let self, self.dataStreams[block]?.id == streamID else { return }
-                            self.handleLiveOutput(data, from: block)
-                        }
-                    }
+                onOutput: { data in
+                    coalescer.enqueue(.output(data))
                 },
-                onLinkStatus: { [weak self] status in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            guard let self,
-                                  !self.disconnected,
-                                  self.dataStreams[block]?.id == streamID
-                            else { return }
-                            self.blockLinkStatus[block] = status
-                            if status.state == "connected" {
-                                self.refreshRemoteHosts()
-                            }
-                        }
-                    }
+                onLinkStatus: { status in
+                    coalescer.enqueue(.linkStatus(status))
                 },
-                onClose: { [weak self] in
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            self?.handleDataStreamClose(for: block, streamID: streamID)
-                        }
-                    }
+                onClose: {
+                    coalescer.enqueue(.close)
                 }
             )
         }

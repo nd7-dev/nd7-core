@@ -1,6 +1,78 @@
 import Darwin
 import Foundation
 
+/// Thread-safe FIFO coalescer for `Nd7dDataStream` frames crossing from the
+/// socket reader thread to `@MainActor`.
+///
+/// Consecutive `.output` chunks queued before `@MainActor` drains are merged
+/// into a single contiguous `Data` buffer (up to `maxCoalescedBytes`) while
+/// preserving strict FIFO ordering relative to `.snapshot`, `.linkStatus`, and
+/// `.close` events. Only one main-queue dispatch is scheduled per non-empty
+/// batch, reducing actor hops during bursts and keeping split `clear` +
+/// `redraw` socket frames together in a single `feed(_:)` call.
+public final class DataStreamEventCoalescer: @unchecked Sendable {
+    public enum Event: Equatable, Sendable {
+        case snapshot(Data)
+        case output(Data)
+        case linkStatus(RemoteHostLinkStatus)
+        case close
+    }
+
+    private let lock = NSLock()
+    private var pending: [Event] = []
+    private var drainScheduled = false
+    private let maxCoalescedBytes: Int
+    private let onDrain: @MainActor ([Event]) -> Void
+
+    public init(
+        maxCoalescedBytes: Int = 256 * 1024,
+        onDrain: @escaping @MainActor ([Event]) -> Void
+    ) {
+        self.maxCoalescedBytes = max(1, maxCoalescedBytes)
+        self.onDrain = onDrain
+    }
+
+    /// Enqueues an event from any thread, merging consecutive `.output` chunks
+    /// when the tail entry has headroom under `maxCoalescedBytes`.
+    public func enqueue(_ event: Event) {
+        let shouldSchedule: Bool = lock.withLock {
+            if case .output(let chunk) = event,
+               !pending.isEmpty,
+               case .output(var existing) = pending[pending.count - 1],
+               existing.count + chunk.count <= maxCoalescedBytes
+            {
+                existing.append(chunk)
+                pending[pending.count - 1] = .output(existing)
+            } else {
+                pending.append(event)
+            }
+            if drainScheduled {
+                return false
+            }
+            drainScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.drainOnMain()
+            }
+        }
+    }
+
+    @MainActor
+    private func drainOnMain() {
+        let batch: [Event] = lock.withLock {
+            let out = pending
+            pending.removeAll(keepingCapacity: true)
+            drainScheduled = false
+            return out
+        }
+        guard !batch.isEmpty else { return }
+        onDrain(batch)
+    }
+}
+
 /// Per-pane binary data-plane connection to `nd7d`'s `owner.sock`.
 ///
 /// Opens a dedicated socket, performs the JSON `data.attach` handshake, and
