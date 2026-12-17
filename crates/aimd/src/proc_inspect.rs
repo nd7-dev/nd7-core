@@ -405,7 +405,7 @@ mod macos {
         // while staying in the foreground process group), also inspect sibling
         // members of `pgrp` and `root_pid` so the owning coding agent is never
         // lost from `ancestors`.
-        if !reached_root {
+        if fg_pid != root_pid {
             let mut extras = pgrp_members;
             extras.sort_unstable();
             let mut inspected = 0usize;
@@ -422,7 +422,7 @@ mod macos {
                     inspected += 1;
                 }
             }
-            if root_pid > 1 && !visited.contains(&root_pid) {
+            if !reached_root && root_pid > 1 && !visited.contains(&root_pid) {
                 visited.push(root_pid);
                 if let Some((info, _)) = inspect_pid_with_ppid(root_pid) {
                     ancestors.push(info);
@@ -810,7 +810,7 @@ mod linux {
             }
         }
 
-        if !reached_root {
+        if fg_pid != root_pid {
             let mut extras = pgrp_members;
             extras.sort_unstable();
             let mut inspected = 0usize;
@@ -827,7 +827,7 @@ mod linux {
                     inspected += 1;
                 }
             }
-            if root_pid > 1 && !visited.contains(&root_pid) {
+            if !reached_root && root_pid > 1 && !visited.contains(&root_pid) {
                 visited.push(root_pid);
                 if let Some((info, _)) = inspect_pid_with_ppid(root_pid) {
                     ancestors.push(info);
