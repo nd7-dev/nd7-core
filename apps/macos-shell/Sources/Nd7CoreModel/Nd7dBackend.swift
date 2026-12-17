@@ -77,6 +77,7 @@ public final class Nd7dBackend: Nd7Backend {
     @ObservationIgnored private var connectingDataStreams: Set<BlockID> = []
     @ObservationIgnored private var dataAttachGeneration: [BlockID: UInt64] = [:]
     @ObservationIgnored private var lastRespawnReattachAt: [BlockID: Date] = [:]
+    @ObservationIgnored private var respawningBlockUntil: [BlockID: Date] = [:]
     @ObservationIgnored private var connectingRemoteEventStreams: Set<String> = []
     @ObservationIgnored private var remoteHostGeneration: [String: UInt64] = [:]
     @ObservationIgnored private var remoteHostsRefreshSeq: UInt64 = 0
@@ -799,6 +800,7 @@ public final class Nd7dBackend: Nd7Backend {
             sandboxed: sandboxed,
             sandbox_policy: (sandboxed && !isRemote) ? SandboxPolicyWire(from: sandboxConfig.policy) : nil
         )
+        respawningBlockUntil[block] = Date().addingTimeInterval(4.0)
         if let targetHost {
             let sockPath = socketPath
             let sid = place(ofBlock: block).map { sessions[$0.session].id }
@@ -814,6 +816,7 @@ public final class Nd7dBackend: Nd7Backend {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self, self.isRemoteHostActive(targetHost, generation: hostGen) else { return }
+                            self.respawningBlockUntil[block] = Date().addingTimeInterval(0.75)
                             self.applyRespawnedBlockView(view)
                             self.reattachDataStreamImmediately(for: block)
                             if let sid {
@@ -822,6 +825,11 @@ public final class Nd7dBackend: Nd7Backend {
                         }
                     }
                 } catch {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.respawningBlockUntil[block] = nil
+                        }
+                    }
                     fputs("aim: block.respawn failed: \(error.localizedDescription)\n", stderr)
                 }
             }
@@ -831,12 +839,14 @@ public final class Nd7dBackend: Nd7Backend {
             let view: Nd7dBlockView = try controlClient.call(
                 "block.respawn", params: params, host: targetHost
             )
+            respawningBlockUntil[block] = Date().addingTimeInterval(0.75)
             applyRespawnedBlockView(view)
             reattachDataStreamImmediately(for: block)
             if let place = place(ofBlock: block) {
                 refreshSessionAsync(sessions[place.session].id, host: targetHost)
             }
         } catch {
+            respawningBlockUntil[block] = nil
             fputs("aim: block.respawn failed: \(error.localizedDescription)\n", stderr)
         }
     }
@@ -2009,6 +2019,12 @@ public final class Nd7dBackend: Nd7Backend {
         case "block.exited":
             guard let rawBlock = event.payload.block else { return }
             let bid = BlockID(rawValue: rawBlock)
+            if let guardUntil = respawningBlockUntil[bid] {
+                if Date() < guardUntil {
+                    return
+                }
+                respawningBlockUntil[bid] = nil
+            }
             let code = event.payload.exitCode ?? 0
             let exitingBlock = currentBlock(bid)
             let hadInput = lastInput[bid] != nil

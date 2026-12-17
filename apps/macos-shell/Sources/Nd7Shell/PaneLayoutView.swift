@@ -206,7 +206,6 @@ public final class PaneLayoutView: NSView {
             }
             let wasVisible = !card.isHidden && card.frame.width > 1 && card.frame.height > 1
             cards[block] = nil
-            dismissedSandboxPromptBlocks.remove(block)
             if shouldAnimate && wasVisible {
                 // Keep the departing card's live Metal pixels intact behind the
                 // incoming card. For full-window switches (including remote
