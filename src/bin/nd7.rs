@@ -193,10 +193,11 @@ fn record(inv: Invocation) -> Result<()> {
     let raw_map = input.raw.clone();
     let event = Event::new(input, inv);
     let session_id = event.session_id.clone();
-    SessionLog::open(&event.session_id)?.append(event)?;
 
     // Best-effort ~2 ms attention hint to aimd.sock when running inside a block.
     // Strictly time-bounded (50 ms) and errors are swallowed so hooks never block or fail.
+    // Sent BEFORE touching `state_dir` so Seatbelt-confined blocks (denied writes to
+    // `state_dir`) still update live daemon attention status cleanly.
     mux::push_record_attention_hint(
         &hook_event_name,
         &raw_map,
@@ -204,7 +205,18 @@ fn record(inv: Invocation) -> Result<()> {
         (!hook_cwd.is_empty()).then_some(hook_cwd.as_str()),
         &session_id,
     );
-    Ok(())
+
+    match SessionLog::open(&event.session_id).and_then(|log| log.append(event)) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if env::var_os("ND7_BLOCK").is_some()
+                && e.downcast_ref::<io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn verify(session_id: &str) -> std::result::Result<Report, ChainError> {
