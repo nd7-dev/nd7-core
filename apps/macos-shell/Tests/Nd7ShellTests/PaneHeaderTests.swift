@@ -2,7 +2,7 @@ import AppKit
 import Testing
 
 import Nd7CoreModel
-import Nd7Shell
+@testable import Nd7Shell
 
 struct PaneHeaderTests {
     private let home = "/Users/ahmed"
@@ -283,7 +283,8 @@ struct PaneHeaderTests {
         )
         #expect(sandboxToggleMenuTitle(for: idleShell, targetSandboxed: true) == "Respawn Pane Sandboxed")
 
-        // Active unsandboxed Claude with captured session ID shows subtle chip & resume copy, no confirmation prompt.
+        // Active unsandboxed Claude with captured session ID shows subtle chip & resume copy,
+        // and requires explicit confirmation before exiting with Ctrl+C to restart & resume.
         let liveClaude = Block(
             id: BlockID(),
             label: "Claude",
@@ -297,7 +298,7 @@ struct PaneHeaderTests {
         )
         #expect(liveClaude.isActiveUnsandboxedAgent)
         #expect(liveClaude.canResumeAgentOnRespawn)
-        #expect(!MainWindowController.sandboxToggleNeedsConfirmation(for: liveClaude))
+        #expect(MainWindowController.sandboxToggleNeedsConfirmation(for: liveClaude))
         #expect(
             sandboxBadge(
                 sandbox: unconfined,
@@ -316,7 +317,7 @@ struct PaneHeaderTests {
         #expect(sandboxToggleMenuTitle(for: liveClaude, targetSandboxed: false) == "Unsandbox & Resume Claude")
         #expect(sandboxToggleToastMessage(for: liveClaude, targetSandboxed: true) == "Moved Claude into Sandbox")
 
-        // Active non-resumable command (e.g. vim) or agent without session ID requires confirmation.
+        // Active non-resumable command (e.g. vim) requires confirmation.
         let liveVim = Block(
             id: BlockID(),
             label: "vim",
@@ -328,8 +329,11 @@ struct PaneHeaderTests {
             sandbox: unconfined
         )
         #expect(!liveVim.isActiveUnsandboxedAgent)
+        #expect(!liveVim.canResumeAgentOnRespawn)
         #expect(MainWindowController.sandboxToggleNeedsConfirmation(for: liveVim))
 
+        // Active coding agent WITHOUT `nd7 init` hook session ID is still resumable via
+        // kernel process-image clone + Ctrl+C exit-ID parsing, and confirms before Ctrl+C.
         let unhookedClaude = Block(
             id: BlockID(),
             label: "Claude",
@@ -342,8 +346,115 @@ struct PaneHeaderTests {
             sandbox: unconfined
         )
         #expect(unhookedClaude.isActiveUnsandboxedAgent)
-        #expect(!unhookedClaude.canResumeAgentOnRespawn)
+        #expect(unhookedClaude.canResumeAgentOnRespawn)
         #expect(MainWindowController.sandboxToggleNeedsConfirmation(for: unhookedClaude))
-        #expect(sandboxToggleMenuTitle(for: unhookedClaude, targetSandboxed: true) == "Respawn Pane Sandboxed")
+        #expect(sandboxToggleMenuTitle(for: unhookedClaude, targetSandboxed: true) == "Sandbox & Resume Claude")
+    }
+
+    @Test func sandboxPromptDescriptorTargetsOnlyUnsandboxedAgentsOnSandboxCapableHosts() {
+        let unconfined = SandboxState(sandboxed: false, projectRoot: "/tmp/proj", processSandboxed: false)
+        let confined = SandboxState(sandboxed: true, projectRoot: "/tmp/proj", processSandboxed: true)
+
+        let liveAgent = Block(
+            id: BlockID(),
+            label: "Antigravity",
+            workingDirectory: "/tmp/proj",
+            program: .antigravity,
+            activity: .busy,
+            foregroundName: "agy",
+            isAtShellPrompt: false,
+            sandbox: unconfined
+        )
+
+        // Local macOS pane -> descriptor created.
+        let localPrompt = PaneSandboxPromptDescriptor(block: liveAgent)
+        #expect(localPrompt?.blockID == liveAgent.id)
+        #expect(localPrompt?.agentName == "Antigravity")
+        #expect(localPrompt?.program == .antigravity)
+
+        // Remote macOS host with Seatbelt -> descriptor created.
+        let remoteMac = RemoteHostInfo(
+            name: "jupiter",
+            sshTarget: "jupiter",
+            os: "macos",
+            sandboxBackend: "seatbelt"
+        )
+        #expect(PaneSandboxPromptDescriptor(block: liveAgent, remoteHost: remoteMac) != nil)
+
+        // Remote Linux host with no sandbox backend -> suppressed.
+        let remoteLinux = RemoteHostInfo(
+            name: "box",
+            sshTarget: "box",
+            os: "linux",
+            sandboxBackend: "none"
+        )
+        #expect(PaneSandboxPromptDescriptor(block: liveAgent, remoteHost: remoteLinux) == nil)
+
+        // Already sandboxed agent -> suppressed.
+        var sandboxedAgent = liveAgent
+        sandboxedAgent.sandbox = confined
+        #expect(PaneSandboxPromptDescriptor(block: sandboxedAgent) == nil)
+
+        // Exited agent -> suppressed.
+        var exitedAgent = liveAgent
+        exitedAgent.activity = .exited(code: 0)
+        #expect(PaneSandboxPromptDescriptor(block: exitedAgent) == nil)
+
+        // Pending optimistic remote pane -> suppressed.
+        var pendingAgent = liveAgent
+        pendingAgent.isPending = true
+        #expect(PaneSandboxPromptDescriptor(block: pendingAgent) == nil)
+    }
+
+    @Test @MainActor func paneCardHostsSandboxPromptBannerAndPrioritizesApprovalBanner() {
+        let card = PaneCardView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+        let unconfined = SandboxState(sandboxed: false, projectRoot: "/tmp/proj", processSandboxed: false)
+        let agentBlock = Block(
+            id: BlockID(),
+            label: "Claude",
+            workingDirectory: "/tmp/proj",
+            program: .claude,
+            activity: .busy,
+            foregroundName: "claude",
+            isAtShellPrompt: false,
+            sandbox: unconfined
+        )
+        let prompt = PaneSandboxPromptDescriptor(block: agentBlock)!
+
+        // Setting the unsandboxed-agent prompt displays it directly below the header.
+        card.setSandboxPrompt(prompt)
+        #expect(!card.sandboxPromptBanner.isHidden)
+        #expect(card.sandboxPromptBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
+        #expect(card.approvalBanner.isHidden)
+
+        // Incoming permission approval request takes priority over the sandbox prompt banner.
+        let req = PermissionRequest(
+            id: RequestID(),
+            blockID: agentBlock.id,
+            sessionID: SessionID(),
+            kind: .writeAccess(path: "/etc/hosts"),
+            canonicalTarget: "/etc/hosts",
+            requestedScope: .once,
+            reason: "Add dev host entry",
+            createdAt: Date()
+        )
+        card.setPendingPermissions([req])
+        #expect(!card.approvalBanner.isHidden)
+        #expect(card.approvalBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
+        #expect(card.sandboxPromptBanner.isHidden)
+        #expect(card.sandboxPromptBanner.frame == .zero)
+
+        // Clearing the permission request restores the sandbox prompt banner cleanly.
+        card.setPendingPermissions([])
+        #expect(card.approvalBanner.isHidden)
+        #expect(!card.sandboxPromptBanner.isHidden)
+        #expect(card.sandboxPromptBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
+
+        // Shrinking below the minimum height hides the banner, and growing restores it.
+        card.setFrameSize(NSSize(width: 640, height: 120))
+        #expect(card.sandboxPromptBanner.isHidden)
+        card.setFrameSize(NSSize(width: 640, height: 400))
+        #expect(!card.sandboxPromptBanner.isHidden)
+        #expect(card.sandboxPromptBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
     }
 }
