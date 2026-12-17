@@ -3844,7 +3844,7 @@ private final class DaemonUpdateBannerView: NSView {
 
         glass.style = .regular
         glass.tintColor = nil
-        glass.cornerRadius = 16
+        glass.cornerRadius = 8
         glass.contentView = container
         glass.translatesAutoresizingMaskIntoConstraints = false
         addSubview(glass)

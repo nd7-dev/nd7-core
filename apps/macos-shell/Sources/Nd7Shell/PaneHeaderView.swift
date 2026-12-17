@@ -1146,7 +1146,7 @@ final class PaneCardView: NSView {
             jumpToBottomButton.bottomAnchor.constraint(equalTo: pillContainer.bottomAnchor, constant: -4),
         ])
 
-        jumpToBottomGlass.cornerRadius = 13
+        jumpToBottomGlass.cornerRadius = 7
         jumpToBottomGlass.contentView = pillContainer
         jumpToBottomGlass.isHidden = true
     }
@@ -1533,7 +1533,7 @@ private final class PaneLoadingOverlayView: NSView {
 
         pillGlass.style = .regular
         pillGlass.tintColor = nil
-        pillGlass.cornerRadius = 15
+        pillGlass.cornerRadius = 8
         pillGlass.contentView = container
         pillGlass.translatesAutoresizingMaskIntoConstraints = false
         addSubview(pillGlass)

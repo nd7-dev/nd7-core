@@ -1,8 +1,8 @@
 import AppKit
 
 /// Click-through, auto-dismissing macOS 26 Liquid Glass (`NSGlassEffectView`)
-/// HUD capsule anchored bottom-center of the workspace pane area for crisp
-/// feedback on uploads, config reload, copy path, mute toggle, and daemon actions.
+/// HUD notification card anchored bottom-center of the workspace pane area for
+/// crisp feedback on uploads, sandboxing, config reload, copy path, and daemon actions.
 @MainActor
 final class ToastHUDView: NSView {
     private let glass = NSGlassEffectView()
@@ -28,7 +28,7 @@ final class ToastHUDView: NSView {
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 6.5
-        stack.edgeInsets = NSEdgeInsets(top: 6.5, left: 12, bottom: 6.5, right: 14)
+        stack.edgeInsets = NSEdgeInsets(top: 6.5, left: 10, bottom: 6.5, right: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let container = NSView()
@@ -44,7 +44,7 @@ final class ToastHUDView: NSView {
         // system render native refraction, specular rim, and elevation shadow.
         glass.style = .regular
         glass.tintColor = nil
-        glass.cornerRadius = 15
+        glass.cornerRadius = 7
         glass.contentView = container
         glass.translatesAutoresizingMaskIntoConstraints = false
         addSubview(glass)
