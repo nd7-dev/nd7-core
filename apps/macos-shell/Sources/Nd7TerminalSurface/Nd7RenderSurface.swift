@@ -229,6 +229,30 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// between two renders.
     private var refreshIntervalNs: UInt64 = 8_333_333
 
+    /// Timestamp (`DispatchTime.now().uptimeNanoseconds`) of the most recent
+    /// user-originated input (keystroke, paste, editing shortcut, or mouse
+    /// report). Used to keep the immediate synchronous render fast path active
+    /// for interactive echo while pacing unsolicited background PTY bursts
+    /// through `CADisplayLink`.
+    private var lastUserInputTime: UInt64 = 0
+
+    /// Window after user input during which non-erase PTY output may render
+    /// synchronously for zero-latency keystroke echo.
+    private static let interactiveEchoWindowNs: UInt64 = 50_000_000
+
+    /// Maximum coalescing hold when a PTY chunk ends with an uncompleted
+    /// erase/reposition sequence (e.g. `\r\x1b[2K` before a progress-bar redraw).
+    private static let transientEraseHoldNs: UInt64 = 2_000_000
+
+    /// Deadline (`uptimeNanoseconds`) until which a transient erase-only chunk
+    /// holds rendering so a back-to-back redraw chunk can coalesce into the same
+    /// frame. `0` when no hold is active.
+    private var transientEraseHoldUntil: UInt64 = 0
+
+    /// Fallback timer that flushes a genuine standalone clear/erase once
+    /// `transientEraseHoldNs` elapses with no follow-up redraw chunk.
+    nonisolated(unsafe) private var transientEraseFallbackWork: DispatchWorkItem?
+
     /// The size the surface draws cells at. The composition overlay matches it.
     private var fontSize: CGFloat = 13
 
@@ -388,6 +412,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     deinit {
         renderLink?.invalidate()
+        transientEraseFallbackWork?.cancel()
         if let accessibilityObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
         }
@@ -398,6 +423,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public func invalidate() {
         stopRenderLink()
+        cancelTransientEraseHold()
         clearHoverLinkIfNeeded(restoreCursor: .arrow)
         delegate = nil
         onFramePresented = nil
@@ -463,7 +489,11 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                         return
                     }
                     let data = Data(UnsafeBufferPointer(start: bytes, count: Int(length)))
-                    surface.delegate?.surface(surface, didProduceInput: data)
+                    if surface.isFeedingOutput {
+                        surface.delegate?.surface(surface, didProduceInput: data)
+                    } else {
+                        surface.emitUserInput(data)
+                    }
                 }
             },
             title_changed: { userData, utf8, length in
@@ -603,7 +633,16 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             _ = nd7_surface_feed(surface, base, UInt(vtBytes.count))
         }
         notifyScrollOffsetIfChanged()
-        scheduleRender()
+        if Self.endsWithTransientErase(vtBytes) {
+            scheduleTransientEraseHold()
+        } else {
+            let wasHeld = transientEraseHoldUntil != 0
+            cancelTransientEraseHold()
+            if wasHeld {
+                needsRender = false
+            }
+            scheduleRender(isPtyOutput: true)
+        }
     }
 
     public var hasActiveSelection: Bool {
@@ -807,7 +846,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         if scrollLinesAboveBottom > 0 {
             scrollToBottom()
         }
-        delegate?.surface(self, didProduceInput: Data(bytes))
+        emitUserInput(Data(bytes))
         return true
     }
 
@@ -829,7 +868,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             if scrollLinesAboveBottom > 0 {
                 scrollToBottom()
             }
-            delegate?.surface(self, didProduceInput: Data(bytes))
+            emitUserInput(Data(bytes))
             return
         }
 
@@ -1370,6 +1409,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         super.viewDidMoveToWindow()
         updateRefreshInterval()
         stopRenderLink()
+        cancelTransientEraseHold()
         clearHoverLinkIfNeeded(restoreCursor: window == nil ? .arrow : .iBeam)
         if window == nil {
             suppressNextLeftMouseUp = false
@@ -1421,16 +1461,152 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     // MARK: - Rendering
 
+    /// Records the timestamp of user-originated input and forwards it to the
+    /// delegate so its immediate echo can render without waiting for vsync.
+    private func emitUserInput(_ data: Data) {
+        lastUserInputTime = DispatchTime.now().uptimeNanoseconds
+        delegate?.surface(self, didProduceInput: data)
+    }
+
+    /// O(1) tail inspection detecting PTY chunks that end on a line/screen erase,
+    /// carriage return, cursor reposition, or cursor hide with no visible redraw
+    /// text after it (e.g. progress bars emitting `\r\x1b[2K` or `\r` + spaces
+    /// in a separate `write()` before drawing the updated line).
+    public static func endsWithTransientErase(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var end = bytes.count
+            guard end > 0 else { return false }
+
+            var matched = false
+            // Bound iterations to prevent pathological trailer scanning.
+            var steps = 0
+            while end > 0 && steps < 16 {
+                steps += 1
+                let last = bytes[end - 1]
+
+                // 1. Trailing carriage return (`\r`).
+                if last == 0x0D {
+                    end -= 1
+                    matched = true
+                    continue
+                }
+
+                // 2. Trailing ASCII spaces preceded directly by `\r` (non-ANSI
+                //    space-overwrite clear used by `schollz/progressbar` et al.).
+                if last == 0x20 {
+                    var idx = end
+                    let minIdx = max(0, end - 512)
+                    while idx > minIdx && bytes[idx - 1] == 0x20 {
+                        idx -= 1
+                    }
+                    if idx < end && idx > 0 && bytes[idx - 1] == 0x0D {
+                        end = idx - 1
+                        matched = true
+                        continue
+                    }
+                    break
+                }
+
+                // 3. Trailing DECTCEM cursor hide (`ESC [ ? 2 5 l`).
+                if last == 0x6C /* 'l' */ && end >= 6
+                    && bytes[end - 6] == 0x1B
+                    && bytes[end - 5] == 0x5B /* '[' */
+                    && bytes[end - 4] == 0x3F /* '?' */
+                    && bytes[end - 3] == 0x32 /* '2' */
+                    && bytes[end - 2] == 0x35 /* '5' */
+                {
+                    end -= 6
+                    matched = true
+                    continue
+                }
+
+                // 4. Trailing CSI erase/reposition (`EL` K, `ED` J, `CUP` H,
+                //    `HVP` f, `CHA` G) with optional parameter bytes `0x30..0x3F`.
+                if last == 0x4B /* 'K' */
+                    || last == 0x4A /* 'J' */
+                    || last == 0x48 /* 'H' */
+                    || last == 0x66 /* 'f' */
+                    || last == 0x47 /* 'G' */
+                {
+                    var idx = end - 1
+                    let minIdx = max(0, idx - 16)
+                    while idx > minIdx && bytes[idx - 1] >= 0x30 && bytes[idx - 1] <= 0x3F {
+                        idx -= 1
+                    }
+                    if idx >= 2 && bytes[idx - 1] == 0x5B /* '[' */ && bytes[idx - 2] == 0x1B {
+                        end = idx - 2
+                        matched = true
+                        continue
+                    }
+                }
+
+                break
+            }
+
+            return matched
+        }
+    }
+
+    private func cancelTransientEraseHold() {
+        transientEraseHoldUntil = 0
+        transientEraseFallbackWork?.cancel()
+        transientEraseFallbackWork = nil
+    }
+
+    /// Holds rendering for at most `transientEraseHoldNs` (2 ms) when a chunk
+    /// ends on an erase/reposition sequence so a follow-up redraw chunk arrives
+    /// before the blank row or transient column-0 cursor is ever presented.
+    private func scheduleTransientEraseHold() {
+        guard window != nil else {
+            if onFramePresented != nil {
+                renderFrame()
+            } else {
+                needsRender = true
+            }
+            return
+        }
+
+        needsRender = true
+        let now = DispatchTime.now().uptimeNanoseconds
+        // Only arm a fresh deadline when not already holding so a continuous
+        // stream of erases cannot starve rendering past 2 ms.
+        if transientEraseHoldUntil == 0 {
+            transientEraseHoldUntil = now &+ Self.transientEraseHoldNs
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.transientEraseFallbackWork = nil
+                    self.transientEraseHoldUntil = 0
+                    guard self.needsRender, self.window != nil else { return }
+                    let sinceLastRender = DispatchTime.now().uptimeNanoseconds &- self.lastRenderStart
+                    if sinceLastRender >= self.refreshIntervalNs {
+                        self.needsRender = false
+                        self.renderFrame()
+                    } else {
+                        self.startRenderLinkIfNeeded()
+                    }
+                }
+            }
+            transientEraseFallbackWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + .nanoseconds(Int(Self.transientEraseHoldNs)),
+                execute: work
+            )
+        }
+        startRenderLinkIfNeeded()
+    }
+
     /// Decides when the bytes just fed reach the screen.
     ///
     /// A render blocks until the compositor hands back a drawable, which can
     /// take a whole refresh, so rendering every chunk of output pins the main
     /// thread to the refresh rate and leaves the rest of the output queueing
-    /// behind it. Render on the spot only when nothing is already waiting and
-    /// a refresh has passed since the last render began: that is the idle
-    /// case, where a drawable is free and a keystroke must not wait to echo.
-    /// Otherwise the display link draws the frame, at most one per refresh.
-    private func scheduleRender() {
+    /// behind it. Render on the spot only for direct UI actions or recent
+    /// interactive keystroke echo when nothing is already waiting and a refresh
+    /// has passed since the last render began. Unsolicited background PTY
+    /// output is always paced by the display link, at most once per refresh.
+    private func scheduleRender(isPtyOutput: Bool = false) {
         // Off screen there is no refresh to pace against, and a display link
         // needs the view in a window. Only render synchronously when a headless
         // benchmark/test hook (`onFramePresented`) is attached; otherwise defer
@@ -1444,8 +1620,13 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             return
         }
 
-        let sinceLastRender = DispatchTime.now().uptimeNanoseconds &- lastRenderStart
-        if !needsRender, sinceLastRender >= refreshIntervalNs {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let sinceLastRender = now &- lastRenderStart
+        let allowImmediate = !isPtyOutput || (
+            lastUserInputTime != 0 && (now &- lastUserInputTime) <= Self.interactiveEchoWindowNs
+        )
+        if allowImmediate, sinceLastRender >= refreshIntervalNs {
+            needsRender = false
             renderFrame()
             return
         }
@@ -1470,6 +1651,12 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// A tick with nothing to draw and no in-flight cursor animation ends the
     /// burst so idle panes do not wake up on vsync.
     fileprivate func renderLinkFired() {
+        if transientEraseHoldUntil != 0 {
+            if DispatchTime.now().uptimeNanoseconds < transientEraseHoldUntil {
+                return
+            }
+            cancelTransientEraseHold()
+        }
         let animating = surface.map { nd7_surface_is_cursor_animating($0) } ?? false
         guard needsRender || animating else {
             stopRenderLink()

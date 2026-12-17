@@ -175,6 +175,7 @@ struct Nd7RenderSurfaceTests {
         try await Task.sleep(for: .milliseconds(40))
 
         let framesBeforeIdleChunk = framesRendered(of: surface)
+        surface.injectKeyPress(key: 20, ascii: 0x61)
         surface.feed(Data("idle\r\n".utf8))
         let framesAfterIdleChunk = framesRendered(of: surface)
         // Chunks a few milliseconds apart, as a burst of output arrives: each
@@ -898,5 +899,108 @@ struct Nd7RenderSurfaceTests {
         let pastedImg = String(decoding: recorder.input, as: UTF8.self)
         #expect(pastedImg.hasPrefix(imgDir.path + "/paste-"))
         #expect(pastedImg.hasSuffix(".png "))
+    }
+
+    @Test func endsWithTransientEraseMatchesSplitRedrawTrailersAndIgnoresNormalOutput() {
+        let transientCases: [String] = [
+            "\r",
+            "\r\u{1B}[2K",
+            "\u{1B}[2K\r",
+            "\r\u{1B}[K",
+            "\r\u{1B}[0K",
+            "\u{1B}[2J\u{1B}[H",
+            "\u{1B}[1;1f",
+            "\u{1B}[1G",
+            "\u{1B}[?25l",
+            "\u{1B}[?25l\r\u{1B}[2K",
+            "\r" + String(repeating: " ", count: 80),
+            "\r" + String(repeating: " ", count: 80) + "\r",
+            "completed line\r\n\r\u{1B}[2K",
+        ]
+        for sample in transientCases {
+            #expect(
+                Nd7RenderSurface.endsWithTransientErase(Data(sample.utf8)),
+                "Expected transient erase match for \(sample.debugDescription)"
+            )
+        }
+
+        let nonTransientCases: [String] = [
+            "",
+            "a",
+            " ",
+            "   ",
+            "hello world",
+            "hello\r\n",
+            "\u{1B}[D",
+            "\u{1B}[C",
+            "\r\u{1B}[2K[restarting] 65% [====>   ] (506/778)",
+            "\u{1B}[32mOK\u{1B}[0m",
+            "\u{1B}[?25h",
+        ]
+        for sample in nonTransientCases {
+            #expect(
+                !Nd7RenderSurface.endsWithTransientErase(Data(sample.utf8)),
+                "Expected non-transient match for \(sample.debugDescription)"
+            )
+        }
+    }
+
+    @Test func splitProgressBarEraseDoesNotPresentBlankSynchronouslyAndInteractiveEchoStaysInstant() async throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let (surface, recorder) = surfaceAndRecorder()
+        _ = recorder
+        window.contentView = surface
+        defer {
+            surface.invalidate()
+            window.contentView = nil
+            window.close()
+        }
+
+        var presentedChunks: [Data] = []
+        surface.onFramePresented = { chunk, _, _ in
+            presentedChunks.append(chunk)
+        }
+
+        // Wait > 1 refresh interval so `sinceLastRender >= refreshIntervalNs`.
+        try await Task.sleep(for: .milliseconds(30))
+        presentedChunks.removeAll()
+
+        // 1. Unsolicited split progress-bar Write 1 (`\r\x1b[2K`) must NOT render synchronously.
+        let clearChunk = Data("\r\u{1B}[2K".utf8)
+        let barChunk = Data("[restarting] 65% [=====>   ] (506/778)".utf8)
+        surface.feed(clearChunk)
+        #expect(presentedChunks.isEmpty)
+
+        // Write 2 arrives immediately after: cancels the erase hold and paces via CADisplayLink
+        // instead of rendering synchronously mid-burst; the blank clear chunk is never presented.
+        surface.feed(barChunk)
+        #expect(presentedChunks.isEmpty)
+
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(!presentedChunks.contains(clearChunk))
+
+        // 2. Standalone transient erase (e.g. `clear` with no follow-up) still renders
+        //    once the 2 ms fallback hold expires.
+        try await Task.sleep(for: .milliseconds(25))
+        presentedChunks.removeAll()
+        surface.feed(clearChunk)
+        #expect(presentedChunks.isEmpty)
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(presentedChunks.contains(clearChunk))
+
+        // 3. Interactive keystroke echo renders synchronously with zero added delay when idle.
+        try await Task.sleep(for: .milliseconds(25))
+        presentedChunks.removeAll()
+        surface.injectKeyPress(key: 20, ascii: 0x61) // 'a'
+        let echoChunk = Data([0x61])
+        surface.feed(echoChunk)
+        #expect(presentedChunks.count == 1)
+        #expect(presentedChunks.first == echoChunk)
     }
 }
