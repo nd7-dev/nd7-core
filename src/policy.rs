@@ -420,6 +420,11 @@ impl BlockCommandPolicy {
             owner_sock = sbpl_string(&self.owner_sock),
         ));
         out.push_str(&base.deny_records());
+        out.push_str(&format!(
+            "(deny file-read* file-read-data file-read-metadata file-read-xattr (subpath {snapshots}) (require-all (subpath {sessions}) (regex #\"/aimd-[^/]+(/|$)\")))\n",
+            snapshots = sbpl_string(&self.state.join("snapshots")),
+            sessions = sbpl_string(&self.state.join("sessions")),
+        ));
         let nd7_dir = self.home.join(".nd7");
         if !self.run_dir.starts_with(&nd7_dir) && !self.run_dir.starts_with(&self.state) {
             out.push_str(&format!(
@@ -964,6 +969,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn block_command_policy_denies_snapshots_and_aimd_session_reads() {
+        let home = PathBuf::from("/Users/tester");
+        let state = home.join(".local/state/nd7");
+        let run_dir = home.join(".nd7/run");
+        let bcp = BlockCommandPolicy {
+            project: home.join("workspace"),
+            home: home.clone(),
+            state: state.clone(),
+            tmp: PathBuf::from("/private/tmp"),
+            run_dir: run_dir.clone(),
+            owner_sock: run_dir.join("owner.sock"),
+            block_sock: run_dir.join("aimd.sock"),
+            grants: vec![home.join("extra")],
+        };
+
+        let extra_grant = home.join("once-dir");
+        let rendered = bcp.render_with_extra_grants(std::slice::from_ref(&extra_grant));
+        let expected_deny = format!(
+            "(deny file-read* file-read-data file-read-metadata file-read-xattr (subpath {snapshots}) (require-all (subpath {sessions}) (regex #\"/aimd-[^/]+(/|$)\")))\n",
+            snapshots = sbpl_string(&state.join("snapshots")),
+            sessions = sbpl_string(&state.join("sessions")),
+        );
+        let deny_pos = rendered
+            .find(&expected_deny)
+            .expect("BlockCommandPolicy must deny reading snapshots and aimd-* sessions");
+        let grant_pos = rendered
+            .find(&format!("(allow file-write* (subpath {}))", sbpl_string(&extra_grant)))
+            .expect("extra grant must be emitted");
+        assert!(
+            deny_pos > grant_pos,
+            "immutable read denies must appear after all grants"
+        );
     }
 
     #[test]
