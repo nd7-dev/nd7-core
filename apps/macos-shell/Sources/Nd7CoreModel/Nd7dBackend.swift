@@ -76,6 +76,7 @@ public final class Nd7dBackend: Nd7Backend {
     @ObservationIgnored private var pendingRemoteSessions: [SessionID: (host: String, placeholderWindowID: WindowID, existingSessionIDs: Set<SessionID>)] = [:]
     @ObservationIgnored private var connectingDataStreams: Set<BlockID> = []
     @ObservationIgnored private var dataAttachGeneration: [BlockID: UInt64] = [:]
+    @ObservationIgnored private var lastRespawnReattachAt: [BlockID: Date] = [:]
     @ObservationIgnored private var connectingRemoteEventStreams: Set<String> = []
     @ObservationIgnored private var remoteHostGeneration: [String: UInt64] = [:]
     @ObservationIgnored private var remoteHostsRefreshSeq: UInt64 = 0
@@ -804,16 +805,18 @@ public final class Nd7dBackend: Nd7Backend {
             let hostGen = remoteHostGeneration[targetHost] ?? 0
             remoteRpcQueue.async { [weak self] in
                 do {
-                    let _: Nd7dBlockView = try Self.callEphemeral(
+                    let view: Nd7dBlockView = try Self.callEphemeral(
                         socketPath: sockPath,
                         method: "block.respawn",
                         params: params,
                         host: targetHost
                     )
-                    if let sid {
-                        DispatchQueue.main.async {
-                            MainActor.assumeIsolated {
-                                guard let self, self.isRemoteHostActive(targetHost, generation: hostGen) else { return }
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self, self.isRemoteHostActive(targetHost, generation: hostGen) else { return }
+                            self.applyRespawnedBlockView(view)
+                            self.reattachDataStreamImmediately(for: block)
+                            if let sid {
                                 self.refreshSessionAsync(sid, host: targetHost)
                             }
                         }
@@ -825,9 +828,11 @@ public final class Nd7dBackend: Nd7Backend {
             return
         }
         do {
-            let _: Nd7dBlockView = try controlClient.call(
+            let view: Nd7dBlockView = try controlClient.call(
                 "block.respawn", params: params, host: targetHost
             )
+            applyRespawnedBlockView(view)
+            reattachDataStreamImmediately(for: block)
             if let place = place(ofBlock: block) {
                 refreshSessionAsync(sessions[place.session].id, host: targetHost)
             }
@@ -1878,6 +1883,32 @@ public final class Nd7dBackend: Nd7Backend {
         idleTimers.removeValue(forKey: block)?.cancel()
         lastInput.removeValue(forKey: block)
         lastOutput.removeValue(forKey: block)
+        lastRespawnReattachAt.removeValue(forKey: block)
+    }
+
+    private func applyRespawnedBlockView(_ view: Nd7dBlockView) {
+        let blockID = BlockID(rawValue: view.id)
+        guard let place = place(ofBlock: blockID) else { return }
+        let existing = sessions[place.session].windows[place.window].blocks[blockID]
+        sessions[place.session].windows[place.window].blocks[blockID] = view.toBlock(existing: existing)
+    }
+
+    private func reattachDataStreamImmediately(for block: BlockID) {
+        guard !disconnected else { return }
+        let now = Date()
+        if let last = lastRespawnReattachAt[block], now.timeIntervalSince(last) < 0.2 {
+            return
+        }
+        lastRespawnReattachAt[block] = now
+        dataAttachGeneration[block, default: 0] &+= 1
+        connectingDataStreams.remove(block)
+        dataReconnectTasks.removeValue(forKey: block)?.cancel()
+        dataReconnectAttempts.removeValue(forKey: block)
+        dataStreams.removeValue(forKey: block)?.close()
+        guard listeners.contains(where: { $0.block == block }),
+              place(ofBlock: block) != nil
+        else { return }
+        ensureDataStream(for: block)
     }
 
     private func emit(_ data: Data, from block: BlockID) {
@@ -1994,6 +2025,16 @@ public final class Nd7dBackend: Nd7Backend {
                 closeOnCleanExit: closeOnCleanExit
             ) {
                 closeBlock(bid)
+            }
+
+        case "block.respawned":
+            if let rawBlock = event.payload.block {
+                reattachDataStreamImmediately(for: BlockID(rawValue: rawBlock))
+            }
+            if let rawSession = event.payload.session {
+                refreshSessionAsync(SessionID(rawValue: rawSession), host: host)
+            } else {
+                refreshAllSessionsAsync(host: host)
             }
 
         case "permission.requested", "permission.resolved", "permission.expired", "permission.consumed":

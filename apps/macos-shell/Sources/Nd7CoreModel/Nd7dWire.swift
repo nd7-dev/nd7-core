@@ -527,6 +527,7 @@ public struct Nd7dBlockView: Decodable, Equatable, Sendable {
     public let creator: String?
     public let attentionState: AgentAttentionState?
     public let agentName: String?
+    public let agentSessionId: String?
     public let completionSeq: UInt64?
     public let foregroundProcess: BlockProcessInfo?
     public let processAncestors: [BlockProcessInfo]?
@@ -546,6 +547,7 @@ public struct Nd7dBlockView: Decodable, Equatable, Sendable {
         case creator
         case attentionState = "attention_state"
         case agentName = "agent_name"
+        case agentSessionId = "agent_session_id"
         case completionSeq = "completion_seq"
         case foregroundProcess = "foreground_process"
         case processAncestors = "process_ancestors"
@@ -612,6 +614,7 @@ public struct Nd7dBlockView: Decodable, Equatable, Sendable {
             activity: activity,
             attentionState: attention,
             foregroundName: classified.displayName,
+            agentSessionID: agentSessionId,
             isAtShellPrompt: classified.isAtShellPrompt,
             isRootShell: rootIsShell,
             completionSeq: completionSeq ?? 0,
