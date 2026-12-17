@@ -13,7 +13,8 @@
 use std::{
     collections::{HashMap, VecDeque},
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    os::unix::io::FromRawFd,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -51,10 +52,22 @@ const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_BOOTSTRAP_TTL_SECS: u64 = 300;
 const RESUME_CREDENTIAL_TTL_SECS: u64 = 24 * 60 * 60;
+const MIN_RESUME_TTL_SECS: u64 = 60;
+const MAX_RESUME_TTL_SECS: u64 = 7 * 24 * 3600;
 const RESUME_CLOCK_SKEW_MS: u64 = 60_000;
 const AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_RATE_LIMIT_MAX_FAILURES: usize = 10;
+pub const MAX_TRACKED_AUTH_IPS: usize = 4096;
+const MAX_CONCURRENT_PREAUTH_HANDSHAKES: usize = 64;
 const MAX_AUTH_FRAME_BYTES: usize = 4096;
+
+/// Safely computes an `Instant` expiration deadline from an untrusted server-supplied
+/// `expires_in_secs`, clamping to `[60 s, 7 days]` and using `checked_add`.
+pub fn compute_resume_expires_at(expires_in_secs: u64) -> Instant {
+    let clamped = expires_in_secs.clamp(MIN_RESUME_TTL_SECS, MAX_RESUME_TTL_SECS);
+    let now = Instant::now();
+    now.checked_add(Duration::from_secs(clamped)).unwrap_or(now)
+}
 
 /// Combines a QUIC `(RecvStream, SendStream)` pair into one bidirectional
 /// `tokio::io::AsyncRead + AsyncWrite` stream.
@@ -352,6 +365,7 @@ impl QuicServerManager {
         let revoked_credentials = guard.bootstrap_tokens.len() + guard.resume_credentials.len();
         guard.bootstrap_tokens.clear();
         guard.resume_credentials.clear();
+        guard.failed_auth_by_ip.clear();
         let revoked_connections = guard.active_conns.len();
         for (_, conn) in guard.active_conns.drain() {
             conn.close(0u32.into(), b"revoked by owner");
@@ -366,23 +380,43 @@ impl QuicServerManager {
         }
     }
 
-    fn is_rate_limited(&self, ip: IpAddr) -> bool {
+    pub fn is_rate_limited(&self, ip: IpAddr) -> bool {
         let mut guard = self.inner.lock().expect("quic server lock poisoned");
         let now = Instant::now();
-        let q = guard.failed_auth_by_ip.entry(ip).or_default();
+        let Some(q) = guard.failed_auth_by_ip.get_mut(&ip) else {
+            return false;
+        };
         while let Some(&front) = q.front() {
             if now.duration_since(front) > AUTH_RATE_LIMIT_WINDOW {
                 q.pop_front();
             } else {
                 break;
             }
+        }
+        if q.is_empty() {
+            guard.failed_auth_by_ip.remove(&ip);
+            return false;
         }
         q.len() >= AUTH_RATE_LIMIT_MAX_FAILURES
     }
 
-    fn record_auth_failure(&self, ip: IpAddr) {
+    pub fn record_auth_failure(&self, ip: IpAddr) {
         let mut guard = self.inner.lock().expect("quic server lock poisoned");
         let now = Instant::now();
+        if !guard.failed_auth_by_ip.contains_key(&ip)
+            && guard.failed_auth_by_ip.len() >= MAX_TRACKED_AUTH_IPS
+        {
+            purge_expired_auth_failures(&mut guard.failed_auth_by_ip, now);
+            if guard.failed_auth_by_ip.len() >= MAX_TRACKED_AUTH_IPS
+                && let Some(evict_ip) = guard
+                    .failed_auth_by_ip
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                    .map(|(&k, _)| k)
+            {
+                guard.failed_auth_by_ip.remove(&evict_ip);
+            }
+        }
         let q = guard.failed_auth_by_ip.entry(ip).or_default();
         while let Some(&front) = q.front() {
             if now.duration_since(front) > AUTH_RATE_LIMIT_WINDOW {
@@ -391,7 +425,15 @@ impl QuicServerManager {
                 break;
             }
         }
+        if q.len() >= AUTH_RATE_LIMIT_MAX_FAILURES * 2 {
+            q.pop_front();
+        }
         q.push_back(now);
+    }
+
+    pub fn tracked_auth_ip_count(&self) -> usize {
+        let guard = self.inner.lock().expect("quic server lock poisoned");
+        guard.failed_auth_by_ip.len()
     }
 
     fn verify_and_mint_resume(&self, hello: AuthHello) -> Result<(String, String), String> {
@@ -495,6 +537,88 @@ fn purge_expired(inner: &mut QuicServerInner) {
     let now = Instant::now();
     inner.bootstrap_tokens.retain(|_, v| v.expires_at > now);
     inner.resume_credentials.retain(|_, v| v.expires_at > now);
+    purge_expired_auth_failures(&mut inner.failed_auth_by_ip, now);
+}
+
+fn purge_expired_auth_failures(map: &mut HashMap<IpAddr, VecDeque<Instant>>, now: Instant) {
+    map.retain(|_, q| {
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) > AUTH_RATE_LIMIT_WINDOW {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        !q.is_empty()
+    });
+}
+
+/// Binds a dual-stack IPv6 UDP socket (`[::]:<port>` with `IPV6_V6ONLY = 0`)
+/// so both IPv4 and IPv6 clients can connect to the same port, falling back
+/// gracefully to IPv4 `0.0.0.0:<port>` if IPv6 is unavailable.
+fn bind_dual_stack_udp(port: u16) -> io::Result<UdpSocket> {
+    if let Ok(sock) = bind_ipv6_dual_stack(port) {
+        return Ok(sock);
+    }
+    UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+}
+
+fn bind_ipv6_dual_stack(port: u16) -> io::Result<UdpSocket> {
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let set_flags_and_bind = (|| -> io::Result<()> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+        let v6only: libc::c_int = 0;
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&v6only as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            sin6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+        }
+        sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        sin6.sin6_port = port.to_be();
+        let bind_rc = unsafe {
+            libc::bind(
+                fd,
+                (&sin6 as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            )
+        };
+        if bind_rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = set_flags_and_bind {
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+
+    Ok(unsafe { UdpSocket::from_raw_fd(fd) })
 }
 
 fn start_quic_endpoint(requested_port: Option<u16>) -> Result<(Endpoint, u16, String), String> {
@@ -532,12 +656,16 @@ fn start_quic_endpoint(requested_port: Option<u16>) -> Result<(Endpoint, u16, St
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     server_cfg.transport_config(Arc::new(transport));
 
-    let bind_addr = SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        requested_port.unwrap_or(0),
-    );
-    let endpoint = Endpoint::server(server_cfg, bind_addr)
-        .map_err(|e| format!("failed to bind QUIC UDP socket on {bind_addr}: {e}"))?;
+    let port = requested_port.unwrap_or(0);
+    let std_sock = bind_dual_stack_udp(port)
+        .map_err(|e| format!("failed to bind QUIC UDP socket on port {port}: {e}"))?;
+    let endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_cfg),
+        std_sock,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| format!("failed to create QUIC server endpoint on port {port}: {e}"))?;
     let local_port = endpoint
         .local_addr()
         .map_err(|e| format!("failed to query QUIC local_addr: {e}"))?
@@ -546,19 +674,31 @@ fn start_quic_endpoint(requested_port: Option<u16>) -> Result<(Endpoint, u16, St
 }
 
 async fn accept_loop(endpoint: Endpoint, mgr: Arc<QuicServerManager>, state: Arc<ServerState>) {
+    let preauth_sem = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_PREAUTH_HANDSHAKES,
+    ));
     while let Some(incoming) = endpoint.accept().await {
         let remote_ip = incoming.remote_address().ip();
         if mgr.is_rate_limited(remote_ip) {
             incoming.refuse();
             continue;
         }
+        let Ok(permit) = Arc::clone(&preauth_sem).try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
         let mgr_c = Arc::clone(&mgr);
         let state_c = Arc::clone(&state);
         tokio::spawn(async move {
-            let Ok(conn) = incoming.await else {
-                return;
+            let conn = match tokio::time::timeout(AUTH_TIMEOUT, incoming).await {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(_)) | Err(_) => {
+                    mgr_c.record_auth_failure(remote_ip);
+                    drop(permit);
+                    return;
+                }
             };
-            handle_quic_connection(conn, mgr_c, state_c).await;
+            handle_quic_connection(conn, mgr_c, state_c, permit).await;
         });
     }
 }
@@ -567,6 +707,7 @@ async fn handle_quic_connection(
     conn: Connection,
     mgr: Arc<QuicServerManager>,
     state: Arc<ServerState>,
+    preauth_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let peer_ip = conn.remote_address().ip();
     // Enforce strict 2-second authentication timeout on the first bidi stream.
@@ -607,6 +748,9 @@ async fn handle_quic_connection(
     })
     .await;
 
+    // Release the pre-auth handshake slot as soon as authentication finishes.
+    drop(preauth_permit);
+
     let token_id = match auth_result {
         Ok(Ok(tid)) => tid,
         Ok(Err(_)) | Err(_) => {
@@ -635,10 +779,10 @@ async fn handle_quic_connection(
     mgr.unregister_conn(conn_id);
 }
 
-/// Discovers non-link-local IPv4 addresses bound on this host via `getifaddrs`,
+/// Discovers non-link-local IPv4 and IPv6 addresses bound on this host via `getifaddrs`,
 /// filtering container/VM bridge interfaces (`docker*`, `br-*`, `virbr*`, `veth*`,
 /// `cni*`, `flannel*`, `podman*`, `kraft*`) and placing public + Tailscale
-/// (`100.64.0.0/10`) addresses first.
+/// (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) addresses first.
 fn discover_local_interface_ips() -> Vec<String> {
     let mut preferred = Vec::new();
     let mut fallback = Vec::new();
@@ -651,7 +795,7 @@ fn discover_local_interface_ips() -> Vec<String> {
         let ifa = unsafe { &*cur };
         if !ifa.ifa_addr.is_null() {
             let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
-            if family == libc::AF_INET {
+            if family == libc::AF_INET || family == libc::AF_INET6 {
                 let if_name = if !ifa.ifa_name.is_null() {
                     unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
                         .to_string_lossy()
@@ -668,19 +812,49 @@ fn discover_local_interface_ips() -> Vec<String> {
                     || if_name.starts_with("podman")
                     || if_name.starts_with("kraft");
                 if !is_virtual_bridge {
-                    let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
-                        let s = ip.to_string();
-                        let o = ip.octets();
-                        let is_tailscale = o[0] == 100 && (64..=127).contains(&o[1]);
-                        let target = if is_tailscale || !ip.is_private() {
-                            &mut preferred
-                        } else {
-                            &mut fallback
-                        };
-                        if !target.contains(&s) {
-                            target.push(s);
+                    if family == libc::AF_INET {
+                        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if !ip.is_loopback()
+                            && !ip.is_link_local()
+                            && !ip.is_unspecified()
+                            && !ip.is_multicast()
+                            && !ip.is_broadcast()
+                        {
+                            let s = ip.to_string();
+                            let o = ip.octets();
+                            let is_tailscale = o[0] == 100 && (64..=127).contains(&o[1]);
+                            let target = if is_tailscale || !ip.is_private() {
+                                &mut preferred
+                            } else {
+                                &mut fallback
+                            };
+                            if !target.contains(&s) {
+                                target.push(s);
+                            }
+                        }
+                    } else {
+                        let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                        let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                        let segs = ip.segments();
+                        let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                        if !ip.is_loopback()
+                            && !ip.is_unspecified()
+                            && !ip.is_multicast()
+                            && !is_link_local
+                        {
+                            let s = ip.to_string();
+                            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                            let is_tailscale_v6 =
+                                segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0;
+                            let target = if is_tailscale_v6 || !is_ula {
+                                &mut preferred
+                            } else {
+                                &mut fallback
+                            };
+                            if !target.contains(&s) {
+                                target.push(s);
+                            }
                         }
                     }
                 }
@@ -789,77 +963,45 @@ fn build_pinned_client_config(expected_sha256_hex: &str) -> Result<ClientConfig,
     Ok(cfg)
 }
 
-/// Active client-side QUIC roaming connection to one remote `aimd`.
-pub struct QuicTransport {
-    endpoint: Endpoint,
-    conn: Connection,
+/// Completed pinned-cert QUIC TLS handshake prior to sending `AuthHello`.
+/// Dropping without authenticating immediately closes the QUIC connection so
+/// losing Happy Eyeballs candidates never linger on the server.
+pub struct PendingQuicHandshake {
+    endpoint: Option<Endpoint>,
+    conn: Option<Connection>,
     remote_addr: SocketAddr,
     cert_sha256: String,
 }
 
-impl QuicTransport {
-    /// Connects to `remote_addr`, verifies the pinned cert SHA-256, authenticates
-    /// with the SSH-minted `bootstrap_token`, and returns `(transport, CachedResumeCredential)`.
-    pub async fn connect_bootstrap(
-        remote_addr: SocketAddr,
-        cert_sha256: &str,
+impl PendingQuicHandshake {
+    /// Authenticates this established QUIC connection with a single-use bootstrap token.
+    pub async fn authenticate_bootstrap(
+        self,
         bootstrap_token: &str,
         client_key: &SigningKey,
         timeout: Duration,
-    ) -> Result<(Arc<Self>, CachedResumeCredential), String> {
+    ) -> Result<(Arc<QuicTransport>, CachedResumeCredential), String> {
         let client_pubkey_hex = hex_encode(client_key.verifying_key().as_bytes());
         let hello = AuthHello::Bootstrap {
             bootstrap_token: bootstrap_token.to_owned(),
             client_pubkey_hex,
         };
-        Self::connect_with_hello(remote_addr, cert_sha256, hello, timeout).await
+        self.authenticate_with_hello(hello, timeout).await
     }
 
-    /// **Tier-2 Zero-SSH QUIC Resume:** reconnects directly to a cached remote
-    /// endpoint after long sleep/NAT expiry using the in-memory `ResumeCredential`
-    /// without invoking SSH.
-    pub async fn connect_resume(
-        cred: &CachedResumeCredential,
-        client_key: &SigningKey,
-        timeout: Duration,
-    ) -> Result<(Arc<Self>, CachedResumeCredential), String> {
-        if Instant::now() >= cred.expires_at {
-            return Err("cached resume credential expired".to_owned());
-        }
-        let timestamp_ms = now_ms();
-        let msg = resume_sign_message(&cred.resume_token, timestamp_ms);
-        let sig = client_key.sign(&msg);
-        let hello = AuthHello::Resume {
-            resume_token: cred.resume_token.clone(),
-            timestamp_ms,
-            sig_hex: hex_encode(&sig.to_bytes()),
-        };
-        Self::connect_with_hello(cred.remote_addr, &cred.cert_sha256, hello, timeout).await
-    }
-
-    async fn connect_with_hello(
-        remote_addr: SocketAddr,
-        cert_sha256: &str,
+    async fn authenticate_with_hello(
+        mut self,
         hello: AuthHello,
         timeout: Duration,
-    ) -> Result<(Arc<Self>, CachedResumeCredential), String> {
-        let client_cfg = build_pinned_client_config(cert_sha256)?;
-        let bind_addr = match remote_addr {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let mut endpoint = Endpoint::client(bind_addr)
-            .map_err(|e| format!("failed to bind local QUIC client socket: {e}"))?;
-        endpoint.set_default_client_config(client_cfg);
+    ) -> Result<(Arc<QuicTransport>, CachedResumeCredential), String> {
+        let remote_addr = self.remote_addr;
+        let conn = self
+            .conn
+            .as_ref()
+            .ok_or_else(|| "QUIC handshake already consumed".to_owned())?
+            .clone();
 
-        let connecting = endpoint
-            .connect(remote_addr, "aim-roam.local")
-            .map_err(|e| format!("QUIC connect setup failed for {remote_addr}: {e}"))?;
-
-        let (conn, welcome) = tokio::time::timeout(timeout, async {
-            let conn = connecting
-                .await
-                .map_err(|e| format!("QUIC handshake failed to {remote_addr}: {e}"))?;
+        let welcome = tokio::time::timeout(timeout, async {
             let (mut send, mut recv) = conn
                 .open_bi()
                 .await
@@ -877,30 +1019,159 @@ impl QuicTransport {
                     welcome.error.unwrap_or_else(|| "unauthorized".to_owned())
                 ));
             }
-            Ok::<_, String>((conn, welcome))
+            Ok::<_, String>(welcome)
         })
         .await
-        .map_err(|_| format!("QUIC connect timed out to {remote_addr}"))??;
+        .map_err(|_| format!("QUIC auth timed out to {remote_addr}"))??;
 
         let resume_token = welcome
             .resume_token
             .ok_or_else(|| "remote QUIC server omitted resume token".to_owned())?;
         let resume_cred = CachedResumeCredential {
             remote_addr,
-            cert_sha256: cert_sha256.to_owned(),
+            cert_sha256: self.cert_sha256.clone(),
             resume_token,
-            expires_at: Instant::now() + Duration::from_secs(welcome.expires_in_secs.max(60)),
+            expires_at: compute_resume_expires_at(welcome.expires_in_secs),
         };
 
+        let endpoint = self
+            .endpoint
+            .take()
+            .ok_or_else(|| "QUIC endpoint already consumed".to_owned())?;
+        let conn = self
+            .conn
+            .take()
+            .ok_or_else(|| "QUIC connection already consumed".to_owned())?;
+
         Ok((
-            Arc::new(Self {
+            Arc::new(QuicTransport {
                 endpoint,
                 conn,
                 remote_addr,
-                cert_sha256: cert_sha256.to_owned(),
+                cert_sha256: self.cert_sha256.clone(),
             }),
             resume_cred,
         ))
+    }
+}
+
+impl Drop for PendingQuicHandshake {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take()
+            && conn.close_reason().is_none()
+        {
+            conn.close(0u32.into(), b"handshake cancelled");
+        }
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.close(0u32.into(), b"handshake cancelled");
+        }
+    }
+}
+
+/// Active client-side QUIC roaming connection to one remote `aimd`.
+pub struct QuicTransport {
+    endpoint: Endpoint,
+    conn: Connection,
+    remote_addr: SocketAddr,
+    cert_sha256: String,
+}
+
+impl Drop for QuicTransport {
+    fn drop(&mut self) {
+        if self.conn.close_reason().is_none() {
+            self.conn.close(0u32.into(), b"dropped");
+        }
+        self.endpoint.close(0u32.into(), b"dropped");
+    }
+}
+
+impl QuicTransport {
+    /// Performs only the pinned-cert QUIC TLS handshake without transmitting any
+    /// authentication credentials, allowing Happy Eyeballs to pick one winning path
+    /// before consuming a single-use bootstrap token.
+    pub async fn connect_handshake_only(
+        remote_addr: SocketAddr,
+        cert_sha256: &str,
+        timeout: Duration,
+    ) -> Result<PendingQuicHandshake, String> {
+        let client_cfg = build_pinned_client_config(cert_sha256)?;
+        let bind_addr = match remote_addr {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        let mut endpoint = Endpoint::client(bind_addr)
+            .map_err(|e| format!("failed to bind local QUIC client socket: {e}"))?;
+        endpoint.set_default_client_config(client_cfg);
+
+        let connecting = endpoint
+            .connect(remote_addr, "aim-roam.local")
+            .map_err(|e| format!("QUIC connect setup failed for {remote_addr}: {e}"))?;
+
+        let conn = match tokio::time::timeout(timeout, connecting).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                endpoint.close(0u32.into(), b"handshake failed");
+                return Err(format!("QUIC handshake failed to {remote_addr}: {e}"));
+            }
+            Err(_) => {
+                endpoint.close(0u32.into(), b"handshake timeout");
+                return Err(format!("QUIC connect timed out to {remote_addr}"));
+            }
+        };
+
+        Ok(PendingQuicHandshake {
+            endpoint: Some(endpoint),
+            conn: Some(conn),
+            remote_addr,
+            cert_sha256: cert_sha256.to_owned(),
+        })
+    }
+
+    /// Connects to `remote_addr`, verifies the pinned cert SHA-256, authenticates
+    /// with the SSH-minted `bootstrap_token`, and returns `(transport, CachedResumeCredential)`.
+    pub async fn connect_bootstrap(
+        remote_addr: SocketAddr,
+        cert_sha256: &str,
+        bootstrap_token: &str,
+        client_key: &SigningKey,
+        timeout: Duration,
+    ) -> Result<(Arc<Self>, CachedResumeCredential), String> {
+        let start = Instant::now();
+        let pending = Self::connect_handshake_only(remote_addr, cert_sha256, timeout).await?;
+        let remaining = timeout
+            .saturating_sub(start.elapsed())
+            .max(Duration::from_millis(250));
+        pending
+            .authenticate_bootstrap(bootstrap_token, client_key, remaining)
+            .await
+    }
+
+    /// **Tier-2 Zero-SSH QUIC Resume:** reconnects directly to a cached remote
+    /// endpoint after long sleep/NAT expiry using the in-memory `ResumeCredential`
+    /// without invoking SSH.
+    pub async fn connect_resume(
+        cred: &CachedResumeCredential,
+        client_key: &SigningKey,
+        timeout: Duration,
+    ) -> Result<(Arc<Self>, CachedResumeCredential), String> {
+        if Instant::now() >= cred.expires_at {
+            return Err("cached resume credential expired".to_owned());
+        }
+        let start = Instant::now();
+        let pending =
+            Self::connect_handshake_only(cred.remote_addr, &cred.cert_sha256, timeout).await?;
+        let timestamp_ms = now_ms();
+        let msg = resume_sign_message(&cred.resume_token, timestamp_ms);
+        let sig = client_key.sign(&msg);
+        let hello = AuthHello::Resume {
+            resume_token: cred.resume_token.clone(),
+            timestamp_ms,
+            sig_hex: hex_encode(&sig.to_bytes()),
+        };
+        let remaining = timeout
+            .saturating_sub(start.elapsed())
+            .max(Duration::from_millis(250));
+        pending.authenticate_with_hello(hello, remaining).await
     }
 
     /// Opens an independent QUIC bidirectional stream (zero head-of-line blocking).

@@ -183,10 +183,12 @@ impl ShadowHostState {
         if !self.sessions.is_empty() {
             self.sessions
                 .values()
-                .map(|s| s.windows.iter().map(|w| w.blocks.len()).sum::<usize>())
-                .sum()
+                .flat_map(|s| s.windows.iter())
+                .fold(0usize, |acc, w| acc.saturating_add(w.blocks.len()))
         } else {
-            self.summaries.iter().map(|s| s.block_count).sum()
+            self.summaries
+                .iter()
+                .fold(0usize, |acc, s| acc.saturating_add(s.block_count))
         }
     }
 

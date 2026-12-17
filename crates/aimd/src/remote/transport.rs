@@ -96,7 +96,10 @@ pub struct ConnectOutcome {
     pub bootstrap_info: Option<RemoteIssueTicketResult>,
 }
 
-/// Races UDP candidates in parallel and returns the first successful QUIC bootstrap.
+/// Races UDP candidates using staggered Happy Eyeballs TLS handshakes first,
+/// and transmits the single-use `bootstrap_token` ONLY on the single winning
+/// connection so losing candidates can never consume the token or trigger
+/// spurious server auth failures.
 pub async fn race_quic_bootstrap(
     candidates: &[SocketAddr],
     cert_sha256: &str,
@@ -107,27 +110,47 @@ pub async fn race_quic_bootstrap(
     if candidates.is_empty() {
         return Err("no reachable UDP candidate addresses".to_owned());
     }
+    let start = Instant::now();
     let mut join_set = tokio::task::JoinSet::new();
-    for &addr in candidates.iter().take(12) {
+    for (idx, &addr) in candidates.iter().take(12).enumerate() {
         let cert = cert_sha256.to_owned();
-        let tok = bootstrap_token.to_owned();
-        let key = client_key.clone();
+        let stagger = Duration::from_millis((idx as u64).saturating_mul(25));
         join_set.spawn(async move {
-            QuicTransport::connect_bootstrap(addr, &cert, &tok, &key, timeout).await
+            if !stagger.is_zero() {
+                tokio::time::sleep(stagger).await;
+            }
+            let remaining = timeout.saturating_sub(stagger);
+            if remaining.is_zero() {
+                return Err(format!("QUIC connect timed out to {addr}"));
+            }
+            QuicTransport::connect_handshake_only(addr, &cert, remaining).await
         });
     }
     let mut last_err = "no QUIC candidate succeeded".to_owned();
+    let mut winner = None;
     while let Some(res) = join_set.join_next().await {
         match res {
-            Ok(Ok(ok)) => {
-                join_set.abort_all();
-                return Ok(ok);
+            Ok(Ok(pending)) => {
+                winner = Some(pending);
+                break;
             }
             Ok(Err(e)) => last_err = e,
             Err(e) => last_err = format!("QUIC task error: {e}"),
         }
     }
-    Err(last_err)
+    // Abort and drop all losing handshake tasks immediately before authenticating.
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
+
+    let Some(pending) = winner else {
+        return Err(last_err);
+    };
+    let remaining = timeout
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_millis(500));
+    pending
+        .authenticate_bootstrap(bootstrap_token, client_key, remaining)
+        .await
 }
 
 /// Smart Happy Eyeballs connector:
