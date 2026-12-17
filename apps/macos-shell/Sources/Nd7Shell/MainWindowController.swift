@@ -295,6 +295,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         return "Session \(number)"
     }
 
+    /// Scopes session numbering to a single host (`nil` for local sessions, or
+    /// the remote host name) so a remote host's `"Session 1"` never causes new
+    /// local sessions to skip `"Session 1"`.
+    public nonisolated static func nextSessionLabel(
+        in sessions: [Session],
+        host: String? = nil
+    ) -> String {
+        nextSessionLabel(taken: sessions.filter { $0.host == host }.map(\.label))
+    }
+
     /// Resolves which workspace window should open initially, preferring
     /// `lastActiveWindowID` if still present, then the first existing window
     /// across all sessions, and finally creating a default session if none
@@ -772,7 +782,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc public func newSessionAction(_ sender: Any?) {
         settings.setHostFolded("__local__", folded: false)
         let session = backend.createSession(
-            label: Self.nextSessionLabel(taken: backend.sessions.map(\.label)),
+            label: Self.nextSessionLabel(in: backend.sessions, host: nil),
             workingDirectory: currentLocalWorkingDirectory(),
             program: .shell
         )
@@ -2928,7 +2938,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     public func newSession(with launcher: AimConfig.PaneLauncher) {
         settings.setHostFolded("__local__", folded: false)
         let session = backend.createSession(
-            label: Self.nextSessionLabel(taken: backend.sessions.map(\.label)),
+            label: Self.nextSessionLabel(in: backend.sessions, host: nil),
             workingDirectory: currentLocalWorkingDirectory(),
             launch: launcher.toLaunchSpec()
         )
@@ -3498,8 +3508,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func newSessionOnHost(_ hostName: String) {
-        let taken = backend.sessions.filter { $0.host == hostName }.map(\.label)
-        let label = Self.nextSessionLabel(taken: taken)
+        let label = Self.nextSessionLabel(in: backend.sessions, host: hostName)
         pendingPaneTransition = .newSession
         let sessionID = backend.createSession(
             onHost: hostName,

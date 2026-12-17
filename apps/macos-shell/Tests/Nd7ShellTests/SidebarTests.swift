@@ -29,6 +29,17 @@ struct SidebarTests {
         #expect(MainWindowController.nextSessionLabel(taken: ["Session 2"]) == "Session 1")
     }
 
+    @Test func scopesSessionNumberingPerHostSoRemoteSessionOneDoesNotSkipLocalSessionOne() {
+        let remoteSession = Session(
+            label: "Session 1",
+            windows: [],
+            host: "jupiter"
+        )
+        #expect(MainWindowController.nextSessionLabel(in: [remoteSession], host: nil) == "Session 1")
+        #expect(MainWindowController.nextSessionLabel(in: [remoteSession], host: "jupiter") == "Session 2")
+        #expect(MainWindowController.nextSessionLabel(in: [remoteSession], host: "khufu") == "Session 1")
+    }
+
     @Test func classifiesForegroundProcessesAndPreservesAgentAcrossChildTools() {
         // Idle zsh/bash/fish prompts get shell-specific ProgramKinds and directory labels.
         let zsh = BlockProcessInfo(pid: 100, name: "zsh", argv0: "-zsh", cwd: "/Users/me/code/nd7-core")
