@@ -39,8 +39,50 @@ pub const AIMUX_PREAMBLE: &[u8] = b"AIMUX01\n";
 const MAX_PREAMBLE_SKIP_BYTES: usize = 64 * 1024;
 const MAX_STDERR_CAPTURE_BYTES: usize = 8 * 1024;
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_MUX_STREAMS: usize = 128;
+/// Extra yamux stream-table headroom so a permit release racing ahead of yamux's
+/// async `on_drop_stream` poll can never trigger yamux's internal `TooManyStreams`
+/// connection cleanup.
+const YAMUX_STREAM_HEADROOM: usize = 16;
 const MUX_PING_INTERVAL: Duration = Duration::from_secs(2);
 const MUX_PING_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Logical stream opened over [`SshMuxTransport`]. Releases its concurrency
+/// permit on drop so hitting `MAX_MUX_STREAMS` rejects only the excess open
+/// without triggering yamux's fatal internal `TooManyStreams` cleanup.
+#[derive(Debug)]
+pub struct SshMuxStream {
+    inner: tokio_util::compat::Compat<yamux::Stream>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsyncRead for SshMuxStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SshMuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
@@ -107,6 +149,7 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for DuplexIo<R, W> {
 /// `ssh -T ... 'sh -c "... exec aimd remote-stdio"'` (or an in-memory/test pipe).
 pub struct SshMuxTransport {
     open_tx: mpsc::Sender<oneshot::Sender<io::Result<yamux::Stream>>>,
+    stream_permits: Arc<tokio::sync::Semaphore>,
     closed: Arc<AtomicBool>,
     rtt_ms: Arc<AtomicU32>,
     driver_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -249,8 +292,10 @@ impl SshMuxTransport {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut cfg = yamux::Config::default();
-        cfg.set_max_num_streams(128);
-        cfg.set_max_connection_receive_window(Some(128 * 256 * 1024));
+        cfg.set_max_num_streams(MAX_MUX_STREAMS + YAMUX_STREAM_HEADROOM);
+        cfg.set_max_connection_receive_window(Some(
+            (MAX_MUX_STREAMS + YAMUX_STREAM_HEADROOM) * 256 * 1024,
+        ));
         let mut conn = yamux::Connection::new(io.compat(), cfg, yamux::Mode::Client);
 
         let (open_tx, mut open_rx) =
@@ -332,6 +377,7 @@ impl SshMuxTransport {
         let rtt_ms = Arc::new(AtomicU32::new(u32::MAX));
         let transport = Arc::new(Self {
             open_tx,
+            stream_permits: Arc::new(tokio::sync::Semaphore::new(MAX_MUX_STREAMS)),
             closed,
             rtt_ms,
             driver_handle: tokio::sync::Mutex::new(Some(driver_handle)),
@@ -376,13 +422,21 @@ impl SshMuxTransport {
     }
 
     /// Opens a fresh independent `yamux` stream over the single SSH pipe.
-    pub async fn open_stream(&self) -> io::Result<tokio_util::compat::Compat<yamux::Stream>> {
+    pub async fn open_stream(&self) -> io::Result<SshMuxStream> {
         if self.is_closed() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "SSH mux transport is closed",
             ));
         }
+        let permit = Arc::clone(&self.stream_permits)
+            .try_acquire_owned()
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "SSH mux stream limit reached (TooManyStreams)",
+                )
+            })?;
         let (tx, rx) = oneshot::channel();
         self.open_tx
             .send(tx)
@@ -391,7 +445,10 @@ impl SshMuxTransport {
         let stream = rx
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "SSH mux driver dropped"))??;
-        Ok(stream.compat())
+        Ok(SshMuxStream {
+            inner: stream.compat(),
+            _permit: permit,
+        })
     }
 
     /// Sends a lightweight `server.version` RPC over a fresh yamux stream to
@@ -510,8 +567,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut cfg = yamux::Config::default();
-    cfg.set_max_num_streams(128);
-    cfg.set_max_connection_receive_window(Some(128 * 256 * 1024));
+    cfg.set_max_num_streams(MAX_MUX_STREAMS + YAMUX_STREAM_HEADROOM);
+    cfg.set_max_connection_receive_window(Some(
+        (MAX_MUX_STREAMS + YAMUX_STREAM_HEADROOM) * 256 * 1024,
+    ));
     let mut conn = yamux::Connection::new(io.compat(), cfg, yamux::Mode::Server);
 
     loop {
