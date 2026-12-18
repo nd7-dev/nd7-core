@@ -1434,12 +1434,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// `keyDown` to the terminal PTY. Command-based shortcuts are routed natively
     /// through `MainMenu`.
     private func handleWindowKeyDown(_ event: NSEvent) -> Bool {
-        guard !Self.isEditingTextInput(in: host),
-              railEditing.target == nil,
+        guard railEditing.target == nil,
               host.attachedSheet == nil,
-              commandPaletteView == nil,
               sandboxLauncherView == nil
         else { return false }
+        let paletteOpen = commandPaletteView != nil
+        if !paletteOpen, Self.isEditingTextInput(in: host) {
+            return false
+        }
         let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
         guard !mods.contains(.command) else { return false }
         guard let rawChars = event.charactersIgnoringModifiers?.lowercased(), !rawChars.isEmpty else {
@@ -1450,6 +1452,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         let chars = rawChars == "\u{19}" ? "\t" : rawChars
 
         // Check every configured non-Command `[keybindings]` override first.
+        // While the Command Palette is open, only allow palette-toggle shortcuts
+        // so navigation/pane bindings (e.g. `ctrl+tab`, `opt+h`) never steal typing
+        // or switch windows behind the palette.
         for spec in AimConfig.Keybindings.catalog {
             let effective = settings.keybindings.effectiveShortcut(for: spec.id)
             guard !effective.isEmpty,
@@ -1458,6 +1463,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                   mods == parsed.modifiers,
                   chars == parsed.keyEquivalent
             else { continue }
+            if paletteOpen {
+                let canonical = AimConfig.Keybindings.canonicalCommand(spec.id)
+                guard canonical == "quick_actions" || canonical == "window_switcher" else {
+                    return false
+                }
+            }
             return dispatchKeybindingCommand(spec.id)
         }
 

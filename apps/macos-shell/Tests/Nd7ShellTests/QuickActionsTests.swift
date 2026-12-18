@@ -421,12 +421,16 @@ struct QuickActionsTests {
             editor.insertText(String(ch), replacementRange: editor.selectedRange())
         }
         try? await Task.sleep(for: .milliseconds(150))
-        #expect(settings.themeID == targetTheme.id)
+        #expect(settings.previewThemeID == targetTheme.id)
+        #expect(settings.theme.id == targetTheme.id)
+        #expect(settings.themeID == originalThemeID)
 
-        // Dismiss via ⌘P toggle — `.onDisappear` must restore the original theme.
+        // Dismiss via ⌘P toggle — must clear the ephemeral preview and keep the original theme.
         controller.toggleSwitcherAction(nil)
         try? await Task.sleep(for: .milliseconds(150))
         #expect(!controller.isSwitcherVisible)
+        #expect(settings.previewThemeID == nil)
+        #expect(settings.theme.id == originalThemeID)
         #expect(settings.themeID == originalThemeID)
 
         // 2. Re-open, preview target theme, and commit with Return — theme must persist after disappear.
@@ -438,11 +442,15 @@ struct QuickActionsTests {
             editor2.insertText(String(ch), replacementRange: editor2.selectedRange())
         }
         try? await Task.sleep(for: .milliseconds(150))
-        #expect(settings.themeID == targetTheme.id)
+        #expect(settings.previewThemeID == targetTheme.id)
+        #expect(settings.theme.id == targetTheme.id)
+        #expect(settings.themeID == originalThemeID)
 
         editor2.doCommand(by: #selector(NSResponder.insertNewline(_:)))
         try? await Task.sleep(for: .milliseconds(150))
         #expect(!controller.isSwitcherVisible)
+        #expect(settings.previewThemeID == nil)
         #expect(settings.themeID == targetTheme.id)
+        #expect(settings.theme.id == targetTheme.id)
     }
 }
