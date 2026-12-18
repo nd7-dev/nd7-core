@@ -381,7 +381,6 @@ public struct Block: Identifiable, Hashable, Sendable {
     public var activity: ActivityState
     public var attentionState: AgentAttentionState
     public var foregroundName: String?
-    public var agentSessionID: String?
     public var isAtShellPrompt: Bool
     /// Whether the block's root process was spawned as an interactive shell
     /// (e.g. `/bin/zsh -l`), independent of what foreground child process ran
@@ -405,7 +404,6 @@ public struct Block: Identifiable, Hashable, Sendable {
         activity: ActivityState = .idle,
         attentionState: AgentAttentionState = .unknown,
         foregroundName: String? = nil,
-        agentSessionID: String? = nil,
         isAtShellPrompt: Bool = false,
         isRootShell: Bool? = nil,
         completionSeq: UInt64 = 0,
@@ -420,52 +418,11 @@ public struct Block: Identifiable, Hashable, Sendable {
         self.activity = activity
         self.attentionState = attentionState
         self.foregroundName = foregroundName
-        self.agentSessionID = agentSessionID
         self.isAtShellPrompt = isAtShellPrompt
         self.isRootShell = isRootShell ?? program.isShell
         self.completionSeq = completionSeq
         self.sandbox = sandbox ?? SandboxState(sandboxed: false, projectRoot: workingDirectory)
         self.isPending = isPending
         self.creator = creator
-    }
-
-    /// Friendly display name when a coding agent is running in this block.
-    public var agentDisplayName: String? {
-        switch program {
-        case .claude: "Claude"
-        case .codex: "Codex"
-        case .antigravity: "Antigravity"
-        case .gemini: "Gemini"
-        case .opencode: "OpenCode"
-        default: nil
-        }
-    }
-
-    /// True when an active coding agent with a captured session ID is running in
-    /// this pane and `aimd` can seamlessly resume it across a sandbox toggle.
-    public var canResumeAgentOnRespawn: Bool {
-        guard program.isAgent, !isAtShellPrompt else { return false }
-        if case .exited = activity { return false }
-        guard let sid = agentSessionID, !sid.isEmpty else { return false }
-        return true
-    }
-
-    /// True when an unsandboxed pane is actively running a coding agent (not an
-    /// idle shell or exited process), warranting a subtle header sandbox affordance.
-    public var isActiveUnsandboxedAgent: Bool {
-        guard program.isAgent, !isAtShellPrompt, !sandbox.sandboxed, !sandbox.processSandboxed else {
-            return false
-        }
-        if case .exited = activity { return false }
-        return true
-    }
-
-    /// True when respawning would interrupt a live non-shell process that cannot
-    /// be automatically resumed (e.g. a build, SSH session, or agent without a
-    /// captured session ID).
-    public var hasUnresumableForegroundProcess: Bool {
-        if case .exited = activity { return false }
-        if isAtShellPrompt || canResumeAgentOnRespawn { return false }
-        return true
     }
 }
