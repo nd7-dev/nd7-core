@@ -148,6 +148,7 @@ pub struct GlyphInstance {
 #[derive(Default)]
 struct RowMeta {
     valid: bool,
+    was_fast: bool,
     id: [u64; 2],
     raw: PackedRow,
     selection: Option<(u16, u16)>,
@@ -371,7 +372,7 @@ impl Scene {
         let cursor_rgb = colors.cursor.unwrap_or(default_fg);
 
         let state_ptr = (state as *const RenderState) as usize;
-        let font_gen = (fonts.engine_id(), fonts.cache_generation());
+        let mut font_gen = (fonts.engine_id(), fonts.cache_generation());
         let mut start_atlas_gen = (
             atlas.mask_atlas().generation(),
             atlas.color_atlas().generation(),
@@ -517,6 +518,7 @@ impl Scene {
                         let rm = &mut self.row_meta[row_idx];
                         let clean = can_reuse_prev
                             && rm.valid
+                            && rm.was_fast
                             && !row.dirty
                             && rm.id == row.id
                             && rm.raw == row.raw
@@ -556,6 +558,7 @@ impl Scene {
                             &mut self.glyphs,
                         );
                         rm.valid = true;
+                        rm.was_fast = true;
                         rm.id = row.id;
                         rm.raw = row.raw;
                         rm.selection = row.selection;
@@ -606,6 +609,7 @@ impl Scene {
                         );
                         let rm = &mut self.row_meta[row_idx];
                         rm.valid = true;
+                        rm.was_fast = false;
                         rm.id = row.id;
                         rm.raw = row.raw;
                         rm.selection = row.selection;
@@ -625,7 +629,10 @@ impl Scene {
             if end_atlas_gen == start_atlas_gen {
                 break;
             }
-            // Atlas resized or evicted mid-frame: invalidate cached row UVs and re-emit once.
+            // Atlas resized or evicted mid-frame: resync FontEngine caches against
+            // the cleared/resized atlas, invalidate cached row UVs, and re-emit once.
+            fonts.sync_atlas(atlas);
+            font_gen = (fonts.engine_id(), fonts.cache_generation());
             start_atlas_gen = end_atlas_gen;
             for rm in &mut self.row_meta {
                 rm.valid = false;

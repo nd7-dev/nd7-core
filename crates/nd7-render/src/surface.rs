@@ -714,6 +714,9 @@ impl Surface {
             if timed_out {
                 self.render_held = false;
                 self.render_held_since = None;
+                // Also clear `Mode::SynchronizedOutput` inside `libnd7term` so
+                // future `\x1b[?2026h` sequences are not suppressed as redundant.
+                self.terminal.set_mode(Mode::SynchronizedOutput, false);
                 self.force_redraw = true;
             } else if !force {
                 return Ok(false);
@@ -747,7 +750,15 @@ impl Surface {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if prev_covered != now_covered || self.scene.is_atlas_stale(&atlas) {
+                // Respect the strict `FontEngine -> GlyphAtlas` lock order
+                // documented in `context.rs` by releasing `atlas` before locking `fonts`.
+                drop(atlas);
                 let mut fonts = self.fonts.lock().unwrap_or_else(|e| e.into_inner());
+                atlas = self
+                    .context
+                    .atlas()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 fonts.sync_atlas(&atlas);
                 let _ = self.scene.build_with_cursor_mode(
                     &self.render_state,
@@ -766,6 +777,7 @@ impl Surface {
                     self.metrics,
                     self.padding_px,
                 );
+                drop(fonts);
             }
             let t1 = Instant::now();
             self.stats.last_build_us = (t1 - t0).as_micros() as u64;
