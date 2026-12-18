@@ -329,7 +329,7 @@ impl InnerState {
     pub(crate) fn find_block_runtime_info(
         &self,
         block_id: BlockId,
-    ) -> Option<(SessionId, u64, u32, bool, PathBuf)> {
+    ) -> Option<(SessionId, u64, u32, bool, bool, PathBuf)> {
         for s in &self.sessions {
             for w in &s.windows {
                 if let Some(b) = w.blocks.get(&block_id) {
@@ -338,6 +338,7 @@ impl InnerState {
                         b.runtime.runtime_gen(),
                         b.runtime.pid(),
                         b.runtime.sandboxed,
+                        b.runtime.exit_state().exited,
                         b.runtime.cwd.clone(),
                     ));
                 }
@@ -1442,15 +1443,12 @@ impl ServerState {
             ));
         };
         let overrides = resolve_sandbox_overrides(caller_policy_spec, &self.home);
+        // Only permanent roots (`caller_project` and static `allow_write_paths`)
+        // may become a child/respawned block's permanent `sandbox_project_root`;
+        // never promote ephemeral/timed dynamic write grants into permanent roots.
         let mut allowed_roots = vec![nd7_core::policy::canonical_or_join(&caller_project)];
         for p in &overrides.allow_write_paths {
             allowed_roots.push(nd7_core::policy::canonical_or_join(p));
-        }
-        for p in inner
-            .permissions
-            .active_write_paths_for(caller, crate::permissions::now_ms())
-        {
-            allowed_roots.push(nd7_core::policy::canonical_or_join(&p));
         }
 
         let candidate = requested_cwd
@@ -2051,7 +2049,7 @@ impl ServerState {
         };
 
         // Verify target block exists, caller has `lifecycle` on it, and limit holds.
-        let (validated_cwd, consumed_grant, caller_policy) = {
+        let (validated_cwd, inherited_project_root, consumed_grant, caller_policy) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             if inner.total_blocks() >= MAX_TOTAL_BLOCKS {
                 return Err(RpcError::new(
@@ -2071,23 +2069,28 @@ impl ServerState {
                                 ),
                             ));
                         }
-                        found = Some(b.runtime.cwd.to_string_lossy().into_owned());
+                        found = Some((
+                            b.runtime.cwd.to_string_lossy().into_owned(),
+                            b.sandbox_project_root.clone(),
+                        ));
                         break;
                     }
                 }
             }
-            let default_cwd = found.ok_or_else(|| {
+            let (default_cwd, source_project_root) = found.ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
                     format!("block not found: {}", params.block),
                 )
             })?;
-            let validated_cwd = self.resolve_cwd_for_principal(
-                &inner,
-                principal,
-                params.cwd,
-                Some(default_cwd),
-            )?;
+            let explicit_cwd = params.cwd.as_deref().is_some_and(|s| !s.is_empty());
+            let fallback = match principal {
+                Principal::Block(_) => source_project_root.to_string_lossy().into_owned(),
+                _ => default_cwd,
+            };
+            let validated_cwd =
+                self.resolve_cwd_for_principal(&inner, principal, params.cwd, Some(fallback))?;
+            let inherited_project_root = (!explicit_cwd).then_some(source_project_root);
             let consumed = inner.require_and_consume_capability(
                 principal,
                 params.block,
@@ -2097,7 +2100,7 @@ impl ServerState {
                 Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
                 _ => None,
             };
-            (validated_cwd, consumed, caller_policy)
+            (validated_cwd, inherited_project_root, consumed, caller_policy)
         };
         if let Some(consumed) = consumed_grant {
             self.record_consumed_block_grant(consumed);
@@ -2131,7 +2134,7 @@ impl ServerState {
             creator,
             argv: params.argv,
             cwd: validated_cwd,
-            sandbox_project_root: None,
+            sandbox_project_root: inherited_project_root.clone(),
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
@@ -2142,7 +2145,7 @@ impl ServerState {
             is_respawn: false,
         })?;
         let proc_id = runtime.process_identity();
-        let sandbox_project_root = runtime.cwd.clone();
+        let sandbox_project_root = inherited_project_root.unwrap_or_else(|| runtime.cwd.clone());
 
         let commit_res: Result<(SessionView, WindowId), (Arc<BlockRuntime>, RpcError)> = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -3042,9 +3045,11 @@ impl ServerState {
         check_no_sandbox(principal, requested_no_sandbox)?;
         check_sandbox_policy(principal, &params.sandbox_policy)?;
 
+        let explicit_cwd = params.cwd.as_deref().is_some_and(|s| !s.is_empty());
         let (
             prev_argv,
             validated_cwd,
+            prev_project_root,
             cols,
             rows,
             prev_sandboxed,
@@ -3064,16 +3069,22 @@ impl ServerState {
                             Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
                             _ => None,
                         };
-                        let prev_cwd = b.runtime.cwd.to_string_lossy().into_owned();
+                        let fallback_cwd = match principal {
+                            Principal::Block(_) => {
+                                b.sandbox_project_root.to_string_lossy().into_owned()
+                            }
+                            _ => b.runtime.cwd.to_string_lossy().into_owned(),
+                        };
                         let validated_cwd = self.resolve_cwd_for_principal(
                             &inner,
                             principal,
                             params.cwd,
-                            Some(prev_cwd),
+                            Some(fallback_cwd),
                         )?;
                         info = Some((
                             b.runtime.raw_argv.clone(),
                             validated_cwd,
+                            b.sandbox_project_root.clone(),
                             c,
                             r,
                             b.runtime.sandboxed,
@@ -3118,12 +3129,13 @@ impl ServerState {
         let saved_policy = effective_policy.clone();
         let explicit_no_sandbox = principal == Principal::Owner && effective_no_sandbox;
         let safe_env = filter_safe_env(&params.env);
+        let inherited_project_root = (!explicit_cwd).then_some(prev_project_root);
         let new_rt = self.spawn_block_runtime(SpawnOpts {
             block_id: params.block,
             creator,
             argv,
             cwd: validated_cwd,
-            sandbox_project_root: None,
+            sandbox_project_root: inherited_project_root.clone(),
             cols: Some(cols),
             rows: Some(rows),
             no_sandbox: effective_no_sandbox,
@@ -3172,7 +3184,8 @@ impl ServerState {
                             .expect("block present");
                         let old = std::mem::replace(&mut block.runtime, new_rt);
                         block.sandbox_policy = saved_policy;
-                        block.sandbox_project_root = block.runtime.cwd.clone();
+                        block.sandbox_project_root = inherited_project_root
+                            .unwrap_or_else(|| block.runtime.cwd.clone());
                         block.explicit_no_sandbox = explicit_no_sandbox;
                         if !safe_env.is_empty() {
                             block.safe_env = safe_env;
@@ -3209,7 +3222,7 @@ impl ServerState {
 
         old_rt.suppress_exit_notifications();
         remove_pid_marker(&self.run_dir, old_rt.pid());
-        self.reconcile_policy_for_live_block(params.block, Some(new_runtime_gen));
+        self.clear_stale_once_grants_and_reconcile_policy(params.block, Some(new_runtime_gen));
         old_rt.terminate();
         self.emit_event(
             "block.respawned",

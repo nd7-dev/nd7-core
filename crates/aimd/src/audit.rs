@@ -436,6 +436,22 @@ fn redact_tokens_depth(value: &Value, depth: usize) -> Value {
             for (k, v) in map {
                 if k.eq_ignore_ascii_case("env") {
                     out.insert(k.clone(), redact_all_values(v));
+                } else if k.eq_ignore_ascii_case("argv") || k.eq_ignore_ascii_case("command_argv") {
+                    if let Value::Array(items) = v {
+                        let raw_args: Vec<String> = items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_owned))
+                            .collect();
+                        if raw_args.len() == items.len() {
+                            let redacted: Vec<Value> =
+                                redact_argv(&raw_args).into_iter().map(Value::String).collect();
+                            out.insert(k.clone(), Value::Array(redacted));
+                        } else {
+                            out.insert(k.clone(), redact_all_values(v));
+                        }
+                    } else {
+                        out.insert(k.clone(), redact_tokens_depth(v, depth + 1));
+                    }
                 } else if is_sensitive_key(k) {
                     out.insert(k.clone(), Value::String("[REDACTED]".to_owned()));
                 } else {
