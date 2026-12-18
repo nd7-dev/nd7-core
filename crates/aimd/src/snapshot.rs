@@ -639,9 +639,7 @@ pub fn resolve_binary_on_absolute_path(name: &str, path_env: Option<&str>) -> Op
 }
 
 /// Maps a normalized agent name to `(cli_binary_name, resume_flag, nd7_core::agent_config::Agent)`.
-pub fn agent_resume_spec(
-    agent_name: &str,
-) -> Option<(&'static str, &'static str, nd7_core::agent_config::Agent)> {
+fn agent_resume_spec(agent_name: &str) -> Option<(&'static str, &'static str, nd7_core::agent_config::Agent)> {
     match agent_name.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => Some(("claude", "--resume", nd7_core::agent_config::Agent::Claude)),
         "codex" => Some(("codex", "resume", nd7_core::agent_config::Agent::Codex)),
@@ -650,149 +648,6 @@ pub fn agent_resume_spec(
         "antigravity" | "agy" => Some(("agy", "--resume", nd7_core::agent_config::Agent::Antigravity)),
         _ => None,
     }
-}
-
-/// Returns `true` for coding agents that print their resume command/ID on
-/// Ctrl+C exit when (and only when) a resumable conversation exists.
-pub fn agent_prints_resume_on_ctrl_c(agent_name: &str) -> bool {
-    matches!(
-        agent_name.trim().to_ascii_lowercase().as_str(),
-        "claude" | "claude-code" | "codex"
-    )
-}
-
-/// Strips ANSI CSI/OSC escape sequences from raw PTY output bytes into plain text
-/// so printed resume hints can be parsed reliably.
-pub fn strip_ansi_escapes(raw: &[u8]) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let s = String::from_utf8_lossy(raw);
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for ch in chars.by_ref() {
-                        if ('@'..='~').contains(&ch) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(ch) = chars.next() {
-                        if ch == '\x07' {
-                            break;
-                        }
-                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-        } else if c != '\r' {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Extracts `(agent_name, session_id)` from an agent's exit output (e.g.
-/// `claude --resume <id>`, `codex resume <id>`, `opencode -s <id>`,
-/// `gemini --resume <id>`, `agy --resume <id>`), scanning from the most recent
-/// line upward.
-pub fn extract_resume_session_id_from_output(text: &str) -> Option<(String, String)> {
-    for line in text.lines().rev() {
-        let tokens: Vec<&str> = line
-            .split_whitespace()
-            .map(|t| t.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';' | ')' | '(')))
-            .filter(|t| !t.is_empty())
-            .collect();
-        for i in 0..tokens.len() {
-            let cmd_base = Path::new(tokens[i])
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(tokens[i])
-                .to_ascii_lowercase();
-            let rest = &tokens[i + 1..];
-            let parsed: Option<(&str, &str)> = match cmd_base.as_str() {
-                "claude" | "claude-code" => match rest {
-                    ["--resume" | "-r", id, ..] => Some(("claude", *id)),
-                    [arg, ..] if arg.starts_with("--resume=") => {
-                        Some(("claude", arg.trim_start_matches("--resume=")))
-                    }
-                    _ => None,
-                },
-                "codex" => match rest {
-                    ["resume", id, ..] => Some(("codex", *id)),
-                    _ => None,
-                },
-                "opencode" => match rest {
-                    ["--session" | "-s", id, ..] => Some(("opencode", *id)),
-                    [arg, ..] if arg.starts_with("--session=") => {
-                        Some(("opencode", arg.trim_start_matches("--session=")))
-                    }
-                    _ => None,
-                },
-                "gemini" => match rest {
-                    ["--resume" | "-r", id, ..] => Some(("gemini", *id)),
-                    [arg, ..] if arg.starts_with("--resume=") => {
-                        Some(("gemini", arg.trim_start_matches("--resume=")))
-                    }
-                    _ => None,
-                },
-                "agy" | "antigravity" => match rest {
-                    ["--resume" | "-r", id, ..] => Some(("antigravity", *id)),
-                    [arg, ..] if arg.starts_with("--resume=") => {
-                        Some(("antigravity", arg.trim_start_matches("--resume=")))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some((agent, id)) = parsed
-                && is_valid_agent_session_id(id)
-            {
-                return Some((agent.to_owned(), id.to_owned()));
-            }
-        }
-    }
-    None
-}
-
-/// Removes any existing resume/continue flag pair from captured live CLI args
-/// so toggling sandbox confinement back and forth never duplicates `--resume`.
-pub fn strip_existing_resume_args(agent_name: &str, args: &[String]) -> Vec<String> {
-    let lower = agent_name.trim().to_ascii_lowercase();
-    let mut out = Vec::with_capacity(args.len());
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if matches!(a, "--resume" | "-r" | "--session" | "-s") {
-            i += 2;
-            continue;
-        }
-        if a.starts_with("--resume=") || a.starts_with("--session=") {
-            i += 1;
-            continue;
-        }
-        if matches!(a, "--continue" | "-c") && matches!(lower.as_str(), "claude" | "claude-code") {
-            i += 1;
-            continue;
-        }
-        if a == "resume" && lower == "codex" {
-            i += 2;
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
-    }
-    out
 }
 
 /// Resolves a coding agent executable path, checking in priority order:
@@ -858,6 +713,36 @@ pub fn resolve_agent_binary(
     None
 }
 
+/// Returns `true` if a saved Claude Code transcript (`<session_id>.jsonl`) exists
+/// under `<claude_config_dir>/projects/*/` (honoring `CLAUDE_CONFIG_DIR` in `env`
+/// or the process environment, falling back to `<home>/.claude`).
+pub fn claude_transcript_exists(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    session_id: &str,
+) -> bool {
+    if !is_valid_agent_session_id(session_id) {
+        return false;
+    }
+    let config_dir = env
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|raw| nd7_core::agent_config::expand_tilde(Path::new(raw), home))
+        .unwrap_or_else(|| nd7_core::agent_config::claude_config_dir(home));
+    let projects_dir = config_dir.join("projects");
+    let Ok(entries) = fs::read_dir(&projects_dir) else {
+        return false;
+    };
+    let filename = format!("{session_id}.jsonl");
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(&filename);
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -906,154 +791,18 @@ fn is_posix_login_shell(shell: &Path) -> bool {
     )
 }
 
-fn is_interpreter_binary(exec_path: &Path) -> bool {
-    let Some(name) = exec_path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "ruby" | "perl" | "sh" | "bash" | "zsh"
-    ) || lower.starts_with("python3.")
-}
-
-/// Builds the respawn `argv` for a live coding agent using its exact kernel-captured
-/// `exec_path` and `live_args` (preserving custom install paths, Node/Python runtimes,
-/// `claudep` flags, etc.) with an optional `resume_session_id`.
+/// Wraps a coding agent resume command inside the user's login shell so:
+/// 1. The agent inherits the user's login-shell `PATH` and profile (even when
+///    `aimd` was started by `launchd` with a bare `/usr/bin:/bin` `PATH`).
+/// 2. For Claude Code, if `<session_id>.jsonl` does not exist on disk yet (a
+///    brand-new 0-token session toggled into the sandbox before the first turn),
+///    it launches a fresh sandboxed `claude` session instead of failing with
+///    `No conversation found with session ID`.
+/// 3. When the agent exits, `exec "$0" -l` drops cleanly into an interactive
+///    login shell at the same `cwd`.
 ///
-/// When `wrap_in_login_shell` is `true`, wraps the launch inside the user's login shell
-/// so exiting the agent drops cleanly into an interactive sandboxed shell. When
-/// `resume_session_id` is `Some`, uses a universal fast-fail fallback (`exit != 0` in
-/// `< 3s` relaunches fresh without the resume flag) — zero agent-specific filesystem
-/// path checks required.
-pub fn build_live_agent_respawn_argv(
-    agent_name: &str,
-    exec_path: &Path,
-    live_args: &[String],
-    resume_session_id: Option<&str>,
-    wrap_in_login_shell: bool,
-    home: &Path,
-    nd7_bin: &Path,
-) -> Option<Vec<String>> {
-    if !exec_path.is_absolute() {
-        return None;
-    }
-    let (_, resume_flag, agent_kind) = agent_resume_spec(agent_name)?;
-    let valid_sid = match resume_session_id {
-        Some(sid) if is_valid_agent_session_id(sid) => Some(sid),
-        Some(_) => return None,
-        None => None,
-    };
-
-    // If `exec_path` is an interpreter (e.g. `/opt/homebrew/bin/node` running
-    // `/.../codex.js --model o3`), keep `[script]` fixed right after `exec_path`
-    // and only strip/append resume flags on the script's trailing args.
-    let (prefix_script, agent_user_args): (Option<String>, &[String]) =
-        if is_interpreter_binary(exec_path) && !live_args.is_empty() && !live_args[0].starts_with('-')
-        {
-            (Some(live_args[0].clone()), &live_args[1..])
-        } else {
-            (None, live_args)
-        };
-
-    let cleaned_args = strip_existing_resume_args(agent_name, agent_user_args);
-    let final_args =
-        nd7_core::agent_config::apply_agent_args(agent_kind, home, nd7_bin, &cleaned_args);
-    let exec_str = exec_path.to_string_lossy().into_owned();
-
-    if !wrap_in_login_shell {
-        let mut argv = Vec::with_capacity(4 + final_args.len());
-        argv.push(exec_str);
-        if let Some(script) = prefix_script {
-            argv.push(script);
-        }
-        if let Some(sid) = valid_sid {
-            argv.push(resume_flag.to_owned());
-            argv.push(sid.to_owned());
-        }
-        argv.extend(final_args);
-        return Some(argv);
-    }
-
-    let shell = nd7_core::session::login_shell().ok()?;
-    let shell_str = shell.to_string_lossy().into_owned();
-    let (runner, runner_flags): (String, &[&str]) = if is_posix_login_shell(&shell) {
-        (shell_str.clone(), &["-l", "-c"])
-    } else {
-        ("/bin/sh".to_owned(), &["-c"])
-    };
-
-    if let Some(sid) = valid_sid {
-        // Universal fast-fail fallback: try resuming with `<flag> <sid>`. If it
-        // fails immediately (< 3s, e.g. 0-token session with nothing saved yet),
-        // launch the exact same binary + args fresh; on normal exit drop into
-        // the user's login shell. Zero string interpolation: all values are literal argv.
-        if let Some(script) = prefix_script {
-            const INTERP_RESUME_WRAPPER: &str = concat!(
-                r#"_nd7_b="$1"; _nd7_sc="$2"; _nd7_f="$3"; _nd7_s="$4"; shift 4; "#,
-                r#"_nd7_t0=$(date +%s 2>/dev/null || echo 0); "#,
-                r#""$_nd7_b" "$_nd7_sc" "$_nd7_f" "$_nd7_s" "$@"; "#,
-                r#"_nd7_rc=$?; "#,
-                r#"_nd7_t1=$(date +%s 2>/dev/null || echo 999); "#,
-                r#"if [ "$_nd7_rc" -ne 0 ] && [ $((_nd7_t1 - _nd7_t0)) -lt 3 ]; then "$_nd7_b" "$_nd7_sc" "$@"; fi; "#,
-                r#"exec "$0" -l"#,
-            );
-            let mut wrapped = Vec::with_capacity(8 + final_args.len());
-            wrapped.push(runner);
-            for f in runner_flags {
-                wrapped.push((*f).to_owned());
-            }
-            wrapped.push(INTERP_RESUME_WRAPPER.to_owned());
-            wrapped.push(shell_str);
-            wrapped.push(exec_str);
-            wrapped.push(script);
-            wrapped.push(resume_flag.to_owned());
-            wrapped.push(sid.to_owned());
-            wrapped.extend(final_args);
-            return Some(wrapped);
-        }
-
-        const BIN_RESUME_WRAPPER: &str = concat!(
-            r#"_nd7_b="$1"; _nd7_f="$2"; _nd7_s="$3"; shift 3; "#,
-            r#"_nd7_t0=$(date +%s 2>/dev/null || echo 0); "#,
-            r#""$_nd7_b" "$_nd7_f" "$_nd7_s" "$@"; "#,
-            r#"_nd7_rc=$?; "#,
-            r#"_nd7_t1=$(date +%s 2>/dev/null || echo 999); "#,
-            r#"if [ "$_nd7_rc" -ne 0 ] && [ $((_nd7_t1 - _nd7_t0)) -lt 3 ]; then "$_nd7_b" "$@"; fi; "#,
-            r#"exec "$0" -l"#,
-        );
-        let mut wrapped = Vec::with_capacity(7 + final_args.len());
-        wrapped.push(runner);
-        for f in runner_flags {
-            wrapped.push((*f).to_owned());
-        }
-        wrapped.push(BIN_RESUME_WRAPPER.to_owned());
-        wrapped.push(shell_str);
-        wrapped.push(exec_str);
-        wrapped.push(resume_flag.to_owned());
-        wrapped.push(sid.to_owned());
-        wrapped.extend(final_args);
-        return Some(wrapped);
-    }
-
-    // Fresh relaunch (no resume session ID yet, e.g. 0-token session):
-    // run exact `<exec_path> [script] <final_args>` and drop to login shell on exit.
-    let mut wrapped = Vec::with_capacity(6 + final_args.len());
-    wrapped.push(runner);
-    for f in runner_flags {
-        wrapped.push((*f).to_owned());
-    }
-    wrapped.push("\"$@\"; exec \"$0\" -l".to_owned());
-    wrapped.push(shell_str);
-    wrapped.push(exec_str);
-    if let Some(script) = prefix_script {
-        wrapped.push(script);
-    }
-    wrapped.extend(final_args);
-    Some(wrapped)
-}
-
-/// Legacy helper wrapping a resolved agent resume command inside the user's login shell.
+/// Zero shell interpolation is used: `<login_shell>`, `<bin>`, `<session_id>`,
+/// and every agent argument are passed as literal `execve` `argv` slots.
 pub fn build_shell_wrapped_agent_resume_argv(
     agent_name: &str,
     session_id: &str,
@@ -1062,16 +811,62 @@ pub fn build_shell_wrapped_agent_resume_argv(
     nd7_bin: &Path,
     preferred_paths: &[&str],
 ) -> Option<Vec<String>> {
+    if !is_valid_agent_session_id(session_id) {
+        return None;
+    }
+    let (_, flag, agent_kind) = agent_resume_spec(agent_name)?;
     let resolved = resolve_agent_binary(agent_name, path_env, Some(home), preferred_paths)?;
-    build_live_agent_respawn_argv(
-        agent_name,
-        &resolved,
-        &[],
-        Some(session_id),
-        true,
-        home,
-        nd7_bin,
-    )
+    let bin = resolved.to_string_lossy().into_owned();
+    let shell = nd7_core::session::login_shell().ok()?;
+    let shell_str = shell.to_string_lossy().into_owned();
+
+    let (runner, runner_flags): (String, &[&str]) = if is_posix_login_shell(&shell) {
+        (shell_str.clone(), &["-l", "-c"])
+    } else {
+        ("/bin/sh".to_owned(), &["-c"])
+    };
+
+    if agent_kind == nd7_core::agent_config::Agent::Claude {
+        // Apply `nd7` Claude args (hooks/settings) without duplicating `--resume`,
+        // then check at runtime whether `<session_id>.jsonl` exists under
+        // `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/` so both active
+        // conversations (`--resume`) and fresh 0-token sessions launch cleanly.
+        let extra_args = nd7_core::agent_config::apply_agent_args(agent_kind, home, nd7_bin, &[]);
+        const CLAUDE_WRAPPER: &str = concat!(
+            r#"[ -n "$ZSH_VERSION" ] && setopt nullglob; "#,
+            r#"_nd7_b="$1"; _nd7_s="$2"; shift 2; "#,
+            r#"_nd7_d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"; "#,
+            r#"_nd7_found=0; "#,
+            r#"for _nd7_p in "$_nd7_d"/*/"$_nd7_s.jsonl"; do [ -f "$_nd7_p" ] && _nd7_found=1 && break; done; "#,
+            r#"if [ "$_nd7_found" = 1 ]; then "$_nd7_b" --resume "$_nd7_s" "$@"; else "$_nd7_b" "$@"; fi; "#,
+            r#"exec "$0" -l"#,
+        );
+        let mut wrapped = Vec::with_capacity(6 + extra_args.len());
+        wrapped.push(runner);
+        for f in runner_flags {
+            wrapped.push((*f).to_owned());
+        }
+        wrapped.push(CLAUDE_WRAPPER.to_owned());
+        wrapped.push(shell_str);
+        wrapped.push(bin);
+        wrapped.push(session_id.to_owned());
+        wrapped.extend(extra_args);
+        return Some(wrapped);
+    }
+
+    let user_args = [flag.to_owned(), session_id.to_owned()];
+    let final_args =
+        nd7_core::agent_config::apply_agent_args(agent_kind, home, nd7_bin, &user_args);
+    let mut wrapped = Vec::with_capacity(5 + final_args.len());
+    wrapped.push(runner);
+    for f in runner_flags {
+        wrapped.push((*f).to_owned());
+    }
+    wrapped.push("\"$@\"; exec \"$0\" -l".to_owned());
+    wrapped.push(shell_str);
+    wrapped.push(bin);
+    wrapped.extend(final_args);
+    Some(wrapped)
 }
 
 fn cap_tail_utf8_safe(bytes: &[u8], max_bytes: usize) -> &[u8] {
@@ -1362,9 +1157,9 @@ mod tests {
             &[],
         )
         .unwrap();
+        assert!(codex_wrapped.iter().any(|a| a == "\"$@\"; exec \"$0\" -l"));
         assert!(codex_wrapped.iter().any(|a| a == "resume"));
         assert!(codex_wrapped.iter().any(|a| a == "sess-codex-1"));
-        assert!(codex_wrapped.iter().any(|a| a.contains("exec \"$0\" -l")));
         let _ = fs::remove_dir_all(&bin_dir);
     }
 
@@ -1413,94 +1208,41 @@ mod tests {
     }
 
     #[test]
-    fn extract_resume_session_id_parses_claude_codex_opencode_gemini_and_agy() {
-        let claude_exit = "\x1b[32mctrl+c again to exit\x1b[0m\r\nResume this session with:\r\nclaude --resume e58d807f-474e-4395-be2a-f05cca653e8e\r\n";
-        let clean = strip_ansi_escapes(claude_exit.as_bytes());
-        assert_eq!(
-            extract_resume_session_id_from_output(&clean),
-            Some((
-                "claude".to_owned(),
-                "e58d807f-474e-4395-be2a-f05cca653e8e".to_owned()
-            ))
+    fn claude_transcript_exists_detects_saved_jsonl_and_handles_zero_token_sessions() {
+        let fake_home = temp_dir("claude-transcripts");
+        let project_dir = fake_home.join(".claude/projects/-Users-test-repo");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(project_dir.join("saved-uuid-1.jsonl"), "{}\n").unwrap();
+
+        let empty_env = BTreeMap::new();
+        assert!(claude_transcript_exists(
+            &fake_home,
+            &empty_env,
+            "saved-uuid-1"
+        ));
+        assert!(!claude_transcript_exists(
+            &fake_home,
+            &empty_env,
+            "fresh-zero-token-uuid"
+        ));
+
+        // Honors CLAUDE_CONFIG_DIR override in env.
+        let alt_cfg = fake_home.join(".claude-alt");
+        let alt_proj = alt_cfg.join("projects/-Users-test-repo");
+        fs::create_dir_all(&alt_proj).unwrap();
+        fs::write(alt_proj.join("alt-uuid-2.jsonl"), "{}\n").unwrap();
+        let mut alt_env = BTreeMap::new();
+        alt_env.insert(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            alt_cfg.to_string_lossy().into_owned(),
         );
+        assert!(claude_transcript_exists(&fake_home, &alt_env, "alt-uuid-2"));
+        assert!(!claude_transcript_exists(
+            &fake_home,
+            &alt_env,
+            "saved-uuid-1"
+        ));
 
-        let codex_exit = "To continue this session, run `codex resume 019a-codex-77`\n";
-        assert_eq!(
-            extract_resume_session_id_from_output(codex_exit),
-            Some(("codex".to_owned(), "019a-codex-77".to_owned()))
-        );
-
-        let opencode_exit = "Resume: opencode -s ses_abc123\n";
-        assert_eq!(
-            extract_resume_session_id_from_output(opencode_exit),
-            Some(("opencode".to_owned(), "ses_abc123".to_owned()))
-        );
-
-        let zero_token_exit = "ctrl+c again to exit\n➜ knowledge\n";
-        assert_eq!(extract_resume_session_id_from_output(zero_token_exit), None);
-
-        assert_eq!(
-            extract_resume_session_id_from_output("claude --resume --evil"),
-            None
-        );
-    }
-
-    #[test]
-    fn strip_existing_resume_args_removes_prior_flags_without_touching_user_flags() {
-        let args: Vec<String> = vec![
-            "--model",
-            "opus",
-            "--resume",
-            "old-id-1",
-            "--effort",
-            "high",
-            "--continue",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        assert_eq!(
-            strip_existing_resume_args("claude", &args),
-            vec!["--model", "opus", "--effort", "high"]
-        );
-
-        let codex_args: Vec<String> = vec!["resume", "old-codex", "--full-auto"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(
-            strip_existing_resume_args("codex", &codex_args),
-            vec!["--full-auto"]
-        );
-    }
-
-    #[test]
-    fn build_live_agent_respawn_argv_preserves_interpreter_script_and_user_flags() {
-        let home = temp_dir("live-respawn-home");
-        let argv = build_live_agent_respawn_argv(
-            "codex",
-            Path::new("/Users/me/.nvm/versions/node/v24/bin/node"),
-            &[
-                "/opt/custom/codex.js".to_owned(),
-                "resume".to_owned(),
-                "old-1".to_owned(),
-                "--model".to_owned(),
-                "o3".to_owned(),
-            ],
-            Some("new-2"),
-            true,
-            &home,
-            &home.join("nd7"),
-        )
-        .unwrap();
-        let script_idx = argv.iter().position(|a| a == "/opt/custom/codex.js").unwrap();
-        let resume_idx = argv.iter().position(|a| a == "resume").unwrap();
-        let id_idx = argv.iter().position(|a| a == "new-2").unwrap();
-        assert!(script_idx < resume_idx);
-        assert_eq!(id_idx, resume_idx + 1);
-        assert!(argv.iter().any(|a| a == "--model"));
-        assert!(argv.iter().any(|a| a == "o3"));
-        assert!(!argv.iter().any(|a| a == "old-1"));
-        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&fake_home);
     }
 }

@@ -510,7 +510,7 @@ fn legacy_snapshot_without_explicit_no_sandbox_restores_unsandboxed_blocks_unsan
 fn block_respawn_sandboxes_unsandboxed_pane_and_resumes_active_claude_in_shell_wrapper() {
     let mut daemon = PersistDaemon::new("respawn-resume");
     let work_dir = daemon.root.join("project");
-    let bin_dir = daemon.root.join("custom-hidden-bin");
+    let bin_dir = daemon.root.join("bin");
     fs::create_dir_all(&work_dir).unwrap();
     fs::create_dir_all(&bin_dir).unwrap();
     let work_dir_str = fs::canonicalize(&work_dir)
@@ -522,56 +522,47 @@ fn block_respawn_sandboxes_unsandboxed_pane_and_resumes_active_claude_in_shell_w
         .to_string_lossy()
         .into_owned();
 
-    // Fake `claudep`-launched `claude` (using python3 so KERN_PROCARGS2 captures
-    // exact interpreter, script path, CLI flags, AND `CLAUDE_CONFIG_DIR` from the
-    // live shell env!), NOT on aimd's PATH and WITHOUT any `nd7 init` hook!
+    // Fake `claude` binary that records whether it was invoked with `--resume`,
+    // prints its env + args, and exits cleanly when given `--resume` so we also
+    // verify the shell wrapper drops cleanly into an interactive login shell.
     let fake_claude = PathBuf::from(&bin_dir_str).join("claude");
     fs::write(
         &fake_claude,
-        r#"#!/usr/bin/env python3
-import os, signal, sys, time
-args = sys.argv[1:]
-if "--resume" in args:
-    print(f"RESPAWN_CLAUDE_RESUMED args=[{' '.join(args)}] cfg=[{os.environ.get('CLAUDE_CONFIG_DIR', '')}] cwd=[{os.getcwd()}]", flush=True)
-    sys.exit(0)
-print("INITIAL_CLAUDE_STARTED", flush=True)
-def on_int(sig, frame):
-    print("\nResume this session with:\nclaude --resume e58d807f-474e-4395-be2a-f05cca653e8e", flush=True)
-    sys.exit(0)
-signal.signal(signal.SIGINT, on_int)
-signal.signal(signal.SIGTERM, on_int)
-while True:
-    time.sleep(0.1)
-"#,
+        "#!/bin/sh\nif echo \"$*\" | grep -q -- '--resume'; then\n  echo \"RESPAWN_CLAUDE_RESUMED args=[$*] cfg=[$CLAUDE_CONFIG_DIR] cwd=[$(pwd)]\"\n  exit 0\nelse\n  echo \"INITIAL_CLAUDE_STARTED\"\n  trap 'echo OLD_CLAUDE_FLUSHED; exit 0' TERM HUP\n  while true; do sleep 1; done\nfi\n",
     )
     .unwrap();
     fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
-    // Force bare macOS launchd PATH so aimd MUST use kernel KERN_PROCARGS2 capture!
-    daemon.override_path = Some("/usr/bin:/bin:/usr/sbin:/sbin".to_owned());
+    daemon.extra_path = Some(PathBuf::from(&bin_dir_str));
 
     daemon.start(&[]);
     let mut owner = daemon.owner();
 
+    let claude_cfg_dir = daemon.root.join("claude-respawn-cfg");
+    let claude_proj_dir = claude_cfg_dir.join("projects/-test");
+    fs::create_dir_all(&claude_proj_dir).unwrap();
+    fs::write(claude_proj_dir.join("sess-respawn-42.jsonl"), "{}\n").unwrap();
+    let claude_cfg_str = claude_cfg_dir.to_string_lossy().into_owned();
+
+    let mut env = BTreeMap::new();
+    env.insert("CLAUDE_CONFIG_DIR".to_owned(), claude_cfg_str.clone());
     let created: SessionCreateResult = owner
         .call(
             "session.create",
             &SessionCreateParams {
                 label: Some("Plain Shell".to_owned()),
                 cwd: Some(work_dir_str.clone()),
-                argv: None,
+                argv: None, // Plain login shell (user runs `claude` manually inside)
                 cols: Some(120),
                 rows: Some(30),
                 no_sandbox: true,
                 sandbox_policy: None,
-                env: BTreeMap::new(),
+                env,
             },
         )
         .expect("session.create");
     assert!(!created.session.windows[0].blocks[0].sandboxed);
 
-    // Simulate the user running `claudep --model opus` (`CLAUDE_CONFIG_DIR` set ONLY
-    // in the shell command, never passed to aimd!) with ZERO `nd7 init` hooks.
-    let claudep_cfg = daemon.root.join("dot-claude-p").to_string_lossy().into_owned();
+    // Simulate the user typing `claude` inside their plain unsandboxed shell.
     let _: serde_json::Value = owner
         .call(
             "block.input",
@@ -579,10 +570,7 @@ while True:
                 block: created.block_id,
                 parts: vec![
                     nd7_proto::methods::InputPart::Paste {
-                        text: format!(
-                            "CLAUDE_CONFIG_DIR={} {}/claude --model opus",
-                            claudep_cfg, bin_dir_str
-                        ),
+                        text: format!("{}/claude", bin_dir_str),
                     },
                     nd7_proto::methods::InputPart::Key {
                         key: "Enter".to_owned(),
@@ -592,6 +580,19 @@ while True:
         )
         .expect("block.input");
     daemon.wait_capture_contains(created.block_id, "INITIAL_CLAUDE_STARTED");
+
+    // Simulate Claude's Aim hook reporting agent + session ID.
+    let _: serde_json::Value = owner
+        .call(
+            "block.report_status",
+            &BlockReportStatusParams {
+                block: created.block_id,
+                state: AgentAttentionState::Working,
+                agent: Some("claude".to_owned()),
+                agent_session_id: Some("sess-respawn-42".to_owned()),
+            },
+        )
+        .expect("block.report_status");
 
     // Turn the unsandboxed pane into a sandboxed pane via `block.respawn`.
     let respawned: nd7_proto::layout::BlockView = owner
@@ -612,27 +613,16 @@ while True:
     #[cfg(target_os = "macos")]
     assert!(respawned.sandboxed, "respawned block must now be sandboxed");
     assert_eq!(respawned.agent_name.as_deref(), Some("claude"));
-    assert_eq!(
-        respawned.agent_session_id.as_deref(),
-        Some("e58d807f-474e-4395-be2a-f05cca653e8e")
-    );
+    assert_eq!(respawned.agent_session_id.as_deref(), Some("sess-respawn-42"));
 
-    // Verify scrollback preservation, Ctrl+C extracted `--resume`, preserved `--model opus`,
-    // preserved `claudep` `CLAUDE_CONFIG_DIR`, and `cwd` — all under bare launchd PATH!
+    // Verify scrollback preservation, `--resume sess-respawn-42`, preserved env, and cwd.
     let cap = daemon.wait_capture_contains(created.block_id, "RESPAWN_CLAUDE_RESUMED");
     let flat: String = cap.lines().collect();
+    assert!(cap.contains("INITIAL_CLAUDE_STARTED"), "scrollback lost:\n{cap}");
+    assert!(flat.contains("--resume sess-respawn-42"), "flat:\n{flat}");
     assert!(
-        cap.contains("INITIAL_CLAUDE_STARTED"),
-        "scrollback lost:\n{cap}"
-    );
-    assert!(
-        flat.contains("--resume e58d807f-474e-4395-be2a-f05cca653e8e"),
-        "flat:\n{flat}"
-    );
-    assert!(flat.contains("--model opus"), "user flags lost:\n{flat}");
-    assert!(
-        flat.contains(&format!("cfg=[{claudep_cfg}]")),
-        "claudep CLAUDE_CONFIG_DIR env var lost:\n{flat}"
+        flat.contains(&format!("cfg=[{claude_cfg_str}]")),
+        "safe_env lost:\n{flat}"
     );
     assert!(
         flat.contains(&format!("cwd=[{work_dir_str}]")),
@@ -665,51 +655,44 @@ fn block_respawn_resolves_live_claude_under_bare_launchd_path_and_launches_fresh
 {
     let mut daemon = PersistDaemon::new("respawn-zero-token");
     let work_dir = daemon.root.join("project-zero");
-    let custom_bin = daemon.root.join("offpath-bin");
+    let local_bin = daemon.root.join(".local/bin");
+    let empty_claude_cfg = daemon.root.join("empty-claude-cfg");
     fs::create_dir_all(&work_dir).unwrap();
-    fs::create_dir_all(&custom_bin).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(empty_claude_cfg.join("projects")).unwrap();
     let work_dir_str = work_dir
         .canonicalize()
         .unwrap_or(work_dir)
         .to_string_lossy()
         .into_owned();
-    let custom_bin_str = custom_bin
-        .canonicalize()
-        .unwrap_or(custom_bin)
-        .to_string_lossy()
-        .into_owned();
 
-    // Fake 0-token `claudep`: exits cleanly on Ctrl+C WITHOUT printing a resume line!
-    let fake_claude = PathBuf::from(&custom_bin_str).join("claude");
+    // Place fake `claude` ONLY in `<HOME>/.local/bin/claude` and force `aimd` to run
+    // with bare macOS launchd PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), reproducing GUI `aimd`.
+    let fake_claude = local_bin.join("claude");
     let marker = daemon.root.join("started-once");
     fs::write(
         &fake_claude,
         format!(
-            r#"#!/usr/bin/env python3
-import os, signal, sys, time
-marker = "{}"
-if os.path.exists(marker):
-    print(f"ZERO_TOKEN_CLAUDE_RELAUNCHED args=[{{' '.join(sys.argv[1:])}}] cfg=[{{os.environ.get('CLAUDE_CONFIG_DIR', '')}}]", flush=True)
-    sys.exit(0)
-open(marker, "w").close()
-print("INITIAL_ZERO_TOKEN_CLAUDE", flush=True)
-def on_int(sig, frame):
-    sys.exit(0)
-signal.signal(signal.SIGINT, on_int)
-signal.signal(signal.SIGTERM, on_int)
-while True:
-    time.sleep(0.1)
-"#,
+            "#!/bin/sh\nif [ -f '{}' ]; then\n  echo \"ZERO_TOKEN_CLAUDE_RELAUNCHED args=[$*]\"\n  exit 0\nelse\n  touch '{}'\n  echo \"INITIAL_ZERO_TOKEN_CLAUDE\"\n  trap 'exit 0' TERM HUP\n  while true; do sleep 1; done\nfi\n",
+            marker.display(),
             marker.display()
         ),
     )
     .unwrap();
     fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
-    daemon.override_path = Some("/usr/bin:/bin:/usr/sbin:/sbin".to_owned());
+    daemon.override_path = Some(format!(
+        "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+        local_bin.display()
+    ));
 
     daemon.start(&[]);
     let mut owner = daemon.owner();
 
+    let mut env = BTreeMap::new();
+    env.insert(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        empty_claude_cfg.to_string_lossy().into_owned(),
+    );
     let created: SessionCreateResult = owner
         .call(
             "session.create",
@@ -721,12 +704,12 @@ while True:
                 rows: Some(30),
                 no_sandbox: true,
                 sandbox_policy: None,
-                env: BTreeMap::new(),
+                env,
             },
         )
         .expect("session.create");
 
-    let claudep_cfg = daemon.root.join("dot-claude-p-zero").to_string_lossy().into_owned();
+    // Start the off-PATH `claude` inside the unsandboxed shell.
     let _: serde_json::Value = owner
         .call(
             "block.input",
@@ -734,11 +717,7 @@ while True:
                 block: created.block_id,
                 parts: vec![
                     nd7_proto::methods::InputPart::Paste {
-                        text: format!(
-                            "CLAUDE_CONFIG_DIR={} {}",
-                            claudep_cfg,
-                            fake_claude.display()
-                        ),
+                        text: fake_claude.to_string_lossy().into_owned(),
                     },
                     nd7_proto::methods::InputPart::Key {
                         key: "Enter".to_owned(),
@@ -749,8 +728,7 @@ while True:
         .expect("block.input");
     daemon.wait_capture_contains(created.block_id, "INITIAL_ZERO_TOKEN_CLAUDE");
 
-    // Even if a hook reported a session ID before the first message, Ctrl+C exiting
-    // cleanly without printing a resume command signals a 0-token session!
+    // SessionStart hook reported a session ID, but no `.jsonl` transcript exists on disk yet (0 tokens).
     let _: serde_json::Value = owner
         .call(
             "block.report_status",
@@ -781,13 +759,11 @@ while True:
     #[cfg(target_os = "macos")]
     assert!(respawned.sandboxed);
 
+    // Must resolve the live foreground `claude` binary under bare launchd PATH
+    // and launch fresh WITHOUT `--resume` since no `.jsonl` transcript exists yet.
     let cap = daemon.wait_capture_contains(created.block_id, "ZERO_TOKEN_CLAUDE_RELAUNCHED");
     assert!(
         !cap.contains("--resume"),
-        "0-token Claude session must relaunch fresh without --resume:\n{cap}"
-    );
-    assert!(
-        cap.contains(&format!("cfg=[{claudep_cfg}]")),
-        "0-token claudep relaunch must preserve CLAUDE_CONFIG_DIR:\n{cap}"
+        "0-token Claude session must not pass --resume when no transcript exists:\n{cap}"
     );
 }
