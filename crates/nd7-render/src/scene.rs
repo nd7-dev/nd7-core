@@ -724,6 +724,17 @@ impl Scene {
         cursor_target
     }
 
+    /// Returns `true` if the shared glyph atlas has grown or evicted since this
+    /// scene's cached glyph UVs were built.
+    #[inline]
+    pub fn is_atlas_stale(&self, atlas: &GlyphAtlas) -> bool {
+        self.cache_atlas_gen
+            != (
+                atlas.mask_atlas().generation(),
+                atlas.color_atlas().generation(),
+            )
+    }
+
     /// Replaces ephemeral overlay rects (search match highlights and hovered
     /// link underline) on top of the current built frame without invalidating
     /// per-row geometry caches.

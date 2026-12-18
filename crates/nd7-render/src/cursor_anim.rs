@@ -337,7 +337,7 @@ impl CursorAnimator {
         }
         self.config = sanitized;
         if !self.config.is_enabled() {
-            self.snap_to_target();
+            self.reset_snap();
         }
         true
     }
@@ -453,6 +453,12 @@ impl CursorAnimator {
             || (prev_t.h - new_target.h).abs() > 0.01;
 
         if !geom_changed {
+            // If cursor hid mid-flight and reappeared within the grace window
+            // at the same target cell, snap corners so BlockHollow/next moves
+            // don't use stale mid-flight coordinates.
+            if !self.animating {
+                self.snap_to_target();
+            }
             return;
         }
 

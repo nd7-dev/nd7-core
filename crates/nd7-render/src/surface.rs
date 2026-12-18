@@ -2,7 +2,7 @@
 //! `RenderState`, `SelectionGesture`, `FontEngine`, `GlyphAtlas`, `Scene`, and `GpuRenderer`.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nd7term::clipboard::{ClipboardReadRequest, ClipboardWriteReply, ClipboardWriteRequest};
 use nd7term::formatter::{Format, FormatterOptions, extras, format_terminal};
@@ -163,11 +163,16 @@ pub trait SurfaceHost {
 pub struct NullHost;
 impl SurfaceHost for NullHost {}
 
+/// Safety upper bound for DEC mode 2026 (synchronized output) render holds so a
+/// crashed or killed TUI that never emits `\x1b[?2026l` cannot freeze a pane forever.
+const RENDER_HOLD_MAX_DURATION: Duration = Duration::from_millis(500);
+
 /// Adapter bridging `nd7term::Effects` to [`SurfaceHost`] with safe policy defaults.
 struct HostEffects<'a> {
     host: &'a mut dyn SurfaceHost,
     size: SizeReportSize,
     render_held: &'a mut bool,
+    render_held_since: &'a mut Option<Instant>,
 }
 
 impl Effects for HostEffects<'_> {
@@ -204,6 +209,11 @@ impl Effects for HostEffects<'_> {
 
     fn render_hold(&mut self, held: bool) {
         *self.render_held = held;
+        *self.render_held_since = if held {
+            Some(self.render_held_since.unwrap_or_else(Instant::now))
+        } else {
+            None
+        };
         self.host.render_hold(held);
     }
 
@@ -284,6 +294,7 @@ pub struct Surface {
     focused: bool,
     background_opacity: f32,
     render_held: bool,
+    render_held_since: Option<Instant>,
     force_redraw: bool,
     option_as_alt: OptionAsAlt,
     origin_instant: Instant,
@@ -445,6 +456,7 @@ impl Surface {
             focused: true,
             background_opacity,
             render_held: false,
+            render_held_since: None,
             force_redraw: true,
             option_as_alt: config.option_as_alt,
             origin_instant: Instant::now(),
@@ -552,6 +564,7 @@ impl Surface {
             host: self.host.as_mut(),
             size,
             render_held: &mut self.render_held,
+            render_held_since: &mut self.render_held_since,
         };
         self.terminal.feed_with_effects(bytes, &mut effects);
     }
@@ -677,6 +690,7 @@ impl Surface {
             host: self.host.as_mut(),
             size,
             render_held: &mut self.render_held,
+            render_held_since: &mut self.render_held_since,
         };
         let _ = self.terminal.resize_with_effects(
             grid.cols,
@@ -693,8 +707,17 @@ impl Surface {
     /// Render a frame if dirty (or if `force` is true, or if a smooth cursor
     /// animation is in flight). Returns `true` if a frame was rendered.
     pub fn render(&mut self, force: bool) -> Result<bool, String> {
-        if self.render_held && !force {
-            return Ok(false);
+        if self.render_held {
+            let timed_out = self
+                .render_held_since
+                .is_some_and(|t0| t0.elapsed() >= RENDER_HOLD_MAX_DURATION);
+            if timed_out {
+                self.render_held = false;
+                self.render_held_since = None;
+                self.force_redraw = true;
+            } else if !force {
+                return Ok(false);
+            }
         }
         self.render_state.update(&mut self.terminal);
         let grid_dirty =
@@ -723,7 +746,7 @@ impl Surface {
                 .atlas()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if prev_covered != now_covered {
+            if prev_covered != now_covered || self.scene.is_atlas_stale(&atlas) {
                 let mut fonts = self.fonts.lock().unwrap_or_else(|e| e.into_inner());
                 fonts.sync_atlas(&atlas);
                 let _ = self.scene.build_with_cursor_mode(

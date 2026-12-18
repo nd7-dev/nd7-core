@@ -253,6 +253,10 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// `transientEraseHoldNs` elapses with no follow-up redraw chunk.
     nonisolated(unsafe) private var transientEraseFallbackWork: DispatchWorkItem?
 
+    /// Safety timeout for DEC mode 2026 (`render_hold`) so a crashed/killed TUI
+    /// that never emits `\x1b[?2026l` automatically flushes after 550 ms.
+    nonisolated(unsafe) private var syncOutputFallbackWork: DispatchWorkItem?
+
     /// The size the surface draws cells at. The composition overlay matches it.
     private var fontSize: CGFloat = 13
 
@@ -413,6 +417,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     deinit {
         renderLink?.invalidate()
         transientEraseFallbackWork?.cancel()
+        syncOutputFallbackWork?.cancel()
         if let accessibilityObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
         }
@@ -424,6 +429,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     public func invalidate() {
         stopRenderLink()
         cancelTransientEraseHold()
+        cancelSyncOutputFallback()
         clearHoverLinkIfNeeded(restoreCursor: .arrow)
         delegate = nil
         onFramePresented = nil
@@ -586,7 +592,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                     return surface.delegate?.surfaceDidRequestClipboardRead(surface) != nil
                 }
             },
-            render_hold: nil,
+            render_hold: { userData, held in
+                guard let userData else { return }
+                MainActor.assumeIsolated {
+                    let surface = Unmanaged<Nd7RenderSurface>.fromOpaque(userData)
+                        .takeUnretainedValue()
+                    surface.handleRenderHold(held)
+                }
+            },
             progress_report: nil,
             resize_request: nil
         )
@@ -774,7 +787,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             }
         }
         if window != nil {
-            _ = nd7_surface_render_force(surface)
+            renderForced()
         } else {
             needsRender = true
         }
@@ -819,8 +832,12 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         }
         metalLayer.isOpaque = clamped >= 0.999
         metalLayer.backgroundColor = NSColor.clear.cgColor
-        if renderImmediately, let surface {
-            _ = nd7_surface_render_force(surface)
+        if renderImmediately {
+            if window != nil {
+                renderForced()
+            } else {
+                needsRender = true
+            }
         }
     }
 
@@ -1410,6 +1427,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         updateRefreshInterval()
         stopRenderLink()
         cancelTransientEraseHold()
+        cancelSyncOutputFallback()
         clearHoverLinkIfNeeded(restoreCursor: window == nil ? .arrow : .iBeam)
         if window == nil {
             suppressNextLeftMouseUp = false
@@ -1548,6 +1566,32 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         }
     }
 
+    private func cancelSyncOutputFallback() {
+        syncOutputFallbackWork?.cancel()
+        syncOutputFallbackWork = nil
+    }
+
+    private func handleRenderHold(_ held: Bool) {
+        if !held {
+            cancelSyncOutputFallback()
+            return
+        }
+        guard syncOutputFallbackWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.syncOutputFallbackWork = nil
+                if self.window != nil {
+                    self.renderForced()
+                } else {
+                    self.needsRender = true
+                }
+            }
+        }
+        syncOutputFallbackWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(550), execute: work)
+    }
+
     private func cancelTransientEraseHold() {
         transientEraseHoldUntil = 0
         transientEraseFallbackWork?.cancel()
@@ -1668,14 +1712,17 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     private func renderFrame() {
         guard let surface else { return }
-        lastRenderStart = DispatchTime.now().uptimeNanoseconds
+        let start = DispatchTime.now().uptimeNanoseconds
         let rendered = nd7_surface_render(surface)
-        if rendered, let onFramePresented {
-            onFramePresented(
-                lastFedChunk,
-                SurfaceFrameStats(nd7_surface_stats(surface)),
-                metalLayer.framesAcquired
-            )
+        if rendered {
+            lastRenderStart = start
+            if let onFramePresented {
+                onFramePresented(
+                    lastFedChunk,
+                    SurfaceFrameStats(nd7_surface_stats(surface)),
+                    metalLayer.framesAcquired
+                )
+            }
         }
         if nd7_surface_is_cursor_animating(surface) {
             startRenderLinkIfNeeded()
@@ -1729,7 +1776,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Forces a render even when the terminal reports clean.
     public func renderForced() {
         guard let surface else { return }
-        _ = nd7_surface_render_force(surface)
+        needsRender = false
+        let start = DispatchTime.now().uptimeNanoseconds
+        if nd7_surface_render_force(surface) {
+            lastRenderStart = start
+        }
+        if window != nil, nd7_surface_is_cursor_animating(surface) {
+            startRenderLinkIfNeeded()
+        }
     }
 }
 
