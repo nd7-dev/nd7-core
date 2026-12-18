@@ -736,4 +736,28 @@ struct MainWindowControllerTests {
         #expect(!newBlock.sandbox.sandboxed)
         #expect(newBlock.workingDirectory == sourceDir)
     }
+
+    @Test func closePaneAndCloseWindowDismissSandboxLauncherWithoutKillingHiddenPane() {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let sourceBlock = shell.block(inWindow: 0)
+        let initialWindowCount = shell.windows.count
+
+        // Cmd+W while SandboxLauncherStageView is open must dismiss the launcher,
+        // NOT kill the hidden pane behind it.
+        shell.controller.presentSandboxLauncher(for: sourceBlock)
+        #expect(shell.controller.isSandboxLauncherVisible)
+        shell.controller.closePaneAction(nil)
+        #expect(!shell.controller.isSandboxLauncherVisible)
+        #expect(shell.windows.count == initialWindowCount)
+        #expect(shell.windows[0].blocks[sourceBlock] != nil)
+
+        // Same for closeWindowAction and splitRightAction (must not mutate hidden pane).
+        shell.controller.presentSandboxLauncher(for: sourceBlock)
+        shell.controller.splitRightAction(nil)
+        #expect(shell.windows[0].layout.leaves.count == 1)
+        shell.controller.closeWindowAction(nil)
+        #expect(!shell.controller.isSandboxLauncherVisible)
+        #expect(shell.windows.count == initialWindowCount)
+    }
 }

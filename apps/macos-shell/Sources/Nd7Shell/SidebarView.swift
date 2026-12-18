@@ -770,6 +770,7 @@ struct SidebarView: View {
                 ActivityInboxListView(
                     sections: inboxSections,
                     shownWindowID: shown.id,
+                    suppressSelection: uiState.pendingSandboxWindowSessionID != nil,
                     theme: theme,
                     idleExpanded: $idleSectionExpanded,
                     onSelect: select,
@@ -2002,6 +2003,7 @@ private struct SidebarFilterBar: View {
 private struct ActivityInboxListView: View {
     let sections: ActivityInboxSections
     let shownWindowID: WindowID
+    let suppressSelection: Bool
     let theme: AppTheme
     @Binding var idleExpanded: Bool
     let onSelect: (WindowID) -> Void
@@ -2117,7 +2119,7 @@ private struct ActivityInboxListView: View {
     private func inboxRow(_ entry: ActivityInboxEntry, now: Date?) -> some View {
         ActivityInboxRow(
             entry: entry,
-            selected: entry.windowID == shownWindowID,
+            selected: !suppressSelection && entry.windowID == shownWindowID,
             elapsedText: now.flatMap { current in
                 entry.workingSince.map { formatElapsedDuration(current.timeIntervalSince($0)) }
             },

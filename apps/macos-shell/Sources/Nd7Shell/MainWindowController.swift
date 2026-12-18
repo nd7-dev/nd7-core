@@ -81,6 +81,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var commandPaletteView: NSView?
     private var commandPaletteInitialPrefix: String = ""
     private var sandboxLauncherView: NSView?
+    private var sandboxLauncherGeneration: UInt64 = 0
     private var activeSandboxLauncher: PendingSandboxLauncherContext?
     private var pendingCloseUnsandboxedByWindow: [WindowID: PendingCloseUnsandboxedPrompt] = [:]
 
@@ -386,6 +387,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     public func windowWillClose(_ notification: Notification) {
+        dismissSandboxLauncher(refocusTerminal: false)
+        dismissCommandPalette(refocusTerminal: false)
         statsMonitor.stop()
         registry.closeAll()
     }
@@ -411,6 +414,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         applyWindowBackdrop()
         updateBaseTintMask()
         paneLayout.setWindowFocused(true)
+        if commandPaletteView == nil
+            && sandboxLauncherView == nil
+            && railEditing.target == nil
+            && host.attachedSheet == nil
+            && !Self.isEditingTextInput(in: host)
+            && host.firstResponder === host
+        {
+            refocusCurrentTerminal()
+        }
         notifications.markWindowViewed(shown.id, in: backend.sessions)
         syncSidebarBadges()
     }
@@ -859,13 +871,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Splits the focused pane side by side (⌘D).
     @objc public func splitRightAction(_ sender: Any?) {
-        guard let block = currentFocusedBlock() else { return }
+        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
         backend.splitBlock(block, axis: .horizontal)
     }
 
     /// Splits the focused pane top and bottom (⇧⌘D).
     @objc public func splitDownAction(_ sender: Any?) {
-        guard let block = currentFocusedBlock() else { return }
+        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
         backend.splitBlock(block, axis: .vertical)
     }
 
@@ -879,6 +891,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             } else if keyWindow.styleMask.contains(.closable) {
                 keyWindow.performClose(sender)
             }
+            return
+        }
+        if sandboxLauncherView != nil {
+            dismissSandboxLauncher(refocusTerminal: true)
             return
         }
         guard let block = currentFocusedBlock() else { return }
@@ -900,14 +916,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc public func closeWindowAction(_ sender: Any?) {
+        if sandboxLauncherView != nil {
+            dismissSandboxLauncher(refocusTerminal: true)
+            return
+        }
         closeCurrentWindow()
     }
 
     @objc public func equalizeSplitsAction(_ sender: Any?) {
+        guard sandboxLauncherView == nil else { return }
         equalizeSplits()
     }
 
     @objc public func clearTerminalAction(_ sender: Any?) {
+        guard sandboxLauncherView == nil else { return }
         if let block = currentFocusedBlock() {
             backend.sendInput(Data([0x0C]), to: block)
         }
@@ -915,36 +937,43 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Zooms the focused pane to fill the window, or restores the split (⇧⌘↩).
     @objc public func toggleZoomAction(_ sender: Any?) {
+        guard sandboxLauncherView == nil else { return }
         backend.toggleZoom(in: shown.id)
     }
 
     /// Moves focus to the pane on the left (⌥⌘←).
     @objc public func focusLeftAction(_ sender: Any?) {
+        guard sandboxLauncherView == nil else { return }
         backend.moveFocus(.left, in: shown.id)
     }
 
     /// Moves focus to the pane on the right (⌥⌘→).
     @objc public func focusRightAction(_ sender: Any?) {
+        guard sandboxLauncherView == nil else { return }
         backend.moveFocus(.right, in: shown.id)
     }
 
     /// Moves focus to the pane above (⌥⌘↑).
     @objc public func focusUpAction(_ sender: Any?) {
+        guard sandboxLauncherView == nil else { return }
         backend.moveFocus(.up, in: shown.id)
     }
 
     /// Moves focus to the pane below (⌥⌘↓).
     @objc public func focusDownAction(_ sender: Any?) {
+        guard sandboxLauncherView == nil else { return }
         backend.moveFocus(.down, in: shown.id)
     }
 
     /// Moves focus to the next pane in layout order (`⌘]`).
     @objc public func focusNextPaneAction(_ sender: Any?) {
+        guard sandboxLauncherView == nil else { return }
         cycleFocusedPane(delta: 1)
     }
 
     /// Moves focus to the previous pane in layout order (`⌘[`).
     @objc public func focusPreviousPaneAction(_ sender: Any?) {
+        guard sandboxLauncherView == nil else { return }
         cycleFocusedPane(delta: -1)
     }
 
@@ -1027,25 +1056,25 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Opens the floating Terminal Find bar inside the focused pane (`⌘F`).
     @objc public func openFindAction(_ sender: Any?) {
-        guard let block = currentFocusedBlock() else { return }
+        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
         paneLayout.openFind(for: block)
     }
 
     /// Steps to the next Find match inside the focused pane (`⌘G`).
     @objc public func findNextAction(_ sender: Any?) {
-        guard let block = currentFocusedBlock() else { return }
+        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
         paneLayout.stepFind(for: block, forward: true)
     }
 
     /// Steps to the previous Find match inside the focused pane (`⇧⌘G`).
     @objc public func findPreviousAction(_ sender: Any?) {
-        guard let block = currentFocusedBlock() else { return }
+        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
         paneLayout.stepFind(for: block, forward: false)
     }
 
     /// Opens a native file picker and inserts shell-escaped path(s) into the focused pane (`⌃⌘I`).
     @objc public func insertPathAction(_ sender: Any?) {
-        guard let block = currentFocusedBlock() else { return }
+        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -1218,6 +1247,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func presentCommandPalette(initialQuery: String) {
+        if sandboxLauncherView != nil {
+            dismissSandboxLauncher(refocusTerminal: false)
+        }
         if commandPaletteView != nil {
             dismissCommandPalette(refocusTerminal: false)
         }
@@ -2917,6 +2949,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             remoteHostName: remoteHostName
         )
         activeSandboxLauncher = ctx
+        sandboxLauncherGeneration &+= 1
+        let expectedGeneration = sandboxLauncherGeneration
+        settings.setHostFolded(session.host ?? "__local__", folded: false)
         settings.setSessionFolded(session.id, folded: false)
         sidebarState.pendingSandboxWindowSessionID = session.id
         sidebarState.pendingSandboxWindowDirectory = dir
@@ -2928,7 +2963,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 remoteHostName: remoteHostName,
                 settings: settings,
                 shouldHandleKeyEvent: { [weak self] event in
-                    guard let self, self.sandboxLauncherView != nil else { return false }
+                    guard let self,
+                          self.sandboxLauncherView != nil,
+                          self.sandboxLauncherGeneration == expectedGeneration,
+                          self.commandPaletteView == nil,
+                          self.railEditing.target == nil,
+                          self.host.attachedSheet == nil,
+                          !Self.isEditingTextInput(in: self.host)
+                    else { return false }
                     return event.window == nil || event.window === self.host
                 },
                 onSelect: { [weak self] option in
@@ -2971,6 +3013,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             workingDirectory: ctx.workingDirectory,
             launch: launchSpec
         ) else {
+            refocusCurrentTerminal()
+            showToast(symbol: "exclamationmark.triangle", message: "Couldn't start sandboxed window")
             return
         }
 
@@ -3001,6 +3045,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     public func dismissSandboxLauncher(refocusTerminal: Bool = true) {
         let stage = sandboxLauncherView
+        sandboxLauncherGeneration &+= 1
         sandboxLauncherView = nil
         activeSandboxLauncher = nil
         sidebarState.pendingSandboxWindowSessionID = nil
@@ -3498,6 +3543,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// to show, and the window closes.
     private func layOut() {
         registry.dropClosedBlocks()
+        if let ctx = activeSandboxLauncher,
+           !backend.sessions.contains(where: { $0.id == ctx.sessionID })
+        {
+            dismissSandboxLauncher(refocusTerminal: false)
+            showToast(symbol: "exclamationmark.triangle", message: "Target session closed")
+        }
         if let replacement = backend.consumeReplacedWindowID(for: shown.id) {
             if let pendingClose = pendingCloseUnsandboxedByWindow.removeValue(forKey: shown.id) {
                 pendingCloseUnsandboxedByWindow[replacement] = pendingClose

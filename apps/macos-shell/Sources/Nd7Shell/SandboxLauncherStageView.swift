@@ -205,7 +205,10 @@ struct SandboxLauncherStageView: View {
                     .fill(Self.sandboxGreen.opacity(0.14))
             )
 
-            Button(action: onCancel) {
+            Button {
+                removeKeyMonitor()
+                onCancel()
+            } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(theme.foregroundColor.opacity(0.55))
@@ -276,6 +279,7 @@ struct SandboxLauncherStageView: View {
                         let isSelected = idx == selectedIndex
                         let isHovered = hoveredID == option.id
                         Button {
+                            removeKeyMonitor()
                             onSelect(option)
                         } label: {
                             HStack(spacing: 10) {
@@ -371,6 +375,7 @@ struct SandboxLauncherStageView: View {
                 Spacer(minLength: 6)
 
                 Button("Launchers…") {
+                    removeKeyMonitor()
                     onOpenLauncherSettings()
                 }
                 .buttonStyle(.plain)
@@ -378,6 +383,7 @@ struct SandboxLauncherStageView: View {
                 .foregroundStyle(theme.foregroundColor.opacity(0.68))
 
                 Button("Cancel") {
+                    removeKeyMonitor()
                     onCancel()
                 }
                 .buttonStyle(.plain)
