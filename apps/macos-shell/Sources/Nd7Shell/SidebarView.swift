@@ -395,7 +395,6 @@ struct SidebarView: View {
     let duplicateWindow: (SessionID, Nd7CoreModel.Window) -> Void
     let toggleMuteWindow: (WindowID) -> Void
     let markWindowUnread: (WindowID) -> Void
-    let toggleSandbox: (BlockID, Bool) -> Void
     let closeWindow: (WindowID, SessionID) -> Void
     let destroySession: (Session) -> Void
     let onFinishEditing: () -> Void
@@ -1083,11 +1082,30 @@ struct SidebarView: View {
                                 )
                                 .transition(rowTransition)
                                 .contextMenu {
-                                    windowContextMenu(
-                                        window: window,
-                                        sessionID: sessionID,
-                                        includeDuplicate: true
-                                    )
+                                    Button("Rename Window…") {
+                                        editing.beginRenaming(window: window)
+                                    }
+                                    Divider()
+                                    Button("Split Right") {
+                                        splitWindow(window.id, .horizontal)
+                                    }
+                                    Button("Split Down") {
+                                        splitWindow(window.id, .vertical)
+                                    }
+                                    Button("Duplicate Window") {
+                                        duplicateWindow(sessionID, window)
+                                    }
+                                    Divider()
+                                    Button(uiState.mutedWindowIDs.contains(window.id) ? "Unmute Notifications" : "Mute Notifications") {
+                                        toggleMuteWindow(window.id)
+                                    }
+                                    Button("Mark as Unread") {
+                                        markWindowUnread(window.id)
+                                    }
+                                    Divider()
+                                    Button("Close Window", role: .destructive) {
+                                        closeWindow(window.id, sessionID)
+                                    }
                                 }
                             }
                         }
@@ -1208,11 +1226,27 @@ struct SidebarView: View {
                                                     )
                                                     .transition(rowTransition)
                                                     .contextMenu {
-                                                        windowContextMenu(
-                                                            window: window,
-                                                            sessionID: session.id,
-                                                            includeDuplicate: false
-                                                        )
+                                                        Button("Rename Window…") {
+                                                            editing.beginRenaming(window: window)
+                                                        }
+                                                        Divider()
+                                                        Button("Split Right") {
+                                                            splitWindow(window.id, .horizontal)
+                                                        }
+                                                        Button("Split Down") {
+                                                            splitWindow(window.id, .vertical)
+                                                        }
+                                                        Divider()
+                                                        Button(uiState.mutedWindowIDs.contains(window.id) ? "Unmute Notifications" : "Mute Notifications") {
+                                                            toggleMuteWindow(window.id)
+                                                        }
+                                                        Button("Mark as Unread") {
+                                                            markWindowUnread(window.id)
+                                                        }
+                                                        Divider()
+                                                        Button("Close Window", role: .destructive) {
+                                                            closeWindow(window.id, session.id)
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1380,48 +1414,6 @@ struct SidebarView: View {
             if !newFilter.isEmpty && dragController.isDragging {
                 dragController.resetImmediately()
             }
-        }
-    }
-
-    @ViewBuilder
-    private func windowContextMenu(
-        window: Nd7CoreModel.Window,
-        sessionID: SessionID,
-        includeDuplicate: Bool
-    ) -> some View {
-        Button("Rename Window…") {
-            editing.beginRenaming(window: window)
-        }
-        Divider()
-        Button("Split Right") {
-            splitWindow(window.id, .horizontal)
-        }
-        Button("Split Down") {
-            splitWindow(window.id, .vertical)
-        }
-        if includeDuplicate {
-            Button("Duplicate Window") {
-                duplicateWindow(sessionID, window)
-            }
-        }
-        Divider()
-        Button(uiState.mutedWindowIDs.contains(window.id) ? "Unmute Notifications" : "Mute Notifications") {
-            toggleMuteWindow(window.id)
-        }
-        Button("Mark as Unread") {
-            markWindowUnread(window.id)
-        }
-        if let focusedID = window.focusedBlock,
-           let focusedBlock = window.blocks[focusedID]
-        {
-            let nextSandboxed = !focusedBlock.sandbox.sandboxed
-            Button(sandboxToggleMenuTitle(for: focusedBlock, targetSandboxed: nextSandboxed)) {
-                toggleSandbox(focusedBlock.id, nextSandboxed)
-            }
-        }
-        Divider()
-        Button("Close Window", role: .destructive) {
-            closeWindow(window.id, sessionID)
         }
     }
 }

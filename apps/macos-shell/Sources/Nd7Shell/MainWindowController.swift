@@ -468,9 +468,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 markWindowUnread: { [weak self] windowID in
                     self?.markUnread(windowID: windowID)
                 },
-                toggleSandbox: { [weak self] blockID, sandboxed in
-                    self?.requestToggleSandbox(for: blockID, sandboxed: sandboxed)
-                },
                 closeWindow: { [weak self] windowID, sessionID in
                     self?.backend.closeWindow(windowID, in: sessionID)
                 },
@@ -542,7 +539,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             self?.backend.closeBlock(block)
         }
         paneLayout.onToggleSandbox = { [weak self] block, sandboxed in
-            self?.requestToggleSandbox(for: block, sandboxed: sandboxed)
+            self?.backend.respawnBlock(block, sandboxed: sandboxed)
+            self?.showToast(
+                symbol: sandboxed ? "shield.lefthalf.filled" : "shield.slash",
+                message: sandboxed ? "Respawned sandboxed" : "Respawned unsandboxed"
+            )
         }
         paneLayout.onOpenSandboxSettings = { [weak self] in
             self?.openSettings(section: .sandbox)
@@ -855,27 +856,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     @objc public func equalizeSplitsAction(_ sender: Any?) {
         equalizeSplits()
-    }
-
-    @objc public func togglePaneSandboxAction(_ sender: Any?) {
-        guard let blockID = currentFocusedBlock(),
-              let block = findBlock(blockID)
-        else { return }
-        requestToggleSandbox(for: blockID, sandboxed: !block.sandbox.sandboxed)
-    }
-
-    @objc public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(togglePaneSandboxAction(_:)) {
-            guard let blockID = currentFocusedBlock(),
-                  let block = findBlock(blockID)
-            else {
-                menuItem.title = "Toggle Pane Sandbox"
-                return false
-            }
-            menuItem.title = sandboxToggleMenuTitle(for: block, targetSandboxed: !block.sandbox.sandboxed)
-            return true
-        }
-        return true
     }
 
     @objc public func clearTerminalAction(_ sender: Any?) {
@@ -1408,7 +1388,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "close_pane": closePaneAction(nil)
         case "zoom_pane": toggleZoomAction(nil)
         case "equalize_splits": equalizeSplitsAction(nil)
-        case "toggle_pane_sandbox": togglePaneSandboxAction(nil)
         case "focus_left": focusLeftAction(nil)
         case "focus_right": focusRightAction(nil)
         case "focus_up": focusUpAction(nil)
@@ -2328,11 +2307,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "panes.close": closePaneAction(nil)
         case "panes.respawn_sandboxed":
             if let block = currentFocusedBlock() {
-                requestToggleSandbox(for: block, sandboxed: true)
+                backend.respawnBlock(block, sandboxed: true)
+                showToast(symbol: "shield.lefthalf.filled", message: "Respawned sandboxed")
             }
         case "panes.respawn_unsandboxed":
             if let block = currentFocusedBlock() {
-                requestToggleSandbox(for: block, sandboxed: false)
+                backend.respawnBlock(block, sandboxed: false)
+                showToast(symbol: "shield.slash", message: "Respawned unsandboxed")
             }
 
         case "windows.new": newWindowAction(nil)
@@ -2682,14 +2663,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
 
         if let blockModel {
-            let nextSandboxed = !blockModel.sandbox.sandboxed
             let respawnItem = NSMenuItem(
-                title: sandboxToggleMenuTitle(for: blockModel, targetSandboxed: nextSandboxed),
+                title: blockModel.sandbox.sandboxed ? "Respawn Pane Unsandboxed" : "Respawn Pane Sandboxed",
                 action: #selector(contextToggleSandboxAction),
                 keyEquivalent: ""
             )
             respawnItem.target = self
-            respawnItem.representedObject = nextSandboxed
+            respawnItem.representedObject = !blockModel.sandbox.sandboxed
             menu.addItem(respawnItem)
         }
 
@@ -2749,66 +2729,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func contextToggleSandboxAction(_ sender: NSMenuItem) {
         guard let block = contextMenuTargetBlock, let nextSandboxed = sender.representedObject as? Bool else { return }
-        requestToggleSandbox(for: block, sandboxed: nextSandboxed)
-    }
-
-    /// Returns `true` when switching sandbox confinement on `block` would
-    /// interrupt a live foreground process that cannot be auto-resumed.
-    public nonisolated static func sandboxToggleNeedsConfirmation(for block: Block) -> Bool {
-        block.hasUnresumableForegroundProcess
-    }
-
-    /// Toggles sandbox confinement on `block`, resuming active coding agents
-    /// automatically when a session ID is captured and prompting only when an
-    /// unresumable foreground process would be interrupted.
-    public func requestToggleSandbox(for block: BlockID, sandboxed: Bool) {
-        let blockModel = findBlock(block)
-        guard let blockModel,
-              Self.sandboxToggleNeedsConfirmation(for: blockModel),
-              let hostWindow = window
-        else {
-            performToggleSandbox(for: block, blockModel: blockModel, sandboxed: sandboxed)
-            return
-        }
-
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = sandboxed ? "Respawn Pane Sandboxed?" : "Respawn Pane Unsandboxed?"
-        let procLabel = blockModel.foregroundName.flatMap { $0.isEmpty ? nil : $0 } ?? "A running process"
-        if blockModel.program.isAgent {
-            alert.informativeText =
-                "\(procLabel) is running in this pane without an Aim resume session ID. Respawning will restart the pane under the new sandbox setting (run `nd7 init` to enable automatic agent resume)."
-        } else {
-            alert.informativeText =
-                "\(procLabel) is currently running in this pane. macOS Seatbelt cannot attach to a running process, so respawning will stop it and start a fresh \(sandboxed ? "sandboxed" : "unsandboxed") shell at the same directory."
-        }
-        alert.addButton(withTitle: sandboxed ? "Respawn Sandboxed" : "Respawn Unsandboxed")
-        alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: hostWindow) { [weak self] response in
-            MainActor.assumeIsolated {
-                guard response == .alertFirstButtonReturn else { return }
-                self?.performToggleSandbox(for: block, blockModel: blockModel, sandboxed: sandboxed)
-            }
-        }
-    }
-
-    private func performToggleSandbox(for block: BlockID, blockModel: Block?, sandboxed: Bool) {
-        backend.respawnBlock(block, sandboxed: sandboxed)
+        backend.respawnBlock(block, sandboxed: nextSandboxed)
         showToast(
-            symbol: sandboxed ? "shield.lefthalf.filled" : "shield.slash",
-            message: sandboxToggleToastMessage(for: blockModel, targetSandboxed: sandboxed)
+            symbol: nextSandboxed ? "shield.lefthalf.filled" : "shield.slash",
+            message: nextSandboxed ? "Respawned sandboxed" : "Respawned unsandboxed"
         )
-    }
-
-    private func findBlock(_ blockID: BlockID) -> Block? {
-        for session in backend.sessions {
-            for win in session.windows {
-                if let block = win.blocks[blockID] {
-                    return block
-                }
-            }
-        }
-        return nil
     }
 
     @objc private func contextClosePaneAction() {

@@ -261,12 +261,6 @@ public func buildMainMenu(keybindings: AimConfig.Keybindings = .init()) -> NSMen
         action: #selector(MainWindowController.equalizeSplitsAction(_:)),
         command: "equalize_splits"
     )
-    addItem(
-        to: shellMenu,
-        title: "Toggle Pane Sandbox",
-        action: #selector(MainWindowController.togglePaneSandboxAction(_:)),
-        command: "toggle_pane_sandbox"
-    )
     shellMenu.addItem(.separator())
     addItem(
         to: shellMenu,

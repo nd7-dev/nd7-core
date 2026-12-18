@@ -49,14 +49,9 @@ public func sandboxBadge(sandboxed: Bool) -> SandboxBadgeContent {
 /// Computes the live pane header sandbox chip from both pane-level `nd7`
 /// confinement and live foreground process confinement (`sandbox_check`),
 /// respecting the user's `[sandbox] badge_mode` preference.
-///
-/// Under `.sandboxedOnly`, plain idle shells remain visually quiet, while an
-/// unsandboxed pane actively running a coding agent surfaces a subtle clickable
-/// `unsandboxed` chip so the user can move the live agent into Seatbelt in one click.
 public func sandboxBadge(
     sandbox: SandboxState,
-    badgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly,
-    isActiveUnsandboxedAgent: Bool = false
+    badgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly
 ) -> SandboxBadgeContent? {
     if badgeMode == .never {
         return nil
@@ -82,34 +77,9 @@ public func sandboxBadge(
             symbol: "shield.slash",
             isWarning: false
         )
-    case .sandboxedOnly:
-        if isActiveUnsandboxedAgent {
-            return SandboxBadgeContent(
-                title: "unsandboxed",
-                symbol: "shield.slash",
-                isWarning: false
-            )
-        }
-        return nil
-    case .never:
+    case .sandboxedOnly, .never:
         return nil
     }
-}
-
-/// Context-aware menu item title for toggling sandbox confinement on `block`.
-public func sandboxToggleMenuTitle(for block: Block, targetSandboxed: Bool) -> String {
-    if block.canResumeAgentOnRespawn, let agent = block.agentDisplayName {
-        return targetSandboxed ? "Sandbox & Resume \(agent)" : "Unsandbox & Resume \(agent)"
-    }
-    return targetSandboxed ? "Respawn Pane Sandboxed" : "Respawn Pane Unsandboxed"
-}
-
-/// Toast feedback message shown after toggling sandbox confinement on `block`.
-public func sandboxToggleToastMessage(for block: Block?, targetSandboxed: Bool) -> String {
-    if let block, block.canResumeAgentOnRespawn, let agent = block.agentDisplayName {
-        return targetSandboxed ? "Moved \(agent) into Sandbox" : "Moved \(agent) out of Sandbox"
-    }
-    return targetSandboxed ? "Respawned sandboxed" : "Respawned unsandboxed"
 }
 
 /// Text shown in the pane header when a process ends with a non-zero status.
@@ -348,7 +318,6 @@ public final class PaneHeaderView: NSView {
     private var rightPaddingConstraint: NSLayoutConstraint?
     private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
     private var currentProgram: ProgramKind = .shell
-    private var currentBlock: Block?
     private var currentSandbox: SandboxState = SandboxState(sandboxed: false, projectRoot: "")
     private var currentRemoteHost: RemoteHostInfo?
     private var currentLinkStatus: RemoteHostLinkStatus?
@@ -396,7 +365,6 @@ public final class PaneHeaderView: NSView {
         linkStatus: RemoteHostLinkStatus? = nil
     ) {
         currentProgram = block.program
-        currentBlock = block
         updateProgramIcon()
 
         titleField.stringValue = block.label
@@ -417,15 +385,8 @@ public final class PaneHeaderView: NSView {
         var sandbox = block.sandbox
         sandbox.sandboxed = isSandboxed
         currentSandbox = sandbox
-        var effectiveBlock = block
-        effectiveBlock.sandbox = sandbox
-        currentBlock = effectiveBlock
 
-        if let badge = sandboxBadge(
-            sandbox: sandbox,
-            badgeMode: badgeMode,
-            isActiveUnsandboxedAgent: effectiveBlock.isActiveUnsandboxedAgent
-        ) {
+        if let badge = sandboxBadge(sandbox: sandbox, badgeMode: badgeMode) {
             badgeGlass.isHidden = false
             badgeLabel.stringValue = badge.title
             badgeIcon.image = NSImage(
@@ -437,8 +398,6 @@ public final class PaneHeaderView: NSView {
                 badgeGlass.toolTip = sandbox.sandboxed
                     ? "Pane is running inside the ND7 Seatbelt sandbox. Click to change."
                     : "Foreground process is running inside a macOS Seatbelt sandbox. Click to change."
-            } else if effectiveBlock.canResumeAgentOnRespawn, let agent = effectiveBlock.agentDisplayName {
-                badgeGlass.toolTip = "\(agent) is running unsandboxed. Click to Sandbox & Resume."
             } else {
                 badgeGlass.toolTip = "Pane is running unsandboxed. Click to respawn sandboxed or open settings."
             }
@@ -928,13 +887,9 @@ public final class PaneHeaderView: NSView {
         menu.addItem(statusItem)
         menu.addItem(.separator())
 
-        let targetSandboxed = !currentSandbox.sandboxed
-        let toggleTitle: String
-        if let currentBlock {
-            toggleTitle = sandboxToggleMenuTitle(for: currentBlock, targetSandboxed: targetSandboxed)
-        } else {
-            toggleTitle = targetSandboxed ? "Respawn Pane Sandboxed" : "Respawn Pane Unsandboxed"
-        }
+        let toggleTitle = currentSandbox.sandboxed
+            ? "Respawn Pane Unsandboxed"
+            : "Respawn Pane Sandboxed"
         let toggleItem = NSMenuItem(
             title: toggleTitle,
             action: #selector(toggleSandboxFromMenu),
