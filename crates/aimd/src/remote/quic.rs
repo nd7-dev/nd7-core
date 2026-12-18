@@ -693,6 +693,14 @@ async fn accept_loop(endpoint: Endpoint, mgr: Arc<QuicServerManager>, state: Arc
         tokio::spawn(async move {
             let conn = match tokio::time::timeout(AUTH_TIMEOUT, incoming).await {
                 Ok(Ok(conn)) => conn,
+                Ok(Err(quinn::ConnectionError::ApplicationClosed(ac)))
+                    if ac.error_code == 0u32.into() =>
+                {
+                    // Clean cancellation from a losing Happy Eyeballs candidate:
+                    // do not penalize the peer's auth failure rate limit.
+                    drop(permit);
+                    return;
+                }
                 Ok(Err(_)) | Err(_) => {
                     mgr_c.record_auth_failure(remote_ip);
                     drop(permit);
@@ -704,6 +712,13 @@ async fn accept_loop(endpoint: Endpoint, mgr: Arc<QuicServerManager>, state: Arc
     }
 }
 
+enum QuicAuthStepError {
+    /// Peer closed cleanly with application code 0 before sending `AuthHello`
+    /// (e.g. cancelled Happy Eyeballs losing candidate).
+    Cancelled,
+    Failed,
+}
+
 async fn handle_quic_connection(
     conn: Connection,
     mgr: Arc<QuicServerManager>,
@@ -713,13 +728,15 @@ async fn handle_quic_connection(
     let peer_ip = conn.remote_address().ip();
     // Enforce strict 2-second authentication timeout on the first bidi stream.
     let auth_result = tokio::time::timeout(AUTH_TIMEOUT, async {
-        let (mut send, mut recv) = conn
-            .accept_bi()
-            .await
-            .map_err(|e| format!("auth stream accept failed: {e}"))?;
+        let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| match e {
+            quinn::ConnectionError::ApplicationClosed(ac) if ac.error_code == 0u32.into() => {
+                QuicAuthStepError::Cancelled
+            }
+            _ => QuicAuthStepError::Failed,
+        })?;
         let hello: AuthHello = read_auth_json(&mut recv)
             .await
-            .map_err(|e| format!("auth read failed: {e}"))?;
+            .map_err(|_| QuicAuthStepError::Failed)?;
         match mgr.verify_and_mint_resume(hello) {
             Ok((resume_token, tid)) => {
                 let welcome = AuthWelcome {
@@ -730,7 +747,7 @@ async fn handle_quic_connection(
                 };
                 write_auth_json(&mut send, &welcome)
                     .await
-                    .map_err(|e| format!("auth welcome write failed: {e}"))?;
+                    .map_err(|_| QuicAuthStepError::Failed)?;
                 let _ = send.finish();
                 Ok(tid)
             }
@@ -739,11 +756,11 @@ async fn handle_quic_connection(
                     ok: false,
                     resume_token: None,
                     expires_in_secs: 0,
-                    error: Some(reason.clone()),
+                    error: Some(reason),
                 };
                 let _ = write_auth_json(&mut send, &welcome).await;
                 let _ = send.finish();
-                Err(reason)
+                Err(QuicAuthStepError::Failed)
             }
         }
     })
@@ -754,7 +771,10 @@ async fn handle_quic_connection(
 
     let token_id = match auth_result {
         Ok(Ok(tid)) => tid,
-        Ok(Err(_)) | Err(_) => {
+        Ok(Err(QuicAuthStepError::Cancelled)) => {
+            return;
+        }
+        Ok(Err(QuicAuthStepError::Failed)) | Err(_) => {
             mgr.record_auth_failure(peer_ip);
             conn.close(1u32.into(), b"unauthorized");
             return;

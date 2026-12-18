@@ -628,9 +628,17 @@ impl RemoteHub {
             Err(err_msg) => {
                 let mut g = rec.lock().await;
                 if g.generation == start_gen {
-                    g.shadow.state = if err_msg.to_ascii_lowercase().contains("permission denied")
-                        || err_msg.to_ascii_lowercase().contains("auth")
-                    {
+                    let lower = err_msg.to_ascii_lowercase();
+                    let is_permanent_auth_failure = !lower.contains("timed out")
+                        && (lower.contains("permission denied")
+                            || lower.contains("authentication failed")
+                            || lower.contains("publickey")
+                            || lower.contains("host key verification failed")
+                            || lower.contains("quic auth rejected")
+                            || lower.contains("auth rejected")
+                            || lower.contains("invalid token")
+                            || lower.contains("unauthorized"));
+                    g.shadow.state = if is_permanent_auth_failure {
                         HostConnectionState::AuthFailed
                     } else {
                         HostConnectionState::Disconnected
@@ -1104,9 +1112,12 @@ impl RemoteHub {
                         let key = normalize_request_host(raw_host)
                             .unwrap_or_else(|_| raw_host.to_owned());
                         if let Some(rec) = self.hosts.read().await.get(&key).cloned() {
-                            let transport = rec.lock().await.transport.clone();
+                            let (transport, cur_gen) = {
+                                let g = rec.lock().await;
+                                (g.transport.clone(), g.generation)
+                            };
                             if let Some(t) = transport {
-                                let _ = refresh_shadow_snapshot(&t, &rec).await;
+                                let _ = refresh_shadow_snapshot(&t, &rec, cur_gen).await;
                             }
                         }
                     }
@@ -1150,7 +1161,7 @@ impl RemoteHub {
         params: SessionAttachParams,
         out_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> Result<Option<tokio::task::JoinHandle<()>>, RpcError> {
-        let (mut stream, _stream_gen) = self.open_host_stream(raw_host).await?;
+        let (mut stream, stream_gen) = self.open_host_stream(raw_host).await?;
         let active_guard = self.acquire_active_stream_guard(raw_host).await;
         let remote_req = Request {
             id: req_id,
@@ -1160,26 +1171,48 @@ impl RemoteHub {
             token: None,
             host: None,
         };
-        tokio::time::timeout(REMOTE_RPC_TIMEOUT, write_json_frame(&mut stream, &remote_req))
+        match tokio::time::timeout(REMOTE_RPC_TIMEOUT, write_json_frame(&mut stream, &remote_req))
             .await
-            .map_err(|_| RpcError::new(ErrorCode::Internal, "remote attach write timed out"))?
-            .map_err(|e| {
-                RpcError::new(
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.mark_transport_broken(raw_host, stream_gen, &e.to_string())
+                    .await;
+                return Err(RpcError::new(
                     ErrorCode::Internal,
                     format!("remote attach write failed: {e}"),
-                )
-            })?;
+                ));
+            }
+            Err(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    "remote attach write timed out",
+                ));
+            }
+        }
 
-        let first_msg: ServerMessage =
-            tokio::time::timeout(REMOTE_RPC_TIMEOUT, read_json_frame(&mut stream))
-                .await
-                .map_err(|_| RpcError::new(ErrorCode::Internal, "remote attach read timed out"))?
-                .map_err(|e| {
-                    RpcError::new(
-                        ErrorCode::Internal,
-                        format!("remote attach read failed: {e}"),
-                    )
-                })?;
+        let first_msg: ServerMessage = match tokio::time::timeout(
+            REMOTE_RPC_TIMEOUT,
+            read_json_frame(&mut stream),
+        )
+        .await
+        {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(e)) => {
+                self.mark_transport_broken(raw_host, stream_gen, &e.to_string())
+                    .await;
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    format!("remote attach read failed: {e}"),
+                ));
+            }
+            Err(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    "remote attach read timed out",
+                ));
+            }
+        };
         let mut resp = match first_msg {
             ServerMessage::Response(r) => r,
             ServerMessage::Event(_) => {
@@ -1396,7 +1429,7 @@ impl RemoteHub {
 
         // Populate initial version + session snapshot before returning so immediate
         // `host.list` / `host.sessions` queries see fresh state right away.
-        let _ = refresh_shadow_snapshot(&transport, rec).await;
+        let _ = refresh_shadow_snapshot(&transport, rec, installed_gen).await;
 
         // Re-verify record presence and generation atomically before spawning the
         // event loop so removed/disconnected/reconfigured hosts never leak a task.
@@ -1438,7 +1471,7 @@ impl RemoteHub {
         true
     }
 
-    async fn mark_transport_broken(&self, raw_host: &str, failed_gen: u64, reason: &str) {
+    pub(super) async fn mark_transport_broken(&self, raw_host: &str, failed_gen: u64, reason: &str) {
         let key = normalize_request_host(raw_host).unwrap_or_else(|_| raw_host.to_owned());
         if let Some(rec) = self.hosts.read().await.get(&key).cloned() {
             let mut g = rec.lock().await;
@@ -1518,10 +1551,11 @@ impl RemoteHub {
 async fn refresh_shadow_snapshot(
     transport: &RemoteTransport,
     rec: &Arc<Mutex<HostRecord>>,
+    expected_gen: u64,
 ) -> io::Result<()> {
     tokio::time::timeout(
         SHADOW_REFRESH_TIMEOUT,
-        refresh_shadow_snapshot_inner(transport, rec),
+        refresh_shadow_snapshot_inner(transport, rec, expected_gen),
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shadow snapshot refresh timed out"))?
@@ -1530,6 +1564,7 @@ async fn refresh_shadow_snapshot(
 async fn refresh_shadow_snapshot_inner(
     transport: &RemoteTransport,
     rec: &Arc<Mutex<HostRecord>>,
+    expected_gen: u64,
 ) -> io::Result<()> {
     let mut stream = transport.open_stream().await?;
     let ver_req = Request {
@@ -1543,7 +1578,11 @@ async fn refresh_shadow_snapshot_inner(
         && let Some(val) = resp.result
         && let Ok(ver) = serde_json::from_value::<ServerVersionResult>(val)
     {
-        rec.lock().await.shadow.apply_server_version(&ver);
+        let mut g = rec.lock().await;
+        if g.generation != expected_gen {
+            return Ok(());
+        }
+        g.shadow.apply_server_version(&ver);
     }
 
     let list_req = Request {
@@ -1578,6 +1617,9 @@ async fn refresh_shadow_snapshot_inner(
     }
 
     let mut g = rec.lock().await;
+    if g.generation != expected_gen {
+        return Ok(());
+    }
     let cur_seq = g.shadow.last_event_seq;
     g.shadow.apply_full_snapshot(list.sessions, views, cur_seq);
     if let Some(rtt) = transport.rtt_ms() {
@@ -1650,7 +1692,7 @@ async fn run_shadow_event_loop(
                     return;
                 }
                 if needs_refresh {
-                    let _ = refresh_shadow_snapshot(&transport, &rec).await;
+                    let _ = refresh_shadow_snapshot(&transport, &rec, expected_gen).await;
                 }
             }
         }
@@ -1861,32 +1903,82 @@ where
         }
 
         let wire_hdr = encode_data_header(frame_type, payload_len)?;
-        if remote_stream.write_all(&wire_hdr).await.is_err()
-            || (!chunk_buf.is_empty() && remote_stream.write_all(&chunk_buf).await.is_err())
-        {
-            let err = RpcError::new(
-                ErrorCode::Internal,
-                format!("remote upload stream write failed on `{host}`"),
-            );
-            let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
-            return Ok(());
+        let write_ok = tokio::time::timeout(REMOTE_RPC_TIMEOUT, async {
+            remote_stream.write_all(&wire_hdr).await?;
+            if !chunk_buf.is_empty() {
+                remote_stream.write_all(&chunk_buf).await?;
+            }
+            Ok::<(), io::Error>(())
+        })
+        .await;
+        match write_ok {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                hub.mark_transport_broken(&host, stream_gen, &e.to_string())
+                    .await;
+                let err = RpcError::new(
+                    ErrorCode::Internal,
+                    format!("remote upload stream write failed on `{host}`: {e}"),
+                );
+                let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+                return Ok(());
+            }
+            Err(_) => {
+                hub.mark_transport_broken(&host, stream_gen, "remote upload write timed out")
+                    .await;
+                let err = RpcError::new(
+                    ErrorCode::Internal,
+                    format!("remote upload stream write timed out on `{host}`"),
+                );
+                let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+                return Ok(());
+            }
         }
         if frame_type == FRAME_FILE_END {
-            remote_stream.flush().await?;
+            if let Err(e) = tokio::time::timeout(REMOTE_RPC_TIMEOUT, remote_stream.flush())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "flush timed out"))
+                .and_then(|r| r)
+            {
+                hub.mark_transport_broken(&host, stream_gen, &e.to_string())
+                    .await;
+                let err = RpcError::new(
+                    ErrorCode::Internal,
+                    format!("remote upload flush failed on `{host}`: {e}"),
+                );
+                let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
+                return Ok(());
+            }
             break;
         }
     }
 
     // 3. Read final commit `Response` (`FileUploadCompleteResult`) from remote `aimd`.
-    match read_json_frame::<_, Response>(&mut remote_stream).await {
-        Ok(mut final_resp) => {
+    match tokio::time::timeout(
+        REMOTE_RPC_TIMEOUT,
+        read_json_frame::<_, Response>(&mut remote_stream),
+    )
+    .await
+    {
+        Ok(Ok(mut final_resp)) => {
             final_resp.id = orig_id;
             write_json_frame(&mut local_stream, &final_resp).await
         }
-        Err(e) => {
+        Ok(Err(e)) => {
+            hub.mark_transport_broken(&host, stream_gen, &e.to_string())
+                .await;
             let err = RpcError::new(
                 ErrorCode::Internal,
                 format!("remote upload commit response failed on `{host}`: {e}"),
+            );
+            write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await
+        }
+        Err(_) => {
+            hub.mark_transport_broken(&host, stream_gen, "remote upload commit timed out")
+                .await;
+            let err = RpcError::new(
+                ErrorCode::Internal,
+                format!("remote upload commit response timed out on `{host}`"),
             );
             write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await
         }

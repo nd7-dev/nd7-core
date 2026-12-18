@@ -226,6 +226,12 @@ where
                             .await
                             .is_err()
                     {
+                        hub.mark_transport_broken(
+                            &host,
+                            new_gen,
+                            "remote resize replay failed during splice",
+                        )
+                        .await;
                         continue;
                     }
                     if !pending_input.is_empty() {
@@ -234,7 +240,13 @@ where
                         {
                             Ok(()) => pending_input.clear(),
                             Err(_) => {
-                                // Keep `pending_input` intact and retry reconnect.
+                                // Keep `pending_input` intact, evict the broken transport, and retry.
+                                hub.mark_transport_broken(
+                                    &host,
+                                    new_gen,
+                                    "remote input replay failed during splice",
+                                )
+                                .await;
                                 continue;
                             }
                         }
@@ -496,31 +508,55 @@ async fn open_remote_attach(
         token: None,
         host: None,
     };
-    tokio::time::timeout(
+    match tokio::time::timeout(
         ATTACH_HANDSHAKE_TIMEOUT,
         write_control_request(&mut remote_stream, &remote_req),
     )
     .await
-    .map_err(|_| RpcError::new(ErrorCode::Internal, "remote attach write timed out"))?
-    .map_err(|e| {
-        RpcError::new(
-            ErrorCode::Internal,
-            format!("remote attach write failed: {e}"),
-        )
-    })?;
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            hub.mark_transport_broken(host, stream_gen, &e.to_string())
+                .await;
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("remote attach write failed: {e}"),
+            ));
+        }
+        Err(_) => {
+            hub.mark_transport_broken(host, stream_gen, "remote attach write timed out")
+                .await;
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                "remote attach write timed out",
+            ));
+        }
+    }
 
-    let resp = tokio::time::timeout(
+    let resp = match tokio::time::timeout(
         ATTACH_HANDSHAKE_TIMEOUT,
         read_control_response(&mut remote_stream),
     )
     .await
-    .map_err(|_| RpcError::new(ErrorCode::Internal, "remote attach read timed out"))?
-    .map_err(|e| {
-        RpcError::new(
-            ErrorCode::Internal,
-            format!("remote attach read failed: {e}"),
-        )
-    })?;
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            hub.mark_transport_broken(host, stream_gen, &e.to_string())
+                .await;
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("remote attach read failed: {e}"),
+            ));
+        }
+        Err(_) => {
+            hub.mark_transport_broken(host, stream_gen, "remote attach read timed out")
+                .await;
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                "remote attach read timed out",
+            ));
+        }
+    };
     if let Some(err) = resp.error {
         return Err(err);
     }
@@ -533,19 +569,38 @@ async fn open_remote_attach(
         })?;
 
     let mut initial_payload = Vec::new();
-    let initial_ft = tokio::time::timeout(
+    let initial_ft = match tokio::time::timeout(
         ATTACH_HANDSHAKE_TIMEOUT,
         read_data_frame_async(&mut remote_stream, &mut initial_payload),
     )
     .await
-    .map_err(|_| RpcError::new(ErrorCode::Internal, "remote snapshot read timed out"))?
-    .map_err(|e| {
-        RpcError::new(
-            ErrorCode::Internal,
-            format!("remote snapshot read failed: {e}"),
-        )
-    })?
-    .ok_or_else(|| RpcError::new(ErrorCode::Internal, "remote EOF before initial snapshot"))?;
+    {
+        Ok(Ok(Some(ft))) => ft,
+        Ok(Ok(None)) => {
+            hub.mark_transport_broken(host, stream_gen, "remote EOF before initial snapshot")
+                .await;
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                "remote EOF before initial snapshot",
+            ));
+        }
+        Ok(Err(e)) => {
+            hub.mark_transport_broken(host, stream_gen, &e.to_string())
+                .await;
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("remote snapshot read failed: {e}"),
+            ));
+        }
+        Err(_) => {
+            hub.mark_transport_broken(host, stream_gen, "remote snapshot read timed out")
+                .await;
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                "remote snapshot read timed out",
+            ));
+        }
+    };
 
     Ok((remote_stream, stream_gen, ack, initial_ft, initial_payload))
 }
