@@ -544,12 +544,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         paneLayout.onToggleSandbox = { [weak self] block, sandboxed in
             self?.requestToggleSandbox(for: block, sandboxed: sandboxed)
         }
-        paneLayout.onAcceptSandboxPrompt = { [weak self] block in
-            self?.requestToggleSandbox(for: block, sandboxed: true, skipConfirmation: true)
-        }
-        paneLayout.onDisableSandboxPromptGlobally = { [weak self] in
-            self?.settings.sandboxConfig.promptOnUnsandboxedAgent = false
-        }
         paneLayout.onOpenSandboxSettings = { [weak self] in
             self?.openSettings(section: .sandbox)
         }
@@ -2758,27 +2752,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         requestToggleSandbox(for: block, sandboxed: nextSandboxed)
     }
 
-    /// Returns `true` when switching sandbox confinement on `block` requires
-    /// user confirmation before exiting/restarting a live foreground process
-    /// (either a live coding agent that will be cleanly exited via Ctrl+C and
-    /// resumed, or a non-resumable foreground command).
+    /// Returns `true` when switching sandbox confinement on `block` would
+    /// interrupt a live foreground process that cannot be auto-resumed.
     public nonisolated static func sandboxToggleNeedsConfirmation(for block: Block) -> Bool {
-        block.canResumeAgentOnRespawn || block.hasUnresumableForegroundProcess
+        block.hasUnresumableForegroundProcess
     }
 
-    /// Toggles sandbox confinement on `block`. Prompts for confirmation before
-    /// exiting a live coding agent (via Ctrl+C to restart & resume) or stopping
-    /// an unresumable foreground process, unless `skipConfirmation` is `true`
-    /// (e.g. when the user clicked `Sandbox & Resume` directly inside the
-    /// inline unsandboxed-agent banner that already explained the restart).
-    public func requestToggleSandbox(
-        for block: BlockID,
-        sandboxed: Bool,
-        skipConfirmation: Bool = false
-    ) {
+    /// Toggles sandbox confinement on `block`, resuming active coding agents
+    /// automatically when a session ID is captured and prompting only when an
+    /// unresumable foreground process would be interrupted.
+    public func requestToggleSandbox(for block: BlockID, sandboxed: Bool) {
         let blockModel = findBlock(block)
-        guard !skipConfirmation,
-              let blockModel,
+        guard let blockModel,
               Self.sandboxToggleNeedsConfirmation(for: blockModel),
               let hostWindow = window
         else {
@@ -2787,24 +2772,18 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
 
         let alert = NSAlert()
-        if blockModel.canResumeAgentOnRespawn, let agent = blockModel.agentDisplayName {
-            alert.alertStyle = .informational
-            alert.messageText = sandboxed
-                ? "Sandbox & Resume \(agent)?"
-                : "Unsandbox & Resume \(agent)?"
+        alert.alertStyle = .warning
+        alert.messageText = sandboxed ? "Respawn Pane Sandboxed?" : "Respawn Pane Unsandboxed?"
+        let procLabel = blockModel.foregroundName.flatMap { $0.isEmpty ? nil : $0 } ?? "A running process"
+        if blockModel.program.isAgent {
             alert.informativeText =
-                "Aim will cleanly exit the running \(agent) process (Ctrl+C) and restart it \(sandboxed ? "inside the sandbox" : "unsandboxed"), resuming the same session (or starting fresh if no messages were sent yet) while preserving your environment and scrollback."
-            alert.addButton(withTitle: sandboxed ? "Sandbox & Resume \(agent)" : "Unsandbox & Resume \(agent)")
-            alert.addButton(withTitle: "Cancel")
+                "\(procLabel) is running in this pane without an Aim resume session ID. Respawning will restart the pane under the new sandbox setting (run `nd7 init` to enable automatic agent resume)."
         } else {
-            alert.alertStyle = .warning
-            alert.messageText = sandboxed ? "Respawn Pane Sandboxed?" : "Respawn Pane Unsandboxed?"
-            let procLabel = blockModel.foregroundName.flatMap { $0.isEmpty ? nil : $0 } ?? "A running process"
             alert.informativeText =
                 "\(procLabel) is currently running in this pane. macOS Seatbelt cannot attach to a running process, so respawning will stop it and start a fresh \(sandboxed ? "sandboxed" : "unsandboxed") shell at the same directory."
-            alert.addButton(withTitle: sandboxed ? "Respawn Sandboxed" : "Respawn Unsandboxed")
-            alert.addButton(withTitle: "Cancel")
         }
+        alert.addButton(withTitle: sandboxed ? "Respawn Sandboxed" : "Respawn Unsandboxed")
+        alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: hostWindow) { [weak self] response in
             MainActor.assumeIsolated {
                 guard response == .alertFirstButtonReturn else { return }
@@ -3147,16 +3126,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 renderFactory.backgroundOpacity = settings.opacity
             }
             let badgeModeChanged = paneLayout.sandboxBadgeMode != settings.sandboxConfig.badgeMode
-            let promptPrefChanged = paneLayout.promptOnUnsandboxedAgent != settings.sandboxConfig.promptOnUnsandboxedAgent
             paneLayout.sandboxBadgeMode = settings.sandboxConfig.badgeMode
-            paneLayout.promptOnUnsandboxedAgent = settings.sandboxConfig.promptOnUnsandboxedAgent
             if let local = backend as? LocalNd7Backend {
                 local.closeOnCleanExit = settings.closeOnCleanExit
             } else if let daemon = backend as? Nd7dBackend {
                 daemon.closeOnCleanExit = settings.closeOnCleanExit
                 daemon.sandboxConfig = settings.sandboxConfig
             }
-            if badgeModeChanged || promptPrefChanged {
+            if badgeModeChanged {
                 layOut()
             }
             let notifEnabled = settings.notificationsEnabled

@@ -441,12 +441,12 @@ public struct Block: Identifiable, Hashable, Sendable {
         }
     }
 
-    /// True when an active coding agent is running in this pane and `aimd` can
-    /// cleanly exit it (Ctrl+C), clone its live binary/argv/env, and restart or
-    /// resume the session across a sandbox toggle.
+    /// True when an active coding agent with a captured session ID is running in
+    /// this pane and `aimd` can seamlessly resume it across a sandbox toggle.
     public var canResumeAgentOnRespawn: Bool {
         guard program.isAgent, !isAtShellPrompt else { return false }
         if case .exited = activity { return false }
+        guard let sid = agentSessionID, !sid.isEmpty else { return false }
         return true
     }
 
@@ -461,7 +461,8 @@ public struct Block: Identifiable, Hashable, Sendable {
     }
 
     /// True when respawning would interrupt a live non-shell process that cannot
-    /// be automatically resumed (e.g. a build, SSH session, or editor).
+    /// be automatically resumed (e.g. a build, SSH session, or agent without a
+    /// captured session ID).
     public var hasUnresumableForegroundProcess: Bool {
         if case .exited = activity { return false }
         if isAtShellPrompt || canResumeAgentOnRespawn { return false }

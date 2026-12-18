@@ -41,8 +41,6 @@ public final class PaneLayoutView: NSView {
     public var onToggleZoom: ((BlockID) -> Void)?
     public var onClose: ((BlockID) -> Void)?
     public var onToggleSandbox: ((BlockID, Bool) -> Void)?
-    public var onAcceptSandboxPrompt: ((BlockID) -> Void)?
-    public var onDisableSandboxPromptGlobally: (() -> Void)?
     public var onOpenSandboxSettings: (() -> Void)?
     public var onProbeRemoteHost: ((String) -> Void)?
     public var onDisconnectRemoteHost: ((String) -> Void)?
@@ -100,12 +98,6 @@ public final class PaneLayoutView: NSView {
     private var backgroundOpacity: Double = 1.0
     /// Live visibility mode for the pane header sandbox chip (`[sandbox] badge_mode`).
     public var sandboxBadgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly
-    /// Whether to proactively show an inline sandbox prompt banner when an
-    /// unsandboxed pane starts a live coding agent (`[sandbox] prompt_on_unsandboxed_agent`).
-    public var promptOnUnsandboxedAgent: Bool = true
-    /// Blocks whose unsandboxed-agent sandbox prompt was dismissed for the
-    /// current agent run (cleared automatically once the agent exits or is sandboxed).
-    private var dismissedSandboxPromptBlocks: Set<BlockID> = []
     /// Live motion style applied to split/zoom layout transitions and focus borders.
     public var animationStyle: AimAnimationStyle = .snappy {
         didSet {
@@ -252,17 +244,8 @@ public final class PaneLayoutView: NSView {
                     linkStatus: blockLinkStatus[block]
                 )
                 card.setPending(model.isPending, hostName: remoteHost?.name)
-                if !model.isActiveUnsandboxedAgent {
-                    dismissedSandboxPromptBlocks.remove(block)
-                }
-                let promptDescriptor: PaneSandboxPromptDescriptor? =
-                    (promptOnUnsandboxedAgent && !dismissedSandboxPromptBlocks.contains(block))
-                        ? PaneSandboxPromptDescriptor(block: model, remoteHost: remoteHost)
-                        : nil
-                card.setSandboxPrompt(promptDescriptor)
             } else {
                 card.setPending(false, hostName: nil)
-                card.setSandboxPrompt(nil)
             }
             card.setRemote(remoteHost != nil)
             card.setPendingPermissions(pendingPermissionsByBlock[block] ?? [])
@@ -516,25 +499,6 @@ public final class PaneLayoutView: NSView {
         card.header.onDragCancel = { [weak self] in self?.cancelPaneDrag() }
         card.approvalBanner.onResolve = { [weak self] reqID, approved, scope in
             self?.onResolvePermission?(reqID, approved, scope)
-        }
-        card.sandboxPromptBanner.onSandboxAndResume = { [weak self] blockID in
-            guard let self else { return }
-            self.dismissedSandboxPromptBlocks.insert(blockID)
-            self.cards[blockID]?.setSandboxPrompt(nil)
-            self.onAcceptSandboxPrompt?(blockID)
-        }
-        card.sandboxPromptBanner.onDismissForPane = { [weak self] blockID in
-            guard let self else { return }
-            self.dismissedSandboxPromptBlocks.insert(blockID)
-            self.cards[blockID]?.setSandboxPrompt(nil)
-        }
-        card.sandboxPromptBanner.onDontAskAgain = { [weak self] in
-            guard let self else { return }
-            self.promptOnUnsandboxedAgent = false
-            for existingCard in self.cards.values {
-                existingCard.setSandboxPrompt(nil)
-            }
-            self.onDisableSandboxPromptGlobally?()
         }
         card.onJumpToBottom = { [weak self] in
             self?.panes[block]?.scrollToBottom()

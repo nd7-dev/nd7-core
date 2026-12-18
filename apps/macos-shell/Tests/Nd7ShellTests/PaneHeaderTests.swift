@@ -2,8 +2,12 @@ import AppKit
 import Testing
 
 import Nd7CoreModel
+<<<<<<< HEAD
 @testable import Nd7Shell
 import Nd7TerminalSurface
+=======
+import Nd7Shell
+>>>>>>> parent of f2048b1 (feat(ui): add unsandboxed agent sandbox banner and Ctrl+C restart confirmation)
 
 struct PaneHeaderTests {
     private let home = "/Users/ahmed"
@@ -284,8 +288,7 @@ struct PaneHeaderTests {
         )
         #expect(sandboxToggleMenuTitle(for: idleShell, targetSandboxed: true) == "Respawn Pane Sandboxed")
 
-        // Active unsandboxed Claude with captured session ID shows subtle chip & resume copy,
-        // and requires explicit confirmation before exiting with Ctrl+C to restart & resume.
+        // Active unsandboxed Claude with captured session ID shows subtle chip & resume copy, no confirmation prompt.
         let liveClaude = Block(
             id: BlockID(),
             label: "Claude",
@@ -299,7 +302,7 @@ struct PaneHeaderTests {
         )
         #expect(liveClaude.isActiveUnsandboxedAgent)
         #expect(liveClaude.canResumeAgentOnRespawn)
-        #expect(MainWindowController.sandboxToggleNeedsConfirmation(for: liveClaude))
+        #expect(!MainWindowController.sandboxToggleNeedsConfirmation(for: liveClaude))
         #expect(
             sandboxBadge(
                 sandbox: unconfined,
@@ -318,7 +321,7 @@ struct PaneHeaderTests {
         #expect(sandboxToggleMenuTitle(for: liveClaude, targetSandboxed: false) == "Unsandbox & Resume Claude")
         #expect(sandboxToggleToastMessage(for: liveClaude, targetSandboxed: true) == "Moved Claude into Sandbox")
 
-        // Active non-resumable command (e.g. vim) requires confirmation.
+        // Active non-resumable command (e.g. vim) or agent without session ID requires confirmation.
         let liveVim = Block(
             id: BlockID(),
             label: "vim",
@@ -330,11 +333,8 @@ struct PaneHeaderTests {
             sandbox: unconfined
         )
         #expect(!liveVim.isActiveUnsandboxedAgent)
-        #expect(!liveVim.canResumeAgentOnRespawn)
         #expect(MainWindowController.sandboxToggleNeedsConfirmation(for: liveVim))
 
-        // Active coding agent WITHOUT `nd7 init` hook session ID is still resumable via
-        // kernel process-image clone + Ctrl+C exit-ID parsing, and confirms before Ctrl+C.
         let unhookedClaude = Block(
             id: BlockID(),
             label: "Claude",
@@ -347,67 +347,12 @@ struct PaneHeaderTests {
             sandbox: unconfined
         )
         #expect(unhookedClaude.isActiveUnsandboxedAgent)
-        #expect(unhookedClaude.canResumeAgentOnRespawn)
+        #expect(!unhookedClaude.canResumeAgentOnRespawn)
         #expect(MainWindowController.sandboxToggleNeedsConfirmation(for: unhookedClaude))
-        #expect(sandboxToggleMenuTitle(for: unhookedClaude, targetSandboxed: true) == "Sandbox & Resume Claude")
+        #expect(sandboxToggleMenuTitle(for: unhookedClaude, targetSandboxed: true) == "Respawn Pane Sandboxed")
     }
 
-    @Test func sandboxPromptDescriptorTargetsOnlyUnsandboxedAgentsOnSandboxCapableHosts() {
-        let unconfined = SandboxState(sandboxed: false, projectRoot: "/tmp/proj", processSandboxed: false)
-        let confined = SandboxState(sandboxed: true, projectRoot: "/tmp/proj", processSandboxed: true)
-
-        let liveAgent = Block(
-            id: BlockID(),
-            label: "Antigravity",
-            workingDirectory: "/tmp/proj",
-            program: .antigravity,
-            activity: .busy,
-            foregroundName: "agy",
-            isAtShellPrompt: false,
-            sandbox: unconfined
-        )
-
-        // Local macOS pane -> descriptor created.
-        let localPrompt = PaneSandboxPromptDescriptor(block: liveAgent)
-        #expect(localPrompt?.blockID == liveAgent.id)
-        #expect(localPrompt?.agentName == "Antigravity")
-        #expect(localPrompt?.program == .antigravity)
-
-        // Remote macOS host with Seatbelt -> descriptor created.
-        let remoteMac = RemoteHostInfo(
-            name: "jupiter",
-            sshTarget: "jupiter",
-            os: "macos",
-            sandboxBackend: "seatbelt"
-        )
-        #expect(PaneSandboxPromptDescriptor(block: liveAgent, remoteHost: remoteMac) != nil)
-
-        // Remote Linux host with no sandbox backend -> suppressed.
-        let remoteLinux = RemoteHostInfo(
-            name: "box",
-            sshTarget: "box",
-            os: "linux",
-            sandboxBackend: "none"
-        )
-        #expect(PaneSandboxPromptDescriptor(block: liveAgent, remoteHost: remoteLinux) == nil)
-
-        // Already sandboxed agent -> suppressed.
-        var sandboxedAgent = liveAgent
-        sandboxedAgent.sandbox = confined
-        #expect(PaneSandboxPromptDescriptor(block: sandboxedAgent) == nil)
-
-        // Exited agent -> suppressed.
-        var exitedAgent = liveAgent
-        exitedAgent.activity = .exited(code: 0)
-        #expect(PaneSandboxPromptDescriptor(block: exitedAgent) == nil)
-
-        // Pending optimistic remote pane -> suppressed.
-        var pendingAgent = liveAgent
-        pendingAgent.isPending = true
-        #expect(PaneSandboxPromptDescriptor(block: pendingAgent) == nil)
-    }
-
-    @Test @MainActor func paneCardHostsSandboxPromptBannerAndPrioritizesApprovalBanner() {
+    @Test @MainActor func paneCardApprovalBannerNeverOverflowsHeader() {
         let card = PaneCardView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
         let unconfined = SandboxState(sandboxed: false, projectRoot: "/tmp/proj", processSandboxed: false)
         let agentBlock = Block(
@@ -420,10 +365,6 @@ struct PaneHeaderTests {
             isAtShellPrompt: false,
             sandbox: unconfined
         )
-        let prompt = PaneSandboxPromptDescriptor(block: agentBlock)!
-
-        // Setting the unsandboxed-agent prompt displays it directly below the header,
-        // never overlapping `header` and never letting its NSHostingView overflow `bounds`.
         card.header.configure(
             block: agentBlock,
             isSandboxed: false,
@@ -431,19 +372,7 @@ struct PaneHeaderTests {
             canZoom: false,
             badgeMode: .sandboxedOnly
         )
-        card.setSandboxPrompt(prompt)
-        #expect(!card.sandboxPromptBanner.isHidden)
-        #expect(card.sandboxPromptBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
-        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
-        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
-        #expect(card.approvalBanner.isHidden)
 
-        // Repeated layout pass at the same size must keep the hosting view pinned to bounds.
-        card.setFrameSize(NSSize(width: 640, height: 400))
-        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
-        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
-
-        // Incoming permission approval request takes priority over the sandbox prompt banner.
         let req = PermissionRequest(
             id: RequestID(),
             blockID: agentBlock.id,
@@ -459,127 +388,18 @@ struct PaneHeaderTests {
         #expect(card.approvalBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
         #expect(card.approvalBanner.frame.maxY <= card.header.frame.minY)
         #expect(card.approvalBanner.subviews.first?.frame == card.approvalBanner.bounds)
-        #expect(card.sandboxPromptBanner.isHidden)
-        #expect(card.sandboxPromptBanner.frame == .zero)
 
-        // Repeated layout pass at the same size must keep approval hosting view pinned to bounds too.
+        // Repeated layout pass at the same size must keep approval hosting view pinned to bounds.
         card.setFrameSize(NSSize(width: 640, height: 400))
+        #expect(card.approvalBanner.frame.maxY <= card.header.frame.minY)
         #expect(card.approvalBanner.subviews.first?.frame == card.approvalBanner.bounds)
 
-        // Clearing the permission request restores the sandbox prompt banner cleanly.
-        card.setPendingPermissions([])
-        #expect(card.approvalBanner.isHidden)
-        #expect(!card.sandboxPromptBanner.isHidden)
-        #expect(card.sandboxPromptBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
-        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
-        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
-
-        // Shrinking below the minimum height hides the banner, and growing restores it.
+        // Shrinking below minimum height hides the banner, and growing restores it cleanly.
         card.setFrameSize(NSSize(width: 640, height: 120))
-        #expect(card.sandboxPromptBanner.isHidden)
+        #expect(card.approvalBanner.isHidden)
         card.setFrameSize(NSSize(width: 640, height: 400))
-        #expect(!card.sandboxPromptBanner.isHidden)
-        #expect(card.sandboxPromptBanner.frame.height >= PaneApprovalBannerDescriptor.minimumBannerHeight)
-        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
-        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
-    }
-
-    @Test @MainActor func keepUnsandboxedDismissalPersistsAcrossWindowSwitchesUntilAgentExits() {
-        @MainActor
-        final class DummySurface: TerminalSurface {
-            let view = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
-            weak var delegate: (any TerminalSurfaceDelegate)?
-            func feed(_ vtBytes: Data) {}
-            func resize(pixelSize: CGSize, scale: CGFloat) {}
-            func setFocus(_ focused: Bool) {}
-            func applyAppearance(_ appearance: TerminalAppearance) {}
-        }
-        @MainActor
-        final class DummyFactory: TerminalSurfaceFactory {
-            func makeSurface(blockID: String, workingDirectory: String) -> any TerminalSurface {
-                DummySurface()
-            }
-        }
-
-        let backend = LocalNd7Backend()
-        let factory = DummyFactory()
-        let paneLayout = PaneLayoutView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
-        let unconfined = SandboxState(sandboxed: false, projectRoot: "/tmp/proj", processSandboxed: false)
-
-        let blockA = Block(
-            id: BlockID(),
-            label: "Claude",
-            workingDirectory: "/tmp/proj",
-            program: .claude,
-            activity: .busy,
-            foregroundName: "claude",
-            isAtShellPrompt: false,
-            sandbox: unconfined
-        )
-        let blockB = Block(
-            id: BlockID(),
-            label: "zsh",
-            workingDirectory: "/tmp/proj",
-            program: .zsh,
-            activity: .idle,
-            isAtShellPrompt: true,
-            sandbox: unconfined
-        )
-        let paneA = TerminalPaneController(backend: backend, block: blockA.id, factory: factory)
-        let paneB = TerminalPaneController(backend: backend, block: blockB.id, factory: factory)
-
-        // 1. Show Window A (unsandboxed Claude) -> sandbox prompt banner appears.
-        paneLayout.show(
-            layout: .leaf(blockA.id),
-            blocks: [blockA.id: blockA],
-            panes: [blockA.id: paneA],
-            isSandboxed: false,
-            zoomedBlock: nil
-        )
-        let cardA1 = paneLayout.subviews.compactMap { $0 as? PaneCardView }.first!
-        #expect(!cardA1.sandboxPromptBanner.isHidden)
-
-        // 2. Click "Keep Unsandboxed" on Window A -> banner dismisses.
-        cardA1.sandboxPromptBanner.onDismissForPane?(blockA.id)
-        #expect(cardA1.sandboxPromptBanner.isHidden)
-
-        // 3. Switch to Window B, then switch back to Window A -> banner stays dismissed!
-        paneLayout.show(
-            layout: .leaf(blockB.id),
-            blocks: [blockB.id: blockB],
-            panes: [blockB.id: paneB],
-            isSandboxed: false,
-            zoomedBlock: nil
-        )
-        paneLayout.show(
-            layout: .leaf(blockA.id),
-            blocks: [blockA.id: blockA],
-            panes: [blockA.id: paneA],
-            isSandboxed: false,
-            zoomedBlock: nil
-        )
-        let cardA2 = paneLayout.subviews.compactMap { $0 as? PaneCardView }.first!
-        #expect(cardA2.sandboxPromptBanner.isHidden)
-
-        // 4. Once Claude exits back to an idle shell and a new agent starts later,
-        //    the prompt is eligible to appear again.
-        var idleA = blockA
-        idleA.program = .zsh
-        idleA.isAtShellPrompt = true
-        paneLayout.show(
-            layout: .leaf(blockA.id),
-            blocks: [blockA.id: idleA],
-            panes: [blockA.id: paneA],
-            isSandboxed: false,
-            zoomedBlock: nil
-        )
-        paneLayout.show(
-            layout: .leaf(blockA.id),
-            blocks: [blockA.id: blockA],
-            panes: [blockA.id: paneA],
-            isSandboxed: false,
-            zoomedBlock: nil
-        )
-        #expect(!cardA2.sandboxPromptBanner.isHidden)
+        #expect(!card.approvalBanner.isHidden)
+        #expect(card.approvalBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.approvalBanner.subviews.first?.frame == card.approvalBanner.bounds)
     }
 }

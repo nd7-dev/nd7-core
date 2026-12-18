@@ -1073,7 +1073,6 @@ final class PaneCardView: NSView {
 
     let header = PaneHeaderView()
     let approvalBanner = PaneApprovalBannerHost()
-    let sandboxPromptBanner = PaneSandboxPromptBannerHost()
     let findBar = PaneFindBarView()
     var onJumpToBottom: (() -> Void)?
 
@@ -1085,7 +1084,6 @@ final class PaneCardView: NSView {
     private let jumpToBottomButton = NSButton()
     private var terminalView: NSView?
     private var pendingPermissions: [PermissionRequest] = []
-    private var sandboxPrompt: PaneSandboxPromptDescriptor?
     private var scrollLinesAboveBottom: Int = 0
     private var theme: AppTheme = ThemeCatalog.defaultTheme
     private var isFocusedState = false
@@ -1118,7 +1116,6 @@ final class PaneCardView: NSView {
         contentContainer.addSubview(surroundFillView)
         contentContainer.addSubview(header)
         contentContainer.addSubview(approvalBanner)
-        contentContainer.addSubview(sandboxPromptBanner)
         contentContainer.addSubview(loadingOverlay)
         contentContainer.addSubview(findBar)
         setUpJumpToBottomPill()
@@ -1219,7 +1216,6 @@ final class PaneCardView: NSView {
             .withAlphaComponent(CGFloat(clamped)).cgColor
         header.applyTheme(theme)
         approvalBanner.configure(requests: pendingPermissions, theme: theme)
-        sandboxPromptBanner.configure(descriptor: sandboxPrompt, theme: theme)
         loadingOverlay.applyTheme(theme)
         findBar.applyTheme(theme)
         jumpToBottomGlass.tintColor = theme.sidebarBackgroundNSColor.withAlphaComponent(theme.isDark ? 0.72 : 0.88)
@@ -1238,14 +1234,6 @@ final class PaneCardView: NSView {
     func setPendingPermissions(_ requests: [PermissionRequest]) {
         pendingPermissions = requests
         let changed = approvalBanner.configure(requests: requests, theme: theme)
-        if changed {
-            layOutChildren()
-        }
-    }
-
-    func setSandboxPrompt(_ descriptor: PaneSandboxPromptDescriptor?) {
-        sandboxPrompt = descriptor
-        let changed = sandboxPromptBanner.configure(descriptor: descriptor, theme: theme)
         if changed {
             layOutChildren()
         }
@@ -1373,7 +1361,6 @@ final class PaneCardView: NSView {
         let availableBelowHeader = max(0, bounds.height - headerHeight)
         let bannerHeight: CGFloat
         if approvalBanner.hasPendingRequest && availableBelowHeader > 120 {
-            approvalBanner.isHidden = false
             bannerHeight = PaneApprovalBannerDescriptor.resolvedBannerHeight(
                 preferred: approvalBanner.preferredHeight(forWidth: bounds.width),
                 availableBelowHeader: availableBelowHeader
@@ -1384,28 +1371,9 @@ final class PaneCardView: NSView {
                 width: bounds.width,
                 height: bannerHeight
             )
-            sandboxPromptBanner.isHidden = true
-            sandboxPromptBanner.frame = .zero
-        } else if sandboxPromptBanner.hasPrompt && availableBelowHeader > 120 {
-            sandboxPromptBanner.isHidden = false
-            bannerHeight = PaneApprovalBannerDescriptor.resolvedBannerHeight(
-                preferred: sandboxPromptBanner.preferredHeight(forWidth: bounds.width),
-                availableBelowHeader: availableBelowHeader
-            )
-            approvalBanner.isHidden = true
-            approvalBanner.frame = .zero
-            sandboxPromptBanner.frame = NSRect(
-                x: 0,
-                y: bounds.height - headerHeight - bannerHeight,
-                width: bounds.width,
-                height: bannerHeight
-            )
         } else {
             bannerHeight = 0
-            approvalBanner.isHidden = true
             approvalBanner.frame = .zero
-            sandboxPromptBanner.isHidden = true
-            sandboxPromptBanner.frame = .zero
         }
         let topChromeHeight = headerHeight + bannerHeight
         let padX = min(contentPadding, bounds.width / 4)
@@ -1430,7 +1398,7 @@ final class PaneCardView: NSView {
 
     private func layOutFloatingOverlays() {
         let headerHeight = headerVisible ? min(PaneHeaderView.height, bounds.height) : 0
-        let bannerHeight = max(approvalBanner.frame.height, sandboxPromptBanner.frame.height)
+        let bannerHeight = approvalBanner.frame.height
         let topChromeHeight = headerHeight + bannerHeight
 
         let horizontalMargin = min(10, bounds.width / 8)

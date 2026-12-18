@@ -277,7 +277,7 @@ struct PaneApprovalBannerView: View {
     }
 }
 
-struct BannerActionButton: View {
+private struct BannerActionButton: View {
     let title: String
     let symbol: String
     let tint: Color
