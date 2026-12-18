@@ -251,6 +251,7 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
 
     // Background session checkpointer: debounced 2s structural saves + periodic
     // dirty-VT scrollback flushes so unexpected crashes/SIGKILL recover cleanly.
+    let (checkpoint_stop_tx, mut checkpoint_stop_rx) = tokio::sync::watch::channel(false);
     let checkpoint_state = Arc::clone(&state);
     let checkpoint_task = tokio::spawn(async move {
         let policy = checkpoint_state.restore_policy();
@@ -263,7 +264,18 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
         let mut last_saved_gen = checkpoint_state.snapshot_dirty_gen();
         let mut last_vt_flush = Instant::now();
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = checkpoint_stop_rx.changed() => {
+                    if *checkpoint_stop_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if *checkpoint_stop_rx.borrow() {
+                break;
+            }
             let cur_gen = checkpoint_state.snapshot_dirty_gen();
             let struct_dirty = cur_gen != last_saved_gen;
             let vt_due = last_vt_flush.elapsed() >= vt_interval && checkpoint_state.has_dirty_vt();
@@ -391,9 +403,13 @@ pub async fn run_server(listeners: SocketListeners, state: Arc<ServerState>) -> 
 
     expiry_task.abort();
     staging_sweep_task.abort();
-    checkpoint_task.abort();
+    // Signal the background checkpointer to stop and await any in-flight
+    // `spawn_blocking(save_snapshot_now)` before discarding or saving the final snapshot.
+    let _ = checkpoint_stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), checkpoint_task).await;
     if state.should_discard_snapshot_on_stop() {
-        if let Err(e) = state.discard_snapshot() {
+        let st = Arc::clone(&state);
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || st.discard_snapshot()).await {
             eprintln!("aimd: failed to discard session snapshot: {e}");
         }
     } else if state.restore_policy().save_enabled {

@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
@@ -34,7 +34,7 @@ use nd7term::{
     osc::ProgressState,
     size_report::Size as SizeReportSize,
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 
 use crate::peer::{ProcessIdentity, process_identity};
 use crate::proc_inspect::{
@@ -232,11 +232,103 @@ pub type OnExitCallback = Box<dyn FnOnce(BlockId, Option<i32>) + Send + 'static>
 pub type OnStatusCallback =
     Box<dyn Fn(BlockId, AgentAttentionState, Option<String>) + Send + 'static>;
 
+/// `Send`-able exclusive slot for the PTY master write `File`.
+///
+/// Allows `write_raw_async` to hold the write lock continuously across a
+/// non-blocking fast-path partial write and its `spawn_blocking` completion
+/// (preventing mid-escape-sequence interleaving between concurrent writers),
+/// while also allowing synchronous `write_raw` callers (including inside
+/// `current_thread` tests) to wait safely without panicking.
+struct PtyWriteSlot {
+    state: Mutex<Option<File>>,
+    condvar: Condvar,
+    notify: Notify,
+}
+
+impl PtyWriteSlot {
+    fn new(file: File) -> Self {
+        Self {
+            state: Mutex::new(Some(file)),
+            condvar: Condvar::new(),
+            notify: Notify::new(),
+        }
+    }
+
+    fn try_lock(self: &Arc<Self>) -> Option<PtyWriteGuard> {
+        let file = self.state.lock().expect("pty write lock poisoned").take()?;
+        Some(PtyWriteGuard {
+            slot: Arc::clone(self),
+            file: Some(file),
+        })
+    }
+
+    fn lock_sync(self: &Arc<Self>) -> PtyWriteGuard {
+        let mut guard = self.state.lock().expect("pty write lock poisoned");
+        loop {
+            if let Some(file) = guard.take() {
+                return PtyWriteGuard {
+                    slot: Arc::clone(self),
+                    file: Some(file),
+                };
+            }
+            guard = self.condvar.wait(guard).expect("pty write lock poisoned");
+        }
+    }
+
+    async fn lock_async(self: &Arc<Self>) -> PtyWriteGuard {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register as a waiter BEFORE inspecting `state` so a concurrent
+            // `Drop` notification can never be missed.
+            notified.as_mut().enable();
+            if let Some(file) = self.state.lock().expect("pty write lock poisoned").take() {
+                return PtyWriteGuard {
+                    slot: Arc::clone(self),
+                    file: Some(file),
+                };
+            }
+            notified.await;
+        }
+    }
+}
+
+struct PtyWriteGuard {
+    slot: Arc<PtyWriteSlot>,
+    file: Option<File>,
+}
+
+impl std::ops::Deref for PtyWriteGuard {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        self.file.as_ref().expect("pty write guard holds file")
+    }
+}
+
+impl std::ops::DerefMut for PtyWriteGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.file.as_mut().expect("pty write guard holds file")
+    }
+}
+
+impl Drop for PtyWriteGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            *self.slot.state.lock().expect("pty write lock poisoned") = Some(file);
+            self.slot.condvar.notify_one();
+            self.slot.notify.notify_one();
+        }
+    }
+}
+
 /// Owns a block's live PTY master, child PID, `nd7term::Terminal` screen state,
 /// output broadcast channel, and exit watcher.
 pub struct BlockRuntime {
-    master_write: Mutex<File>,
+    master_write: Arc<PtyWriteSlot>,
+    resize_lock: Mutex<()>,
     master_fd: RawFd,
+    stop_w: Mutex<Option<OwnedFd>>,
     pid: u32,
     runtime_gen: u64,
     process_id: ProcessIdentity,
@@ -273,10 +365,14 @@ impl BlockRuntime {
         let master_read_fd = dup_cloexec(master_raw)?;
         let reply_fd = dup_cloexec(master_raw)?;
         let (notify_r, notify_w) = open_pipe_cloexec()?;
+        let (stop_r, stop_w) = open_pipe_cloexec()?;
 
-        let stdin_fd = dup_inheritable(slave_fd.as_raw_fd())?;
-        let stdout_fd = dup_inheritable(slave_fd.as_raw_fd())?;
-        let stderr_fd = dup_inheritable(slave_fd.as_raw_fd())?;
+        // Keep child stdio duplicates CLOEXEC in the parent so concurrent block
+        // spawns cannot inherit another block's slave PTY; `Command` dup2s them
+        // onto FDs 0/1/2 after `fork()`, which clears CLOEXEC for the target child.
+        let stdin_fd = dup_cloexec(slave_fd.as_raw_fd())?;
+        let stdout_fd = dup_cloexec(slave_fd.as_raw_fd())?;
+        let stderr_fd = dup_cloexec(slave_fd.as_raw_fd())?;
 
         let raw_argv = spec.argv.clone();
         let (program, args, display_argv) = resolve_spawn_argv(&spec)?;
@@ -440,6 +536,7 @@ impl BlockRuntime {
                     master_read_fd,
                     reply_fd,
                     notify_r,
+                    stop_r,
                     exit_code_slot,
                     suppress_exit_reader,
                     term_reader,
@@ -470,8 +567,10 @@ impl BlockRuntime {
         };
 
         Ok(Self {
-            master_write: Mutex::new(master_write_file),
+            master_write: Arc::new(PtyWriteSlot::new(master_write_file)),
+            resize_lock: Mutex::new(()),
             master_fd: master_raw,
+            stop_w: Mutex::new(Some(stop_w)),
             pid,
             runtime_gen: spec.runtime_gen,
             process_id,
@@ -574,22 +673,23 @@ impl BlockRuntime {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let mut file = self.master_write.lock().expect("pty write lock poisoned");
+        let mut file = self.master_write.lock_sync();
         write_all_nonblocking(&mut file, bytes, PTY_WRITE_TIMEOUT)?;
         Ok(bytes.len())
     }
 
     /// Non-blocking fast path for interactive PTY writes that offloads any
-    /// contended or backpressured writes onto `spawn_blocking` so Tokio worker
-    /// threads never stall on a wedged child PTY.
+    /// contended or backpressured writes onto `spawn_blocking` while holding
+    /// the write slot continuously so concurrent writers can never interleave
+    /// mid-escape-sequence.
     pub async fn write_raw_async(self: &Arc<Self>, bytes: Vec<u8>) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
         }
         let total = bytes.len();
         let mut written = 0usize;
-        if let Ok(mut file) = self.master_write.try_lock() {
-            match file.write(&bytes) {
+        let mut guard = match self.master_write.try_lock() {
+            Some(mut file) => match file.write(&bytes) {
                 Ok(n) if n == total => return Ok(total),
                 Ok(0) => {
                     return Err(io::Error::new(
@@ -597,17 +697,23 @@ impl BlockRuntime {
                         "short write to PTY",
                     ));
                 }
-                Ok(n) => written = n,
+                Ok(n) => {
+                    written = n;
+                    file
+                }
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::Interrupted => {}
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    file
+                }
                 Err(e) => return Err(e),
-            }
-        }
-        let rt = Arc::clone(self);
+            },
+            None => self.master_write.lock_async().await,
+        };
+        let _rt = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let mut file = rt.master_write.lock().expect("pty write lock poisoned");
-            write_all_nonblocking(&mut file, &bytes[written..], PTY_WRITE_TIMEOUT)?;
+            write_all_nonblocking(&mut guard, &bytes[written..], PTY_WRITE_TIMEOUT)?;
             Ok(total)
         })
         .await
@@ -642,7 +748,7 @@ impl BlockRuntime {
             ws_xpixel: xpixel,
             ws_ypixel: ypixel,
         };
-        let _guard = self.master_write.lock().expect("pty write lock poisoned");
+        let _guard = self.resize_lock.lock().expect("pty resize lock poisoned");
         #[allow(clippy::unnecessary_cast)]
         let rc = unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ as libc::c_ulong, &ws) };
         if rc == -1 {
@@ -769,33 +875,77 @@ impl BlockRuntime {
         self.terminate_with_grace(Duration::from_millis(150));
     }
 
-    /// Terminates the block's process group, allowing up to `grace` for a clean
-    /// exit (e.g. flushing an active coding agent's transcript before `--resume`)
-    /// before escalating to `SIGKILL`.
+    /// Terminates the block's process group (and any distinct foreground job
+    /// control process group on the PTY), allowing up to `grace` for a clean
+    /// exit before escalating to `SIGKILL`.
     pub fn terminate_with_grace(&self, grace: Duration) {
-        if self.exit_state().exited {
+        let pgid = self.pid as libc::pid_t;
+        let root_exited = self.exit_state().exited;
+        let fg_pgrp = unsafe { libc::tcgetpgrp(self.master_fd) };
+        let distinct_fg = (fg_pgrp > 1 && fg_pgrp != pgid).then_some(fg_pgrp);
+
+        if root_exited && distinct_fg.is_none() {
             return;
         }
-        let pgid = self.pid as libc::pid_t;
-        if pgid > 1 {
-            // Send SIGHUP + SIGTERM to the entire PTY session process group.
+
+        // Send SIGHUP + SIGTERM to the root session leader's process group and
+        // any distinct foreground job-control process group on the PTY.
+        if !root_exited && pgid > 1 {
             unsafe {
                 libc::kill(-pgid, libc::SIGHUP);
                 libc::kill(-pgid, libc::SIGTERM);
                 libc::kill(pgid, libc::SIGTERM);
             }
-            let deadline = Instant::now() + grace;
-            while Instant::now() < deadline {
-                if self.exit_state().exited {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(15));
+        }
+        if let Some(fg) = distinct_fg {
+            unsafe {
+                libc::kill(-fg, libc::SIGHUP);
+                libc::kill(-fg, libc::SIGTERM);
             }
-            if !self.exit_state().exited {
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                    libc::kill(pgid, libc::SIGKILL);
+        }
+
+        let pgrp_alive = |pg: libc::pid_t| -> bool {
+            unsafe {
+                if libc::kill(-pg, 0) == 0 {
+                    true
+                } else {
+                    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
                 }
+            }
+        };
+
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            let root_done = self.exit_state().exited;
+            let fg_done = distinct_fg.is_none_or(|fg| !pgrp_alive(fg));
+            if root_done && fg_done {
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        if !self.exit_state().exited && pgid > 1 {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+                libc::kill(pgid, libc::SIGKILL);
+            }
+        }
+        if let Some(fg) = distinct_fg
+            && pgrp_alive(fg)
+        {
+            unsafe {
+                libc::kill(-fg, libc::SIGKILL);
+            }
+        }
+        // Re-check tcgetpgrp in case a child switched foreground pgrps during grace.
+        let latest_fg = unsafe { libc::tcgetpgrp(self.master_fd) };
+        if latest_fg > 1
+            && latest_fg != pgid
+            && Some(latest_fg) != distinct_fg
+            && pgrp_alive(latest_fg)
+        {
+            unsafe {
+                libc::kill(-latest_fg, libc::SIGKILL);
             }
         }
     }
@@ -804,6 +954,11 @@ impl BlockRuntime {
 impl Drop for BlockRuntime {
     fn drop(&mut self) {
         self.terminate();
+        // Close the stop-pipe write end so `pty_reader_loop` exits immediately
+        // even if a detached orphan process still holds the slave PTY open.
+        if let Ok(mut w) = self.stop_w.lock() {
+            w.take();
+        }
     }
 }
 
@@ -876,6 +1031,7 @@ fn pty_reader_loop(
     master_fd: OwnedFd,
     reply_fd: OwnedFd,
     notify_r: OwnedFd,
+    stop_r: OwnedFd,
     exit_code_slot: Arc<AtomicI32>,
     suppress_exit: Arc<AtomicBool>,
     terminal: Arc<Mutex<TerminalState>>,
@@ -889,6 +1045,7 @@ fn pty_reader_loop(
     let mut coalesced = Vec::with_capacity(PTY_READ_BUF_BYTES);
     let mut child_exited = false;
     let mut signaled = false;
+    let mut stopped = false;
     let mut on_exit = Some(on_exit);
     let mut reply_file = File::from(reply_fd);
     let mut saw_program_status = false;
@@ -981,17 +1138,27 @@ fn pty_reader_loop(
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: stop_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
 
         // Once the root process has exited, use a short timeout to drain any
         // remaining bytes in the kernel PTY buffer before signaling waiters.
         let timeout_ms: c_int = if child_exited && !signaled { 20 } else { -1 };
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            break;
+        }
+
+        if (fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            stopped = true;
             break;
         }
 
@@ -1060,7 +1227,7 @@ fn pty_reader_loop(
 
     // If the PTY hit EOF before the waiter thread finished, wait for the exit code
     // while retrying `EINTR` so signals never fire a premature `block.exited`.
-    if !signaled {
+    if !signaled && !stopped {
         let mut drain = [0u8; 8];
         let _ = read_retry_eintr(notify_r.as_raw_fd(), &mut drain);
         let raw = exit_code_slot.load(Ordering::Acquire);
@@ -1200,14 +1367,6 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 
 fn dup_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
     let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if new_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
-}
-
-fn dup_inheritable(fd: RawFd) -> io::Result<OwnedFd> {
-    let new_fd = unsafe { libc::dup(fd) };
     if new_fd < 0 {
         return Err(io::Error::last_os_error());
     }

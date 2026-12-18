@@ -440,6 +440,7 @@ impl SnapshotStore {
 
     /// Deletes all persisted state and VT blobs for this daemon run directory.
     pub fn discard(&self) -> io::Result<()> {
+        let _guard = self.save_lock.lock().expect("snapshot save lock poisoned");
         if self.root_dir.exists() {
             fs::remove_dir_all(&self.root_dir)?;
         }

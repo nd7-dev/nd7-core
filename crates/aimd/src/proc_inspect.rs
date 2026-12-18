@@ -154,11 +154,17 @@ pub fn extract_interpreter_script(rest: &[&str]) -> Option<String> {
         }
         if arg.starts_with('-') {
             // Inline execution flags (`python -c`, `node -e/-p/--eval/--print`,
-            // `python -m`): there is no script file, and any subsequent
-            // positional args are script data that may contain secrets.
+            // `python -m`, including attached forms like `-c"..."` or `-e"..."`):
+            // there is no script file, and any subsequent positional args are
+            // script data that may contain secrets.
             if matches!(*arg, "-c" | "-e" | "-p" | "-m" | "--eval" | "--print")
                 || arg.starts_with("--eval=")
                 || arg.starts_with("--print=")
+                || (!arg.starts_with("--")
+                    && (arg.starts_with("-c")
+                        || arg.starts_with("-e")
+                        || arg.starts_with("-p")
+                        || arg.starts_with("-m")))
             {
                 return None;
             }
@@ -218,7 +224,7 @@ mod macos {
         }
 
         let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
-        let (fg_pid, pgrp_members) = if pgrp > 0 {
+        let (initial_fg_pid, pgrp_members) = if pgrp > 0 {
             let members = list_pgrp_pids(pgrp as u32);
             let fg = pick_foreground_pid_from_members(pgrp as u32, &members).unwrap_or(pgrp as u32);
             (fg, members)
@@ -226,7 +232,30 @@ mod macos {
             (root_pid, Vec::new())
         };
 
-        let Some((foreground, mut cur_ppid)) = inspect_pid_with_ppid(fg_pid) else {
+        let mut fg_pid = initial_fg_pid;
+        let mut first = inspect_pid_with_ppid(fg_pid);
+        if first.is_none() {
+            // Transient leaf PID may have exited between `proc_listpids` and
+            // `proc_pidinfo`; fall back through remaining pgrp members (newest
+            // first), then `pgrp`, then `root_pid` instead of emitting `None`.
+            let mut candidates = pgrp_members.clone();
+            candidates.sort_unstable_by(|a, b| b.cmp(a));
+            if pgrp > 0 {
+                candidates.push(pgrp as u32);
+            }
+            candidates.push(root_pid);
+            for cand in candidates {
+                if cand <= 1 || cand == initial_fg_pid {
+                    continue;
+                }
+                if let Some(found) = inspect_pid_with_ppid(cand) {
+                    fg_pid = cand;
+                    first = Some(found);
+                    break;
+                }
+            }
+        }
+        let Some((foreground, mut cur_ppid)) = first else {
             return (None, Vec::new());
         };
 
@@ -413,8 +442,10 @@ mod macos {
         if rc != 0 || size < std::mem::size_of::<i32>() {
             return (None, None);
         }
-        // Cap allocation to keep inspection bounded even for huge environments.
-        let cap = size.min(64 * 1024);
+        // Cap allocation at macOS ARG_MAX (1 MiB) so processes with >64 KiB
+        // environments still succeed (`KERN_PROCARGS2` returns ENOMEM if the
+        // buffer is smaller than the full arg+env region).
+        let cap = size.min(1024 * 1024);
         let mut buf = vec![0u8; cap];
         let mut actual = cap;
         let rc = unsafe {
@@ -580,7 +611,7 @@ mod linux {
         }
 
         let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
-        let (fg_pid, pgrp_members) = if pgrp > 0 {
+        let (initial_fg_pid, pgrp_members) = if pgrp > 0 {
             let owned_table;
             let t = match table {
                 Some(existing) => existing,
@@ -600,7 +631,27 @@ mod linux {
             (root_pid, Vec::new())
         };
 
-        let Some((foreground, mut cur_ppid)) = inspect_pid_with_ppid(fg_pid) else {
+        let mut fg_pid = initial_fg_pid;
+        let mut first = inspect_pid_with_ppid(fg_pid);
+        if first.is_none() {
+            let mut candidates = pgrp_members.clone();
+            candidates.sort_unstable_by(|a, b| b.cmp(a));
+            if pgrp > 0 {
+                candidates.push(pgrp as u32);
+            }
+            candidates.push(root_pid);
+            for cand in candidates {
+                if cand <= 1 || cand == initial_fg_pid {
+                    continue;
+                }
+                if let Some(found) = inspect_pid_with_ppid(cand) {
+                    fg_pid = cand;
+                    first = Some(found);
+                    break;
+                }
+            }
+        }
+        let Some((foreground, mut cur_ppid)) = first else {
             return (None, Vec::new());
         };
 
@@ -665,7 +716,10 @@ mod linux {
 
         let exe_path = fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| {
+                let raw = p.to_string_lossy();
+                raw.strip_suffix(" (deleted)").unwrap_or(&raw).to_owned()
+            })
             .filter(|s| !s.is_empty());
 
         let cwd = fs::read_link(format!("/proc/{pid}/cwd"))
@@ -681,13 +735,20 @@ mod linux {
             .unwrap_or_else(|| format!("pid:{pid}"));
 
         let (argv0, script) = read_safe_cmdline(pid, &name);
+        let invoked_path = argv0.as_deref().and_then(|a0| {
+            if a0.starts_with('/') && exe_path.as_deref() != Some(a0) {
+                Some(a0.to_owned())
+            } else {
+                None
+            }
+        });
 
         Some((
             ProcessInfo {
                 pid,
                 name: truncate_utf8(&name, 128),
                 path: exe_path.map(|p| truncate_utf8(&p, 1024)),
-                invoked_path: None,
+                invoked_path,
                 argv0,
                 script,
                 cwd: cwd.map(|c| truncate_utf8(&c, 1024)),
@@ -742,6 +803,10 @@ mod tests {
             "-e",
             "-p",
             "-m",
+            "-cprint(1)",
+            "-econsole.log(1)",
+            "-p1+1",
+            "-mhttp.server",
             "--eval",
             "--print",
             "--eval=console.log(1)",

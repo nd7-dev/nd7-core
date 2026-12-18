@@ -2515,6 +2515,178 @@ impl ServerState {
         }
     }
 
+    /// Atomically verifies `block_id` still owns `expected_runtime_gen` under
+    /// `policy_io_lock -> inner`, cleans up its permissions & policy files, and
+    /// returns `Some(session_id)` only if the runtime generation matched.
+    ///
+    /// Prevents a TOCTOU race where an exiting pre-respawn runtime unlinks the
+    /// newly respawned runtime's `policy.sb` / PID marker or emits a stale
+    /// `block.exited` event.
+    pub(crate) fn cleanup_permissions_for_exited_runtime(
+        &self,
+        block_id: BlockId,
+        expected_runtime_gen: u64,
+    ) -> Option<SessionId> {
+        let mut cancelled: Vec<PermissionRequestView> = Vec::new();
+        let mut expired_once_write: Vec<PendingOnceWriteGrant> = Vec::new();
+        let session_id: SessionId;
+
+        {
+            let _policy_io = self.policy_io_lock.lock().expect("policy_io_lock poisoned");
+            let pid: u32;
+            {
+                let mut inner = self.inner.lock().expect("state lock poisoned");
+                let Some((sid, live_gen, matched_pid, _, _)) =
+                    inner.find_block_runtime_info(block_id)
+                else {
+                    return None;
+                };
+                if live_gen != expected_runtime_gen {
+                    return None;
+                }
+                session_id = sid;
+                pid = matched_pid;
+
+                for rec in inner.permissions.requests.values_mut() {
+                    if rec.view.status == PermissionStatus::Pending
+                        && rec.view.block_id == block_id
+                    {
+                        rec.view.status = PermissionStatus::Cancelled;
+                        rec.view.channel = Some(PermissionChannel::Server);
+                        rec.view.approver = Some("server".to_owned());
+                        let updated = rec.view.clone();
+                        let _ = rec.watch_tx.send(updated.clone());
+                        cancelled.push(updated);
+                    }
+                }
+                inner.permissions.active_write_grants.remove(&block_id);
+                inner.permissions.request_timestamps.remove(&block_id);
+                let drop_once: Vec<PermissionGrantId> = inner
+                    .permissions
+                    .pending_once_write_grants
+                    .iter()
+                    .filter(|(_, g)| g.block_id == block_id)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for gid in drop_once {
+                    if let Some(g) = inner.permissions.pending_once_write_grants.remove(&gid) {
+                        expired_once_write.push(g);
+                    }
+                }
+                inner
+                    .permissions
+                    .timed_block_grants
+                    .retain(|_, g| g.target_block != block_id && g.grantee_block != block_id);
+                inner
+                    .permissions
+                    .once_block_grants
+                    .retain(|g| g.target_block != block_id && g.grantee_block != block_id);
+            }
+
+            for g in &expired_once_write {
+                let _ = fs::remove_file(&g.sb_path);
+                let _ = fs::remove_file(&g.json_path);
+            }
+            cleanup_block_policy_files(&self.run_dir, block_id, Some(pid));
+        }
+
+        for view in cancelled {
+            self.audit.record_permission_decision(
+                &view.request_id.to_string(),
+                view.block_id,
+                PermissionDecision::Cancelled.as_str(),
+                None,
+                None,
+                Some(PermissionChannel::Server.as_str()),
+                Some("server"),
+                Some("block exited or closed"),
+            );
+            self.emit_event(
+                "permission.resolved",
+                json!({
+                    "session": view.session_id,
+                    "block": view.block_id,
+                    "request": view,
+                }),
+            );
+        }
+
+        for g in expired_once_write {
+            self.audit.record_policy_change(
+                "expire",
+                g.block_id,
+                &g.canonical_target,
+                "once",
+                Some(&g.grant_id.to_string()),
+                &g.policy_hash,
+            );
+            self.emit_event(
+                "permission.expired",
+                json!({
+                    "session": g.session_id,
+                    "block": g.block_id,
+                    "request_id": g.request_id,
+                    "grant_id": g.grant_id,
+                    "kind": "write_access",
+                    "canonical_target": g.canonical_target,
+                    "reason": "block_closed",
+                }),
+            );
+        }
+
+        Some(session_id)
+    }
+
+    /// Reconciles `blocks/<block_id>/policy.sb` on disk with the currently live
+    /// runtime for `block_id` under `policy_io_lock -> inner`.
+    ///
+    /// Used after a respawn commits (to clear stale `policy.sb` when switching
+    /// to unsandboxed or refresh it for the new sandboxed runtime) and on
+    /// respawn spawn/commit failure (to restore the still-live old runtime's
+    /// policy without deleting it).
+    pub(crate) fn reconcile_policy_for_live_block(
+        &self,
+        block_id: BlockId,
+        expected_runtime_gen: Option<u64>,
+    ) {
+        let _policy_io = self.policy_io_lock.lock().expect("policy_io_lock poisoned");
+        let now = now_ms();
+        let desired: Option<Option<BlockCommandPolicy>> = {
+            let inner = self.inner.lock().expect("state lock poisoned");
+            let Some((_, live_gen, _, sandboxed, cwd)) = inner.find_block_runtime_info(block_id)
+            else {
+                return;
+            };
+            if expected_runtime_gen.is_some_and(|g| live_gen != g) {
+                return;
+            }
+            if sandboxed {
+                Some(Some(self.block_command_policy_for_live_block(
+                    &inner,
+                    block_id,
+                    &cwd,
+                    now,
+                    &[],
+                )))
+            } else {
+                Some(None)
+            }
+        };
+        match desired {
+            Some(Some(cmd_policy)) => {
+                if let Err(e) =
+                    write_block_policy_before_spawn(&self.run_dir, block_id, &cmd_policy)
+                {
+                    eprintln!("aimd: failed to reconcile command policy for {block_id}: {e}");
+                }
+            }
+            Some(None) => {
+                cleanup_block_policy_files(&self.run_dir, block_id, None);
+            }
+            None => {}
+        }
+    }
+
     /// Cleans up pending requests, unused `once` grant files, and policy files
     /// when a block exits, closes, or is destroyed.
     pub(crate) fn cleanup_permissions_for_blocks(&self, blocks: &[(BlockId, Option<u32>)]) {

@@ -326,6 +326,26 @@ impl InnerState {
         None
     }
 
+    pub(crate) fn find_block_runtime_info(
+        &self,
+        block_id: BlockId,
+    ) -> Option<(SessionId, u64, u32, bool, PathBuf)> {
+        for s in &self.sessions {
+            for w in &s.windows {
+                if let Some(b) = w.blocks.get(&block_id) {
+                    return Some((
+                        s.id,
+                        b.runtime.runtime_gen(),
+                        b.runtime.pid(),
+                        b.runtime.sandboxed,
+                        b.runtime.cwd.clone(),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     fn find_block_sandbox_policy(&self, block_id: BlockId) -> Option<SandboxPolicySpec> {
         for s in &self.sessions {
             for w in &s.windows {
@@ -506,6 +526,8 @@ struct SpawnOpts {
     env: BTreeMap<String, String>,
     token: String,
     initial_vt: Option<Vec<u8>>,
+    /// True when spawning a replacement runtime for an already-live block (`block.respawn`).
+    is_respawn: bool,
 }
 
 fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
@@ -1022,6 +1044,7 @@ impl ServerState {
                         env: safe_env.clone(),
                         token: token.clone(),
                         initial_vt,
+                        is_respawn: false,
                     });
 
                     match spawn_res {
@@ -1176,6 +1199,9 @@ impl ServerState {
             out
         };
 
+        if live.is_empty() {
+            return;
+        }
         let ctx = crate::proc_inspect::ProcPollContext::new();
         for (session_id, window_id, block_id, runtime) in live {
             if let Some(snap) = runtime.refresh_foreground_with_ctx(&ctx) {
@@ -1312,29 +1338,15 @@ impl ServerState {
         let weak = Arc::downgrade(self);
         let on_exit = Box::new(move |bid: BlockId, exit_code: Option<i32>| {
             if let Some(state) = weak.upgrade() {
-                // Only clean up and emit `block.exited` if this exact runtime
-                // generation is still the active runtime for `bid` (prevents a
-                // stale pre-respawn exit from wiping the respawned runtime's
-                // PID/policy markers or emitting a spurious exit event).
-                let active = {
-                    let inner = state.inner.lock().expect("state lock poisoned");
-                    let mut match_info = None;
-                    'outer: for s in &inner.sessions {
-                        for w in &s.windows {
-                            if let Some(b) = w.blocks.get(&bid) {
-                                if b.runtime.runtime_gen() == runtime_gen {
-                                    match_info = Some((s.id, b.runtime.pid()));
-                                }
-                                break 'outer;
-                            }
-                        }
-                    }
-                    match_info
-                };
-                let Some((session_id, pid)) = active else {
+                // Atomically verify `runtime_gen` and clean up permissions/policy
+                // files under `policy_io_lock -> inner` so a stale pre-respawn
+                // exit cannot TOCTOU-delete a newly respawned runtime's files or
+                // emit a spurious `block.exited` event.
+                let Some(session_id) =
+                    state.cleanup_permissions_for_exited_runtime(bid, runtime_gen)
+                else {
                     return;
                 };
-                state.cleanup_permissions_for_blocks(&[(bid, Some(pid))]);
                 state.emit_event(
                     "block.exited",
                     json!({
@@ -1373,7 +1385,13 @@ impl ServerState {
             Ok(rt) => rt,
             Err(e) => {
                 if will_sandbox {
-                    self.cleanup_block_policy_files_locked(opts.block_id, None);
+                    if opts.is_respawn {
+                        // Never unlink the still-live pre-respawn runtime's policy files;
+                        // restore the live block's exact policy.sb instead.
+                        self.reconcile_policy_for_live_block(opts.block_id, None);
+                    } else {
+                        self.cleanup_block_policy_files_locked(opts.block_id, None);
+                    }
                 }
                 return Err(RpcError::new(
                     ErrorCode::Internal,
@@ -1535,6 +1553,7 @@ impl ServerState {
             env: params.env,
             token: token.clone(),
             initial_vt: None,
+            is_respawn: false,
         })?;
         let proc_id = runtime.process_identity();
         let sandbox_project_root = runtime.cwd.clone();
@@ -1915,6 +1934,7 @@ impl ServerState {
             env: params.env,
             token: token.clone(),
             initial_vt: None,
+            is_respawn: false,
         })?;
         let proc_id = runtime.process_identity();
         let sandbox_project_root = runtime.cwd.clone();
@@ -2119,6 +2139,7 @@ impl ServerState {
             env: params.env,
             token: token.clone(),
             initial_vt: None,
+            is_respawn: false,
         })?;
         let proc_id = runtime.process_identity();
         let sandbox_project_root = runtime.cwd.clone();
@@ -3110,8 +3131,10 @@ impl ServerState {
             env: params.env,
             token: token.clone(),
             initial_vt: None,
+            is_respawn: true,
         })?;
         let new_proc_id = new_rt.process_identity();
+        let new_runtime_gen = new_rt.runtime_gen();
 
         let commit_res: Result<
             (Arc<BlockRuntime>, SessionId, u64, BlockView),
@@ -3162,6 +3185,9 @@ impl ServerState {
                         let sid = session.id;
                         let rev = session.revision;
                         inner.tokens.insert(token, (params.block, new_proc_id));
+                        // Clear dynamic per-process write grants on respawn so `policy.sb`
+                        // and `active_write_grants` start cleanly aligned for the new runtime.
+                        inner.permissions.active_write_grants.remove(&params.block);
                         Ok((old, sid, rev, view))
                     }
                 }
@@ -3174,6 +3200,7 @@ impl ServerState {
                     self.cleanup_block_policy_files_locked(params.block, Some(rt.pid()));
                 } else {
                     remove_pid_marker(&self.run_dir, rt.pid());
+                    self.reconcile_policy_for_live_block(params.block, None);
                 }
                 rt.terminate();
                 return Err(err);
@@ -3182,6 +3209,7 @@ impl ServerState {
 
         old_rt.suppress_exit_notifications();
         remove_pid_marker(&self.run_dir, old_rt.pid());
+        self.reconcile_policy_for_live_block(params.block, Some(new_runtime_gen));
         old_rt.terminate();
         self.emit_event(
             "block.respawned",
