@@ -425,4 +425,27 @@ public struct Block: Identifiable, Hashable, Sendable {
         self.isPending = isPending
         self.creator = creator
     }
+
+    /// Friendly display name when a coding agent is running in this block.
+    public var agentDisplayName: String? {
+        switch program {
+        case .claude: "Claude"
+        case .codex: "Codex"
+        case .antigravity: "Antigravity"
+        case .gemini: "Gemini"
+        case .opencode: "OpenCode"
+        default: nil
+        }
+    }
+
+    /// True when an unsandboxed pane is actively running a coding agent (not an
+    /// idle shell or exited process), warranting the unsandboxed sandbox chip
+    /// and proactive "Start in Sandbox…" offer.
+    public var isActiveUnsandboxedAgent: Bool {
+        guard program.isAgent, !isAtShellPrompt, !sandbox.sandboxed, !sandbox.processSandboxed else {
+            return false
+        }
+        if case .exited = activity { return false }
+        return true
+    }
 }

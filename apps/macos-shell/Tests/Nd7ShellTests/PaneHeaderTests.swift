@@ -3,6 +3,7 @@ import Testing
 
 import Nd7CoreModel
 @testable import Nd7Shell
+import Nd7TerminalSurface
 
 struct PaneHeaderTests {
     private let home = "/Users/ahmed"
@@ -307,5 +308,162 @@ struct PaneHeaderTests {
         #expect(!card.approvalBanner.isHidden)
         #expect(card.approvalBanner.frame.maxY <= card.header.frame.minY)
         #expect(card.approvalBanner.subviews.first?.frame == card.approvalBanner.bounds)
+    }
+
+    @Test func sandboxBannerDescriptorTargetsUnsandboxedAgentsOnSandboxCapableHosts() {
+        let unconfined = SandboxState(sandboxed: false, projectRoot: "/tmp/proj", processSandboxed: false)
+        let confined = SandboxState(sandboxed: true, projectRoot: "/tmp/proj", processSandboxed: true)
+
+        let liveAgent = Block(
+            id: BlockID(),
+            label: "Antigravity",
+            workingDirectory: "/tmp/proj",
+            program: .antigravity,
+            activity: .busy,
+            foregroundName: "agy",
+            isAtShellPrompt: false,
+            sandbox: unconfined
+        )
+
+        #expect(PaneSandboxBannerDescriptor.unsandboxedAgent(block: liveAgent) != nil)
+        #expect(
+            sandboxBadge(
+                sandbox: unconfined,
+                badgeMode: .sandboxedOnly,
+                isActiveUnsandboxedAgent: liveAgent.isActiveUnsandboxedAgent
+            )?.title == "unsandboxed"
+        )
+
+        let remoteMac = RemoteHostInfo(name: "jupiter", sshTarget: "jupiter", os: "macos", sandboxBackend: "seatbelt")
+        #expect(PaneSandboxBannerDescriptor.unsandboxedAgent(block: liveAgent, remoteHost: remoteMac) != nil)
+
+        let remoteLinux = RemoteHostInfo(name: "box", sshTarget: "box", os: "linux", sandboxBackend: "none")
+        #expect(PaneSandboxBannerDescriptor.unsandboxedAgent(block: liveAgent, remoteHost: remoteLinux) == nil)
+
+        var sandboxed = liveAgent
+        sandboxed.sandbox = confined
+        #expect(PaneSandboxBannerDescriptor.unsandboxedAgent(block: sandboxed) == nil)
+
+        var exited = liveAgent
+        exited.activity = .exited(code: 0)
+        #expect(PaneSandboxBannerDescriptor.unsandboxedAgent(block: exited) == nil)
+    }
+
+    @Test @MainActor func paneCardHostsSandboxAndClosePreviousBannersBelowHeaderWithoutOverflow() {
+        let card = PaneCardView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+        let unconfined = SandboxState(sandboxed: false, projectRoot: "/tmp/proj", processSandboxed: false)
+        let agentBlock = Block(
+            id: BlockID(),
+            label: "Claude",
+            workingDirectory: "/tmp/proj",
+            program: .claude,
+            activity: .busy,
+            foregroundName: "claude",
+            isAtShellPrompt: false,
+            sandbox: unconfined
+        )
+        card.header.configure(
+            block: agentBlock,
+            isSandboxed: false,
+            isZoomed: false,
+            canZoom: false,
+            badgeMode: .sandboxedOnly
+        )
+
+        let prompt = PaneSandboxBannerDescriptor.unsandboxedAgent(block: agentBlock)!
+        card.setSandboxBanner(prompt)
+        #expect(!card.sandboxPromptBanner.isHidden)
+        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
+
+        // Switching to the post-launch close-previous banner also stays flush below header.
+        card.setSandboxBanner(
+            .closePreviousUnsandboxed(
+                previousWindowID: WindowID(),
+                sessionID: SessionID(),
+                previousLabel: "Claude Code"
+            )
+        )
+        #expect(!card.sandboxPromptBanner.isHidden)
+        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
+
+        // Permission approval banner always takes priority over sandbox banner.
+        let req = PermissionRequest(
+            id: RequestID(),
+            blockID: agentBlock.id,
+            sessionID: SessionID(),
+            kind: .writeAccess(path: "/etc/hosts"),
+            canonicalTarget: "/etc/hosts",
+            requestedScope: .once,
+            reason: "Add dev host entry",
+            createdAt: Date()
+        )
+        card.setPendingPermissions([req])
+        #expect(!card.approvalBanner.isHidden)
+        #expect(card.sandboxPromptBanner.isHidden)
+
+        // Clearing permissions restores the sandbox banner cleanly.
+        card.setPendingPermissions([])
+        #expect(card.approvalBanner.isHidden)
+        #expect(!card.sandboxPromptBanner.isHidden)
+        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
+    }
+
+    @Test @MainActor func keepUnsandboxedDismissalPersistsAcrossWindowSwitches() {
+        @MainActor
+        final class DummySurface: TerminalSurface {
+            let view = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+            weak var delegate: (any TerminalSurfaceDelegate)?
+            func feed(_ vtBytes: Data) {}
+            func resize(pixelSize: CGSize, scale: CGFloat) {}
+            func setFocus(_ focused: Bool) {}
+            func applyAppearance(_ appearance: TerminalAppearance) {}
+        }
+        @MainActor
+        final class DummyFactory: TerminalSurfaceFactory {
+            func makeSurface(blockID: String, workingDirectory: String) -> any TerminalSurface {
+                DummySurface()
+            }
+        }
+
+        let backend = LocalNd7Backend()
+        let factory = DummyFactory()
+        let paneLayout = PaneLayoutView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+        let unconfined = SandboxState(sandboxed: false, projectRoot: "/tmp/proj", processSandboxed: false)
+        let blockA = Block(
+            id: BlockID(),
+            label: "Claude",
+            workingDirectory: "/tmp/proj",
+            program: .claude,
+            activity: .busy,
+            foregroundName: "claude",
+            isAtShellPrompt: false,
+            sandbox: unconfined
+        )
+        let blockB = Block(
+            id: BlockID(),
+            label: "zsh",
+            workingDirectory: "/tmp/proj",
+            program: .zsh,
+            activity: .idle,
+            isAtShellPrompt: true,
+            sandbox: unconfined
+        )
+        let paneA = TerminalPaneController(backend: backend, block: blockA.id, factory: factory)
+        let paneB = TerminalPaneController(backend: backend, block: blockB.id, factory: factory)
+
+        paneLayout.show(layout: .leaf(blockA.id), blocks: [blockA.id: blockA], panes: [blockA.id: paneA], isSandboxed: false, zoomedBlock: nil)
+        let cardA1 = paneLayout.subviews.compactMap { $0 as? PaneCardView }.first!
+        #expect(!cardA1.sandboxPromptBanner.isHidden)
+
+        cardA1.sandboxPromptBanner.onDismissForPane?(blockA.id)
+        #expect(cardA1.sandboxPromptBanner.isHidden)
+
+        paneLayout.show(layout: .leaf(blockB.id), blocks: [blockB.id: blockB], panes: [blockB.id: paneB], isSandboxed: false, zoomedBlock: nil)
+        paneLayout.show(layout: .leaf(blockA.id), blocks: [blockA.id: blockA], panes: [blockA.id: paneA], isSandboxed: false, zoomedBlock: nil)
+        let cardA2 = paneLayout.subviews.compactMap { $0 as? PaneCardView }.first!
+        #expect(cardA2.sandboxPromptBanner.isHidden)
     }
 }

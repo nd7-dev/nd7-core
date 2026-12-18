@@ -41,6 +41,11 @@ public final class PaneLayoutView: NSView {
     public var onToggleZoom: ((BlockID) -> Void)?
     public var onClose: ((BlockID) -> Void)?
     public var onToggleSandbox: ((BlockID, Bool) -> Void)?
+    public var onStartSandboxedWindow: ((BlockID) -> Void)?
+    public var onDisableSandboxPromptGlobally: (() -> Void)?
+    public var onClosePreviousUnsandboxed: ((WindowID, SessionID) -> Void)?
+    public var onKeepPreviousUnsandboxed: (() -> Void)?
+    public var onSetUnsandboxedHandoff: ((AimConfig.Sandbox.UnsandboxedHandoff) -> Void)?
     public var onOpenSandboxSettings: (() -> Void)?
     public var onProbeRemoteHost: ((String) -> Void)?
     public var onDisconnectRemoteHost: ((String) -> Void)?
@@ -98,6 +103,13 @@ public final class PaneLayoutView: NSView {
     private var backgroundOpacity: Double = 1.0
     /// Live visibility mode for the pane header sandbox chip (`[sandbox] badge_mode`).
     public var sandboxBadgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly
+    /// Whether to proactively show an inline sandbox prompt banner when an
+    /// unsandboxed pane starts a live coding agent (`[sandbox] prompt_on_unsandboxed_agent`).
+    public var promptOnUnsandboxedAgent: Bool = true
+    /// Blocks whose unsandboxed-agent prompt was dismissed via "Keep Unsandboxed"
+    /// (persists across window switches and clears only once the agent exits or
+    /// the pane becomes sandboxed).
+    private var dismissedSandboxPromptBlocks: Set<BlockID> = []
     /// Live motion style applied to split/zoom layout transitions and focus borders.
     public var animationStyle: AimAnimationStyle = .snappy {
         didSet {
@@ -146,7 +158,8 @@ public final class PaneLayoutView: NSView {
         transition: PaneTransitionHint = .automatic,
         pendingPermissionsByBlock: [BlockID: [PermissionRequest]] = [:],
         remoteHost: RemoteHostInfo? = nil,
-        blockLinkStatus: [BlockID: RemoteHostLinkStatus] = [:]
+        blockLinkStatus: [BlockID: RemoteHostLinkStatus] = [:],
+        closePreviousUnsandboxedBanner: PaneSandboxBannerDescriptor? = nil
     ) {
         let hadLayout = self.layout != nil
         let layoutChanged = self.layout != layout
@@ -220,6 +233,9 @@ public final class PaneLayoutView: NSView {
         self.zoomedBlock = zoomedBlock
         self.panes = panes
 
+        let bannerTargetBlock = focusedBlock.flatMap { panes[$0] != nil ? $0 : nil }
+            ?? layout.leaves.first(where: { panes[$0] != nil })
+
         for (block, pane) in panes {
             let card = cards[block] ?? makeCard(for: block)
             pane.onClick = { [weak self] in self?.focus(block) }
@@ -244,8 +260,21 @@ public final class PaneLayoutView: NSView {
                     linkStatus: blockLinkStatus[block]
                 )
                 card.setPending(model.isPending, hostName: remoteHost?.name)
+                if !model.isActiveUnsandboxedAgent {
+                    dismissedSandboxPromptBlocks.remove(block)
+                }
+                if let closeBanner = closePreviousUnsandboxedBanner, block == bannerTargetBlock {
+                    card.setSandboxBanner(closeBanner)
+                } else if promptOnUnsandboxedAgent && !dismissedSandboxPromptBlocks.contains(block) {
+                    card.setSandboxBanner(
+                        PaneSandboxBannerDescriptor.unsandboxedAgent(block: model, remoteHost: remoteHost)
+                    )
+                } else {
+                    card.setSandboxBanner(nil)
+                }
             } else {
                 card.setPending(false, hostName: nil)
+                card.setSandboxBanner(nil)
             }
             card.setRemote(remoteHost != nil)
             card.setPendingPermissions(pendingPermissionsByBlock[block] ?? [])
@@ -481,6 +510,9 @@ public final class PaneLayoutView: NSView {
         card.header.onToggleSandbox = { [weak self] sandboxed in
             self?.onToggleSandbox?(block, sandboxed)
         }
+        card.header.onStartSandboxedWindow = { [weak self] in
+            self?.onStartSandboxedWindow?(block)
+        }
         card.header.onOpenSandboxSettings = { [weak self] in
             self?.onOpenSandboxSettings?()
         }
@@ -499,6 +531,40 @@ public final class PaneLayoutView: NSView {
         card.header.onDragCancel = { [weak self] in self?.cancelPaneDrag() }
         card.approvalBanner.onResolve = { [weak self] reqID, approved, scope in
             self?.onResolvePermission?(reqID, approved, scope)
+        }
+        card.sandboxPromptBanner.onStartInSandbox = { [weak self] blockID in
+            guard let self else { return }
+            self.onStartSandboxedWindow?(blockID)
+        }
+        card.sandboxPromptBanner.onDismissForPane = { [weak self] blockID in
+            guard let self else { return }
+            self.dismissedSandboxPromptBlocks.insert(blockID)
+            self.cards[blockID]?.setSandboxBanner(nil)
+        }
+        card.sandboxPromptBanner.onDontAskAgain = { [weak self] in
+            guard let self else { return }
+            self.promptOnUnsandboxedAgent = false
+            for existingCard in self.cards.values {
+                existingCard.setSandboxBanner(nil)
+            }
+            self.onDisableSandboxPromptGlobally?()
+        }
+        card.sandboxPromptBanner.onClosePreviousUnsandboxed = { [weak self] prevWinID, sessionID in
+            guard let self else { return }
+            for existingCard in self.cards.values {
+                existingCard.setSandboxBanner(nil)
+            }
+            self.onClosePreviousUnsandboxed?(prevWinID, sessionID)
+        }
+        card.sandboxPromptBanner.onKeepPreviousUnsandboxed = { [weak self] in
+            guard let self else { return }
+            for existingCard in self.cards.values {
+                existingCard.setSandboxBanner(nil)
+            }
+            self.onKeepPreviousUnsandboxed?()
+        }
+        card.sandboxPromptBanner.onSetUnsandboxedHandoff = { [weak self] mode in
+            self?.onSetUnsandboxedHandoff?(mode)
         }
         card.onJumpToBottom = { [weak self] in
             self?.panes[block]?.scrollToBottom()

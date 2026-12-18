@@ -51,7 +51,8 @@ public func sandboxBadge(sandboxed: Bool) -> SandboxBadgeContent {
 /// respecting the user's `[sandbox] badge_mode` preference.
 public func sandboxBadge(
     sandbox: SandboxState,
-    badgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly
+    badgeMode: AimConfig.Sandbox.BadgeMode = .sandboxedOnly,
+    isActiveUnsandboxedAgent: Bool = false
 ) -> SandboxBadgeContent? {
     if badgeMode == .never {
         return nil
@@ -67,6 +68,13 @@ public func sandboxBadge(
         return SandboxBadgeContent(
             title: "sandboxed (process)",
             symbol: "shield.lefthalf.filled",
+            isWarning: false
+        )
+    }
+    if isActiveUnsandboxedAgent {
+        return SandboxBadgeContent(
+            title: "unsandboxed",
+            symbol: "shield.slash",
             isWarning: false
         )
     }
@@ -252,6 +260,7 @@ public final class PaneHeaderView: NSView {
     public var onToggleZoom: (() -> Void)?
     public var onClose: (() -> Void)?
     public var onToggleSandbox: ((Bool) -> Void)?
+    public var onStartSandboxedWindow: (() -> Void)?
     public var onOpenSandboxSettings: (() -> Void)?
     public var onProbeRemoteHost: ((String) -> Void)?
     public var onDisconnectRemoteHost: ((String) -> Void)?
@@ -319,6 +328,7 @@ public final class PaneHeaderView: NSView {
     private var activeTheme: AppTheme = ThemeCatalog.defaultTheme
     private var currentProgram: ProgramKind = .shell
     private var currentSandbox: SandboxState = SandboxState(sandboxed: false, projectRoot: "")
+    private var currentIsActiveUnsandboxedAgent: Bool = false
     private var currentRemoteHost: RemoteHostInfo?
     private var currentLinkStatus: RemoteHostLinkStatus?
     private var isCompactRemoteBadge = false
@@ -385,8 +395,15 @@ public final class PaneHeaderView: NSView {
         var sandbox = block.sandbox
         sandbox.sandboxed = isSandboxed
         currentSandbox = sandbox
+        var effectiveBlock = block
+        effectiveBlock.sandbox = sandbox
+        currentIsActiveUnsandboxedAgent = effectiveBlock.isActiveUnsandboxedAgent
 
-        if let badge = sandboxBadge(sandbox: sandbox, badgeMode: badgeMode) {
+        if let badge = sandboxBadge(
+            sandbox: sandbox,
+            badgeMode: badgeMode,
+            isActiveUnsandboxedAgent: currentIsActiveUnsandboxedAgent
+        ) {
             badgeGlass.isHidden = false
             badgeLabel.stringValue = badge.title
             badgeIcon.image = NSImage(
@@ -398,6 +415,8 @@ public final class PaneHeaderView: NSView {
                 badgeGlass.toolTip = sandbox.sandboxed
                     ? "Pane is running inside the ND7 Seatbelt sandbox. Click to change."
                     : "Foreground process is running inside a macOS Seatbelt sandbox. Click to change."
+            } else if currentIsActiveUnsandboxedAgent {
+                badgeGlass.toolTip = "Running unsandboxed. Click to start a new sandboxed window or open settings."
             } else {
                 badgeGlass.toolTip = "Pane is running unsandboxed. Click to respawn sandboxed or open settings."
             }
@@ -887,16 +906,26 @@ public final class PaneHeaderView: NSView {
         menu.addItem(statusItem)
         menu.addItem(.separator())
 
-        let toggleTitle = currentSandbox.sandboxed
-            ? "Respawn Pane Unsandboxed"
-            : "Respawn Pane Sandboxed"
-        let toggleItem = NSMenuItem(
-            title: toggleTitle,
-            action: #selector(toggleSandboxFromMenu),
-            keyEquivalent: ""
-        )
-        toggleItem.target = self
-        menu.addItem(toggleItem)
+        if currentIsActiveUnsandboxedAgent {
+            let startSandboxedItem = NSMenuItem(
+                title: "Start New Sandboxed Window…",
+                action: #selector(startSandboxedWindowFromMenu),
+                keyEquivalent: ""
+            )
+            startSandboxedItem.target = self
+            menu.addItem(startSandboxedItem)
+        } else {
+            let toggleTitle = currentSandbox.sandboxed
+                ? "Respawn Pane Unsandboxed"
+                : "Respawn Pane Sandboxed"
+            let toggleItem = NSMenuItem(
+                title: toggleTitle,
+                action: #selector(toggleSandboxFromMenu),
+                keyEquivalent: ""
+            )
+            toggleItem.target = self
+            menu.addItem(toggleItem)
+        }
 
         let settingsItem = NSMenuItem(
             title: "Sandbox & Agent Settings…",
@@ -908,6 +937,10 @@ public final class PaneHeaderView: NSView {
 
         let anchor = NSPoint(x: 0, y: -4)
         menu.popUp(positioning: nil, at: anchor, in: badgeGlass)
+    }
+
+    @objc private func startSandboxedWindowFromMenu() {
+        onStartSandboxedWindow?()
     }
 
     @objc private func toggleSandboxFromMenu() {
@@ -1028,6 +1061,7 @@ final class PaneCardView: NSView {
 
     let header = PaneHeaderView()
     let approvalBanner = PaneApprovalBannerHost()
+    let sandboxPromptBanner = PaneSandboxPromptBannerHost()
     let findBar = PaneFindBarView()
     var onJumpToBottom: (() -> Void)?
 
@@ -1039,6 +1073,7 @@ final class PaneCardView: NSView {
     private let jumpToBottomButton = NSButton()
     private var terminalView: NSView?
     private var pendingPermissions: [PermissionRequest] = []
+    private var sandboxBanner: PaneSandboxBannerDescriptor?
     private var scrollLinesAboveBottom: Int = 0
     private var theme: AppTheme = ThemeCatalog.defaultTheme
     private var isFocusedState = false
@@ -1071,6 +1106,7 @@ final class PaneCardView: NSView {
         contentContainer.addSubview(surroundFillView)
         contentContainer.addSubview(header)
         contentContainer.addSubview(approvalBanner)
+        contentContainer.addSubview(sandboxPromptBanner)
         contentContainer.addSubview(loadingOverlay)
         contentContainer.addSubview(findBar)
         setUpJumpToBottomPill()
@@ -1171,6 +1207,7 @@ final class PaneCardView: NSView {
             .withAlphaComponent(CGFloat(clamped)).cgColor
         header.applyTheme(theme)
         approvalBanner.configure(requests: pendingPermissions, theme: theme)
+        sandboxPromptBanner.configure(descriptor: sandboxBanner, theme: theme)
         loadingOverlay.applyTheme(theme)
         findBar.applyTheme(theme)
         jumpToBottomGlass.tintColor = theme.sidebarBackgroundNSColor.withAlphaComponent(theme.isDark ? 0.72 : 0.88)
@@ -1189,6 +1226,14 @@ final class PaneCardView: NSView {
     func setPendingPermissions(_ requests: [PermissionRequest]) {
         pendingPermissions = requests
         let changed = approvalBanner.configure(requests: requests, theme: theme)
+        if changed {
+            layOutChildren()
+        }
+    }
+
+    func setSandboxBanner(_ descriptor: PaneSandboxBannerDescriptor?) {
+        sandboxBanner = descriptor
+        let changed = sandboxPromptBanner.configure(descriptor: descriptor, theme: theme)
         if changed {
             layOutChildren()
         }
@@ -1327,10 +1372,28 @@ final class PaneCardView: NSView {
                 width: bounds.width,
                 height: bannerHeight
             )
+            sandboxPromptBanner.isHidden = true
+            sandboxPromptBanner.frame = .zero
+        } else if sandboxPromptBanner.hasPrompt && availableBelowHeader > 120 {
+            sandboxPromptBanner.isHidden = false
+            bannerHeight = PaneApprovalBannerDescriptor.resolvedBannerHeight(
+                preferred: sandboxPromptBanner.preferredHeight(forWidth: bounds.width),
+                availableBelowHeader: availableBelowHeader
+            )
+            approvalBanner.isHidden = true
+            approvalBanner.frame = .zero
+            sandboxPromptBanner.frame = NSRect(
+                x: 0,
+                y: bounds.height - headerHeight - bannerHeight,
+                width: bounds.width,
+                height: bannerHeight
+            )
         } else {
             bannerHeight = 0
             approvalBanner.isHidden = true
             approvalBanner.frame = .zero
+            sandboxPromptBanner.isHidden = true
+            sandboxPromptBanner.frame = .zero
         }
         let topChromeHeight = headerHeight + bannerHeight
         let padX = min(contentPadding, bounds.width / 4)
@@ -1355,7 +1418,7 @@ final class PaneCardView: NSView {
 
     private func layOutFloatingOverlays() {
         let headerHeight = headerVisible ? min(PaneHeaderView.height, bounds.height) : 0
-        let bannerHeight = approvalBanner.frame.height
+        let bannerHeight = max(approvalBanner.frame.height, sandboxPromptBanner.frame.height)
         let topChromeHeight = headerHeight + bannerHeight
 
         let horizontalMargin = min(10, bounds.width / 8)
