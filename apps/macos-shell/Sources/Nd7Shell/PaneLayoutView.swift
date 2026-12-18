@@ -42,8 +42,9 @@ public final class PaneLayoutView: NSView {
     public var onClose: ((BlockID) -> Void)?
     public var onToggleSandbox: ((BlockID, Bool) -> Void)?
     public var onStartSandboxedWindow: ((BlockID) -> Void)?
+    public var onOpenUnsandboxedWindow: ((BlockID) -> Void)?
     public var onDisableSandboxPromptGlobally: (() -> Void)?
-    public var onClosePreviousUnsandboxed: ((WindowID, SessionID) -> Void)?
+    public var onClosePreviousUnsandboxed: ((BlockID) -> Void)?
     public var onKeepPreviousUnsandboxed: (() -> Void)?
     public var onSetUnsandboxedHandoff: ((AimConfig.Sandbox.UnsandboxedHandoff) -> Void)?
     public var onOpenSandboxSettings: (() -> Void)?
@@ -513,6 +514,9 @@ public final class PaneLayoutView: NSView {
         card.header.onStartSandboxedWindow = { [weak self] in
             self?.onStartSandboxedWindow?(block)
         }
+        card.header.onOpenUnsandboxedWindow = { [weak self] in
+            self?.onOpenUnsandboxedWindow?(block)
+        }
         card.header.onOpenSandboxSettings = { [weak self] in
             self?.onOpenSandboxSettings?()
         }
@@ -549,12 +553,12 @@ public final class PaneLayoutView: NSView {
             }
             self.onDisableSandboxPromptGlobally?()
         }
-        card.sandboxPromptBanner.onClosePreviousUnsandboxed = { [weak self] prevWinID, sessionID in
+        card.sandboxPromptBanner.onClosePreviousUnsandboxed = { [weak self] prevBlockID in
             guard let self else { return }
             for existingCard in self.cards.values {
                 existingCard.setSandboxBanner(nil)
             }
-            self.onClosePreviousUnsandboxed?(prevWinID, sessionID)
+            self.onClosePreviousUnsandboxed?(prevBlockID)
         }
         card.sandboxPromptBanner.onKeepPreviousUnsandboxed = { [weak self] in
             guard let self else { return }

@@ -95,6 +95,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private struct PendingCloseUnsandboxedPrompt: Equatable {
+        let previousBlockID: BlockID
         let previousWindowID: WindowID
         let sessionID: SessionID
         let previousLabel: String
@@ -578,11 +579,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         paneLayout.onStartSandboxedWindow = { [weak self] block in
             self?.presentSandboxLauncher(for: block)
         }
+        paneLayout.onOpenUnsandboxedWindow = { [weak self] block in
+            self?.requestOpenUnsandboxedWindow(for: block)
+        }
         paneLayout.onDisableSandboxPromptGlobally = { [weak self] in
             self?.settings.sandboxConfig.promptOnUnsandboxedAgent = false
         }
-        paneLayout.onClosePreviousUnsandboxed = { [weak self] prevWinID, sessionID in
-            self?.closePreviousUnsandboxedWindow(prevWinID, in: sessionID)
+        paneLayout.onClosePreviousUnsandboxed = { [weak self] prevBlockID in
+            self?.closePreviousUnsandboxedBlock(prevBlockID)
         }
         paneLayout.onKeepPreviousUnsandboxed = { [weak self] in
             self?.dismissClosePreviousUnsandboxedBanner()
@@ -2716,14 +2720,22 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 )
                 startSandboxedItem.target = self
                 menu.addItem(startSandboxedItem)
+            } else if blockModel.sandbox.sandboxed {
+                let openUnsandboxedItem = NSMenuItem(
+                    title: "Open Unsandboxed Window…",
+                    action: #selector(contextOpenUnsandboxedWindowAction),
+                    keyEquivalent: ""
+                )
+                openUnsandboxedItem.target = self
+                menu.addItem(openUnsandboxedItem)
             } else {
                 let respawnItem = NSMenuItem(
-                    title: blockModel.sandbox.sandboxed ? "Respawn Pane Unsandboxed" : "Respawn Pane Sandboxed",
+                    title: "Respawn Pane Sandboxed",
                     action: #selector(contextToggleSandboxAction),
                     keyEquivalent: ""
                 )
                 respawnItem.target = self
-                respawnItem.representedObject = !blockModel.sandbox.sandboxed
+                respawnItem.representedObject = true
                 menu.addItem(respawnItem)
             }
         }
@@ -2794,6 +2806,79 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc private func contextStartSandboxedWindowAction() {
         guard let block = contextMenuTargetBlock else { return }
         presentSandboxLauncher(for: block)
+    }
+
+    @objc private func contextOpenUnsandboxedWindowAction() {
+        guard let block = contextMenuTargetBlock else { return }
+        requestOpenUnsandboxedWindow(for: block)
+    }
+
+    /// Shows a warning before opening a fresh, normal unsandboxed shell window
+    /// in the same directory and session — never automatically re-running the
+    /// sandboxed agent unsandboxed.
+    public func requestOpenUnsandboxedWindow(for blockID: BlockID) {
+        guard let (_, _, block) = locateBlock(blockID) else { return }
+        let dir = block.workingDirectory.isEmpty ? NSHomeDirectory() : block.workingDirectory
+        let displayDir = abbreviateHomePath(dir)
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Open an unsandboxed window?"
+        alert.informativeText =
+            "This opens a fresh normal shell window in \(displayDir) outside Aim's sandbox with full system access.\n\nNo coding agent will be launched automatically, and the current sandboxed pane stays intact."
+        alert.addButton(withTitle: "Open Unsandboxed Shell")
+        alert.addButton(withTitle: "Cancel")
+
+        if host.isVisible {
+            alert.beginSheetModal(for: host) { [weak self] response in
+                if response == .alertFirstButtonReturn {
+                    _ = self?.openUnsandboxedShellWindow(from: blockID)
+                }
+            }
+        } else if alert.runModal() == .alertFirstButtonReturn {
+            _ = openUnsandboxedShellWindow(from: blockID)
+        }
+    }
+
+    /// Opens a fresh, unsandboxed plain shell window (`argv: nil`, `program: .shell`,
+    /// `sandboxed: false`) in the same session and working directory as `blockID`,
+    /// without starting any agent or closing the sandboxed pane.
+    @discardableResult
+    public func openUnsandboxedShellWindow(from blockID: BlockID) -> WindowID? {
+        guard let (session, _, block) = locateBlock(blockID) else { return nil }
+        let dir = block.workingDirectory.isEmpty ? NSHomeDirectory() : block.workingDirectory
+        let spec = PaneLaunchSpec(
+            argv: nil,
+            env: [:],
+            sandboxed: false,
+            program: .shell
+        )
+        guard let newWindowID = backend.newWindow(
+            in: session.id,
+            label: "Shell",
+            workingDirectory: dir,
+            launch: spec
+        ) else {
+            return nil
+        }
+        pendingPaneTransition = .newWindow
+        show(newWindowID)
+        showToast(
+            symbol: "shield.slash",
+            message: "Opened unsandboxed shell"
+        )
+        return newWindowID
+    }
+
+    private func locateBlock(_ blockID: BlockID) -> (Session, Nd7CoreModel.Window, Block)? {
+        for session in backend.sessions {
+            for win in session.windows {
+                if let blk = win.blocks[blockID] {
+                    return (session, win, blk)
+                }
+            }
+        }
+        return nil
     }
 
     /// Opens a loading-mode new sandboxed window in the same session with a
@@ -2891,9 +2976,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         switch settings.sandboxConfig.unsandboxedHandoff {
         case .close:
-            backend.closeWindow(ctx.sourceWindowID, in: ctx.sessionID)
+            // Close only the promoted pane (automatically closes the source
+            // window if it was a single-pane window, while preserving sibling
+            // panes in split windows).
+            backend.closeBlock(ctx.sourceBlockID)
         case .ask:
             pendingCloseUnsandboxedByWindow[newWindowID] = PendingCloseUnsandboxedPrompt(
+                previousBlockID: ctx.sourceBlockID,
                 previousWindowID: ctx.sourceWindowID,
                 sessionID: ctx.sessionID,
                 previousLabel: ctx.sourceWindowLabel
@@ -2923,9 +3012,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func closePreviousUnsandboxedWindow(_ previousWindowID: WindowID, in sessionID: SessionID) {
+    /// Closes only the promoted unsandboxed pane (which also closes the window
+    /// if it was single-pane, while preserving sibling panes in split windows).
+    public func closePreviousUnsandboxedBlock(_ previousBlockID: BlockID) {
         pendingCloseUnsandboxedByWindow.removeValue(forKey: shown.id)
-        backend.closeWindow(previousWindowID, in: sessionID)
+        backend.closeBlock(previousBlockID)
         layOut()
     }
 
@@ -3455,15 +3546,27 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         let closePreviousBanner: PaneSandboxBannerDescriptor?
         if let pendingClose = pendingCloseUnsandboxedByWindow[target.id] {
-            let previousStillExists = backend.sessions.contains { session in
-                session.id == pendingClose.sessionID
-                    && session.windows.contains { $0.id == pendingClose.previousWindowID }
-            }
-            if previousStillExists && settings.sandboxConfig.unsandboxedHandoff == .ask {
+            let sourceMatch: (Nd7CoreModel.Window, Block)? = backend.sessions
+                .first(where: { $0.id == pendingClose.sessionID })?
+                .windows
+                .compactMap { win -> (Nd7CoreModel.Window, Block)? in
+                    guard let blk = win.blocks[pendingClose.previousBlockID] else { return nil }
+                    return (win, blk)
+                }
+                .first
+            if let (sourceWin, sourceBlock) = sourceMatch,
+               settings.sandboxConfig.unsandboxedHandoff == .ask
+            {
+                let isSplit = sourceWin.layout.leaves.count > 1
+                let chipLabel = isSplit
+                    ? (sourceBlock.agentDisplayName ?? sourceBlock.label)
+                    : sourceWin.label
                 closePreviousBanner = .closePreviousUnsandboxed(
-                    previousWindowID: pendingClose.previousWindowID,
+                    previousBlockID: pendingClose.previousBlockID,
+                    previousWindowID: sourceWin.id,
                     sessionID: pendingClose.sessionID,
-                    previousLabel: pendingClose.previousLabel
+                    previousLabel: chipLabel,
+                    isSplitPane: isSplit
                 )
             } else {
                 pendingCloseUnsandboxedByWindow.removeValue(forKey: target.id)

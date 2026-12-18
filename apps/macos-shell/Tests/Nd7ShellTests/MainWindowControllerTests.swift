@@ -637,4 +637,80 @@ struct MainWindowControllerTests {
             #expect(!shell.controller.hasPendingCloseUnsandboxedPrompt(for: newWindow.id))
         }
     }
+
+    @Test func splitPaneSandboxHandoffClosesOnlyPromotedPaneAndPreservesSiblings() async throws {
+        // 1. Auto-close (.close) on a split window closes ONLY the promoted pane.
+        do {
+            let shell = makeShell()
+            defer { shell.stop() }
+            shell.settings.sandboxConfig.unsandboxedHandoff = .close
+            let sourceWindowID = shell.windows[0].id
+            let paneA = shell.block(inWindow: 0)
+            let paneB = try #require(shell.backend.splitBlock(paneA, axis: .horizontal))
+            #expect(shell.windows[0].layout.leaves.count == 2)
+
+            shell.controller.presentSandboxLauncher(for: paneA)
+            shell.controller.completeSandboxLauncher(with: .sandboxedShell)
+
+            // Source window must still exist with only sibling paneB intact.
+            let remainingSource = try #require(
+                shell.backend.sessions[0].windows.first { $0.id == sourceWindowID }
+            )
+            #expect(remainingSource.blocks[paneA] == nil)
+            #expect(remainingSource.blocks[paneB] != nil)
+            #expect(remainingSource.layout.leaves == [paneB])
+        }
+
+        // 2. Ask (.ask) on a split window closes ONLY the promoted pane when confirmed.
+        do {
+            let shell = makeShell()
+            defer { shell.stop() }
+            shell.settings.sandboxConfig.unsandboxedHandoff = .ask
+            let sourceWindowID = shell.windows[0].id
+            let paneA = shell.block(inWindow: 0)
+            let paneB = try #require(shell.backend.splitBlock(paneA, axis: .horizontal))
+
+            shell.controller.presentSandboxLauncher(for: paneA)
+            shell.controller.completeSandboxLauncher(with: .sandboxedShell)
+
+            let newWindow = try #require(shell.backend.sessions[0].windows.last)
+            #expect(shell.controller.hasPendingCloseUnsandboxedPrompt(for: newWindow.id))
+
+            shell.controller.closePreviousUnsandboxedBlock(paneA)
+            #expect(!shell.controller.hasPendingCloseUnsandboxedPrompt(for: newWindow.id))
+
+            let remainingSource = try #require(
+                shell.backend.sessions[0].windows.first { $0.id == sourceWindowID }
+            )
+            #expect(remainingSource.blocks[paneA] == nil)
+            #expect(remainingSource.blocks[paneB] != nil)
+            #expect(remainingSource.layout.leaves == [paneB])
+        }
+    }
+
+    @Test func openUnsandboxedShellOpensFreshPlainShellInSameDirWithoutAgent() throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let sessionID = shell.backend.sessions[0].id
+        let sourceWindowID = shell.windows[0].id
+        let sourceBlock = shell.block(inWindow: 0)
+        let sourceDir = shell.windows[0].blocks[sourceBlock]?.workingDirectory ?? "/tmp"
+        let initialWindowCount = shell.backend.sessions[0].windows.count
+
+        let newWindowID = try #require(shell.controller.openUnsandboxedShellWindow(from: sourceBlock))
+        #expect(newWindowID != sourceWindowID)
+        #expect(shell.backend.sessions[0].id == sessionID)
+        #expect(shell.backend.sessions[0].windows.count == initialWindowCount + 1)
+
+        // Source window & pane remain intact.
+        #expect(shell.backend.sessions[0].windows.contains { $0.id == sourceWindowID })
+
+        // New window runs a plain unsandboxed shell in the same working directory (no agent).
+        let newWindow = try #require(shell.backend.sessions[0].windows.first { $0.id == newWindowID })
+        let newBlockID = try #require(newWindow.layout.leaves.first)
+        let newBlock = try #require(newWindow.blocks[newBlockID])
+        #expect(newBlock.program == ProgramKind.shell)
+        #expect(!newBlock.sandbox.sandboxed)
+        #expect(newBlock.workingDirectory == sourceDir)
+    }
 }

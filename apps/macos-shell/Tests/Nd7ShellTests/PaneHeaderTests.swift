@@ -376,12 +376,27 @@ struct PaneHeaderTests {
         #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
         #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
 
-        // Switching to the post-launch close-previous banner also stays flush below header.
+        // Switching to the post-launch close-previous banner (single-pane and split-pane) stays flush below header.
         card.setSandboxBanner(
             .closePreviousUnsandboxed(
+                previousBlockID: agentBlock.id,
                 previousWindowID: WindowID(),
                 sessionID: SessionID(),
-                previousLabel: "Claude Code"
+                previousLabel: "Claude Code",
+                isSplitPane: false
+            )
+        )
+        #expect(!card.sandboxPromptBanner.isHidden)
+        #expect(card.sandboxPromptBanner.frame.maxY <= card.header.frame.minY)
+        #expect(card.sandboxPromptBanner.subviews.first?.frame == card.sandboxPromptBanner.bounds)
+
+        card.setSandboxBanner(
+            .closePreviousUnsandboxed(
+                previousBlockID: agentBlock.id,
+                previousWindowID: WindowID(),
+                sessionID: SessionID(),
+                previousLabel: "Claude Code",
+                isSplitPane: true
             )
         )
         #expect(!card.sandboxPromptBanner.isHidden)

@@ -261,6 +261,7 @@ public final class PaneHeaderView: NSView {
     public var onClose: (() -> Void)?
     public var onToggleSandbox: ((Bool) -> Void)?
     public var onStartSandboxedWindow: (() -> Void)?
+    public var onOpenUnsandboxedWindow: (() -> Void)?
     public var onOpenSandboxSettings: (() -> Void)?
     public var onProbeRemoteHost: ((String) -> Void)?
     public var onDisconnectRemoteHost: ((String) -> Void)?
@@ -413,7 +414,7 @@ public final class PaneHeaderView: NSView {
             updateSandboxBadgeAppearance()
             if sandbox.isEffectivelySandboxed {
                 badgeGlass.toolTip = sandbox.sandboxed
-                    ? "Pane is running inside the ND7 Seatbelt sandbox. Click to change."
+                    ? "Pane is running inside the ND7 Seatbelt sandbox. Click to open an unsandboxed window or open settings."
                     : "Foreground process is running inside a macOS Seatbelt sandbox. Click to change."
             } else if currentIsActiveUnsandboxedAgent {
                 badgeGlass.toolTip = "Running unsandboxed. Click to start a new sandboxed window or open settings."
@@ -914,12 +915,17 @@ public final class PaneHeaderView: NSView {
             )
             startSandboxedItem.target = self
             menu.addItem(startSandboxedItem)
+        } else if currentSandbox.sandboxed {
+            let openUnsandboxedItem = NSMenuItem(
+                title: "Open Unsandboxed Window…",
+                action: #selector(openUnsandboxedWindowFromMenu),
+                keyEquivalent: ""
+            )
+            openUnsandboxedItem.target = self
+            menu.addItem(openUnsandboxedItem)
         } else {
-            let toggleTitle = currentSandbox.sandboxed
-                ? "Respawn Pane Unsandboxed"
-                : "Respawn Pane Sandboxed"
             let toggleItem = NSMenuItem(
-                title: toggleTitle,
+                title: "Respawn Pane Sandboxed",
                 action: #selector(toggleSandboxFromMenu),
                 keyEquivalent: ""
             )
@@ -941,6 +947,10 @@ public final class PaneHeaderView: NSView {
 
     @objc private func startSandboxedWindowFromMenu() {
         onStartSandboxedWindow?()
+    }
+
+    @objc private func openUnsandboxedWindowFromMenu() {
+        onOpenUnsandboxedWindow?()
     }
 
     @objc private func toggleSandboxFromMenu() {

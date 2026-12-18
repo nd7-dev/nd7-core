@@ -17,11 +17,13 @@ public enum PaneSandboxBannerDescriptor: Equatable, Sendable {
     )
 
     /// Shown on a newly launched sandboxed window when `sandbox.unsandboxed_handoff == .ask`
-    /// and the previous unsandboxed window is still open.
+    /// and the previous unsandboxed pane (or single-pane window) is still open.
     case closePreviousUnsandboxed(
+        previousBlockID: BlockID,
         previousWindowID: WindowID,
         sessionID: SessionID,
-        previousLabel: String
+        previousLabel: String,
+        isSplitPane: Bool
     )
 
     /// Builds an `.unsandboxedAgent` prompt descriptor when `block` is an active
@@ -58,7 +60,7 @@ struct PaneSandboxPromptBannerView: View {
     let onStartInSandbox: (BlockID) -> Void
     let onDismissForPane: (BlockID) -> Void
     let onDontAskAgain: () -> Void
-    let onClosePreviousUnsandboxed: (WindowID, SessionID) -> Void
+    let onClosePreviousUnsandboxed: (BlockID) -> Void
     let onKeepPreviousUnsandboxed: () -> Void
     let onSetUnsandboxedHandoff: (AimConfig.Sandbox.UnsandboxedHandoff) -> Void
 
@@ -162,7 +164,7 @@ struct PaneSandboxPromptBannerView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
-        case let .closePreviousUnsandboxed(_, _, previousLabel):
+        case let .closePreviousUnsandboxed(_, _, _, previousLabel, isSplitPane):
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.shield.fill")
                     .font(.system(size: 12, weight: .semibold))
@@ -180,7 +182,7 @@ struct PaneSandboxPromptBannerView: View {
                             .fill(Self.sandboxGreen.opacity(0.16))
                     )
 
-                Text("Close the previous unsandboxed window?")
+                Text(isSplitPane ? "Close the previous unsandboxed pane?" : "Close the previous unsandboxed window?")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(theme.foregroundColor.opacity(0.95))
                     .lineLimit(1)
@@ -214,9 +216,11 @@ struct PaneSandboxPromptBannerView: View {
         case .unsandboxedAgent:
             leadLabel = "New sandboxed window:"
             bodyText = "Opens a new sandboxed window in this session at the same directory where you can pick which agent to start (use /resume if continuing a conversation)."
-        case .closePreviousUnsandboxed:
+        case let .closePreviousUnsandboxed(_, _, _, _, isSplitPane):
             leadLabel = "Handoff:"
-            bodyText = "Your new sandboxed window is running. Close the previous unsandboxed window or keep it open — you can change this default in Settings → Sandbox."
+            bodyText = isSplitPane
+                ? "Your new sandboxed window is running. Close only the unsandboxed pane (keeping sibling panes open) or keep it — change this default in Settings → Sandbox."
+                : "Your new sandboxed window is running. Close the previous unsandboxed window or keep it open — you can change this default in Settings → Sandbox."
         }
 
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -291,18 +295,18 @@ struct PaneSandboxPromptBannerView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
-        case let .closePreviousUnsandboxed(previousWindowID, sessionID, _):
+        case let .closePreviousUnsandboxed(previousBlockID, _, _, _, isSplitPane):
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         BannerActionButton(
-                            title: "Close Unsandboxed",
+                            title: isSplitPane ? "Close Pane" : "Close Unsandboxed",
                             symbol: "xmark.circle.fill",
                             tint: Self.closeRed,
                             prominent: true,
                             theme: theme
                         ) {
-                            onClosePreviousUnsandboxed(previousWindowID, sessionID)
+                            onClosePreviousUnsandboxed(previousBlockID)
                         }
 
                         BannerActionButton(
@@ -326,7 +330,7 @@ struct PaneSandboxPromptBannerView: View {
                     theme: theme
                 ) {
                     onSetUnsandboxedHandoff(.close)
-                    onClosePreviousUnsandboxed(previousWindowID, sessionID)
+                    onClosePreviousUnsandboxed(previousBlockID)
                 }
 
                 BannerActionButton(
@@ -351,7 +355,7 @@ final class PaneSandboxPromptBannerHost: NSView {
     var onStartInSandbox: ((BlockID) -> Void)?
     var onDismissForPane: ((BlockID) -> Void)?
     var onDontAskAgain: (() -> Void)?
-    var onClosePreviousUnsandboxed: ((WindowID, SessionID) -> Void)?
+    var onClosePreviousUnsandboxed: ((BlockID) -> Void)?
     var onKeepPreviousUnsandboxed: (() -> Void)?
     var onSetUnsandboxedHandoff: ((AimConfig.Sandbox.UnsandboxedHandoff) -> Void)?
 
@@ -403,8 +407,8 @@ final class PaneSandboxPromptBannerHost: NSView {
             onDontAskAgain: { [weak self] in
                 self?.onDontAskAgain?()
             },
-            onClosePreviousUnsandboxed: { [weak self] prevWinID, sessionID in
-                self?.onClosePreviousUnsandboxed?(prevWinID, sessionID)
+            onClosePreviousUnsandboxed: { [weak self] prevBlockID in
+                self?.onClosePreviousUnsandboxed?(prevBlockID)
             },
             onKeepPreviousUnsandboxed: { [weak self] in
                 self?.onKeepPreviousUnsandboxed?()
