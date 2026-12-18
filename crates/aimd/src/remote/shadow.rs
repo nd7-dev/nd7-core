@@ -133,8 +133,10 @@ impl ShadowHostState {
             ev.event.as_str(),
             "session.created"
                 | "session.destroyed"
+                | "session.updated"
                 | "session.labeled"
                 | "session.reordered"
+                | "sessions.reordered"
                 | "window.created"
                 | "window.closed"
                 | "window.labeled"
@@ -142,6 +144,7 @@ impl ShadowHostState {
                 | "block.created"
                 | "block.closed"
                 | "block.exited"
+                | "block.updated"
                 | "block.labeled"
                 | "block.respawned"
                 | "block.status_changed"

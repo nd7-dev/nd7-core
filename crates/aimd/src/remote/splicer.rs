@@ -69,7 +69,7 @@ where
     let client_accepts_link_status = params.accept_link_status;
 
     // 1. Open initial remote data.attach stream (always using zstd + remote_pacing over WAN).
-    let (mut remote_stream, initial_ack, initial_ft, initial_payload) =
+    let (mut remote_stream, mut stream_gen, initial_ack, initial_ft, initial_payload) =
         match open_remote_attach(&hub, &host, &params, params.last_seq).await {
             Ok(ok) => ok,
             Err(err) => {
@@ -126,7 +126,7 @@ where
         // Remote stream dropped: keep local client open, buffer typing, and splice on recovery!
         let mut attempt = 0u32;
         let reconnect_deadline = tokio::time::Instant::now() + RECONNECT_MAX_DURATION;
-        hub.trigger_reconnect(&host).await;
+        hub.trigger_reconnect(&host, Some(stream_gen)).await;
 
         loop {
             if tokio::time::Instant::now() >= reconnect_deadline {
@@ -219,7 +219,7 @@ where
             };
 
             match attach_res {
-                Ok((mut new_remote, new_ack, ft, payload)) => {
+                Ok((mut new_remote, new_gen, new_ack, ft, payload)) => {
                     // Replay coalesced latest resize & buffered keystrokes before clearing.
                     if let Some(ref resize_bytes) = latest_resize
                         && write_data_frame_async(&mut new_remote, FRAME_RESIZE, resize_bytes)
@@ -241,6 +241,22 @@ where
                     }
 
                     tracked_seq = Some(new_ack.snapshot_seq);
+
+                    // When reconnect fell back to a full/viewport snapshot (not a
+                    // gapless delta), emit RIS + CSI 3 J before the snapshot so the
+                    // client terminal clears stale screen state instead of overlaying
+                    // the snapshot on top of old cells.
+                    if !new_ack.delta_resumed
+                        && write_data_frame_async(
+                            &mut local_writer,
+                            FRAME_PTY_OUTPUT,
+                            crate::pty::VT_RESYNC_RESET_PREFIX,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break 'outer;
+                    }
 
                     // Forward the resync snapshot or delta to the local client.
                     if write_adapted_frame(&mut local_writer, ft, &payload, client_accepts_zstd)
@@ -272,6 +288,7 @@ where
                     }
 
                     remote_stream = new_remote;
+                    stream_gen = new_gen;
                     break;
                 }
                 Err(rpc_err) if rpc_err.code == ErrorCode::NotFound => {
@@ -455,13 +472,15 @@ fn transport_str(kind: HostTransportKind) -> &'static str {
     }
 }
 
+const ATTACH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn open_remote_attach(
     hub: &Arc<RemoteHub>,
     host: &str,
     params: &DataAttachParams,
     last_seq: Option<u64>,
-) -> Result<(super::transport::BoxedStream, DataAttachResult, u8, Vec<u8>), RpcError> {
-    let mut remote_stream = hub.open_host_stream(host).await?;
+) -> Result<(super::transport::BoxedStream, u64, DataAttachResult, u8, Vec<u8>), RpcError> {
+    let (mut remote_stream, stream_gen) = hub.open_host_stream(host).await?;
     let remote_req = Request {
         id: 1,
         method: "data.attach".to_owned(),
@@ -477,23 +496,31 @@ async fn open_remote_attach(
         token: None,
         host: None,
     };
-    write_control_request(&mut remote_stream, &remote_req)
-        .await
-        .map_err(|e| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!("remote attach write failed: {e}"),
-            )
-        })?;
+    tokio::time::timeout(
+        ATTACH_HANDSHAKE_TIMEOUT,
+        write_control_request(&mut remote_stream, &remote_req),
+    )
+    .await
+    .map_err(|_| RpcError::new(ErrorCode::Internal, "remote attach write timed out"))?
+    .map_err(|e| {
+        RpcError::new(
+            ErrorCode::Internal,
+            format!("remote attach write failed: {e}"),
+        )
+    })?;
 
-    let resp = read_control_response(&mut remote_stream)
-        .await
-        .map_err(|e| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!("remote attach read failed: {e}"),
-            )
-        })?;
+    let resp = tokio::time::timeout(
+        ATTACH_HANDSHAKE_TIMEOUT,
+        read_control_response(&mut remote_stream),
+    )
+    .await
+    .map_err(|_| RpcError::new(ErrorCode::Internal, "remote attach read timed out"))?
+    .map_err(|e| {
+        RpcError::new(
+            ErrorCode::Internal,
+            format!("remote attach read failed: {e}"),
+        )
+    })?;
     if let Some(err) = resp.error {
         return Err(err);
     }
@@ -506,17 +533,21 @@ async fn open_remote_attach(
         })?;
 
     let mut initial_payload = Vec::new();
-    let initial_ft = read_data_frame_async(&mut remote_stream, &mut initial_payload)
-        .await
-        .map_err(|e| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!("remote snapshot read failed: {e}"),
-            )
-        })?
-        .ok_or_else(|| RpcError::new(ErrorCode::Internal, "remote EOF before initial snapshot"))?;
+    let initial_ft = tokio::time::timeout(
+        ATTACH_HANDSHAKE_TIMEOUT,
+        read_data_frame_async(&mut remote_stream, &mut initial_payload),
+    )
+    .await
+    .map_err(|_| RpcError::new(ErrorCode::Internal, "remote snapshot read timed out"))?
+    .map_err(|e| {
+        RpcError::new(
+            ErrorCode::Internal,
+            format!("remote snapshot read failed: {e}"),
+        )
+    })?
+    .ok_or_else(|| RpcError::new(ErrorCode::Internal, "remote EOF before initial snapshot"))?;
 
-    Ok((remote_stream, ack, initial_ft, initial_payload))
+    Ok((remote_stream, stream_gen, ack, initial_ft, initial_payload))
 }
 
 async fn write_adapted_frame<W: AsyncWriteExt + Unpin>(

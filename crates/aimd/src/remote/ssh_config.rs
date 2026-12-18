@@ -212,8 +212,8 @@ pub fn validate_host_alias(raw: &str) -> Result<String, String> {
     if matches!(trimmed, "local" | "all") {
         return Err(format!("`{trimmed}` is a reserved host name"));
     }
-    if trimmed.starts_with('-') {
-        return Err("host name must not start with '-'".to_owned());
+    if trimmed.starts_with('-') || trimmed.starts_with('.') {
+        return Err("host name must not start with '-' or '.'".to_owned());
     }
     if !trimmed
         .bytes()

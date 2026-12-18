@@ -763,7 +763,7 @@ async fn regression_d3_2_reconnect_task_does_not_self_abort_and_starts_shadow_ev
     hub_daemon
         .state
         .remote_hub
-        .trigger_reconnect("rc-box")
+        .trigger_reconnect("rc-box", None)
         .await;
 
     // Wait for `reconnect_task` to finish reconnecting via Tier-2 QUIC Resume.

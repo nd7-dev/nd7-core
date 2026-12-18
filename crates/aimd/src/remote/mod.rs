@@ -960,23 +960,25 @@ impl RemoteHub {
     }
 
     /// Opens a fresh logical stream to `host` (connecting on demand, or attempting
-    /// Tier-2 Zero-SSH QUIC Resume / full reconnect if the transport dropped).
+    /// Tier-2 Zero-SSH QUIC Resume / full reconnect if the transport dropped),
+    /// returning `(stream, transport_generation)` so callers can gate reconnect
+    /// and broken-transport notifications against stale generations.
     pub async fn open_host_stream(
         self: &Arc<Self>,
         raw_host: &str,
-    ) -> Result<BoxedStream, RpcError> {
+    ) -> Result<(BoxedStream, u64), RpcError> {
         let rec = self.ensure_host_record(raw_host, true).await?;
-        let existing = {
+        let (existing, existing_gen) = {
             let mut g = rec.lock().await;
             g.last_activity = Instant::now();
-            g.transport.clone()
+            (g.transport.clone(), g.generation)
         };
 
         if let Some(t) = existing
             && !t.is_closed()
             && let Ok(stream) = t.open_stream().await
         {
-            return Ok(stream);
+            return Ok((stream, existing_gen));
         }
 
         // Single-flight connect lock across Tier-2 resume and full connect so
@@ -1000,7 +1002,7 @@ impl RemoteHub {
             && !t.is_closed()
             && let Ok(stream) = t.open_stream().await
         {
-            return Ok(stream);
+            return Ok((stream, start_gen));
         }
 
         // Attempt fast Tier-2 Zero-SSH QUIC Resume if we hold a cached credential!
@@ -1030,26 +1032,32 @@ impl RemoteHub {
                     format!("host `{name}` was removed or reconfigured during resume"),
                 ));
             }
+            let installed_gen = rec.lock().await.generation;
             if let Ok(stream) = t.open_stream().await {
-                return Ok(stream);
+                return Ok((stream, installed_gen));
             }
         }
 
         // Full smart connect (SSH bootstrap -> Happy Eyeballs QUIC vs SSH-Mux)
         // while holding `_flight` so we remain strictly single-flight.
         self.connect_host_locked(&rec).await?;
-        let t = rec.lock().await.transport.clone().ok_or_else(|| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!("host `{raw_host}` disconnected"),
-            )
-        })?;
-        t.open_stream().await.map_err(|e| {
+        let (t, cur_gen) = {
+            let g = rec.lock().await;
+            let t = g.transport.clone().ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Internal,
+                    format!("host `{raw_host}` disconnected"),
+                )
+            })?;
+            (t, g.generation)
+        };
+        let stream = t.open_stream().await.map_err(|e| {
             RpcError::new(
                 ErrorCode::Internal,
                 format!("remote stream open failed: {e}"),
             )
-        })
+        })?;
+        Ok((stream, cur_gen))
     }
 
     /// Forwards a single JSON-RPC `Request` to `raw_host`, stripping `host`/`token`
@@ -1068,7 +1076,7 @@ impl RemoteHub {
             1
         };
         for attempt in 0..max_attempts {
-            let mut stream = match self.open_host_stream(raw_host).await {
+            let (mut stream, stream_gen) = match self.open_host_stream(raw_host).await {
                 Ok(s) => s,
                 Err(err) => return Response::err(orig_id, err),
             };
@@ -1083,9 +1091,13 @@ impl RemoteHub {
                             "session.create"
                                 | "session.destroy"
                                 | "session.set_label"
+                                | "session.reorder"
                                 | "session.new_window"
                                 | "session.new_split"
                                 | "session.close_window"
+                                | "window.set_label"
+                                | "window.move"
+                                | "block.set_label"
                                 | "block.close"
                         )
                     {
@@ -1100,13 +1112,18 @@ impl RemoteHub {
                     }
                     return resp;
                 }
-                Err(e) if attempt + 1 < max_attempts => {
-                    // Stale connection on a read-only/idempotent RPC; drop and retry once.
-                    self.mark_transport_broken(raw_host, &e.to_string()).await;
+                Err(e) if attempt + 1 < max_attempts && e.kind() != io::ErrorKind::TimedOut => {
+                    // Stale connection on a read-only/idempotent RPC; drop only if
+                    // this generation is still current and retry once.
+                    self.mark_transport_broken(raw_host, stream_gen, &e.to_string())
+                        .await;
                     continue;
                 }
                 Err(e) => {
-                    self.mark_transport_broken(raw_host, &e.to_string()).await;
+                    if e.kind() != io::ErrorKind::TimedOut {
+                        self.mark_transport_broken(raw_host, stream_gen, &e.to_string())
+                            .await;
+                    }
                     return Response::err(
                         orig_id,
                         RpcError::new(
@@ -1133,7 +1150,7 @@ impl RemoteHub {
         params: SessionAttachParams,
         out_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> Result<Option<tokio::task::JoinHandle<()>>, RpcError> {
-        let mut stream = self.open_host_stream(raw_host).await?;
+        let (mut stream, _stream_gen) = self.open_host_stream(raw_host).await?;
         let active_guard = self.acquire_active_stream_guard(raw_host).await;
         let remote_req = Request {
             id: req_id,
@@ -1200,6 +1217,7 @@ impl RemoteHub {
     pub fn trigger_reconnect<'a>(
         self: &'a Arc<Self>,
         raw_host: &'a str,
+        failed_gen: Option<u64>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             let key = normalize_request_host(raw_host).unwrap_or_else(|_| raw_host.to_owned());
@@ -1208,6 +1226,12 @@ impl RemoteHub {
                 return;
             };
             let mut g = rec.lock().await;
+            // Ignore stale disconnect notifications from an older transport generation
+            // so N concurrent splicers dropping an old link cannot tear down the newly
+            // recovered transport.
+            if failed_gen.is_some_and(|fg| g.generation != fg) {
+                return;
+            }
             g.bump_generation();
             if let Some(t) = g.transport.take() {
                 t.close().await;
@@ -1243,6 +1267,15 @@ impl RemoteHub {
 
                     if hub.connect_host(&host_name).await.is_ok() {
                         return;
+                    }
+
+                    // Stop retrying on permanent SSH authentication failure instead of
+                    // hammering the server every 30s until user fixes credentials.
+                    {
+                        let g = rec_c.lock().await;
+                        if g.shadow.state == HostConnectionState::AuthFailed {
+                            return;
+                        }
                     }
 
                     // Non-autoconnect hosts stop after 5 bounded attempts and transition
@@ -1405,10 +1438,13 @@ impl RemoteHub {
         true
     }
 
-    async fn mark_transport_broken(&self, raw_host: &str, reason: &str) {
+    async fn mark_transport_broken(&self, raw_host: &str, failed_gen: u64, reason: &str) {
         let key = normalize_request_host(raw_host).unwrap_or_else(|_| raw_host.to_owned());
         if let Some(rec) = self.hosts.read().await.get(&key).cloned() {
             let mut g = rec.lock().await;
+            if g.generation != failed_gen {
+                return;
+            }
             g.bump_generation();
             if let Some(t) = g.transport.take() {
                 t.close().await;
@@ -1626,26 +1662,26 @@ async fn run_shadow_event_loop(
     if !hub.is_record_current(&host_name, &rec).await {
         return;
     }
-    let should_reconnect = {
+    let reconnect_gen = {
         let mut g = rec.lock().await;
         if g.generation != expected_gen {
             return;
         }
-        g.bump_generation();
+        let next_gen = g.bump_generation();
         if let Some(t) = g.transport.take() {
             t.close().await;
         }
         g.shadow.transport = HostTransportKind::None;
         if g.shadow.autoconnect {
             g.shadow.state = HostConnectionState::Reconnecting;
-            true
+            Some(next_gen)
         } else {
             g.shadow.state = HostConnectionState::Disconnected;
-            false
+            None
         }
     };
-    if should_reconnect {
-        hub.trigger_reconnect(&host_name).await;
+    if let Some(gen_id) = reconnect_gen {
+        hub.trigger_reconnect(&host_name, Some(gen_id)).await;
     }
 }
 
@@ -1747,7 +1783,7 @@ where
     req.token = None;
 
     // 1. Open remote stream and forward the initial `file.upload` JSON handshake.
-    let mut remote_stream = match hub.open_host_stream(&host).await {
+    let (mut remote_stream, stream_gen) = match hub.open_host_stream(&host).await {
         Ok(s) => s,
         Err(err) => {
             let _ = write_json_frame(&mut local_stream, &Response::err(orig_id, err)).await;
@@ -1761,7 +1797,10 @@ where
             resp
         }
         Err(e) => {
-            hub.mark_transport_broken(&host, &e.to_string()).await;
+            if e.kind() != io::ErrorKind::TimedOut {
+                hub.mark_transport_broken(&host, stream_gen, &e.to_string())
+                    .await;
+            }
             let err = RpcError::new(
                 ErrorCode::Internal,
                 format!("remote file.upload to `{host}` failed: {e}"),
