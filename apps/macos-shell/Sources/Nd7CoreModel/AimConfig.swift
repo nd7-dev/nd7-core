@@ -710,11 +710,34 @@ public struct AimConfig: Equatable, Sendable {
             return out
         }
 
-        public func toLaunchSpec(homeDirectory: String = NSHomeDirectory()) -> PaneLaunchSpec {
-            PaneLaunchSpec(
-                argv: resolvedArgv.isEmpty ? nil : resolvedArgv,
+        /// Ensures `codex` runs self-contained (`--no-daemon`) when launched inside
+        /// Aim's macOS Seatbelt sandbox, where setuid `/bin/ps` is denied by the
+        /// kernel and a shared background daemon would escape the sandbox.
+        public static func sandboxNormalizedArgv(_ argv: [String], sandboxed: Bool) -> [String] {
+            guard sandboxed, let first = argv.first else { return argv }
+            let base = URL(fileURLWithPath: first).lastPathComponent.lowercased()
+            guard base == "codex" else { return argv }
+            if argv.dropFirst().contains(where: { $0 == "--no-daemon" || $0 == "--daemon" }) {
+                return argv
+            }
+            var updated = argv
+            updated.insert("--no-daemon", at: 1)
+            return updated
+        }
+
+        public func toLaunchSpec(
+            homeDirectory: String = NSHomeDirectory(),
+            sandboxedOverride: Bool? = nil
+        ) -> PaneLaunchSpec {
+            let effectiveSandboxed = sandboxedOverride ?? sandboxed
+            let rawArgv = resolvedArgv
+            let finalArgv = rawArgv.isEmpty
+                ? nil
+                : Self.sandboxNormalizedArgv(rawArgv, sandboxed: effectiveSandboxed)
+            return PaneLaunchSpec(
+                argv: finalArgv,
                 env: expandedEnv(homeDirectory: homeDirectory),
-                sandboxed: sandboxed,
+                sandboxed: effectiveSandboxed,
                 program: icon
             )
         }
@@ -738,6 +761,7 @@ public struct AimConfig: Equatable, Sendable {
                 id: "codex",
                 name: "Codex",
                 command: "codex",
+                args: ["--no-daemon"],
                 icon: .codex,
                 sandboxed: true
             ),

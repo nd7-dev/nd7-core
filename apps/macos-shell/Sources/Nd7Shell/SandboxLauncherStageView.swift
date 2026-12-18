@@ -16,7 +16,7 @@ public struct SandboxLauncherOption: Identifiable, Equatable, Sendable {
     public init(launcher: AimConfig.PaneLauncher) {
         self.id = "launcher:\(launcher.id)"
         self.name = launcher.name
-        let argv = launcher.resolvedArgv
+        let argv = AimConfig.PaneLauncher.sandboxNormalizedArgv(launcher.resolvedArgv, sandboxed: true)
         self.subtitle = argv.isEmpty ? launcher.command : argv.joined(separator: " ")
         self.program = launcher.icon
         let envKeys = launcher.env.keys.sorted()
@@ -69,12 +69,9 @@ public struct SandboxLauncherOption: Identifiable, Equatable, Sendable {
         homeDirectory: String = NSHomeDirectory()
     ) -> PaneLaunchSpec {
         if let launcher {
-            let base = launcher.toLaunchSpec(homeDirectory: homeDirectory)
-            return PaneLaunchSpec(
-                argv: base.argv,
-                env: base.env,
-                sandboxed: true,
-                program: base.program
+            return launcher.toLaunchSpec(
+                homeDirectory: homeDirectory,
+                sandboxedOverride: true
             )
         }
         return PaneLaunchSpec(

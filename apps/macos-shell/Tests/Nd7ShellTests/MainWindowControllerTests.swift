@@ -555,6 +555,29 @@ struct MainWindowControllerTests {
         #expect(shellSpec.sandboxed == true)
         #expect(shellSpec.argv == nil)
         #expect(shellSpec.program == ProgramKind.shell)
+
+        // Sandboxed Codex automatically adds --no-daemon so Seatbelt doesn't
+        // fail on setuid /bin/ps or attach to an unsandboxed shared daemon.
+        let codexSpec = built.options[1].toForcedSandboxedLaunchSpec()
+        #expect(codexSpec.sandboxed == true)
+        #expect(codexSpec.argv == ["codex", "--no-daemon"])
+        #expect(built.options[1].subtitle == "codex --no-daemon")
+
+        // Unsandboxed Codex leaves argv untouched, and explicit --no-daemon is not duplicated.
+        let unsandboxedCodex = AimConfig.PaneLauncher(
+            id: "codex-raw",
+            name: "Codex Raw",
+            command: "codex",
+            args: ["-m", "o3"],
+            icon: .codex,
+            sandboxed: false
+        )
+        #expect(unsandboxedCodex.toLaunchSpec().argv == ["codex", "-m", "o3"])
+        #expect(unsandboxedCodex.toLaunchSpec(sandboxedOverride: true).argv == ["codex", "--no-daemon", "-m", "o3"])
+        #expect(
+            AimConfig.PaneLauncher.sandboxNormalizedArgv(["codex", "--no-daemon", "-m", "o3"], sandboxed: true)
+                == ["codex", "--no-daemon", "-m", "o3"]
+        )
     }
 
     @Test func sandboxLauncherOpensInSameSessionAndHonorsHandoffConfig() async throws {
