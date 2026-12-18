@@ -672,39 +672,6 @@ pub fn build_agent_resume_argv(
     ])
 }
 
-/// Wraps a coding agent resume command inside an interactive login shell
-/// fallback (`/bin/sh -c '"$@"; exec "$0" -l' <login_shell> <bin> <args...>`)
-/// so panes that originally started as a plain shell immediately resume the
-/// agent under the new confinement and drop cleanly back into the user's login
-/// shell at the same `cwd` when the agent exits.
-///
-/// Zero shell interpolation is used: `<login_shell>`, `<bin>`, and every agent
-/// argument are passed as literal `execve` `argv` slots (`$0` and `"$@"`).
-pub fn build_shell_wrapped_agent_resume_argv(
-    agent_name: &str,
-    session_id: &str,
-    path_env: Option<&str>,
-    home: &Path,
-    nd7_bin: &Path,
-) -> Option<Vec<String>> {
-    let resume = build_agent_resume_argv(agent_name, session_id, path_env)?;
-    let bin = resume.first()?.clone();
-    let user_args = &resume[1..];
-    let final_args = match nd7_core::agent_config::agent_of(&bin) {
-        Some(agent) => nd7_core::agent_config::apply_agent_args(agent, home, nd7_bin, user_args),
-        None => user_args.to_vec(),
-    };
-    let shell = nd7_core::session::login_shell().ok()?;
-    let mut wrapped = Vec::with_capacity(5 + final_args.len());
-    wrapped.push("/bin/sh".to_owned());
-    wrapped.push("-c".to_owned());
-    wrapped.push("\"$@\"; exec \"$0\" -l".to_owned());
-    wrapped.push(shell.to_string_lossy().into_owned());
-    wrapped.push(bin);
-    wrapped.extend(final_args);
-    Some(wrapped)
-}
-
 fn cap_tail_utf8_safe(bytes: &[u8], max_bytes: usize) -> &[u8] {
     if bytes.len() <= max_bytes {
         return bytes;
@@ -959,29 +926,5 @@ mod tests {
         assert_eq!(policy.checkpoint_interval_secs, 15);
 
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn shell_wrapped_agent_resume_passes_literal_argv_slots() {
-        let bin_dir = temp_dir("wrap-bin");
-        let claude_path = bin_dir.join("claude");
-        fs::write(&claude_path, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o755)).unwrap();
-        let path_env = bin_dir.to_string_lossy().into_owned();
-        let wrapped = build_shell_wrapped_agent_resume_argv(
-            "claude",
-            "sess-uuid-99",
-            Some(&path_env),
-            &bin_dir,
-            &bin_dir.join("nd7"),
-        )
-        .unwrap();
-        assert_eq!(wrapped[0], "/bin/sh");
-        assert_eq!(wrapped[1], "-c");
-        assert_eq!(wrapped[2], "\"$@\"; exec \"$0\" -l");
-        assert!(wrapped[4].ends_with("/claude"));
-        assert!(wrapped.iter().any(|a| a == "--resume"));
-        assert!(wrapped.iter().any(|a| a == "sess-uuid-99"));
-        let _ = fs::remove_dir_all(&bin_dir);
     }
 }

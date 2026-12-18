@@ -206,10 +206,6 @@ pub struct SpawnSpec {
     pub block_id: BlockId,
     pub runtime_gen: u64,
     pub argv: Vec<String>,
-    /// Optional override stored as `BlockRuntime::raw_argv` (for example,
-    /// `Some(vec![])` when wrapping an auto-resumed agent inside an interactive
-    /// login shell so later respawns treat the pane as a plain shell).
-    pub raw_argv_override: Option<Vec<String>>,
     pub cwd: PathBuf,
     pub cols: u16,
     pub rows: u16,
@@ -282,10 +278,7 @@ impl BlockRuntime {
         let stdout_fd = dup_inheritable(slave_fd.as_raw_fd())?;
         let stderr_fd = dup_inheritable(slave_fd.as_raw_fd())?;
 
-        let raw_argv = spec
-            .raw_argv_override
-            .clone()
-            .unwrap_or_else(|| spec.argv.clone());
+        let raw_argv = spec.argv.clone();
         let (program, args, display_argv) = resolve_spawn_argv(&spec)?;
 
         let (mut cmd, effective_sandboxed, policy_hash) = build_command(&program, &spec)?;
@@ -535,26 +528,8 @@ impl BlockRuntime {
             .unwrap_or_default()
     }
 
-    /// Returns the live foreground process working directory if valid,
-    /// falling back to the initial spawn `cwd`.
-    pub fn effective_cwd(&self) -> PathBuf {
-        if let Some(live) = self
-            .foreground_snapshot()
-            .foreground
-            .and_then(|fg| fg.cwd)
-            .filter(|p| !p.is_empty())
-        {
-            let candidate = PathBuf::from(live);
-            if candidate.is_dir() {
-                return candidate;
-            }
-        }
-        self.cwd.clone()
-    }
-
     /// Suppresses `on_exit` callback delivery for this runtime (used when
-    /// intentionally terminating an old runtime before spawning its replacement
-    /// in `block.respawn`).
+    /// intentionally terminating an old runtime in `block.respawn`).
     pub fn suppress_exit_notifications(&self) {
         self.suppress_exit.store(true, Ordering::Release);
     }
@@ -1325,7 +1300,6 @@ mod tests {
                 "-p".to_owned(),
                 "hi".to_owned(),
             ],
-            raw_argv_override: None,
             cwd: dir.clone(),
             cols: 80,
             rows: 24,
@@ -1539,7 +1513,6 @@ mod tests {
                 block_id: BlockId::new_v7(),
                 runtime_gen: i + 1,
                 argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
-                raw_argv_override: None,
                 cwd: dir.clone(),
                 cols: 80,
                 rows: 24,

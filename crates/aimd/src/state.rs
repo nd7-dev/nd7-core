@@ -41,7 +41,6 @@ use crate::{
     permissions::{
         ConsumedOnceBlockGrant, PermissionStore, now_ms, remove_pid_marker, write_pid_marker,
     },
-    proc_inspect::ForegroundSnapshot,
     pty::{
         BlockRuntime, DEFAULT_COLS, DEFAULT_ROWS, ExitState, MAX_COLS, MAX_ROWS,
         MAX_TERMINAL_CELLS, SpawnSpec, clamp_terminal_dims,
@@ -50,7 +49,7 @@ use crate::{
     snapshot::{
         PersistedBlock, PersistedSession, PersistedState, PersistedWindow, RestorePolicy,
         SNAPSHOT_SCHEMA_VERSION, SaveStats, SnapshotStore, build_agent_resume_argv,
-        build_shell_wrapped_agent_resume_argv, filter_safe_env, sanitize_persisted_state,
+        filter_safe_env, sanitize_persisted_state,
     },
     tree,
 };
@@ -480,7 +479,6 @@ struct SpawnOpts {
     block_id: BlockId,
     creator: Option<BlockId>,
     argv: Option<Vec<String>>,
-    raw_argv_override: Option<Vec<String>>,
     cwd: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
@@ -489,43 +487,6 @@ struct SpawnOpts {
     env: BTreeMap<String, String>,
     token: String,
     initial_vt: Option<Vec<u8>>,
-}
-
-fn is_plain_shell_name(name: &str) -> bool {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name)
-        .trim_start_matches('-')
-        .to_ascii_lowercase();
-    matches!(
-        base.as_str(),
-        "sh" | "bash" | "zsh" | "fish" | "csh" | "tcsh" | "ksh" | "dash" | "nu" | "nushell"
-    )
-}
-
-fn is_agent_active_for_resume(
-    agent_name: &str,
-    raw_argv: &[String],
-    fg: &ForegroundSnapshot,
-) -> bool {
-    if agent_name.trim().is_empty() {
-        return false;
-    }
-    if raw_argv
-        .first()
-        .is_some_and(|bin| nd7_core::agent_config::agent_of(bin).is_some())
-    {
-        return true;
-    }
-    if let Some(ref proc_info) = fg.foreground {
-        if !is_plain_shell_name(&proc_info.name) {
-            return true;
-        }
-    }
-    fg.ancestors
-        .iter()
-        .any(|anc| nd7_core::agent_config::agent_of(&anc.name).is_some())
 }
 
 fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
@@ -1009,7 +970,6 @@ impl ServerState {
                         block_id: pb.id,
                         creator: None,
                         argv: resume_argv,
-                        raw_argv_override: None,
                         cwd: Some(resolved_cwd),
                         cols: Some(cols),
                         rows: Some(rows),
@@ -1285,7 +1245,6 @@ impl ServerState {
             block_id: opts.block_id,
             runtime_gen,
             argv: opts.argv.unwrap_or_default(),
-            raw_argv_override: opts.raw_argv_override,
             cwd: cwd_path.clone(),
             cols: opts.cols.unwrap_or(DEFAULT_COLS),
             rows: opts.rows.unwrap_or(DEFAULT_ROWS),
@@ -1454,7 +1413,6 @@ impl ServerState {
             block_id,
             creator,
             argv: params.argv,
-            raw_argv_override: None,
             cwd: params.cwd,
             cols: params.cols,
             rows: params.rows,
@@ -1829,7 +1787,6 @@ impl ServerState {
             block_id,
             creator,
             argv: params.argv,
-            raw_argv_override: None,
             cwd: params.cwd,
             cols: params.cols,
             rows: params.rows,
@@ -2026,7 +1983,6 @@ impl ServerState {
             block_id: new_block_id,
             creator,
             argv: params.argv,
-            raw_argv_override: None,
             cwd,
             cols: params.cols,
             rows: params.rows,
@@ -2936,8 +2892,8 @@ impl ServerState {
         check_sandbox_policy(principal, &params.sandbox_policy)?;
 
         let (
-            prev_runtime,
             prev_argv,
+            prev_cwd,
             cols,
             rows,
             prev_sandboxed,
@@ -2945,9 +2901,6 @@ impl ServerState {
             caller_policy,
             token,
             creator,
-            prev_safe_env,
-            prev_agent_name,
-            prev_agent_session_id,
         ) = {
             let inner = self.inner.lock().expect("state lock poisoned");
             let mut info = None;
@@ -2961,8 +2914,8 @@ impl ServerState {
                             _ => None,
                         };
                         info = Some((
-                            Arc::clone(&b.runtime),
                             b.runtime.raw_argv.clone(),
+                            b.runtime.cwd.to_string_lossy().into_owned(),
                             c,
                             r,
                             b.runtime.sandboxed,
@@ -2970,9 +2923,6 @@ impl ServerState {
                             caller_pol,
                             b.token.clone(),
                             b.creator,
-                            b.safe_env.clone(),
-                            b.agent_name.clone(),
-                            b.agent_session_id.clone(),
                         ));
                         break 'outer;
                     }
@@ -2986,71 +2936,14 @@ impl ServerState {
             })?
         };
 
-        // Refresh foreground process + live cwd off-lock so we get the latest
-        // directory and active agent status right before respawning.
-        let _ = prev_runtime.refresh_foreground();
-        let fg_snap = prev_runtime.foreground_snapshot();
-        let live_cwd = prev_runtime.effective_cwd().to_string_lossy().into_owned();
-        let initial_vt = {
-            let (vt, _) = prev_runtime.export_primary_vt_for_snapshot();
-            (!vt.is_empty()).then_some(vt)
-        };
-
         let effective_no_sandbox = match params.sandboxed {
             Some(want_sandbox) => !want_sandbox,
             None if params.no_sandbox => true,
             None => !prev_sandboxed && principal == Principal::Owner,
         };
-
-        // Auto-resume an actively running coding agent (Claude, Codex, Gemini,
-        // OpenCode, Antigravity) when no explicit `argv` was passed and a valid
-        // `agent_session_id` has been recorded for this block.
-        let path_env = std::env::var("PATH").ok();
-        let mut resumed_agent = false;
-        let mut raw_argv_override: Option<Vec<String>> = None;
-        let argv: Option<Vec<String>> = if let Some(explicit_argv) = params.argv {
-            Some(explicit_argv)
-        } else if let (Some(agent), Some(asid)) = (
-            prev_agent_name.as_deref(),
-            prev_agent_session_id.as_deref(),
-        ) {
-            if is_agent_active_for_resume(agent, &prev_argv, &fg_snap) {
-                let candidate = if prev_argv.is_empty() {
-                    // Pane started as a plain shell where the user ran the agent:
-                    // wrap `<agent> --resume <id>` inside an interactive login
-                    // shell so exiting the agent drops back to a sandboxed shell.
-                    let wrapped = build_shell_wrapped_agent_resume_argv(
-                        agent,
-                        asid,
-                        path_env.as_deref(),
-                        &self.home,
-                        &self.nd7_bin,
-                    );
-                    if wrapped.is_some() {
-                        raw_argv_override = Some(Vec::new());
-                    }
-                    wrapped
-                } else {
-                    let direct = build_agent_resume_argv(agent, asid, path_env.as_deref());
-                    if direct.is_some() {
-                        raw_argv_override = Some(prev_argv.clone());
-                    }
-                    direct
-                };
-                if let Some(resume_argv) = candidate {
-                    resumed_agent = true;
-                    Some(resume_argv)
-                } else {
-                    (!prev_argv.is_empty()).then_some(prev_argv)
-                }
-            } else {
-                (!prev_argv.is_empty()).then_some(prev_argv)
-            }
-        } else {
-            (!prev_argv.is_empty()).then_some(prev_argv)
-        };
-
-        let cwd = params.cwd.or(Some(live_cwd));
+        let prev_argv_opt = (!prev_argv.is_empty()).then_some(prev_argv);
+        let argv = params.argv.or(prev_argv_opt);
+        let cwd = params.cwd.or(Some(prev_cwd));
 
         let effective_policy = match principal {
             Principal::Block(_) => {
@@ -3067,37 +2960,19 @@ impl ServerState {
         };
         let saved_policy = effective_policy.clone();
         let explicit_no_sandbox = principal == Principal::Owner && effective_no_sandbox;
-
-        // Preserve safe environment variables (e.g. CLAUDE_CONFIG_DIR, CODEX_HOME)
-        // across respawn while letting explicit `params.env` override them.
-        let mut merged_env = prev_safe_env;
-        merged_env.extend(params.env);
-        let safe_env = filter_safe_env(&merged_env);
-
-        // When resuming an active coding agent, cleanly stop the old process
-        // BEFORE spawning `--resume` so the old agent flushes its transcript to
-        // disk and never races with the resumed process.
-        let mut terminated_old_before_spawn = false;
-        if resumed_agent {
-            prev_runtime.suppress_exit_notifications();
-            remove_pid_marker(&self.run_dir, prev_runtime.pid());
-            prev_runtime.terminate_with_grace(std::time::Duration::from_millis(1500));
-            terminated_old_before_spawn = true;
-        }
-
+        let safe_env = filter_safe_env(&params.env);
         let new_rt = self.spawn_block_runtime(SpawnOpts {
             block_id: params.block,
             creator,
             argv,
-            raw_argv_override,
             cwd,
             cols: Some(cols),
             rows: Some(rows),
             no_sandbox: effective_no_sandbox,
             sandbox_policy: effective_policy,
-            env: merged_env,
+            env: params.env,
             token: token.clone(),
-            initial_vt,
+            initial_vt: None,
         })?;
         let new_proc_id = new_rt.process_identity();
 
@@ -3140,13 +3015,8 @@ impl ServerState {
                         block.explicit_no_sandbox = explicit_no_sandbox;
                         block.safe_env = safe_env;
                         block.attention_state = AgentAttentionState::Unknown;
-                        if resumed_agent {
-                            block.agent_name = prev_agent_name;
-                            block.agent_session_id = prev_agent_session_id;
-                        } else {
-                            block.agent_name = None;
-                            block.agent_session_id = None;
-                        }
+                        block.agent_name = None;
+                        block.agent_session_id = None;
                         let view = block.view();
                         session.revision += 1;
                         let sid = session.id;
@@ -3170,19 +3040,12 @@ impl ServerState {
             }
         };
 
-        if !terminated_old_before_spawn || old_rt.runtime_gen() != prev_runtime.runtime_gen() {
-            old_rt.suppress_exit_notifications();
-            remove_pid_marker(&self.run_dir, old_rt.pid());
-            old_rt.terminate();
-        }
+        old_rt.suppress_exit_notifications();
+        remove_pid_marker(&self.run_dir, old_rt.pid());
+        old_rt.terminate();
         self.emit_event(
             "block.respawned",
-            json!({
-                "session": session_id,
-                "block": view.id,
-                "revision": rev,
-                "resumed_agent": resumed_agent,
-            }),
+            json!({ "session": session_id, "block": view.id, "revision": rev }),
         );
         Ok(view)
     }
@@ -3666,56 +3529,5 @@ mod tests {
                 .code,
             ErrorCode::InvalidParams
         );
-    }
-
-    #[test]
-    fn is_agent_active_for_resume_distinguishes_live_agent_from_idle_shell() {
-        let idle_zsh = ForegroundSnapshot {
-            generation: 1,
-            foreground: Some(nd7_proto::layout::ProcessInfo {
-                pid: 100,
-                name: "zsh".to_owned(),
-                argv0: None,
-                invoked_path: None,
-                path: None,
-                script: None,
-                cwd: Some("/tmp".to_owned()),
-                sandboxed: false,
-            }),
-            ancestors: Vec::new(),
-        };
-        assert!(!is_agent_active_for_resume("claude", &[], &idle_zsh));
-
-        let running_node_claude = ForegroundSnapshot {
-            generation: 2,
-            foreground: Some(nd7_proto::layout::ProcessInfo {
-                pid: 200,
-                name: "node".to_owned(),
-                argv0: None,
-                invoked_path: None,
-                path: None,
-                script: Some("cli.js".to_owned()),
-                cwd: Some("/tmp".to_owned()),
-                sandboxed: false,
-            }),
-            ancestors: vec![nd7_proto::layout::ProcessInfo {
-                pid: 100,
-                name: "zsh".to_owned(),
-                argv0: None,
-                invoked_path: None,
-                path: None,
-                script: None,
-                cwd: Some("/tmp".to_owned()),
-                sandboxed: false,
-            }],
-        };
-        assert!(is_agent_active_for_resume(
-            "claude",
-            &[],
-            &running_node_claude
-        ));
-
-        let direct_argv = vec!["/usr/local/bin/claude".to_owned()];
-        assert!(is_agent_active_for_resume("claude", &direct_argv, &idle_zsh));
     }
 }
