@@ -1611,6 +1611,7 @@ private struct SandboxSettingsPane: View {
     @State private var newWorkspaceSandboxed = true
     @State private var expandedLauncherID: String?
     @State private var envDrafts: [String: String] = [:]
+    @State private var argsDrafts: [String: String] = [:]
     @State private var idDrafts: [String: String] = [:]
     @FocusState private var focusedLauncherIDField: String?
 
@@ -1881,6 +1882,7 @@ private struct SandboxSettingsPane: View {
                     if let previous = expandedLauncherID {
                         let finalID = commitLauncherIDDraft(for: previous, revertIfInvalid: true)
                         envDrafts.removeValue(forKey: finalID)
+                        argsDrafts.removeValue(forKey: finalID)
                         idDrafts.removeValue(forKey: finalID)
                     }
                     let nextNum = settings.launchers.count + 1
@@ -1896,6 +1898,7 @@ private struct SandboxSettingsPane: View {
                     )
                     settings.launchers.append(created)
                     envDrafts[created.id] = formatEnv(created.env)
+                    argsDrafts[created.id] = created.args.joined(separator: " ")
                     idDrafts[created.id] = created.id
                     expandedLauncherID = created.id
                 } label: {
@@ -1906,6 +1909,7 @@ private struct SandboxSettingsPane: View {
                     settings.launchers = AimConfig.PaneLauncher.builtInDefaults
                     expandedLauncherID = nil
                     envDrafts.removeAll()
+                    argsDrafts.removeAll()
                     idDrafts.removeAll()
                 }
             }
@@ -1915,6 +1919,7 @@ private struct SandboxSettingsPane: View {
             if let active = expandedLauncherID {
                 let finalID = commitLauncherIDDraft(for: active, revertIfInvalid: true)
                 envDrafts.removeValue(forKey: finalID)
+                argsDrafts.removeValue(forKey: finalID)
                 idDrafts.removeValue(forKey: finalID)
                 expandedLauncherID = nil
             }
@@ -2022,15 +2027,18 @@ private struct SandboxSettingsPane: View {
                     if isExpanded {
                         let finalID = commitLauncherIDDraft(for: launcher.id, revertIfInvalid: true)
                         envDrafts.removeValue(forKey: finalID)
+                        argsDrafts.removeValue(forKey: finalID)
                         idDrafts.removeValue(forKey: finalID)
                         expandedLauncherID = nil
                     } else {
                         if let previous = expandedLauncherID, previous != launcher.id {
                             let finalPreviousID = commitLauncherIDDraft(for: previous, revertIfInvalid: true)
                             envDrafts.removeValue(forKey: finalPreviousID)
+                            argsDrafts.removeValue(forKey: finalPreviousID)
                             idDrafts.removeValue(forKey: finalPreviousID)
                         }
                         envDrafts[launcher.id] = formatEnv(launcher.env)
+                        argsDrafts[launcher.id] = launcher.args.joined(separator: " ")
                         idDrafts[launcher.id] = launcher.id
                         expandedLauncherID = launcher.id
                     }
@@ -2041,6 +2049,7 @@ private struct SandboxSettingsPane: View {
                         expandedLauncherID = nil
                     }
                     envDrafts.removeValue(forKey: launcher.id)
+                    argsDrafts.removeValue(forKey: launcher.id)
                     idDrafts.removeValue(forKey: launcher.id)
                     guard settings.launchers.indices.contains(index) else { return }
                     settings.launchers.remove(at: index)
@@ -2111,15 +2120,7 @@ private struct SandboxSettingsPane: View {
                                 .foregroundStyle(.secondary)
                             TextField(
                                 "--model sonnet",
-                                text: Binding(
-                                    get: { (settings.launchers[safe: index]?.args ?? []).joined(separator: " ") },
-                                    set: { raw in
-                                        guard settings.launchers.indices.contains(index) else { return }
-                                        settings.launchers[index].args = raw
-                                            .split(whereSeparator: \.isWhitespace)
-                                            .map(String.init)
-                                    }
-                                )
+                                text: argsTextBinding(index: index)
                             )
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
@@ -2184,13 +2185,34 @@ private struct SandboxSettingsPane: View {
 
     @discardableResult
     private func commitLauncherIDDraft(for currentID: String, revertIfInvalid: Bool) -> String {
-        LauncherIDValidator.commitDraft(
+        let finalID = LauncherIDValidator.commitDraft(
             for: currentID,
             revertIfInvalid: revertIfInvalid,
             launchers: &settings.launchers,
             idDrafts: &idDrafts,
             envDrafts: &envDrafts,
             expandedLauncherID: &expandedLauncherID
+        )
+        if finalID != currentID, let draft = argsDrafts.removeValue(forKey: currentID) {
+            argsDrafts[finalID] = draft
+        }
+        return finalID
+    }
+
+    private func argsTextBinding(index: Int) -> Binding<String> {
+        Binding(
+            get: {
+                guard let launcher = settings.launchers[safe: index] else { return "" }
+                return argsDrafts[launcher.id] ?? launcher.args.joined(separator: " ")
+            },
+            set: { raw in
+                guard settings.launchers.indices.contains(index) else { return }
+                let id = settings.launchers[index].id
+                argsDrafts[id] = raw
+                settings.launchers[index].args = raw
+                    .split(whereSeparator: \.isWhitespace)
+                    .map(String.init)
+            }
         )
     }
 
@@ -2461,7 +2483,8 @@ struct RemoteHostsSettingsPane: View {
 
     @ViewBuilder
     private func addHostCard(backend: any Nd7Backend) -> some View {
-        let validation = addDraft.validated()
+        let existingNames = Set(backend.remoteHosts.map(\.name))
+        let validation = addDraft.validated(existingHostNames: existingNames)
         let inlineError: String? = {
             if let addError, !addError.isEmpty { return addError }
             guard addDraft.hasAnyInput else { return nil }
@@ -2778,7 +2801,10 @@ struct RemoteHostsSettingsPane: View {
     }
 
     private func submitAdd(backend: any Nd7Backend, connectAfterSave: Bool) {
-        guard !isSubmittingAdd, case let .success(input) = addDraft.validated() else { return }
+        let existingNames = Set(backend.remoteHosts.map(\.name))
+        guard !isSubmittingAdd,
+              case let .success(input) = addDraft.validated(existingHostNames: existingNames)
+        else { return }
         addError = nil
         isSubmittingAdd = true
         backend.addRemoteHost(

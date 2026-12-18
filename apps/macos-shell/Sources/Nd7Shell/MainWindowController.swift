@@ -81,6 +81,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var commandPaletteView: NSView?
     private var commandPaletteInitialPrefix: String = ""
     private var sandboxLauncherView: NSView?
+    private var sandboxLauncherKeyMonitor: SandboxLauncherKeyMonitorBox?
     private var sandboxLauncherGeneration: UInt64 = 0
     private var activeSandboxLauncher: PendingSandboxLauncherContext?
     private var pendingCloseUnsandboxedByWindow: [WindowID: PendingCloseUnsandboxedPrompt] = [:]
@@ -1311,6 +1312,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         let overlay = commandPaletteView
         commandPaletteView = nil
         commandPaletteInitialPrefix = ""
+        settings.previewThemeID = nil
         removeOverlay(overlay)
         if refocusTerminal, let focused = currentFocusedBlock() {
             paneLayout.focus(focused)
@@ -1363,7 +1365,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             newWindow(inSession: nil, launcher: launcher)
         case .splitRight:
             if let block = currentFocusedBlock() {
-                backend.splitBlock(block, axis: .horizontal, launch: launcher.toLaunchSpec())
+                let isRemote = currentSession()?.host != nil
+                backend.splitBlock(
+                    block,
+                    axis: .horizontal,
+                    launch: launcher.toLaunchSpec(expandHome: !isRemote)
+                )
             } else {
                 newWindow(inSession: nil, launcher: launcher)
             }
@@ -1427,6 +1434,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// `keyDown` to the terminal PTY. Command-based shortcuts are routed natively
     /// through `MainMenu`.
     private func handleWindowKeyDown(_ event: NSEvent) -> Bool {
+        guard !Self.isEditingTextInput(in: host),
+              railEditing.target == nil,
+              host.attachedSheet == nil,
+              commandPaletteView == nil,
+              sandboxLauncherView == nil
+        else { return false }
         let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
         guard !mods.contains(.command) else { return false }
         guard let rawChars = event.charactersIgnoringModifiers?.lowercased(), !rawChars.isEmpty else {
@@ -2177,20 +2190,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 keywords: "preferences remote hosts ssh roam quic tailscale autoconnect add edit remove hide restore hosts.toml"
             ),
             QuickActionItem(
-                id: "panes.respawn_sandboxed",
-                title: "Respawn Current Pane Sandboxed",
-                category: .panes,
-                symbol: "shield.lefthalf.filled",
-                keywords: "sandbox seatbelt confine respawn pane"
-            ),
-            QuickActionItem(
-                id: "panes.respawn_unsandboxed",
-                title: "Respawn Current Pane Unsandboxed",
-                category: .panes,
-                symbol: "shield.slash",
-                keywords: "unsandbox no-sandbox brew xcode respawn pane"
-            ),
-            QuickActionItem(
                 id: "settings.interface",
                 title: "Open Settings: Interface",
                 category: .settings,
@@ -2276,6 +2275,33 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 isDestructive: true
             ),
         ]
+
+        let currentSupportsSandbox: Bool = {
+            guard let hostName = currentSession()?.host else { return true }
+            return backend.remoteHosts
+                .first(where: { $0.name == hostName })?
+                .supportsSeatbeltSandbox ?? true
+        }()
+        if currentSupportsSandbox {
+            items.append(
+                QuickActionItem(
+                    id: "panes.respawn_sandboxed",
+                    title: "Start / Respawn Current Pane Sandboxed",
+                    category: .panes,
+                    symbol: "shield.lefthalf.filled",
+                    keywords: "sandbox seatbelt confine respawn pane"
+                )
+            )
+            items.append(
+                QuickActionItem(
+                    id: "panes.respawn_unsandboxed",
+                    title: "Open Current Pane Unsandboxed",
+                    category: .panes,
+                    symbol: "shield.slash",
+                    keywords: "unsandbox no-sandbox brew xcode respawn pane"
+                )
+            )
+        }
 
         // Configured agent launchers (start a new window or session directly).
         for launcher in settings.launchers {
@@ -2393,14 +2419,51 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         case "panes.focus_down": focusDownAction(nil)
         case "panes.close": closePaneAction(nil)
         case "panes.respawn_sandboxed":
-            if let block = currentFocusedBlock() {
-                backend.respawnBlock(block, sandboxed: true)
-                showToast(symbol: "shield.lefthalf.filled", message: "Respawned sandboxed")
+            if let blockID = currentFocusedBlock(),
+               let session = currentSession(),
+               let window = currentWindow(),
+               let block = window.blocks[blockID]
+            {
+                let supportsSandbox: Bool = {
+                    guard let hostName = session.host else { return true }
+                    return backend.remoteHosts
+                        .first(where: { $0.name == hostName })?
+                        .supportsSeatbeltSandbox ?? true
+                }()
+                guard supportsSandbox else {
+                    showToast(symbol: "shield.slash", message: "Sandbox is only supported on macOS hosts")
+                    break
+                }
+                if block.sandbox.isEffectivelySandboxed {
+                    showToast(symbol: "checkmark.shield.fill", message: "Pane is already sandboxed")
+                } else if block.isActiveUnsandboxedAgent {
+                    presentSandboxLauncher(for: blockID)
+                } else {
+                    backend.respawnBlock(blockID, sandboxed: true)
+                    showToast(symbol: "shield.lefthalf.filled", message: "Respawned sandboxed")
+                }
             }
         case "panes.respawn_unsandboxed":
-            if let block = currentFocusedBlock() {
-                backend.respawnBlock(block, sandboxed: false)
-                showToast(symbol: "shield.slash", message: "Respawned unsandboxed")
+            if let blockID = currentFocusedBlock(),
+               let session = currentSession(),
+               let window = currentWindow(),
+               let block = window.blocks[blockID]
+            {
+                let supportsSandbox: Bool = {
+                    guard let hostName = session.host else { return true }
+                    return backend.remoteHosts
+                        .first(where: { $0.name == hostName })?
+                        .supportsSeatbeltSandbox ?? true
+                }()
+                guard supportsSandbox else {
+                    showToast(symbol: "shield.slash", message: "Sandbox is only supported on macOS hosts")
+                    break
+                }
+                if block.sandbox.isEffectivelySandboxed {
+                    requestOpenUnsandboxedWindow(for: blockID)
+                } else {
+                    showToast(symbol: "shield.slash", message: "Pane is already unsandboxed")
+                }
             }
 
         case "windows.new": newWindowAction(nil)
@@ -2813,7 +2876,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
               let launcherID = sender.representedObject as? String,
               let launcher = settings.launchers.first(where: { $0.id == launcherID })
         else { return }
-        backend.splitBlock(block, axis: .horizontal, launch: launcher.toLaunchSpec())
+        let isRemote = backend.sessions.first(where: { session in
+            session.windows.contains { $0.blocks[block] != nil }
+        })?.host != nil
+        backend.splitBlock(
+            block,
+            axis: .horizontal,
+            launch: launcher.toLaunchSpec(expandHome: !isRemote)
+        )
     }
 
     @objc private func contextClearTerminalAction() {
@@ -2986,12 +3056,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         sidebarState.pendingSandboxWindowSessionID = session.id
         sidebarState.pendingSandboxWindowDirectory = dir
 
+        let keyMonitorBox = SandboxLauncherKeyMonitorBox()
+        sandboxLauncherKeyMonitor = keyMonitorBox
         let stage = NSHostingView(
             rootView: SandboxLauncherStageView(
                 workingDirectory: dir,
                 detectedProgram: block.program,
                 remoteHostName: remoteHostName,
                 settings: settings,
+                keyMonitorBox: keyMonitorBox,
                 shouldHandleKeyEvent: { [weak self] event in
                     guard let self,
                           self.sandboxLauncherView != nil,
@@ -3085,6 +3158,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     public func dismissSandboxLauncher(refocusTerminal: Bool = true) {
         let stage = sandboxLauncherView
         sandboxLauncherGeneration &+= 1
+        sandboxLauncherKeyMonitor?.remove()
+        sandboxLauncherKeyMonitor = nil
         sandboxLauncherView = nil
         activeSandboxLauncher = nil
         sidebarState.pendingSandboxWindowSessionID = nil
@@ -3147,10 +3222,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func newWindow(inSession sessionID: SessionID) {
+        let targetSession = backend.sessions.first(where: { $0.id == sessionID })
+        let isRemote = targetSession?.host != nil
         let dir: String
         if let activeSession = currentSession(), activeSession.id == sessionID {
             dir = currentWorkingDirectory()
-        } else if let session = backend.sessions.first(where: { $0.id == sessionID }),
+        } else if let session = targetSession,
                   let lastWin = session.windows.last,
                   let blockID = lastWin.focusedBlock ?? lastWin.layout.leaves.first,
                   let recorded = lastWin.blocks[blockID]?.workingDirectory,
@@ -3158,7 +3235,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         {
             dir = recorded
         } else {
-            dir = NSHomeDirectory()
+            dir = isRemote ? "" : NSHomeDirectory()
         }
         if let id = backend.newWindow(
             in: sessionID,
@@ -3186,10 +3263,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             return
         }
 
+        let targetSession = backend.sessions.first(where: { $0.id == targetSessionID })
+        let isRemote = targetSession?.host != nil
         let dir: String
         if let activeSession = currentSession(), activeSession.id == targetSessionID {
             dir = currentWorkingDirectory()
-        } else if let session = backend.sessions.first(where: { $0.id == targetSessionID }),
+        } else if let session = targetSession,
                   let lastWin = session.windows.last,
                   let blockID = lastWin.focusedBlock ?? lastWin.layout.leaves.first,
                   let recorded = lastWin.blocks[blockID]?.workingDirectory,
@@ -3197,14 +3276,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         {
             dir = recorded
         } else {
-            dir = NSHomeDirectory()
+            dir = isRemote ? "" : NSHomeDirectory()
         }
 
         if let id = backend.newWindow(
             in: targetSessionID,
             label: launcher.name,
             workingDirectory: dir,
-            launch: launcher.toLaunchSpec()
+            launch: launcher.toLaunchSpec(expandHome: !isRemote)
         ) {
             pendingPaneTransition = .newWindow
             show(id)
@@ -3234,6 +3313,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func duplicateWindow(_ window: Nd7CoreModel.Window, in sessionID: SessionID) {
+        let isRemote = backend.sessions.first(where: { $0.id == sessionID })?.host != nil
         let dir: String
         if window.id == shown.id {
             dir = currentWorkingDirectory()
@@ -3243,7 +3323,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         {
             dir = recorded
         } else {
-            dir = NSHomeDirectory()
+            dir = isRemote ? "" : NSHomeDirectory()
         }
         if let id = backend.newWindow(
             in: sessionID,
@@ -3313,17 +3393,19 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func currentWorkingDirectory() -> String {
+        let isRemote = currentSession()?.host != nil
         guard let window = currentWindow(),
               let blockID = window.focusedBlock ?? window.layout.leaves.first
-        else { return NSHomeDirectory() }
-        if let local = backend as? LocalNd7Backend,
+        else { return isRemote ? "" : NSHomeDirectory() }
+        if !isRemote,
+           let local = backend as? LocalNd7Backend,
            let live = local.liveWorkingDirectory(forBlock: blockID) {
             return live
         }
         if let dir = window.blocks[blockID]?.workingDirectory, !dir.isEmpty {
             return dir
         }
-        return NSHomeDirectory()
+        return isRemote ? "" : NSHomeDirectory()
     }
 
     private func currentFocusedBlock() -> BlockID? {

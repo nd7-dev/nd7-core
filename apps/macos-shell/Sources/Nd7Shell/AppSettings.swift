@@ -69,6 +69,10 @@ public final class AppSettings {
         }
     }
 
+    /// Ephemeral live-preview theme ID (e.g. while browsing `#` themes in the
+    /// Command Palette). Never persisted to `UserDefaults` or `config.toml`.
+    public var previewThemeID: String? = nil
+
     public var colorOverrides: AimConfig.Colors
 
     public var fontFamily: String {
@@ -661,9 +665,10 @@ public final class AppSettings {
     }
 
     public var theme: AppTheme {
-        let base = ThemeCatalog.theme(id: themeID)
+        let activeID = previewThemeID ?? themeID
+        let base = ThemeCatalog.theme(id: activeID)
         // Apply explicit color overrides only when using the config's preset.
-        if themeID == colorOverrides.preset {
+        if activeID == colorOverrides.preset {
             return base.applying(overrides: colorOverrides)
         }
         return base

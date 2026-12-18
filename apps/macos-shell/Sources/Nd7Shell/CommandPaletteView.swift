@@ -196,7 +196,6 @@ struct CommandPaletteOverlay: View {
     @State private var subMode: SubMode = .palette
     @State private var renameDraft = ""
     @State private var selectedIndex = 0
-    @State private var themeBeforePreview: String?
     @State private var focusToken = 0
     @State private var selectAllOnFocus = false
 
@@ -322,9 +321,6 @@ struct CommandPaletteOverlay: View {
             selectAllOnFocus = false
             focusToken += 1
             syncThemePreviewForMode()
-        }
-        .onDisappear {
-            restoreThemePreviewIfNeeded()
         }
         .onChange(of: rawQuery) { _, _ in
             selectedIndex = 0
@@ -796,7 +792,7 @@ struct CommandPaletteOverlay: View {
 
             Spacer()
 
-            if preset.id == (themeBeforePreview ?? settings.themeID) {
+            if preset.id == settings.themeID {
                 Text("Current")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(theme.foregroundColor.opacity(0.5))
@@ -881,7 +877,6 @@ struct CommandPaletteOverlay: View {
 
     private func commitWindow(_ id: WindowID) {
         restoreThemePreviewIfNeeded()
-        onDismiss()
         onSelectWindow(id)
     }
 
@@ -907,18 +902,16 @@ struct CommandPaletteOverlay: View {
             focusToken += 1
             return
         }
-        onDismiss()
         onRunCommand(item.id)
     }
 
     private func commitLauncher(_ launcher: AimConfig.PaneLauncher, target: LauncherSpawnTarget) {
         restoreThemePreviewIfNeeded()
-        onDismiss()
         onLaunchAgent(launcher, target)
     }
 
     private func commitTheme(_ preset: AppTheme) {
-        themeBeforePreview = nil
+        settings.previewThemeID = nil
         settings.themeID = preset.id
         onDismiss()
     }
@@ -937,9 +930,6 @@ struct CommandPaletteOverlay: View {
 
     private func syncThemePreviewForMode() {
         if case .themes = mode {
-            if themeBeforePreview == nil {
-                themeBeforePreview = settings.themeID
-            }
             previewSelectedThemeIfNeeded()
         } else {
             restoreThemePreviewIfNeeded()
@@ -951,17 +941,14 @@ struct CommandPaletteOverlay: View {
               filteredThemes.indices.contains(selectedIndex)
         else { return }
         let target = filteredThemes[selectedIndex].id
-        if settings.themeID != target {
-            settings.themeID = target
+        if settings.previewThemeID != target {
+            settings.previewThemeID = target
         }
     }
 
     private func restoreThemePreviewIfNeeded() {
-        if let original = themeBeforePreview {
-            themeBeforePreview = nil
-            if settings.themeID != original {
-                settings.themeID = original
-            }
+        if settings.previewThemeID != nil {
+            settings.previewThemeID = nil
         }
     }
 

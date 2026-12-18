@@ -554,7 +554,6 @@ public final class PaneLayoutView: NSView {
         }
         card.sandboxPromptBanner.onDontAskAgain = { [weak self] in
             guard let self else { return }
-            self.promptOnUnsandboxedAgent = false
             self.onDisableSandboxPromptGlobally?()
         }
         card.sandboxPromptBanner.onClosePreviousUnsandboxed = { [weak self] prevBlockID in

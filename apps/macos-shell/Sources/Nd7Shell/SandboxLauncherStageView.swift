@@ -87,12 +87,36 @@ public struct SandboxLauncherOption: Identifiable, Equatable, Sendable {
 
 /// Full pane-area loading window with a centered floating agent picker, shown
 /// immediately in the target session when the user chooses to start a new
+/// Reference-counted holder for the `SandboxLauncherStageView`'s local `NSEvent`
+/// key monitor so `MainWindowController` can synchronously unregister the monitor
+/// on any external dismissal (`Cmd+W`, `Cmd+P`, sidebar switch, window close)
+/// instead of relying on SwiftUI's delayed `.onDisappear`.
+@MainActor
+final class SandboxLauncherKeyMonitorBox {
+    private var token: Any?
+
+    func install(_ handler: @escaping @MainActor (NSEvent) -> NSEvent?) {
+        remove()
+        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            handler(event)
+        }
+    }
+
+    func remove() {
+        if let token {
+            NSEvent.removeMonitor(token)
+            self.token = nil
+        }
+    }
+}
+
 /// sandboxed window instead of an unsandboxed agent pane.
 struct SandboxLauncherStageView: View {
     let workingDirectory: String
     let detectedProgram: ProgramKind
     let remoteHostName: String?
     let settings: AppSettings
+    let keyMonitorBox: SandboxLauncherKeyMonitorBox
     let shouldHandleKeyEvent: (NSEvent) -> Bool
     let onSelect: (SandboxLauncherOption) -> Void
     let onOpenLauncherSettings: () -> Void
@@ -100,7 +124,6 @@ struct SandboxLauncherStageView: View {
 
     @State private var selectedIndex: Int = 0
     @State private var hoveredID: String?
-    @State private var keyMonitor: Any?
 
     private static let sandboxGreen = Color(red: 0.16, green: 0.68, blue: 0.34)
 
@@ -419,8 +442,7 @@ struct SandboxLauncherStageView: View {
     }
 
     private func installKeyMonitor() {
-        removeKeyMonitor()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        keyMonitorBox.install { event in
             guard shouldHandleKeyEvent(event) else { return event }
             let mods = event.modifierFlags.intersection([.command, .control, .option])
             guard mods.isEmpty else { return event }
@@ -449,10 +471,7 @@ struct SandboxLauncherStageView: View {
     }
 
     private func removeKeyMonitor() {
-        if let monitor = keyMonitor {
-            NSEvent.removeMonitor(monitor)
-            keyMonitor = nil
-        }
+        keyMonitorBox.remove()
     }
 }
 

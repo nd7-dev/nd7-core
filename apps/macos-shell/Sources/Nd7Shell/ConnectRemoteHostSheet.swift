@@ -209,7 +209,7 @@ struct ConnectRemoteHostSheet: View {
     }
 
     private var validationResult: Result<ValidatedRemoteHostInput, AimHostValidationError> {
-        draft.validated()
+        draft.validated(existingHostNames: Set(hosts.map(\.name)))
     }
 
     private var inlineError: String? {
