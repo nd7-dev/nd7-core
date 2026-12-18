@@ -95,6 +95,9 @@ struct BlockEntry {
     runtime: Arc<BlockRuntime>,
     /// Original owner-supplied sandbox policy overrides (persisted for session restore).
     sandbox_policy: Option<SandboxPolicySpec>,
+    /// Authorized sandbox write root (`project`) for `BlockCommandPolicy`, kept
+    /// distinct from mutable foreground `cwd` so daemon restarts cannot widen it.
+    sandbox_project_root: PathBuf,
     /// True only when the owner explicitly created/respawned this block with `--no-sandbox`.
     explicit_no_sandbox: bool,
     /// Allowlisted non-secret launcher env vars (e.g. `CLAUDE_CONFIG_DIR`) for restore.
@@ -309,6 +312,20 @@ impl InnerState {
         None
     }
 
+    pub(crate) fn find_block_sandbox_context(
+        &self,
+        block_id: BlockId,
+    ) -> Option<(PathBuf, Option<SandboxPolicySpec>)> {
+        for s in &self.sessions {
+            for w in &s.windows {
+                if let Some(b) = w.blocks.get(&block_id) {
+                    return Some((b.sandbox_project_root.clone(), b.sandbox_policy.clone()));
+                }
+            }
+        }
+        None
+    }
+
     fn find_block_sandbox_policy(&self, block_id: BlockId) -> Option<SandboxPolicySpec> {
         for s in &self.sessions {
             for w in &s.windows {
@@ -480,6 +497,8 @@ struct SpawnOpts {
     creator: Option<BlockId>,
     argv: Option<Vec<String>>,
     cwd: Option<String>,
+    /// Explicit sandbox write root (`BlockCommandPolicy.project`). Defaults to `cwd`.
+    sandbox_project_root: Option<PathBuf>,
     cols: Option<u16>,
     rows: Option<u16>,
     no_sandbox: bool,
@@ -635,6 +654,13 @@ fn validate_terminal_dims(cols: Option<u16>, rows: Option<u16>) -> Result<(), Rp
         ));
     }
     Ok(())
+}
+
+pub(crate) fn resolve_sandbox_overrides_for_policy(
+    spec: Option<SandboxPolicySpec>,
+    home: &Path,
+) -> nd7_core::policy::SandboxPolicyOverrides {
+    resolve_sandbox_overrides(spec, home)
 }
 
 fn resolve_sandbox_overrides(
@@ -793,6 +819,10 @@ impl ServerState {
                             label: b.label.clone(),
                             title: b.runtime.title(),
                             cwd,
+                            sandbox_project_root: b
+                                .runtime
+                                .sandboxed
+                                .then(|| b.sandbox_project_root.to_string_lossy().into_owned()),
                             cols,
                             rows,
                             sandboxed: b.runtime.sandboxed,
@@ -939,6 +969,19 @@ impl ServerState {
                     } else {
                         self.home.to_string_lossy().into_owned()
                     };
+                    // Never widen a sandboxed block's authorized write root via
+                    // mutable foreground `cd` or `$HOME` fallback on restore.
+                    let recorded_project = pb.sandbox_project_root.as_deref().unwrap_or(&pb.cwd);
+                    let recorded_project_path = PathBuf::from(recorded_project);
+                    let restored_project_root = if recorded_project_path.is_dir() {
+                        recorded_project_path
+                    } else if pb.sandboxed {
+                        // Original project dir vanished: pin `project` to an
+                        // immutable-floor-denied path under run_dir rather than `$HOME`.
+                        self.run_dir.join("blocks").join(pb.id.to_string())
+                    } else {
+                        PathBuf::from(&resolved_cwd)
+                    };
 
                     let initial_vt = if policy.restore_scrollback && pb.has_vt {
                         self.snapshot_store.load_vt(pb.id)
@@ -971,6 +1014,7 @@ impl ServerState {
                         creator: None,
                         argv: resume_argv,
                         cwd: Some(resolved_cwd),
+                        sandbox_project_root: Some(restored_project_root.clone()),
                         cols: Some(cols),
                         rows: Some(rows),
                         no_sandbox: explicit_no_sandbox,
@@ -994,6 +1038,7 @@ impl ServerState {
                                     token,
                                     runtime,
                                     sandbox_policy: sanitized_policy,
+                                    sandbox_project_root: restored_project_root,
                                     explicit_no_sandbox,
                                     safe_env,
                                     attention_state: AgentAttentionState::Unknown,
@@ -1238,7 +1283,9 @@ impl ServerState {
         }
 
         let sandbox_policy = resolve_sandbox_overrides(opts.sandbox_policy, &self.home);
-        let initial_grants = sandbox_policy.allow_write_paths.clone();
+        let project_root = opts
+            .sandbox_project_root
+            .unwrap_or_else(|| cwd_path.clone());
 
         let runtime_gen = self.next_runtime_gen.fetch_add(1, Ordering::Relaxed);
         let spec = SpawnSpec {
@@ -1249,7 +1296,7 @@ impl ServerState {
             cols: opts.cols.unwrap_or(DEFAULT_COLS),
             rows: opts.rows.unwrap_or(DEFAULT_ROWS),
             sandboxed: !opts.no_sandbox,
-            sandbox_policy,
+            sandbox_policy: sandbox_policy.clone(),
             env: opts.env,
             home: self.home.clone(),
             run_dir: self.run_dir.clone(),
@@ -1310,7 +1357,8 @@ impl ServerState {
 
         let will_sandbox = !opts.no_sandbox && cfg!(target_os = "macos");
         if will_sandbox {
-            let cmd_policy = self.block_command_policy_for(&cwd_path, initial_grants);
+            let cmd_policy =
+                self.block_command_policy_for(&project_root, &sandbox_policy, Vec::new());
             if let Err(e) =
                 self.write_block_policy_before_spawn_locked(opts.block_id, &cmd_policy)
             {
@@ -1355,6 +1403,68 @@ impl ServerState {
         Ok(Arc::new(runtime))
     }
 
+    /// Validates and resolves `requested_cwd` when a `Principal::Block(caller)`
+    /// spawns or respawns a block so a sandboxed block can never widen its
+    /// authorized `BlockCommandPolicy.project` write root via `cwd` or `$HOME` fallback.
+    fn resolve_cwd_for_principal(
+        &self,
+        inner: &InnerState,
+        principal: Principal,
+        requested_cwd: Option<String>,
+        fallback_cwd: Option<String>,
+    ) -> Result<Option<String>, RpcError> {
+        let Principal::Block(caller) = principal else {
+            return Ok(requested_cwd.filter(|s| !s.is_empty()).or(fallback_cwd));
+        };
+        let Some((caller_project, caller_policy_spec)) = inner.find_block_sandbox_context(caller)
+        else {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                "caller block no longer exists",
+            ));
+        };
+        let overrides = resolve_sandbox_overrides(caller_policy_spec, &self.home);
+        let mut allowed_roots = vec![nd7_core::policy::canonical_or_join(&caller_project)];
+        for p in &overrides.allow_write_paths {
+            allowed_roots.push(nd7_core::policy::canonical_or_join(p));
+        }
+        for p in inner
+            .permissions
+            .active_write_paths_for(caller, crate::permissions::now_ms())
+        {
+            allowed_roots.push(nd7_core::policy::canonical_or_join(&p));
+        }
+
+        let candidate = requested_cwd
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_cwd.filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| caller_project.to_string_lossy().into_owned());
+        let cand_path = PathBuf::from(&candidate);
+        if !cand_path.is_dir() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("cwd does not exist or is not a directory: {candidate}"),
+            ));
+        }
+        let canon = std::fs::canonicalize(&cand_path)
+            .unwrap_or_else(|_| nd7_core::policy::canonical_or_join(&cand_path));
+        let in_allowed = allowed_roots.iter().any(|root| canon.starts_with(root));
+        let in_denied = overrides
+            .deny_write_paths
+            .iter()
+            .any(|denied| canon.starts_with(nd7_core::policy::canonical_or_join(denied)));
+        if !in_allowed || in_denied {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "cwd {} is outside caller block's authorized write roots",
+                    cand_path.display()
+                ),
+            ));
+        }
+        Ok(Some(canon.to_string_lossy().into_owned()))
+    }
+
     pub fn session_create(
         self: &Arc<Self>,
         principal: Principal,
@@ -1365,7 +1475,7 @@ impl ServerState {
         validate_terminal_dims(params.cols, params.rows)?;
         let label = normalize_label(params.label)?;
 
-        let caller_policy = {
+        let (caller_policy, validated_cwd) = {
             let inner = self.inner.lock().expect("state lock poisoned");
             if inner.sessions.len() >= MAX_SESSIONS {
                 return Err(RpcError::new(
@@ -1379,10 +1489,13 @@ impl ServerState {
                     format!("maximum of {MAX_TOTAL_BLOCKS} total blocks reached"),
                 ));
             }
-            match principal {
+            let validated_cwd =
+                self.resolve_cwd_for_principal(&inner, principal, params.cwd, None)?;
+            let caller_policy = match principal {
                 Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
                 _ => None,
-            }
+            };
+            (caller_policy, validated_cwd)
         };
 
         let session_id = SessionId::new_v7();
@@ -1413,7 +1526,8 @@ impl ServerState {
             block_id,
             creator,
             argv: params.argv,
-            cwd: params.cwd,
+            cwd: validated_cwd,
+            sandbox_project_root: None,
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
@@ -1423,6 +1537,7 @@ impl ServerState {
             initial_vt: None,
         })?;
         let proc_id = runtime.process_identity();
+        let sandbox_project_root = runtime.cwd.clone();
 
         let spawned_pid = runtime.pid();
         let block_entry = BlockEntry {
@@ -1432,6 +1547,7 @@ impl ServerState {
             token: token.clone(),
             runtime,
             sandbox_policy: saved_policy,
+            sandbox_project_root,
             explicit_no_sandbox,
             safe_env,
             attention_state: AgentAttentionState::Unknown,
@@ -1713,7 +1829,7 @@ impl ServerState {
         validate_terminal_dims(params.cols, params.rows)?;
         let label = normalize_label(params.label)?;
 
-        let caller_policy = {
+        let (caller_policy, validated_cwd) = {
             let inner = self.inner.lock().expect("state lock poisoned");
             let session = inner
                 .sessions
@@ -1754,10 +1870,13 @@ impl ServerState {
                     format!("maximum of {MAX_TOTAL_BLOCKS} total blocks reached"),
                 ));
             }
-            match principal {
+            let validated_cwd =
+                self.resolve_cwd_for_principal(&inner, principal, params.cwd, None)?;
+            let caller_policy = match principal {
                 Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
                 _ => None,
-            }
+            };
+            (caller_policy, validated_cwd)
         };
 
         let window_id = WindowId::new_v7();
@@ -1787,7 +1906,8 @@ impl ServerState {
             block_id,
             creator,
             argv: params.argv,
-            cwd: params.cwd,
+            cwd: validated_cwd,
+            sandbox_project_root: None,
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
@@ -1797,6 +1917,7 @@ impl ServerState {
             initial_vt: None,
         })?;
         let proc_id = runtime.process_identity();
+        let sandbox_project_root = runtime.cwd.clone();
 
         let commit_res: Result<SessionView, (Arc<BlockRuntime>, RpcError)> = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -1837,6 +1958,7 @@ impl ServerState {
                                 token: token.clone(),
                                 runtime,
                                 sandbox_policy: saved_policy,
+                                sandbox_project_root,
                                 explicit_no_sandbox,
                                 safe_env,
                                 attention_state: AgentAttentionState::Unknown,
@@ -1909,7 +2031,7 @@ impl ServerState {
         };
 
         // Verify target block exists, caller has `lifecycle` on it, and limit holds.
-        let (default_cwd, consumed_grant, caller_policy) = {
+        let (validated_cwd, consumed_grant, caller_policy) = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             if inner.total_blocks() >= MAX_TOTAL_BLOCKS {
                 return Err(RpcError::new(
@@ -1934,12 +2056,18 @@ impl ServerState {
                     }
                 }
             }
-            let cwd = found.ok_or_else(|| {
+            let default_cwd = found.ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
                     format!("block not found: {}", params.block),
                 )
             })?;
+            let validated_cwd = self.resolve_cwd_for_principal(
+                &inner,
+                principal,
+                params.cwd,
+                Some(default_cwd),
+            )?;
             let consumed = inner.require_and_consume_capability(
                 principal,
                 params.block,
@@ -1949,7 +2077,7 @@ impl ServerState {
                 Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
                 _ => None,
             };
-            (cwd, consumed, caller_policy)
+            (validated_cwd, consumed, caller_policy)
         };
         if let Some(consumed) = consumed_grant {
             self.record_consumed_block_grant(consumed);
@@ -1968,7 +2096,6 @@ impl ServerState {
                 ));
             }
         };
-        let cwd = params.cwd.or(Some(default_cwd));
 
         let effective_policy = match principal {
             Principal::Block(_) => {
@@ -1983,7 +2110,8 @@ impl ServerState {
             block_id: new_block_id,
             creator,
             argv: params.argv,
-            cwd,
+            cwd: validated_cwd,
+            sandbox_project_root: None,
             cols: params.cols,
             rows: params.rows,
             no_sandbox: params.no_sandbox,
@@ -1993,6 +2121,7 @@ impl ServerState {
             initial_vt: None,
         })?;
         let proc_id = runtime.process_identity();
+        let sandbox_project_root = runtime.cwd.clone();
 
         let commit_res: Result<(SessionView, WindowId), (Arc<BlockRuntime>, RpcError)> = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
@@ -2064,6 +2193,7 @@ impl ServerState {
                                     token: token.clone(),
                                     runtime,
                                     sandbox_policy: saved_policy,
+                                    sandbox_project_root,
                                     explicit_no_sandbox,
                                     safe_env,
                                     attention_state: AgentAttentionState::Unknown,
@@ -2893,7 +3023,7 @@ impl ServerState {
 
         let (
             prev_argv,
-            prev_cwd,
+            validated_cwd,
             cols,
             rows,
             prev_sandboxed,
@@ -2913,9 +3043,16 @@ impl ServerState {
                             Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
                             _ => None,
                         };
+                        let prev_cwd = b.runtime.cwd.to_string_lossy().into_owned();
+                        let validated_cwd = self.resolve_cwd_for_principal(
+                            &inner,
+                            principal,
+                            params.cwd,
+                            Some(prev_cwd),
+                        )?;
                         info = Some((
                             b.runtime.raw_argv.clone(),
-                            b.runtime.cwd.to_string_lossy().into_owned(),
+                            validated_cwd,
                             c,
                             r,
                             b.runtime.sandboxed,
@@ -2943,7 +3080,6 @@ impl ServerState {
         };
         let prev_argv_opt = (!prev_argv.is_empty()).then_some(prev_argv);
         let argv = params.argv.or(prev_argv_opt);
-        let cwd = params.cwd.or(Some(prev_cwd));
 
         let effective_policy = match principal {
             Principal::Block(_) => {
@@ -2965,7 +3101,8 @@ impl ServerState {
             block_id: params.block,
             creator,
             argv,
-            cwd,
+            cwd: validated_cwd,
+            sandbox_project_root: None,
             cols: Some(cols),
             rows: Some(rows),
             no_sandbox: effective_no_sandbox,
@@ -3012,8 +3149,11 @@ impl ServerState {
                             .expect("block present");
                         let old = std::mem::replace(&mut block.runtime, new_rt);
                         block.sandbox_policy = saved_policy;
+                        block.sandbox_project_root = block.runtime.cwd.clone();
                         block.explicit_no_sandbox = explicit_no_sandbox;
-                        block.safe_env = safe_env;
+                        if !safe_env.is_empty() {
+                            block.safe_env = safe_env;
+                        }
                         block.attention_state = AgentAttentionState::Unknown;
                         block.agent_name = None;
                         block.agent_session_id = None;

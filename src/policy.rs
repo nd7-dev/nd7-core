@@ -124,6 +124,10 @@ impl Policy {
 
     /// Everything both profiles say, up to the rules that differ.
     fn body(&self) -> String {
+        self.body_with_network(true)
+    }
+
+    fn body_with_network(&self, allow_network: bool) -> String {
         let mut res = format!(
             r#"(version 1)
 (deny default)
@@ -145,7 +149,18 @@ impl Policy {
 ;; temp files, and `~/.codex`. HOME is matched as a subpath rather than spliced
 ;; into the regex, because escaping a path into a regex is error-prone.
 (allow file-write* (subpath {project}) (subpath {tmp}) (regex #"^/private/tmp/claude-") (require-all (subpath {home}) (regex #"/\.claude(/|$)")) (require-all (subpath {home}) (regex #"/\.codex(/|$)")) (require-all (subpath {home}) (regex #"/\.claude\.json[^/]*$")))
+"#,
+            ssh = sbpl_string(&self.home.join(".ssh")),
+            aws = sbpl_string(&self.home.join(".aws")),
+            vault = sbpl_string(&self.state.join("vault")),
+            project = sbpl_string(&self.project),
+            tmp = sbpl_string(&self.tmp),
+            home = sbpl_string(&self.home),
+        );
 
+        if allow_network {
+            res.push_str(
+                r#"
 ;; DNS, network configuration and the keychain: what an HTTPS client needs.
 (allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.SecurityServer"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
@@ -156,21 +171,27 @@ impl Policy {
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (local ip "localhost:*"))
+"#,
+            );
+        } else {
+            res.push_str(
+                r#"
+;; Network disabled by sandbox_policy.allow_network = false; keep keychain lookup only.
+(allow mach-lookup (global-name "com.apple.SecurityServer"))
+"#,
+            );
+        }
 
+        res.push_str(&format!(
+            r#"
 ;; gpg signs through gpg-agent's socket. Only the restricted one: it refuses
 ;; key export, loopback pinentry and agent control, which the main socket
 ;; S.gpg-agent would all allow. Nothing in ~/.gnupg is writable, because the
 ;; agent runs the programs its config names outside this sandbox.
 (allow network-outbound (literal {gpg_agent}))
 "#,
-            ssh = sbpl_string(&self.home.join(".ssh")),
-            aws = sbpl_string(&self.home.join(".aws")),
-            vault = sbpl_string(&self.state.join("vault")),
-            project = sbpl_string(&self.project),
-            tmp = sbpl_string(&self.tmp),
-            home = sbpl_string(&self.home),
             gpg_agent = sbpl_string(&self.home.join(".gnupg/S.gpg-agent.extra")),
-        );
+        ));
 
         if let Some(sock) = &self.ssh_agent {
             res.push_str(&format!(
@@ -370,9 +391,14 @@ pub fn render_block_profile_with_overrides(
     out
 }
 
+fn default_allow_network() -> bool {
+    true
+}
+
 /// Per-command Seatbelt policy applied by `nd7-exec` inside an `aimd` block.
 /// Uses the same `(deny default)` floor as [`Policy::render_policy`], permits
-/// `block_sock` (`aimd.sock`) and active `grants`, and finishes with immutable
+/// `block_sock` (`aimd.sock`) and active `grants`, honors block-level
+/// `deny_write_paths` and `allow_network`, and finishes with immutable
 /// denies on `owner_sock`, `~/.nd7`, `state`, `run_dir`, and agent configs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockCommandPolicy {
@@ -384,11 +410,15 @@ pub struct BlockCommandPolicy {
     pub owner_sock: PathBuf,
     pub block_sock: PathBuf,
     pub grants: Vec<PathBuf>,
+    #[serde(default)]
+    pub deny_write_paths: Vec<PathBuf>,
+    #[serde(default = "default_allow_network")]
+    pub allow_network: bool,
 }
 
 impl BlockCommandPolicy {
     /// Renders the per-command Seatbelt profile with `extra_grants` appended
-    /// before the immutable final deny rules.
+    /// before deny_write_paths and the immutable final deny rules.
     pub fn render_with_extra_grants(&self, extra_grants: &[PathBuf]) -> String {
         let mut grants = self.grants.clone();
         grants.extend_from_slice(extra_grants);
@@ -402,13 +432,22 @@ impl BlockCommandPolicy {
             ssh_agent: None,
             open_sock: self.owner_sock.clone(),
         };
-        let mut out = base.body();
+        let mut out = base.body_with_network(self.allow_network);
         if !base.grants.is_empty() {
             out.push_str("\n;; Write roots granted for this block.\n");
             for grant in &base.grants {
                 out.push_str(&format!(
                     "(allow file-write* (subpath {}))\n",
                     sbpl_string(grant)
+                ));
+            }
+        }
+        if !self.deny_write_paths.is_empty() {
+            out.push_str("\n;; Block-level deny_write_paths (enforced after project & grants).\n");
+            for denied in &self.deny_write_paths {
+                out.push_str(&format!(
+                    "(deny {WRITE_OPS} (subpath {}))\n",
+                    sbpl_string(denied)
                 ));
             }
         }
@@ -946,6 +985,8 @@ mod tests {
             owner_sock: run_dir.join("owner.sock"),
             block_sock: run_dir.join("aimd.sock"),
             grants: Vec::new(),
+            deny_write_paths: Vec::new(),
+            allow_network: true,
         };
         let rendered = bcp.render();
         assert!(rendered.contains(&format!(
@@ -985,10 +1026,23 @@ mod tests {
             owner_sock: run_dir.join("owner.sock"),
             block_sock: run_dir.join("aimd.sock"),
             grants: vec![home.join("extra")],
+            deny_write_paths: vec![home.join("workspace/secrets")],
+            allow_network: false,
         };
 
         let extra_grant = home.join("once-dir");
         let rendered = bcp.render_with_extra_grants(std::slice::from_ref(&extra_grant));
+        assert!(
+            rendered.contains(&format!(
+                "(deny {WRITE_OPS} (subpath {}))",
+                sbpl_string(&home.join("workspace/secrets"))
+            )),
+            "BlockCommandPolicy must enforce deny_write_paths after grants"
+        );
+        assert!(
+            !rendered.contains("(allow network-outbound (remote tcp \"*:443\"))"),
+            "BlockCommandPolicy must suppress outbound network when allow_network == false"
+        );
         let expected_deny = format!(
             "(deny file-read* file-read-data file-read-metadata file-read-xattr (subpath {snapshots}) (require-all (subpath {sessions}) (regex #\"/aimd-[^/]+(/|$)\")))\n",
             snapshots = sbpl_string(&state.join("snapshots")),

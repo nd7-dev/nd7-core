@@ -353,6 +353,7 @@ fn fuzz_snapshot_json_sanitize_and_concurrent_save_5000_iters() {
                         label: Some("fuzz".to_owned()),
                         title: None,
                         cwd: "/tmp".to_owned(),
+                        sandbox_project_root: None,
                         cols: match rng.next_usize(4) {
                             0 => 0,
                             1 => u16::MAX,
@@ -551,6 +552,7 @@ fn fuzz_snapshot_json_sanitize_and_concurrent_save_5000_iters() {
                                 label: None,
                                 title: None,
                                 cwd: "/tmp".to_owned(),
+                                sandbox_project_root: Some("/tmp".to_owned()),
                                 cols: 80,
                                 rows: 24,
                                 sandboxed: true,

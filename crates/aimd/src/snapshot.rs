@@ -195,6 +195,11 @@ pub struct PersistedBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub cwd: String,
+    /// Original authorized sandbox write root (`project`), preserved separately
+    /// from the mutable live foreground `cwd` so daemon restarts cannot widen a
+    /// sandboxed block's write root via `cd` or `$HOME` fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_project_root: Option<String>,
     pub cols: u16,
     pub rows: u16,
     pub sandboxed: bool,
@@ -775,6 +780,7 @@ mod tests {
                         label: Some("shell".to_owned()),
                         title: Some("~/code".to_owned()),
                         cwd: "/tmp".to_owned(),
+                        sandbox_project_root: Some("/tmp".to_owned()),
                         cols: 100,
                         rows: 32,
                         sandboxed: true,

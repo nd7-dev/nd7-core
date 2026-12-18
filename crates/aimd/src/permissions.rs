@@ -555,10 +555,15 @@ pub(crate) fn cleanup_block_policy_files(run_dir: &Path, block_id: BlockId, pid:
 }
 
 fn open_url_outside_sandbox(url: &str) {
+    let default_opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
     let opener = env::var_os("ND7_OPEN_CMD")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/open"));
+        .unwrap_or_else(|| PathBuf::from(default_opener));
     let url = url.to_owned();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
@@ -606,12 +611,19 @@ impl ServerState {
 
     pub(crate) fn block_command_policy_for(
         &self,
-        cwd: &Path,
-        grants: Vec<PathBuf>,
+        project_root: &Path,
+        overrides: &nd7_core::policy::SandboxPolicyOverrides,
+        dynamic_grants: Vec<PathBuf>,
     ) -> BlockCommandPolicy {
         let tmp = canonical_or_join(&env::temp_dir());
+        let mut grants = overrides.allow_write_paths.clone();
+        for g in dynamic_grants {
+            if !grants.contains(&g) {
+                grants.push(g);
+            }
+        }
         BlockCommandPolicy {
-            project: canonical_or_join(cwd),
+            project: canonical_or_join(project_root),
             home: canonical_or_join(&self.home),
             state: canonical_or_join(&self.state_dir),
             tmp,
@@ -619,7 +631,30 @@ impl ServerState {
             owner_sock: canonical_or_join(&self.owner_sock),
             block_sock: canonical_or_join(&self.block_sock),
             grants,
+            deny_write_paths: overrides.deny_write_paths.clone(),
+            allow_network: overrides.allow_network,
         }
+    }
+
+    pub(crate) fn block_command_policy_for_live_block(
+        &self,
+        inner: &crate::state::InnerState,
+        block_id: BlockId,
+        fallback_cwd: &Path,
+        now: u64,
+        extra_grants: &[PathBuf],
+    ) -> BlockCommandPolicy {
+        let (project_root, policy_spec) = inner
+            .find_block_sandbox_context(block_id)
+            .unwrap_or_else(|| (fallback_cwd.to_path_buf(), None));
+        let overrides = crate::state::resolve_sandbox_overrides_for_policy(policy_spec, &self.home);
+        let mut dynamic = inner.permissions.active_write_paths_for(block_id, now);
+        for g in extra_grants {
+            if !dynamic.contains(g) {
+                dynamic.push(g.clone());
+            }
+        }
+        self.block_command_policy_for(&project_root, &overrides, dynamic)
     }
 
     pub fn lookup_delegate_token(&self, token: &str) -> Option<DelegateId> {
@@ -1563,9 +1598,13 @@ impl ServerState {
                         }
                         Some(_) => {}
                     }
-                    let current_grants =
-                        inner.permissions.active_write_paths_for(block_id, now_ms());
-                    self.block_command_policy_for(&block_cwd, current_grants)
+                    self.block_command_policy_for_live_block(
+                        &inner,
+                        block_id,
+                        &block_cwd,
+                        now_ms(),
+                        &[],
+                    )
                 };
                 let write_res = write_once_grant_files(
                     &self.run_dir,
@@ -1706,10 +1745,13 @@ impl ServerState {
                         }
                         Some(_) => {}
                     }
-                    let mut current_grants =
-                        inner.permissions.active_write_paths_for(block_id, now_ms());
-                    current_grants.push(target_path.clone());
-                    self.block_command_policy_for(&block_cwd, current_grants)
+                    self.block_command_policy_for_live_block(
+                        &inner,
+                        block_id,
+                        &block_cwd,
+                        now_ms(),
+                        std::slice::from_ref(&target_path),
+                    )
                 };
                 let hash = match update_block_policy_file(&self.run_dir, block_id, &policy) {
                     Ok(h) => h,
@@ -1752,12 +1794,15 @@ impl ServerState {
                             Some(_) => None,
                         };
                         if let Some(err) = req_err {
-                            let live_grants =
-                                inner.permissions.active_write_paths_for(block_id, now_ms());
                             ActiveCommit::RequestInvalid {
                                 err,
-                                rollback_policy: self
-                                    .block_command_policy_for(&block_cwd, live_grants),
+                                rollback_policy: self.block_command_policy_for_live_block(
+                                    &inner,
+                                    block_id,
+                                    &block_cwd,
+                                    now_ms(),
+                                    &[],
+                                ),
                             }
                         } else {
                             inner
@@ -1773,10 +1818,15 @@ impl ServerState {
                                     scope: effective_scope,
                                     expires_at_ms,
                                 });
-                            let latest_grants =
-                                inner.permissions.active_write_paths_for(block_id, now_ms());
-                            let refresh = if latest_grants != policy.grants {
-                                Some(self.block_command_policy_for(&block_cwd, latest_grants))
+                            let latest_policy = self.block_command_policy_for_live_block(
+                                &inner,
+                                block_id,
+                                &block_cwd,
+                                now_ms(),
+                                &[],
+                            );
+                            let refresh = if latest_policy != policy {
+                                Some(latest_policy)
                             } else {
                                 None
                             };
@@ -1795,8 +1845,8 @@ impl ServerState {
                             let updated = rec.view.clone();
                             if refresh.is_none() {
                                 let _ = rec.watch_tx.send(updated.clone());
+                                inner.permissions.prune_resolved_history();
                             }
-                            inner.permissions.prune_resolved_history();
                             ActiveCommit::Committed { updated, refresh }
                         }
                     } else {
@@ -1833,10 +1883,11 @@ impl ServerState {
                                 cleanup_block_policy_files(&self.run_dir, block_id, None);
                                 hash
                             };
-                            let inner = self.inner.lock().expect("state lock poisoned");
+                            let mut inner = self.inner.lock().expect("state lock poisoned");
                             if let Some(rec) = inner.permissions.requests.get(&params.request_id) {
                                 let _ = rec.watch_tx.send(updated.clone());
                             }
+                            inner.permissions.prune_resolved_history();
                             h
                         } else {
                             hash
@@ -2305,8 +2356,13 @@ impl ServerState {
                 let write_plan = {
                     let mut inner = self.inner.lock().expect("state lock poisoned");
                     if let Some((live_sid, _, cwd)) = inner.find_block_meta(bid) {
-                        let remaining = inner.permissions.active_write_paths_for(bid, fresh_now);
-                        let policy = self.block_command_policy_for(&cwd, remaining);
+                        let policy = self.block_command_policy_for_live_block(
+                            &inner,
+                            bid,
+                            &cwd,
+                            fresh_now,
+                            &[],
+                        );
                         let rendered = policy.render();
                         let h = profile_hash(&rendered);
                         let mut once_rewrites = Vec::new();

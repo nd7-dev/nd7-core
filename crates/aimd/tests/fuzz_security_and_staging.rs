@@ -282,6 +282,8 @@ fn fuzz_immutable_floor_denial_8k_and_ancestor_blocking() {
         owner_sock: run_dir.join("owner.sock"),
         block_sock: run_dir.join("aimd.sock"),
         grants: Vec::new(),
+        deny_write_paths: Vec::new(),
+        allow_network: true,
     }
     .render();
     for secret_dir in [home.join(".ssh"), home.join(".aws"), home.join(".gnupg")] {
