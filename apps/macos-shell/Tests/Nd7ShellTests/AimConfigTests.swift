@@ -729,6 +729,39 @@ struct AimConfigTests {
         #expect(bad.config.session.checkpointIntervalSeconds == 30)
     }
 
+    @Test func sandboxPromptAndHandoffConfigDefaultsAndRoundTripsThroughTOML() {
+        let defaults = AimConfig()
+        #expect(defaults.sandbox.promptOnUnsandboxedAgent == true)
+        #expect(defaults.sandbox.unsandboxedHandoff == .ask)
+
+        let toml = """
+        [sandbox]
+        prompt_on_unsandboxed_agent = false
+        unsandboxed_handoff = "close"
+        """
+        let parsed = AimConfig.parse(toml)
+        #expect(parsed.succeeded)
+        #expect(parsed.warnings.isEmpty)
+        #expect(parsed.config.sandbox.promptOnUnsandboxedAgent == false)
+        #expect(parsed.config.sandbox.unsandboxedHandoff == .close)
+
+        let updated = AimConfig.updatingTOML(AimConfig.defaultTemplate, with: parsed.config)
+        let reparsed = AimConfig.parse(updated)
+        #expect(reparsed.succeeded)
+        #expect(reparsed.warnings.isEmpty)
+        #expect(reparsed.config.sandbox.promptOnUnsandboxedAgent == false)
+        #expect(reparsed.config.sandbox.unsandboxedHandoff == .close)
+
+        let bad = AimConfig.parse("""
+        [sandbox]
+        prompt_on_unsandboxed_agent = "yes"
+        unsandboxed_handoff = "destroy"
+        """)
+        #expect(bad.warnings.count == 2)
+        #expect(bad.config.sandbox.promptOnUnsandboxedAgent == true)
+        #expect(bad.config.sandbox.unsandboxedHandoff == .ask)
+    }
+
     @Test func allLauncherIconKindsRoundTripThroughTOML() {
         var config = AimConfig()
         config.launchers = ProgramKind.allCases.enumerated().map { idx, kind in

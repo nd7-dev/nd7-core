@@ -1695,6 +1695,39 @@ private struct SandboxSettingsPane: View {
                 .labelsHidden()
                 .frame(width: 175)
             }
+            Divider().opacity(0.25)
+            SettingsToggleRow(
+                title: "Offer to sandbox coding agents",
+                subtitle: "Show an inline prompt when an unsandboxed pane starts Claude, Codex, Antigravity, OpenCode, or Gemini ([sandbox] prompt_on_unsandboxed_agent).",
+                isOn: Binding(
+                    get: { settings.sandboxConfig.promptOnUnsandboxedAgent },
+                    set: { settings.sandboxConfig.promptOnUnsandboxedAgent = $0 }
+                )
+            )
+            Divider().opacity(0.25)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Previous unsandboxed window")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("After launching a sandboxed window from the agent picker, ask in the new window, close the previous unsandboxed window automatically, or keep it open ([sandbox] unsandboxed_handoff).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker(
+                    "Previous unsandboxed window",
+                    selection: Binding(
+                        get: { settings.sandboxConfig.unsandboxedHandoff },
+                        set: { settings.sandboxConfig.unsandboxedHandoff = $0 }
+                    )
+                ) {
+                    ForEach(AimConfig.Sandbox.UnsandboxedHandoff.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 175)
+            }
         }
 
         SettingsCard(title: "Per-Agent Sandbox Defaults") {
