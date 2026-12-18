@@ -677,7 +677,14 @@ struct AimConfigTests {
         #expect(claudeWork?.expandedEnv(homeDirectory: home)["CLAUDE_CONFIG_DIR"] == "/Users/tester/.claude-work")
         #expect(claudePersonal?.name == "Claude Personal")
         #expect(claudePersonal?.expandedEnv(homeDirectory: home)["CLAUDE_CONFIG_DIR"] == "/Users/tester/.claude-p")
+        #expect(claudePersonal?.expandedEnv(homeDirectory: home, expandHome: false)["CLAUDE_CONFIG_DIR"] == "~/.claude-p")
         #expect(claudePersonal?.expandedEnv(homeDirectory: home)["ANTHROPIC_LOG"] == "warn")
+
+        // Root "/" workspace rule must match subdirectories without double-slash failure.
+        var rootSandbox = AimConfig.Sandbox(enabled: false, workspaces: ["/" : true])
+        #expect(rootSandbox.shouldSandbox(isAgent: false, cwd: "/Users/tester/project", homeDirectory: home))
+        rootSandbox.workspaces["/Users/tester/trusted"] = false
+        #expect(!rootSandbox.shouldSandbox(isAgent: false, cwd: "/Users/tester/trusted/repo", homeDirectory: home))
 
         // Round-trip through updatingTOML preserves sandbox policy, workspaces, and launchers.
         let updated = AimConfig.updatingTOML(AimConfig.defaultTemplate, with: parsed.config)

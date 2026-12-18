@@ -84,6 +84,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var sandboxLauncherGeneration: UInt64 = 0
     private var activeSandboxLauncher: PendingSandboxLauncherContext?
     private var pendingCloseUnsandboxedByWindow: [WindowID: PendingCloseUnsandboxedPrompt] = [:]
+    /// Deferred `unsandboxed_handoff == .close` targets for optimistic remote
+    /// `pending-win-...` windows: `closeBlock` only fires once the remote host
+    /// confirms creation via `consumeReplacedWindowID`.
+    private var pendingAutoCloseBlockByWindow: [WindowID: BlockID] = [:]
+    private var lastSandboxHandoffMode: AimConfig.Sandbox.UnsandboxedHandoff?
 
     private struct PendingSandboxLauncherContext: Equatable {
         let sessionID: SessionID
@@ -93,6 +98,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         let workingDirectory: String
         let detectedProgram: ProgramKind
         let remoteHostName: String?
+        let isRemote: Bool
     }
 
     private struct PendingCloseUnsandboxedPrompt: Equatable {
@@ -2744,31 +2750,39 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
 
         if let blockModel {
-            if blockModel.isActiveUnsandboxedAgent {
-                let startSandboxedItem = NSMenuItem(
-                    title: "Start New Sandboxed Window…",
-                    action: #selector(contextStartSandboxedWindowAction),
-                    keyEquivalent: ""
-                )
-                startSandboxedItem.target = self
-                menu.addItem(startSandboxedItem)
-            } else if blockModel.sandbox.sandboxed {
-                let openUnsandboxedItem = NSMenuItem(
-                    title: "Open Unsandboxed Window…",
-                    action: #selector(contextOpenUnsandboxedWindowAction),
-                    keyEquivalent: ""
-                )
-                openUnsandboxedItem.target = self
-                menu.addItem(openUnsandboxedItem)
-            } else {
-                let respawnItem = NSMenuItem(
-                    title: "Respawn Pane Sandboxed",
-                    action: #selector(contextToggleSandboxAction),
-                    keyEquivalent: ""
-                )
-                respawnItem.target = self
-                respawnItem.representedObject = true
-                menu.addItem(respawnItem)
+            let parentSession = backend.sessions.first { s in
+                s.windows.contains { $0.blocks[blockID] != nil }
+            }
+            let hostSupportsSandbox = parentSession
+                .flatMap { backend.hostInfo(for: $0) }?
+                .supportsSeatbeltSandbox ?? true
+            if hostSupportsSandbox {
+                if blockModel.isActiveUnsandboxedAgent {
+                    let startSandboxedItem = NSMenuItem(
+                        title: "Start New Sandboxed Window…",
+                        action: #selector(contextStartSandboxedWindowAction),
+                        keyEquivalent: ""
+                    )
+                    startSandboxedItem.target = self
+                    menu.addItem(startSandboxedItem)
+                } else if blockModel.sandbox.isEffectivelySandboxed {
+                    let openUnsandboxedItem = NSMenuItem(
+                        title: "Open Unsandboxed Window…",
+                        action: #selector(contextOpenUnsandboxedWindowAction),
+                        keyEquivalent: ""
+                    )
+                    openUnsandboxedItem.target = self
+                    menu.addItem(openUnsandboxedItem)
+                } else {
+                    let respawnItem = NSMenuItem(
+                        title: "Respawn Pane Sandboxed",
+                        action: #selector(contextToggleSandboxAction),
+                        keyEquivalent: ""
+                    )
+                    respawnItem.target = self
+                    respawnItem.representedObject = true
+                    menu.addItem(respawnItem)
+                }
             }
         }
 
@@ -2849,9 +2863,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// in the same directory and session — never automatically re-running the
     /// sandboxed agent unsandboxed.
     public func requestOpenUnsandboxedWindow(for blockID: BlockID) {
-        guard let (_, _, block) = locateBlock(blockID) else { return }
-        let dir = block.workingDirectory.isEmpty ? NSHomeDirectory() : block.workingDirectory
-        let displayDir = abbreviateHomePath(dir)
+        guard let (session, _, block) = locateBlock(blockID) else { return }
+        let dir = resolvedWorkingDirectory(for: block, in: session)
+        let displayDir = dir.isEmpty ? "the remote home directory" : abbreviateHomePath(dir)
+        let targetSessionID = session.id
 
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -2864,11 +2879,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if host.isVisible {
             alert.beginSheetModal(for: host) { [weak self] response in
                 if response == .alertFirstButtonReturn {
-                    _ = self?.openUnsandboxedShellWindow(from: blockID)
+                    _ = self?.openUnsandboxedShellWindow(in: targetSessionID, workingDirectory: dir)
                 }
             }
         } else if alert.runModal() == .alertFirstButtonReturn {
-            _ = openUnsandboxedShellWindow(from: blockID)
+            _ = openUnsandboxedShellWindow(in: targetSessionID, workingDirectory: dir)
         }
     }
 
@@ -2878,7 +2893,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     @discardableResult
     public func openUnsandboxedShellWindow(from blockID: BlockID) -> WindowID? {
         guard let (session, _, block) = locateBlock(blockID) else { return nil }
-        let dir = block.workingDirectory.isEmpty ? NSHomeDirectory() : block.workingDirectory
+        let dir = resolvedWorkingDirectory(for: block, in: session)
+        return openUnsandboxedShellWindow(in: session.id, workingDirectory: dir)
+    }
+
+    @discardableResult
+    private func openUnsandboxedShellWindow(
+        in sessionID: SessionID,
+        workingDirectory dir: String
+    ) -> WindowID? {
         let spec = PaneLaunchSpec(
             argv: nil,
             env: [:],
@@ -2886,7 +2909,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             program: .shell
         )
         guard let newWindowID = backend.newWindow(
-            in: session.id,
+            in: sessionID,
             label: "Shell",
             workingDirectory: dir,
             launch: spec
@@ -2900,6 +2923,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             message: "Opened unsandboxed shell"
         )
         return newWindowID
+    }
+
+    private func resolvedWorkingDirectory(for block: Block, in session: Session) -> String {
+        if !block.workingDirectory.isEmpty {
+            return block.workingDirectory
+        }
+        // Never leak the local Mac's home directory onto a remote host.
+        return session.isRemote ? "" : NSHomeDirectory()
     }
 
     private func locateBlock(_ blockID: BlockID) -> (Session, Nd7CoreModel.Window, Block)? {
@@ -2923,22 +2954,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if sandboxLauncherView != nil {
             dismissSandboxLauncher(refocusTerminal: false)
         }
-        var found: (Session, Nd7CoreModel.Window, Block)?
-        for session in backend.sessions {
-            for win in session.windows {
-                if let blk = win.blocks[blockID] {
-                    found = (session, win, blk)
-                    break
-                }
-            }
-            if found != nil { break }
-        }
-        guard let (session, sourceWindow, block) = found,
+        guard let (session, sourceWindow, block) = locateBlock(blockID),
               let container = host.contentView
         else { return }
+        let hostInfo = backend.hostInfo(for: session)
+        if let hostInfo, !hostInfo.supportsSeatbeltSandbox {
+            showToast(
+                symbol: "info.circle",
+                message: "Sandboxing isn't supported on \(hostInfo.name)"
+            )
+            return
+        }
 
-        let dir = block.workingDirectory.isEmpty ? NSHomeDirectory() : block.workingDirectory
-        let remoteHostName = backend.hostInfo(for: session)?.name
+        let dir = resolvedWorkingDirectory(for: block, in: session)
+        let remoteHostName = hostInfo?.name
         let ctx = PendingSandboxLauncherContext(
             sessionID: session.id,
             sourceWindowID: sourceWindow.id,
@@ -2946,7 +2975,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             sourceBlockID: block.id,
             workingDirectory: dir,
             detectedProgram: block.program,
-            remoteHostName: remoteHostName
+            remoteHostName: remoteHostName,
+            isRemote: session.isRemote
         )
         activeSandboxLauncher = ctx
         sandboxLauncherGeneration &+= 1
@@ -3006,7 +3036,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let ctx = activeSandboxLauncher else { return }
         dismissSandboxLauncher(refocusTerminal: false)
 
-        let launchSpec = option.toForcedSandboxedLaunchSpec()
+        let launchSpec = option.toForcedSandboxedLaunchSpec(expandHome: !ctx.isRemote)
         guard let newWindowID = backend.newWindow(
             in: ctx.sessionID,
             label: option.name,
@@ -3020,10 +3050,19 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         switch settings.sandboxConfig.unsandboxedHandoff {
         case .close:
-            // Close only the promoted pane (automatically closes the source
-            // window if it was a single-pane window, while preserving sibling
-            // panes in split windows).
-            backend.closeBlock(ctx.sourceBlockID)
+            // On remote hosts, `newWindow` returns an optimistic `pending-win-...`
+            // placeholder while `session.new_window` runs concurrently. Defer
+            // closing the source pane until the real remote window is confirmed
+            // so we never race `block.close` ahead of `session.new_window` or
+            // kill the live agent if remote creation fails.
+            if newWindowID.rawValue.hasPrefix("pending-") {
+                pendingAutoCloseBlockByWindow[newWindowID] = ctx.sourceBlockID
+            } else {
+                // Close only the promoted pane (automatically closes the source
+                // window if it was a single-pane window, while preserving sibling
+                // panes in split windows).
+                backend.closeBlock(ctx.sourceBlockID)
+            }
         case .ask:
             pendingCloseUnsandboxedByWindow[newWindowID] = PendingCloseUnsandboxedPrompt(
                 previousBlockID: ctx.sourceBlockID,
@@ -3386,6 +3425,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             let badgeModeChanged = paneLayout.sandboxBadgeMode != settings.sandboxConfig.badgeMode
             let promptPrefChanged = paneLayout.promptOnUnsandboxedAgent != settings.sandboxConfig.promptOnUnsandboxedAgent
+            let handoffChanged = lastSandboxHandoffMode != settings.sandboxConfig.unsandboxedHandoff
+            lastSandboxHandoffMode = settings.sandboxConfig.unsandboxedHandoff
             paneLayout.sandboxBadgeMode = settings.sandboxConfig.badgeMode
             paneLayout.promptOnUnsandboxedAgent = settings.sandboxConfig.promptOnUnsandboxedAgent
             if let local = backend as? LocalNd7Backend {
@@ -3394,7 +3435,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 daemon.closeOnCleanExit = settings.closeOnCleanExit
                 daemon.sandboxConfig = settings.sandboxConfig
             }
-            if badgeModeChanged || promptPrefChanged {
+            if badgeModeChanged || promptPrefChanged || handoffChanged {
                 layOut()
             }
             let notifEnabled = settings.notificationsEnabled
@@ -3549,12 +3590,40 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             dismissSandboxLauncher(refocusTerminal: false)
             showToast(symbol: "exclamationmark.triangle", message: "Target session closed")
         }
-        if let replacement = backend.consumeReplacedWindowID(for: shown.id) {
-            if let pendingClose = pendingCloseUnsandboxedByWindow.removeValue(forKey: shown.id) {
+        let liveBlockIDs = Set(
+            backend.sessions.flatMap { $0.windows.flatMap { $0.blocks.keys } }
+        )
+        paneLayout.pruneDismissedSandboxPrompts(liveBlocks: liveBlockIDs)
+
+        // Remap `shown.id` and ALL pending sandbox-handoff keys across
+        // optimistic `pending-win-...` -> confirmed remote `WindowID` swaps.
+        var replacedByOldID: [WindowID: WindowID] = [:]
+        var candidateOldIDs: Set<WindowID> = [shown.id]
+        candidateOldIDs.formUnion(pendingCloseUnsandboxedByWindow.keys)
+        candidateOldIDs.formUnion(pendingAutoCloseBlockByWindow.keys)
+        for oldID in candidateOldIDs {
+            if let replacement = backend.consumeReplacedWindowID(for: oldID) {
+                replacedByOldID[oldID] = replacement
+            }
+        }
+        for (oldID, replacement) in replacedByOldID {
+            if let pendingClose = pendingCloseUnsandboxedByWindow.removeValue(forKey: oldID) {
                 pendingCloseUnsandboxedByWindow[replacement] = pendingClose
             }
+            if let sourceBlockToClose = pendingAutoCloseBlockByWindow.removeValue(forKey: oldID) {
+                backend.closeBlock(sourceBlockToClose)
+            }
+        }
+        if let replacement = replacedByOldID[shown.id] {
             shown.id = replacement
             pendingPaneTransition = .automatic
+        }
+        let liveWindowIDs = Set(backend.sessions.flatMap { $0.windows.map(\.id) })
+        pendingCloseUnsandboxedByWindow = pendingCloseUnsandboxedByWindow.filter { key, _ in
+            liveWindowIDs.contains(key)
+        }
+        pendingAutoCloseBlockByWindow = pendingAutoCloseBlockByWindow.filter { key, _ in
+            liveWindowIDs.contains(key)
         }
         let windows = sidebarOrderedWindows(
             sessions: backend.sessions,

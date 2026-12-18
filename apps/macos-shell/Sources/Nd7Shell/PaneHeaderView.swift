@@ -398,13 +398,16 @@ public final class PaneHeaderView: NSView {
         currentSandbox = sandbox
         var effectiveBlock = block
         effectiveBlock.sandbox = sandbox
-        currentIsActiveUnsandboxedAgent = effectiveBlock.isActiveUnsandboxedAgent
+        let hostSupportsSandbox = remoteHost?.supportsSeatbeltSandbox ?? true
+        currentIsActiveUnsandboxedAgent = hostSupportsSandbox && effectiveBlock.isActiveUnsandboxedAgent
 
-        if let badge = sandboxBadge(
-            sandbox: sandbox,
-            badgeMode: badgeMode,
-            isActiveUnsandboxedAgent: currentIsActiveUnsandboxedAgent
-        ) {
+        if hostSupportsSandbox,
+           let badge = sandboxBadge(
+               sandbox: sandbox,
+               badgeMode: badgeMode,
+               isActiveUnsandboxedAgent: currentIsActiveUnsandboxedAgent
+           )
+        {
             badgeGlass.isHidden = false
             badgeLabel.stringValue = badge.title
             badgeIcon.image = NSImage(
@@ -415,7 +418,7 @@ public final class PaneHeaderView: NSView {
             if sandbox.isEffectivelySandboxed {
                 badgeGlass.toolTip = sandbox.sandboxed
                     ? "Pane is running inside the ND7 Seatbelt sandbox. Click to open an unsandboxed window or open settings."
-                    : "Foreground process is running inside a macOS Seatbelt sandbox. Click to change."
+                    : "Foreground process is running inside a macOS Seatbelt sandbox. Click to open an unsandboxed window or open settings."
             } else if currentIsActiveUnsandboxedAgent {
                 badgeGlass.toolTip = "Running unsandboxed. Click to start a new sandboxed window or open settings."
             } else {
@@ -915,7 +918,7 @@ public final class PaneHeaderView: NSView {
             )
             startSandboxedItem.target = self
             menu.addItem(startSandboxedItem)
-        } else if currentSandbox.sandboxed {
+        } else if currentSandbox.isEffectivelySandboxed {
             let openUnsandboxedItem = NSMenuItem(
                 title: "Open Unsandboxed Window…",
                 action: #selector(openUnsandboxedWindowFromMenu),
@@ -923,7 +926,7 @@ public final class PaneHeaderView: NSView {
             )
             openUnsandboxedItem.target = self
             menu.addItem(openUnsandboxedItem)
-        } else {
+        } else if currentRemoteHost?.supportsSeatbeltSandbox ?? true {
             let toggleItem = NSMenuItem(
                 title: "Respawn Pane Sandboxed",
                 action: #selector(toggleSandboxFromMenu),

@@ -107,6 +107,13 @@ public final class PaneLayoutView: NSView {
     /// Whether to proactively show an inline sandbox prompt banner when an
     /// unsandboxed pane starts a live coding agent (`[sandbox] prompt_on_unsandboxed_agent`).
     public var promptOnUnsandboxedAgent: Bool = true
+    /// Prunes closed `BlockID`s from `dismissedSandboxPromptBlocks` so the set
+    /// never grows unboundedly while still preserving dismissals across window
+    /// switches for live panes.
+    public func pruneDismissedSandboxPrompts(liveBlocks: Set<BlockID>) {
+        dismissedSandboxPromptBlocks.formIntersection(liveBlocks)
+    }
+
     /// Blocks whose unsandboxed-agent prompt was dismissed via "Keep Unsandboxed"
     /// (persists across window switches and clears only once the agent exits or
     /// the pane becomes sandboxed).
@@ -548,23 +555,14 @@ public final class PaneLayoutView: NSView {
         card.sandboxPromptBanner.onDontAskAgain = { [weak self] in
             guard let self else { return }
             self.promptOnUnsandboxedAgent = false
-            for existingCard in self.cards.values {
-                existingCard.setSandboxBanner(nil)
-            }
             self.onDisableSandboxPromptGlobally?()
         }
         card.sandboxPromptBanner.onClosePreviousUnsandboxed = { [weak self] prevBlockID in
             guard let self else { return }
-            for existingCard in self.cards.values {
-                existingCard.setSandboxBanner(nil)
-            }
             self.onClosePreviousUnsandboxed?(prevBlockID)
         }
         card.sandboxPromptBanner.onKeepPreviousUnsandboxed = { [weak self] in
             guard let self else { return }
-            for existingCard in self.cards.values {
-                existingCard.setSandboxBanner(nil)
-            }
             self.onKeepPreviousUnsandboxed?()
         }
         card.sandboxPromptBanner.onSetUnsandboxedHandoff = { [weak self] mode in

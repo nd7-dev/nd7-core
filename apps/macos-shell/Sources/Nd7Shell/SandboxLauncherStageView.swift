@@ -66,12 +66,14 @@ public struct SandboxLauncherOption: Identifiable, Equatable, Sendable {
     /// Converts the selected option into a `PaneLaunchSpec` with `sandboxed: true`
     /// explicitly forced so the new window always runs inside Seatbelt.
     public func toForcedSandboxedLaunchSpec(
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = NSHomeDirectory(),
+        expandHome: Bool = true
     ) -> PaneLaunchSpec {
         if let launcher {
             return launcher.toLaunchSpec(
                 homeDirectory: homeDirectory,
-                sandboxedOverride: true
+                sandboxedOverride: true,
+                expandHome: expandHome
             )
         }
         return PaneLaunchSpec(

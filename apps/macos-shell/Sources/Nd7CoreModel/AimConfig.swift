@@ -618,7 +618,8 @@ public struct AimConfig: Equatable, Sendable {
                 for (rawPath, value) in workspaces {
                     let normRule = Self.expandAndNormalize(rawPath, home: homeDirectory)
                     guard !normRule.isEmpty else { continue }
-                    if normCwd == normRule || normCwd.hasPrefix(normRule + "/") {
+                    let prefix = normRule.hasSuffix("/") ? normRule : normRule + "/"
+                    if normCwd == normRule || normCwd.hasPrefix(prefix) {
                         if bestMatch == nil || normRule.count > bestMatch!.len {
                             bestMatch = (normRule.count, value)
                         }
@@ -694,14 +695,17 @@ public struct AimConfig: Equatable, Sendable {
             return [trimmed] + args
         }
 
-        public func expandedEnv(homeDirectory: String = NSHomeDirectory()) -> [String: String] {
+        public func expandedEnv(
+            homeDirectory: String = NSHomeDirectory(),
+            expandHome: Bool = true
+        ) -> [String: String] {
             var out: [String: String] = [:]
             for (k, v) in env {
                 let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !key.isEmpty else { continue }
-                if v == "~" {
+                if expandHome && v == "~" {
                     out[key] = homeDirectory
-                } else if v.hasPrefix("~/") {
+                } else if expandHome && v.hasPrefix("~/") {
                     out[key] = homeDirectory + String(v.dropFirst())
                 } else {
                     out[key] = v
@@ -727,7 +731,8 @@ public struct AimConfig: Equatable, Sendable {
 
         public func toLaunchSpec(
             homeDirectory: String = NSHomeDirectory(),
-            sandboxedOverride: Bool? = nil
+            sandboxedOverride: Bool? = nil,
+            expandHome: Bool = true
         ) -> PaneLaunchSpec {
             let effectiveSandboxed = sandboxedOverride ?? sandboxed
             let rawArgv = resolvedArgv
@@ -736,7 +741,7 @@ public struct AimConfig: Equatable, Sendable {
                 : Self.sandboxNormalizedArgv(rawArgv, sandboxed: effectiveSandboxed)
             return PaneLaunchSpec(
                 argv: finalArgv,
-                env: expandedEnv(homeDirectory: homeDirectory),
+                env: expandedEnv(homeDirectory: homeDirectory, expandHome: expandHome),
                 sandboxed: effectiveSandboxed,
                 program: icon
             )

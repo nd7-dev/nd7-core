@@ -197,4 +197,9 @@ public struct RemoteHostInfo: Identifiable, Hashable, Sendable {
     public var hostSymbolName: String {
         isMacOS ? "desktopcomputer" : "server.rack"
     }
+
+    /// True when this remote host supports Aim's macOS Seatbelt sandbox.
+    public var supportsSeatbeltSandbox: Bool {
+        sandboxBackend == "seatbelt" || (sandboxBackend == nil && os == "macos")
+    }
 }

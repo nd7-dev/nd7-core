@@ -39,9 +39,7 @@ public enum PaneSandboxBannerDescriptor: Equatable, Sendable {
             return nil
         }
         if let remoteHost {
-            let supportsSandbox = remoteHost.sandboxBackend == "seatbelt"
-                || (remoteHost.sandboxBackend == nil && remoteHost.os == "macos")
-            guard supportsSandbox else { return nil }
+            guard remoteHost.supportsSeatbeltSandbox else { return nil }
         }
         return .unsandboxedAgent(
             blockID: block.id,
@@ -296,52 +294,49 @@ struct PaneSandboxPromptBannerView: View {
             .fixedSize(horizontal: false, vertical: true)
 
         case let .closePreviousUnsandboxed(previousBlockID, _, _, _, isSplitPane):
-            HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        BannerActionButton(
-                            title: isSplitPane ? "Close Pane" : "Close Unsandboxed",
-                            symbol: "xmark.circle.fill",
-                            tint: Self.closeRed,
-                            prominent: true,
-                            theme: theme
-                        ) {
-                            onClosePreviousUnsandboxed(previousBlockID)
-                        }
-
-                        BannerActionButton(
-                            title: "Keep Open",
-                            symbol: "rectangle.on.rectangle",
-                            tint: theme.foregroundColor.opacity(0.78),
-                            prominent: false,
-                            theme: theme
-                        ) {
-                            onKeepPreviousUnsandboxed()
-                        }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    BannerActionButton(
+                        title: isSplitPane ? "Close Pane" : "Close Unsandboxed",
+                        symbol: "xmark.circle.fill",
+                        tint: Self.closeRed,
+                        prominent: true,
+                        theme: theme
+                    ) {
+                        onClosePreviousUnsandboxed(previousBlockID)
                     }
-                }
-                .fixedSize(horizontal: false, vertical: true)
 
-                BannerActionButton(
-                    title: "Always Close",
-                    symbol: "checkmark.circle",
-                    tint: Self.amber,
-                    prominent: false,
-                    theme: theme
-                ) {
-                    onSetUnsandboxedHandoff(.close)
-                    onClosePreviousUnsandboxed(previousBlockID)
-                }
+                    BannerActionButton(
+                        title: "Keep Open",
+                        symbol: "rectangle.on.rectangle",
+                        tint: theme.foregroundColor.opacity(0.78),
+                        prominent: false,
+                        theme: theme
+                    ) {
+                        onKeepPreviousUnsandboxed()
+                    }
 
-                BannerActionButton(
-                    title: "Always Keep",
-                    symbol: "bell.slash",
-                    tint: theme.foregroundColor.opacity(0.62),
-                    prominent: false,
-                    theme: theme
-                ) {
-                    onSetUnsandboxedHandoff(.keep)
-                    onKeepPreviousUnsandboxed()
+                    BannerActionButton(
+                        title: "Always Close",
+                        symbol: "checkmark.circle",
+                        tint: Self.amber,
+                        prominent: false,
+                        theme: theme
+                    ) {
+                        onSetUnsandboxedHandoff(.close)
+                        onClosePreviousUnsandboxed(previousBlockID)
+                    }
+
+                    BannerActionButton(
+                        title: "Always Keep",
+                        symbol: "bell.slash",
+                        tint: theme.foregroundColor.opacity(0.62),
+                        prominent: false,
+                        theme: theme
+                    ) {
+                        onSetUnsandboxedHandoff(.keep)
+                        onKeepPreviousUnsandboxed()
+                    }
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
