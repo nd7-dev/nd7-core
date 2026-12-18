@@ -2,12 +2,7 @@ import AppKit
 import Testing
 
 import Nd7CoreModel
-<<<<<<< HEAD
 @testable import Nd7Shell
-import Nd7TerminalSurface
-=======
-import Nd7Shell
->>>>>>> parent of f2048b1 (feat(ui): add unsandboxed agent sandbox banner and Ctrl+C restart confirmation)
 
 struct PaneHeaderTests {
     private let home = "/Users/ahmed"

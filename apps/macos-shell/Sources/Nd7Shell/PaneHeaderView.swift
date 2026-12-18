@@ -1316,6 +1316,7 @@ final class PaneCardView: NSView {
         let availableBelowHeader = max(0, bounds.height - headerHeight)
         let bannerHeight: CGFloat
         if approvalBanner.hasPendingRequest && availableBelowHeader > 120 {
+            approvalBanner.isHidden = false
             bannerHeight = PaneApprovalBannerDescriptor.resolvedBannerHeight(
                 preferred: approvalBanner.preferredHeight(forWidth: bounds.width),
                 availableBelowHeader: availableBelowHeader
@@ -1328,6 +1329,7 @@ final class PaneCardView: NSView {
             )
         } else {
             bannerHeight = 0
+            approvalBanner.isHidden = true
             approvalBanner.frame = .zero
         }
         let topChromeHeight = headerHeight + bannerHeight
