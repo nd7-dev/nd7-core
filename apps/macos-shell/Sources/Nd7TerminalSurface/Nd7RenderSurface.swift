@@ -214,6 +214,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// The grid the native surface last reported, so the delegate hears about
     /// a resize only when the cell counts really change.
     private var grid = Nd7CellSize(cols: 0, rows: 0, cell_width_px: 0, cell_height_px: 0)
+    /// Whether `grid` has been published to a non-nil delegate at least once.
+    private var hasPublishedGrid = false
 
     /// Output has been fed but not drawn, so the next display-link tick owes
     /// a frame.
@@ -726,7 +728,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         publish(nd7_surface_resize(surface, widthPx, heightPx, Float(scale)))
         metalLayer.isOpaque = backgroundOpacity >= 0.999
         metalLayer.backgroundColor = NSColor.clear.cgColor
-        _ = nd7_surface_render_force(surface)
+        renderForced()
     }
 
     public func setFocus(_ focused: Bool) {
@@ -734,6 +736,10 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         if !focused {
             clearHoverLinkIfNeeded()
             suppressNextLeftMouseUp = false
+            if !markedText.isEmpty {
+                inputContext?.discardMarkedText()
+                unmarkText()
+            }
         }
         nd7_surface_focus(surface, focused)
         scheduleRender()
@@ -844,6 +850,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     // MARK: - Keyboard input
 
     public override var acceptsFirstResponder: Bool { true }
+
+    public override func resignFirstResponder() -> Bool {
+        if !markedText.isEmpty {
+            inputContext?.discardMarkedText()
+            unmarkText()
+        }
+        return super.resignFirstResponder()
+    }
 
     /// Claims standard macOS line-editing `Cmd` shortcuts (`Cmd+Left`,
     /// `Cmd+Right`, `Cmd+Backspace`, `Cmd+ForwardDelete`) before AppKit falls
@@ -1468,13 +1482,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     private func publish(_ newGrid: Nd7CellSize) {
-        guard newGrid.cols != grid.cols
+        let changed = newGrid.cols != grid.cols
             || newGrid.rows != grid.rows
             || newGrid.cell_width_px != grid.cell_width_px
             || newGrid.cell_height_px != grid.cell_height_px
-        else { return }
         grid = newGrid
-        delegate?.surface(self, didResizeGridToColumns: Int(newGrid.cols), rows: Int(newGrid.rows))
+        guard let delegate, changed || !hasPublishedGrid else { return }
+        hasPublishedGrid = true
+        delegate.surface(self, didResizeGridToColumns: Int(newGrid.cols), rows: Int(newGrid.rows))
     }
 
     // MARK: - Rendering

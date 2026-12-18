@@ -275,6 +275,37 @@ impl PtyWriteSlot {
         }
     }
 
+    fn lock_sync_timeout(self: &Arc<Self>, timeout: Duration) -> Option<PtyWriteGuard> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().expect("pty write lock poisoned");
+        loop {
+            if let Some(file) = guard.take() {
+                return Some(PtyWriteGuard {
+                    slot: Arc::clone(self),
+                    file: Some(file),
+                });
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next_guard, wait_res) = self
+                .condvar
+                .wait_timeout(guard, remaining)
+                .expect("pty write lock poisoned");
+            guard = next_guard;
+            if wait_res.timed_out() {
+                if let Some(file) = guard.take() {
+                    return Some(PtyWriteGuard {
+                        slot: Arc::clone(self),
+                        file: Some(file),
+                    });
+                }
+                return None;
+            }
+        }
+    }
+
     async fn lock_async(self: &Arc<Self>) -> PtyWriteGuard {
         loop {
             let notified = self.notify.notified();
@@ -360,10 +391,9 @@ impl BlockRuntime {
         let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
         let master_raw = master_fd.as_raw_fd();
         set_nonblocking(master_raw)?;
-        // Pre-allocate all daemon-side CLOEXEC FDs and self-pipe BEFORE spawning
+        // Pre-allocate all daemon-side CLOEXEC FDs and self-pipes BEFORE spawning
         // the child process so FD-exhaustion errors cannot leak a spawned child.
         let master_read_fd = dup_cloexec(master_raw)?;
-        let reply_fd = dup_cloexec(master_raw)?;
         let (notify_r, notify_w) = open_pipe_cloexec()?;
         let (stop_r, stop_w) = open_pipe_cloexec()?;
 
@@ -458,7 +488,7 @@ impl BlockRuntime {
         // all child processes close it.
         drop(slave_fd);
 
-        let master_write_file = File::from(master_fd);
+        let master_write = Arc::new(PtyWriteSlot::new(File::from(master_fd)));
 
         let mut term = new_daemon_terminal(cols, rows);
         if let Some(ref initial_vt) = spec.initial_vt
@@ -524,6 +554,7 @@ impl BlockRuntime {
         // Thread 2: batched PTY reader -> nd7term -> zero-copy Bytes broadcast.
         let term_reader = Arc::clone(&terminal);
         let title_reader = Arc::clone(&title);
+        let master_write_reader = Arc::clone(&master_write);
         let output_tx_reader = output_tx.clone();
         let suppress_exit = Arc::new(AtomicBool::new(false));
         let suppress_exit_reader = Arc::clone(&suppress_exit);
@@ -534,7 +565,7 @@ impl BlockRuntime {
                 pty_reader_loop(
                     block_id,
                     master_read_fd,
-                    reply_fd,
+                    master_write_reader,
                     notify_r,
                     stop_r,
                     exit_code_slot,
@@ -567,7 +598,7 @@ impl BlockRuntime {
         };
 
         Ok(Self {
-            master_write: Arc::new(PtyWriteSlot::new(master_write_file)),
+            master_write,
             resize_lock: Mutex::new(()),
             master_fd: master_raw,
             stop_w: Mutex::new(Some(stop_w)),
@@ -749,17 +780,22 @@ impl BlockRuntime {
             ws_ypixel: ypixel,
         };
         let _guard = self.resize_lock.lock().expect("pty resize lock poisoned");
+        // Resize `nd7term::Terminal` BEFORE delivering `TIOCSWINSZ` (`SIGWINCH`)
+        // so the child's immediate post-SIGWINCH redraw is parsed at the new width
+        // rather than reflowed from the old width.
+        {
+            let mut state = self.terminal.lock().expect("terminal lock poisoned");
+            if let Some((cw, ch)) = cell_px {
+                state.cell_width_px = cw;
+                state.cell_height_px = ch;
+            }
+            let _ = state.terminal.resize(cols, rows, cell_px);
+        }
         #[allow(clippy::unnecessary_cast)]
         let rc = unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ as libc::c_ulong, &ws) };
         if rc == -1 {
             return Err(io::Error::last_os_error());
         }
-        let mut state = self.terminal.lock().expect("terminal lock poisoned");
-        if let Some((cw, ch)) = cell_px {
-            state.cell_width_px = cw;
-            state.cell_height_px = ch;
-        }
-        let _ = state.terminal.resize(cols, rows, cell_px);
         Ok(())
     }
 
@@ -1029,7 +1065,7 @@ fn map_program_status(report: &ProgramStatusReport) -> (AgentAttentionState, Opt
 fn pty_reader_loop(
     block_id: BlockId,
     master_fd: OwnedFd,
-    reply_fd: OwnedFd,
+    master_write: Arc<PtyWriteSlot>,
     notify_r: OwnedFd,
     stop_r: OwnedFd,
     exit_code_slot: Arc<AtomicI32>,
@@ -1047,11 +1083,10 @@ fn pty_reader_loop(
     let mut signaled = false;
     let mut stopped = false;
     let mut on_exit = Some(on_exit);
-    let mut reply_file = File::from(reply_fd);
     let mut saw_program_status = false;
     let mut progress_blocked = false;
 
-    let mut flush_coalesced = |coalesced: &mut Vec<u8>, reply_file: &mut File| {
+    let mut flush_coalesced = |coalesced: &mut Vec<u8>| {
         if coalesced.is_empty() {
             return;
         }
@@ -1113,9 +1148,12 @@ fn pty_reader_loop(
             let _ = output_tx.send((seq, chunk));
         }
         if !pty_replies.is_empty() {
-            // Bounded non-blocking answerback so a child flooding VT queries
-            // without draining stdin can never hang `pty_reader_loop`.
-            let _ = write_all_nonblocking(reply_file, &pty_replies, PTY_REPLY_WRITE_TIMEOUT);
+            // Serialize VT query answerbacks through `PtyWriteSlot` with a bounded
+            // timeout so replies never interleave mid-escape-sequence with keystrokes
+            // or focus events, and a wedged child can never stall `pty_reader_loop`.
+            if let Some(mut file) = master_write.lock_sync_timeout(PTY_REPLY_WRITE_TIMEOUT) {
+                let _ = write_all_nonblocking(&mut file, &pty_replies, PTY_REPLY_WRITE_TIMEOUT);
+            }
         }
         for (attention_state, agent) in status_updates {
             on_status(block_id, attention_state, agent);
@@ -1180,7 +1218,7 @@ fn pty_reader_loop(
                 if n > 0 {
                     coalesced.extend_from_slice(&buf[..n as usize]);
                     if coalesced.len() >= PTY_READ_BUF_BYTES {
-                        flush_coalesced(&mut coalesced, &mut reply_file);
+                        flush_coalesced(&mut coalesced);
                     }
                 } else if n == 0 {
                     eof = true;
@@ -1198,7 +1236,7 @@ fn pty_reader_loop(
                     break;
                 }
             }
-            flush_coalesced(&mut coalesced, &mut reply_file);
+            flush_coalesced(&mut coalesced);
         } else if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
             eof = true;
         }

@@ -1645,6 +1645,8 @@ public final class Nd7dBackend: Nd7Backend {
         let streamID = UUID()
 
         let makeStream: @Sendable () throws -> Nd7dDataStream = { [weak self] in
+            var needsInitialReattachReset = isReattach
+            let viewportResetPrefix = Data("\u{1B}[0m\u{1B}[H\u{1B}[2J".utf8)
             let coalescer = DataStreamEventCoalescer { [weak self] events in
                 guard let self else { return }
                 for event in events {
@@ -1652,7 +1654,12 @@ public final class Nd7dBackend: Nd7Backend {
                     switch event {
                     case .snapshot(let data):
                         self.clearStaleLinkStatusIfConnected(for: block)
-                        if isReattach, !data.starts(with: Data("\u{1B}c".utf8)) {
+                        let shouldReset = needsInitialReattachReset
+                        needsInitialReattachReset = false
+                        if shouldReset,
+                           !data.starts(with: Data("\u{1B}c".utf8)),
+                           !data.starts(with: viewportResetPrefix)
+                        {
                             var resetSnapshot = Self.resyncResetPrefix
                             resetSnapshot.append(data)
                             self.emit(resetSnapshot, from: block)
