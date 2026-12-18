@@ -68,6 +68,10 @@ public final class SidebarUIState {
     public var workingSince: [BlockID: Date] = [:]
     public var mutedWindowIDs: Set<WindowID> = []
     public var unreadWindowIDs: Set<WindowID> = []
+    /// Non-nil while a new sandboxed window is open in loading/agent-picker
+    /// mode inside the given session.
+    public var pendingSandboxWindowSessionID: SessionID?
+    public var pendingSandboxWindowDirectory: String?
 
     public init() {}
 
@@ -1006,7 +1010,7 @@ struct SidebarView: View {
                                 .transition(rowTransition)
 
                             case let .window(sessionID, window):
-                                let selected = window.id == shown.id
+                                let selected = window.id == shown.id && uiState.pendingSandboxWindowSessionID == nil
                                 let windowPendingCount = backend.pendingPermissions.filter {
                                     window.blocks[$0.blockID] != nil
                                 }.count
@@ -1107,6 +1111,15 @@ struct SidebarView: View {
                                         closeWindow(window.id, sessionID)
                                     }
                                 }
+                                if uiState.pendingSandboxWindowSessionID == sessionID,
+                                   let sessionObj = filteredLocalSessions.first(where: { $0.id == sessionID }),
+                                   sessionObj.windows.last?.id == window.id
+                                {
+                                    PendingSandboxWindowSidebarRow(
+                                        directory: uiState.pendingSandboxWindowDirectory ?? "",
+                                        theme: theme
+                                    )
+                                }
                             }
                         }
 
@@ -1200,7 +1213,7 @@ struct SidebarView: View {
 
                                             if !folded {
                                                 ForEach(session.windows) { window in
-                                                    let selected = window.id == shown.id
+                                                    let selected = window.id == shown.id && uiState.pendingSandboxWindowSessionID == nil
                                                     let windowPendingCount = backend.pendingPermissions.filter {
                                                         window.blocks[$0.blockID] != nil
                                                     }.count
@@ -1248,6 +1261,12 @@ struct SidebarView: View {
                                                             closeWindow(window.id, session.id)
                                                         }
                                                     }
+                                                }
+                                                if uiState.pendingSandboxWindowSessionID == session.id {
+                                                    PendingSandboxWindowSidebarRow(
+                                                        directory: uiState.pendingSandboxWindowDirectory ?? "",
+                                                        theme: theme
+                                                    )
                                                 }
                                             }
                                         }
@@ -2659,5 +2678,53 @@ private struct AvailableRemoteHostRow: View {
         Button("Edit Host…") { onEdit() }
         Divider()
         Button(destructiveLabel, role: .destructive) { onRemove() }
+    }
+}
+
+/// Temporary highlighted sidebar row rendered inside the target session while
+/// a new sandboxed window is open in loading/agent-picker mode.
+private struct PendingSandboxWindowSidebarRow: View {
+    let directory: String
+    let theme: AppTheme
+
+    private static let sandboxGreen = Color(red: 0.16, green: 0.68, blue: 0.34)
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "shield.lefthalf.filled")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Self.sandboxGreen)
+                .frame(width: 18, height: 18)
+
+            VStack(alignment: .leading, spacing: 0.5) {
+                Text("New Sandboxed Window")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.foregroundColor.opacity(0.92))
+                    .lineLimit(1)
+                if !directory.isEmpty {
+                    Text(abbreviateHomePath(directory))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.foregroundColor.opacity(0.46))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            ProgressView()
+                .controlSize(.mini)
+                .scaleEffect(0.7)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(theme.sidebarSelectionColor)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Self.sandboxGreen.opacity(0.35), lineWidth: 1)
+        )
     }
 }

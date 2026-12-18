@@ -47,6 +47,7 @@ struct MainWindowControllerTests {
         let backend: LocalNd7Backend
         let controller: MainWindowController
         let factory: FakeSurfaceFactory
+        let settings: AppSettings
 
         var windows: [Window] { backend.sessions.flatMap(\.windows) }
 
@@ -76,13 +77,14 @@ struct MainWindowControllerTests {
         let missingConfig = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("aim-win-test-\(UUID().uuidString)/config.toml")
         let factory = FakeSurfaceFactory()
+        let settings = AppSettings(defaults: defaults, configURL: missingConfig, watchConfig: false)
         let controller = MainWindowController(
             backend: backend,
             showing: backend.sessions[0].windows[0].id,
             factory: factory,
-            settings: AppSettings(defaults: defaults, configURL: missingConfig, watchConfig: false)
+            settings: settings
         )
-        return Shell(backend: backend, controller: controller, factory: factory)
+        return Shell(backend: backend, controller: controller, factory: factory, settings: settings)
     }
 
     /// Waits for the window to catch up with the model, and fails the test
@@ -509,5 +511,130 @@ struct MainWindowControllerTests {
             createDefaultSession: { SessionID() }
         )
         #expect(failed == nil)
+    }
+
+    @Test func sandboxLauncherOptionBuildsConfiguredLaunchersAndForcesSandboxedSpec() throws {
+        let personalClaude = AimConfig.PaneLauncher(
+            id: "claudep",
+            name: "Claude Personal",
+            command: "claude",
+            args: ["--model", "sonnet"],
+            icon: .claude,
+            sandboxed: false,
+            env: ["CLAUDE_CONFIG_DIR": "~/.claude-personal"]
+        )
+        let codex = AimConfig.PaneLauncher(
+            id: "codex",
+            name: "Codex",
+            command: "codex",
+            args: [],
+            icon: .codex,
+            sandboxed: true,
+            env: [:]
+        )
+
+        let built = SandboxLauncherOption.buildOptions(
+            launchers: [personalClaude, codex],
+            detectedProgram: .codex
+        )
+        #expect(built.options.count == 3)
+        #expect(built.initialIndex == 1)
+        #expect(built.options[0].name == "Claude Personal")
+        #expect(built.options[0].envBadge == "CLAUDE_CONFIG_DIR")
+        #expect(built.options[2] == SandboxLauncherOption.sandboxedShell)
+
+        // Even when a launcher config sets sandboxed = false, the sandbox
+        // launcher picker must force sandboxed = true on the new window.
+        let forcedSpec = built.options[0].toForcedSandboxedLaunchSpec(homeDirectory: "/Users/test")
+        #expect(forcedSpec.sandboxed == true)
+        #expect(forcedSpec.argv == ["claude", "--model", "sonnet"])
+        #expect(forcedSpec.env["CLAUDE_CONFIG_DIR"] == "/Users/test/.claude-personal")
+        #expect(forcedSpec.program == ProgramKind.claude)
+
+        let shellSpec = SandboxLauncherOption.sandboxedShell.toForcedSandboxedLaunchSpec()
+        #expect(shellSpec.sandboxed == true)
+        #expect(shellSpec.argv == nil)
+        #expect(shellSpec.program == ProgramKind.shell)
+    }
+
+    @Test func sandboxLauncherOpensInSameSessionAndHonorsHandoffConfig() async throws {
+        // 1. Dismissing the launcher leaves sessions/windows untouched.
+        do {
+            let shell = makeShell()
+            defer { shell.stop() }
+            let sourceBlock = shell.block(inWindow: 0)
+            let initialCount = shell.windows.count
+
+            shell.controller.presentSandboxLauncher(for: sourceBlock)
+            #expect(shell.controller.isSandboxLauncherVisible)
+
+            shell.controller.dismissSandboxLauncher()
+            #expect(!shell.controller.isSandboxLauncherVisible)
+            #expect(shell.windows.count == initialCount)
+        }
+
+        // 2. Handoff = .ask keeps previous unsandboxed window open and arms the banner.
+        do {
+            let shell = makeShell()
+            defer { shell.stop() }
+            shell.settings.sandboxConfig.unsandboxedHandoff = .ask
+            let sessionID = shell.backend.sessions[0].id
+            let sourceWindowID = shell.windows[0].id
+            let sourceBlock = shell.block(inWindow: 0)
+            let initialSessionCount = shell.backend.sessions.count
+            let initialWindowCount = shell.backend.sessions[0].windows.count
+
+            shell.controller.presentSandboxLauncher(for: sourceBlock)
+            #expect(shell.controller.isSandboxLauncherVisible)
+
+            shell.controller.completeSandboxLauncher(with: .sandboxedShell)
+            #expect(!shell.controller.isSandboxLauncherVisible)
+            #expect(shell.backend.sessions.count == initialSessionCount)
+            #expect(shell.backend.sessions[0].id == sessionID)
+            #expect(shell.backend.sessions[0].windows.count == initialWindowCount + 1)
+
+            let newWindow = try #require(shell.backend.sessions[0].windows.last)
+            #expect(newWindow.id != sourceWindowID)
+            #expect(shell.backend.sessions[0].windows.contains { $0.id == sourceWindowID })
+            #expect(shell.controller.hasPendingCloseUnsandboxedPrompt(for: newWindow.id))
+        }
+
+        // 3. Handoff = .close automatically closes the previous unsandboxed window.
+        do {
+            let shell = makeShell()
+            defer { shell.stop() }
+            shell.settings.sandboxConfig.unsandboxedHandoff = .close
+            let sourceWindowID = shell.windows[0].id
+            let sourceBlock = shell.block(inWindow: 0)
+            let initialWindowCount = shell.backend.sessions[0].windows.count
+
+            shell.controller.presentSandboxLauncher(for: sourceBlock)
+            shell.controller.completeSandboxLauncher(with: .sandboxedShell)
+
+            #expect(!shell.controller.isSandboxLauncherVisible)
+            #expect(shell.backend.sessions[0].windows.count == initialWindowCount)
+            #expect(!shell.backend.sessions[0].windows.contains { $0.id == sourceWindowID })
+            let newWindow = try #require(shell.backend.sessions[0].windows.last)
+            #expect(!shell.controller.hasPendingCloseUnsandboxedPrompt(for: newWindow.id))
+        }
+
+        // 4. Handoff = .keep leaves the previous window open with no prompt banner.
+        do {
+            let shell = makeShell()
+            defer { shell.stop() }
+            shell.settings.sandboxConfig.unsandboxedHandoff = .keep
+            let sourceWindowID = shell.windows[0].id
+            let sourceBlock = shell.block(inWindow: 0)
+            let initialWindowCount = shell.backend.sessions[0].windows.count
+
+            shell.controller.presentSandboxLauncher(for: sourceBlock)
+            shell.controller.completeSandboxLauncher(with: .sandboxedShell)
+
+            #expect(!shell.controller.isSandboxLauncherVisible)
+            #expect(shell.backend.sessions[0].windows.count == initialWindowCount + 1)
+            #expect(shell.backend.sessions[0].windows.contains { $0.id == sourceWindowID })
+            let newWindow = try #require(shell.backend.sessions[0].windows.last)
+            #expect(!shell.controller.hasPendingCloseUnsandboxedPrompt(for: newWindow.id))
+        }
     }
 }

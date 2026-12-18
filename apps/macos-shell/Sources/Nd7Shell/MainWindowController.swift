@@ -80,6 +80,33 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var paneLeadingConstraint: NSLayoutConstraint?
     private var commandPaletteView: NSView?
     private var commandPaletteInitialPrefix: String = ""
+    private var sandboxLauncherView: NSView?
+    private var activeSandboxLauncher: PendingSandboxLauncherContext?
+    private var pendingCloseUnsandboxedByWindow: [WindowID: PendingCloseUnsandboxedPrompt] = [:]
+
+    private struct PendingSandboxLauncherContext: Equatable {
+        let sessionID: SessionID
+        let sourceWindowID: WindowID
+        let sourceWindowLabel: String
+        let sourceBlockID: BlockID
+        let workingDirectory: String
+        let detectedProgram: ProgramKind
+        let remoteHostName: String?
+    }
+
+    private struct PendingCloseUnsandboxedPrompt: Equatable {
+        let previousWindowID: WindowID
+        let sessionID: SessionID
+        let previousLabel: String
+    }
+
+    /// True while the new sandboxed loading window & floating agent picker is shown.
+    public var isSandboxLauncherVisible: Bool { sandboxLauncherView != nil }
+
+    /// Pending "Close the previous unsandboxed window?" banner metadata for `windowID`.
+    public func hasPendingCloseUnsandboxedPrompt(for windowID: WindowID) -> Bool {
+        pendingCloseUnsandboxedByWindow[windowID] != nil
+    }
     private let updater: AimUpdater?
     private var settingsController: SettingsWindowController?
     private var onboardingController: OnboardingWindowController?
@@ -250,6 +277,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Puts a workspace window on screen, auto-unfolding its parent session in
     /// the rail if folded, with the keyboard in the pane it left the focus in.
     public func show(_ window: WindowID) {
+        if sandboxLauncherView != nil {
+            dismissSandboxLauncher(refocusTerminal: false)
+        }
         let previousWindow = shown.id
         if !isNavigatingHistory && previousWindow != window {
             navBackStack.append((previousWindow, currentFocusedBlock()))
@@ -544,6 +574,21 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 symbol: sandboxed ? "shield.lefthalf.filled" : "shield.slash",
                 message: sandboxed ? "Respawned sandboxed" : "Respawned unsandboxed"
             )
+        }
+        paneLayout.onStartSandboxedWindow = { [weak self] block in
+            self?.presentSandboxLauncher(for: block)
+        }
+        paneLayout.onDisableSandboxPromptGlobally = { [weak self] in
+            self?.settings.sandboxConfig.promptOnUnsandboxedAgent = false
+        }
+        paneLayout.onClosePreviousUnsandboxed = { [weak self] prevWinID, sessionID in
+            self?.closePreviousUnsandboxedWindow(prevWinID, in: sessionID)
+        }
+        paneLayout.onKeepPreviousUnsandboxed = { [weak self] in
+            self?.dismissClosePreviousUnsandboxedBanner()
+        }
+        paneLayout.onSetUnsandboxedHandoff = { [weak self] mode in
+            self?.settings.sandboxConfig.unsandboxedHandoff = mode
         }
         paneLayout.onOpenSandboxSettings = { [weak self] in
             self?.openSettings(section: .sandbox)
@@ -2663,14 +2708,24 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
 
         if let blockModel {
-            let respawnItem = NSMenuItem(
-                title: blockModel.sandbox.sandboxed ? "Respawn Pane Unsandboxed" : "Respawn Pane Sandboxed",
-                action: #selector(contextToggleSandboxAction),
-                keyEquivalent: ""
-            )
-            respawnItem.target = self
-            respawnItem.representedObject = !blockModel.sandbox.sandboxed
-            menu.addItem(respawnItem)
+            if blockModel.isActiveUnsandboxedAgent {
+                let startSandboxedItem = NSMenuItem(
+                    title: "Start New Sandboxed Window…",
+                    action: #selector(contextStartSandboxedWindowAction),
+                    keyEquivalent: ""
+                )
+                startSandboxedItem.target = self
+                menu.addItem(startSandboxedItem)
+            } else {
+                let respawnItem = NSMenuItem(
+                    title: blockModel.sandbox.sandboxed ? "Respawn Pane Unsandboxed" : "Respawn Pane Sandboxed",
+                    action: #selector(contextToggleSandboxAction),
+                    keyEquivalent: ""
+                )
+                respawnItem.target = self
+                respawnItem.representedObject = !blockModel.sandbox.sandboxed
+                menu.addItem(respawnItem)
+            }
         }
 
         let closeItem = NSMenuItem(title: "Close Pane", action: #selector(contextClosePaneAction), keyEquivalent: "")
@@ -2734,6 +2789,149 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             symbol: nextSandboxed ? "shield.lefthalf.filled" : "shield.slash",
             message: nextSandboxed ? "Respawned sandboxed" : "Respawned unsandboxed"
         )
+    }
+
+    @objc private func contextStartSandboxedWindowAction() {
+        guard let block = contextMenuTargetBlock else { return }
+        presentSandboxLauncher(for: block)
+    }
+
+    /// Opens a loading-mode new sandboxed window in the same session with a
+    /// centered floating agent picker so the user can pick which coding agent
+    /// (or sandboxed shell) to start in the same working directory.
+    public func presentSandboxLauncher(for blockID: BlockID) {
+        if commandPaletteView != nil {
+            dismissCommandPalette(refocusTerminal: false)
+        }
+        if sandboxLauncherView != nil {
+            dismissSandboxLauncher(refocusTerminal: false)
+        }
+        var found: (Session, Nd7CoreModel.Window, Block)?
+        for session in backend.sessions {
+            for win in session.windows {
+                if let blk = win.blocks[blockID] {
+                    found = (session, win, blk)
+                    break
+                }
+            }
+            if found != nil { break }
+        }
+        guard let (session, sourceWindow, block) = found,
+              let container = host.contentView
+        else { return }
+
+        let dir = block.workingDirectory.isEmpty ? NSHomeDirectory() : block.workingDirectory
+        let remoteHostName = backend.hostInfo(for: session)?.name
+        let ctx = PendingSandboxLauncherContext(
+            sessionID: session.id,
+            sourceWindowID: sourceWindow.id,
+            sourceWindowLabel: sourceWindow.label,
+            sourceBlockID: block.id,
+            workingDirectory: dir,
+            detectedProgram: block.program,
+            remoteHostName: remoteHostName
+        )
+        activeSandboxLauncher = ctx
+        settings.setSessionFolded(session.id, folded: false)
+        sidebarState.pendingSandboxWindowSessionID = session.id
+        sidebarState.pendingSandboxWindowDirectory = dir
+
+        let stage = NSHostingView(
+            rootView: SandboxLauncherStageView(
+                workingDirectory: dir,
+                detectedProgram: block.program,
+                remoteHostName: remoteHostName,
+                settings: settings,
+                shouldHandleKeyEvent: { [weak self] event in
+                    guard let self, self.sandboxLauncherView != nil else { return false }
+                    return event.window == nil || event.window === self.host
+                },
+                onSelect: { [weak self] option in
+                    self?.completeSandboxLauncher(with: option)
+                },
+                onOpenLauncherSettings: { [weak self] in
+                    self?.dismissSandboxLauncher(refocusTerminal: false)
+                    self?.openSettings(section: .sandbox)
+                },
+                onCancel: { [weak self] in
+                    self?.dismissSandboxLauncher(refocusTerminal: true)
+                }
+            )
+        )
+        stage.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(stage, positioned: .above, relativeTo: paneLayout)
+        NSLayoutConstraint.activate([
+            stage.leadingAnchor.constraint(equalTo: paneLayout.leadingAnchor),
+            stage.trailingAnchor.constraint(equalTo: paneLayout.trailingAnchor),
+            stage.topAnchor.constraint(equalTo: paneLayout.topAnchor),
+            stage.bottomAnchor.constraint(equalTo: paneLayout.bottomAnchor),
+        ])
+        sandboxLauncherView = stage
+        paneLayout.isHidden = true
+        host.makeFirstResponder(stage)
+        animateOverlayIn(stage)
+    }
+
+    /// Launches the chosen agent (or sandboxed shell) inside a new sandboxed
+    /// window in the same session, and applies `[sandbox] unsandboxed_handoff`
+    /// (`ask` / `close` / `keep`) for the previous unsandboxed window.
+    public func completeSandboxLauncher(with option: SandboxLauncherOption) {
+        guard let ctx = activeSandboxLauncher else { return }
+        dismissSandboxLauncher(refocusTerminal: false)
+
+        let launchSpec = option.toForcedSandboxedLaunchSpec()
+        guard let newWindowID = backend.newWindow(
+            in: ctx.sessionID,
+            label: option.name,
+            workingDirectory: ctx.workingDirectory,
+            launch: launchSpec
+        ) else {
+            return
+        }
+
+        switch settings.sandboxConfig.unsandboxedHandoff {
+        case .close:
+            backend.closeWindow(ctx.sourceWindowID, in: ctx.sessionID)
+        case .ask:
+            pendingCloseUnsandboxedByWindow[newWindowID] = PendingCloseUnsandboxedPrompt(
+                previousWindowID: ctx.sourceWindowID,
+                sessionID: ctx.sessionID,
+                previousLabel: ctx.sourceWindowLabel
+            )
+        case .keep:
+            break
+        }
+
+        pendingPaneTransition = .newWindow
+        show(newWindowID)
+        showToast(
+            symbol: "checkmark.shield.fill",
+            message: "Started \(option.name) sandboxed"
+        )
+    }
+
+    public func dismissSandboxLauncher(refocusTerminal: Bool = true) {
+        let stage = sandboxLauncherView
+        sandboxLauncherView = nil
+        activeSandboxLauncher = nil
+        sidebarState.pendingSandboxWindowSessionID = nil
+        sidebarState.pendingSandboxWindowDirectory = nil
+        paneLayout.isHidden = false
+        removeOverlay(stage)
+        if refocusTerminal, let focused = currentFocusedBlock() {
+            paneLayout.focus(focused)
+        }
+    }
+
+    private func closePreviousUnsandboxedWindow(_ previousWindowID: WindowID, in sessionID: SessionID) {
+        pendingCloseUnsandboxedByWindow.removeValue(forKey: shown.id)
+        backend.closeWindow(previousWindowID, in: sessionID)
+        layOut()
+    }
+
+    private func dismissClosePreviousUnsandboxedBanner() {
+        pendingCloseUnsandboxedByWindow.removeValue(forKey: shown.id)
+        layOut()
     }
 
     @objc private func contextClosePaneAction() {
@@ -3051,14 +3249,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 renderFactory.backgroundOpacity = settings.opacity
             }
             let badgeModeChanged = paneLayout.sandboxBadgeMode != settings.sandboxConfig.badgeMode
+            let promptPrefChanged = paneLayout.promptOnUnsandboxedAgent != settings.sandboxConfig.promptOnUnsandboxedAgent
             paneLayout.sandboxBadgeMode = settings.sandboxConfig.badgeMode
+            paneLayout.promptOnUnsandboxedAgent = settings.sandboxConfig.promptOnUnsandboxedAgent
             if let local = backend as? LocalNd7Backend {
                 local.closeOnCleanExit = settings.closeOnCleanExit
             } else if let daemon = backend as? Nd7dBackend {
                 daemon.closeOnCleanExit = settings.closeOnCleanExit
                 daemon.sandboxConfig = settings.sandboxConfig
             }
-            if badgeModeChanged {
+            if badgeModeChanged || promptPrefChanged {
                 layOut()
             }
             let notifEnabled = settings.notificationsEnabled
@@ -3208,6 +3408,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func layOut() {
         registry.dropClosedBlocks()
         if let replacement = backend.consumeReplacedWindowID(for: shown.id) {
+            if let pendingClose = pendingCloseUnsandboxedByWindow.removeValue(forKey: shown.id) {
+                pendingCloseUnsandboxedByWindow[replacement] = pendingClose
+            }
             shown.id = replacement
             pendingPaneTransition = .automatic
         }
@@ -3250,6 +3453,26 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         lastLaidOutWindowID = target.id
         lastLaidOutFocusedBlockID = target.focusedBlock
 
+        let closePreviousBanner: PaneSandboxBannerDescriptor?
+        if let pendingClose = pendingCloseUnsandboxedByWindow[target.id] {
+            let previousStillExists = backend.sessions.contains { session in
+                session.id == pendingClose.sessionID
+                    && session.windows.contains { $0.id == pendingClose.previousWindowID }
+            }
+            if previousStillExists && settings.sandboxConfig.unsandboxedHandoff == .ask {
+                closePreviousBanner = .closePreviousUnsandboxed(
+                    previousWindowID: pendingClose.previousWindowID,
+                    sessionID: pendingClose.sessionID,
+                    previousLabel: pendingClose.previousLabel
+                )
+            } else {
+                pendingCloseUnsandboxedByWindow.removeValue(forKey: target.id)
+                closePreviousBanner = nil
+            }
+        } else {
+            closePreviousBanner = nil
+        }
+
         let transition = pendingPaneTransition
         pendingPaneTransition = .automatic
         paneLayout.show(
@@ -3263,11 +3486,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             transition: transition,
             pendingPermissionsByBlock: pendingByBlock,
             remoteHost: remoteHost,
-            blockLinkStatus: blockLinkStatus
+            blockLinkStatus: blockLinkStatus,
+            closePreviousUnsandboxedBanner: closePreviousBanner
         )
         let isKeyAndActive = NSApp.isActive && host.isKeyWindow
         paneLayout.setWindowFocused(isKeyAndActive)
-        if commandPaletteView == nil && railEditing.target == nil,
+        if commandPaletteView == nil && sandboxLauncherView == nil && railEditing.target == nil,
            let focused = target.focusedBlock
         {
             let preserveTextInput = !windowChanged
