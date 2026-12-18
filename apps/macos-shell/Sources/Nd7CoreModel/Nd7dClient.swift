@@ -342,13 +342,16 @@ public final class Nd7dEventStream: @unchecked Sendable {
         let thread = Thread { [weak self] in
             defer { fdBox.release() }
             let decoder = JSONDecoder()
-            while let self, !fdBox.isClosed {
+            while !fdBox.isClosed {
                 do {
+                    // Never hold a strong reference to `self` across the blocking read.
                     let frameBytes = try Nd7dWire.readControlFrame(fd: handle)
+                    guard let self else { break }
                     if let event = try? decoder.decode(Nd7dEventFrame.self, from: frameBytes) {
                         self.onEvent(event)
                     }
                 } catch {
+                    guard let self else { break }
                     self.stateLock.withLock { self.ended = true }
                     if !fdBox.isClosed {
                         self.onDisconnect?()

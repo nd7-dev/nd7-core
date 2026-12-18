@@ -780,6 +780,7 @@ public final class Nd7dBackend: Nd7Backend {
     }
 
     public func respawnBlock(_ block: BlockID, sandboxed: Bool) {
+        guard !Self.isPendingID(block.rawValue) else { return }
         struct Params: Encodable {
             let block: String
             let cwd: String?
@@ -1231,8 +1232,11 @@ public final class Nd7dBackend: Nd7Backend {
     }
 
     public func moveFocus(_ direction: FocusDirection, in window: WindowID) {
-        guard let place = place(ofWindow: window) else { return }
+        guard !Self.isPendingID(window.rawValue),
+              let place = place(ofWindow: window)
+        else { return }
         let sessionID = sessions[place.session].id
+        guard !Self.isPendingID(sessionID.rawValue) else { return }
         struct Params: Encodable {
             let session: String
             let window: String
@@ -1427,9 +1431,12 @@ public final class Nd7dBackend: Nd7Backend {
     public func moveWindow(
         _ window: WindowID, toSession targetSession: SessionID, atIndex index: Int?
     ) {
-        guard let srcPlace = place(ofWindow: window),
+        guard !Self.isPendingID(window.rawValue),
+              !Self.isPendingID(targetSession.rawValue),
+              let srcPlace = place(ofWindow: window),
               let dstSessionIdx = sessions.firstIndex(where: { $0.id == targetSession })
         else { return }
+        guard !Self.isPendingID(sessions[srcPlace.session].id.rawValue) else { return }
         let targetHost = hostForSession(targetSession)
         // Cross-host window moves are not supported across separate daemons.
         guard targetHost == sessions[srcPlace.session].host else { return }
@@ -1649,7 +1656,7 @@ public final class Nd7dBackend: Nd7Backend {
                             var resetSnapshot = Self.resyncResetPrefix
                             resetSnapshot.append(data)
                             self.emit(resetSnapshot, from: block)
-                        } else {
+                        } else if !data.isEmpty {
                             self.emit(data, from: block)
                         }
                     case .output(let data):
@@ -1702,14 +1709,13 @@ public final class Nd7dBackend: Nd7Backend {
                                 stream.close()
                                 return
                             }
-                            guard self.dataAttachGeneration[block] == token,
-                                  self.isRemoteHostActive(targetHost, generation: hostGen)
-                            else {
+                            guard self.dataAttachGeneration[block] == token else {
                                 stream.close()
                                 return
                             }
                             self.connectingDataStreams.remove(block)
-                            guard !self.disconnected,
+                            guard self.isRemoteHostActive(targetHost, generation: hostGen),
+                                  !self.disconnected,
                                   !stream.hasEnded,
                                   self.dataStreams[block] == nil,
                                   self.listeners.contains(where: { $0.block == block })
@@ -1726,11 +1732,13 @@ public final class Nd7dBackend: Nd7Backend {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self,
-                                  self.dataAttachGeneration[block] == token,
-                                  self.isRemoteHostActive(targetHost, generation: hostGen)
+                                  self.dataAttachGeneration[block] == token
                             else { return }
                             self.connectingDataStreams.remove(block)
                             self.pendingDataInput.removeValue(forKey: block)
+                            guard self.isRemoteHostActive(targetHost, generation: hostGen) else {
+                                return
+                            }
                             self.scheduleDataStreamReconnect(for: block)
                         }
                     }
@@ -2004,9 +2012,13 @@ public final class Nd7dBackend: Nd7Backend {
                         .flatMap(\.layout.leaves)
                 )
                 if let existing = sessions.first(where: { $0.id == sid }) {
+                    for win in existing.windows {
+                        windowLabels.removeValue(forKey: win.id)
+                    }
                     for bid in existing.windows.flatMap(\.layout.leaves)
                     where !otherLiveBlocks.contains(bid) {
                         closeDataStream(for: bid)
+                        blockLinkStatus.removeValue(forKey: bid)
                     }
                 }
                 sessions.removeAll { $0.id == sid }
@@ -2155,18 +2167,40 @@ public final class Nd7dBackend: Nd7Backend {
     }
 
     private func syncRemoteHostSubscriptions(_ hosts: [RemoteHostInfo]) {
+        let hostStateByName = Dictionary(uniqueKeysWithValues: hosts.map { ($0.name, $0.state) })
         let connectedNames = Set(hosts.filter { $0.state == .connected }.map(\.name))
 
-        // Stop event streams for hosts that disconnected.
+        // Stop event streams for hosts that are not connected.
         for (name, stream) in remoteEventStreams where !connectedNames.contains(name) {
             stream.stop()
             remoteEventStreams.removeValue(forKey: name)
+        }
+
+        // Tear down ghost remote sessions when a host was externally
+        // disconnected or removed (keeping `.reconnecting`/`.connecting` intact).
+        let sessionHosts = Set(sessions.compactMap(\.host))
+        for hostName in sessionHosts {
+            let state = hostStateByName[hostName]
+            if state == nil || state == .disconnected {
+                teardownRemoteHost(hostName)
+            }
         }
 
         // Start event streams + load sessions for newly connected remote hosts.
         for name in connectedNames where remoteEventStreams[name] == nil {
             ensureRemoteEventStream(for: name)
             refreshAllSessionsAsync(host: name)
+        }
+
+        // Reattach any active-listener remote blocks that lost their data
+        // stream during a transient blip once the host is `.connected` again.
+        let activeBlocks = Set(listeners.map(\.block))
+        for blockID in activeBlocks
+            where dataStreams[blockID] == nil && !connectingDataStreams.contains(blockID)
+        {
+            if let host = hostForBlock(blockID), connectedNames.contains(host) {
+                ensureDataStream(for: blockID)
+            }
         }
 
         // Clear any stale per-block `reconnecting` chip once the host is connected
@@ -2825,6 +2859,12 @@ public final class Nd7dBackend: Nd7Backend {
                         }
                         return mapped
                     }
+                    let previousBlocksForScope = Set(
+                        self.sessions
+                            .filter { $0.host == host }
+                            .flatMap(\.windows)
+                            .flatMap(\.layout.leaves)
+                    )
                     if host == nil {
                         let remotes = self.sessions.filter { $0.host != nil }
                         self.sessions = refreshed + remotes
@@ -2856,6 +2896,15 @@ public final class Nd7dBackend: Nd7Backend {
                             $0.host == host && stillPendingIDs.contains($0.id)
                         }
                         self.sessions = others + refreshed + pendingForHost
+                    }
+                    let currentLiveBlocks = Set(
+                        self.sessions
+                            .flatMap(\.windows)
+                            .flatMap(\.layout.leaves)
+                    )
+                    for goneBlock in previousBlocksForScope.subtracting(currentLiveBlocks) {
+                        self.closeDataStream(for: goneBlock)
+                        self.blockLinkStatus.removeValue(forKey: goneBlock)
                     }
                 }
             }

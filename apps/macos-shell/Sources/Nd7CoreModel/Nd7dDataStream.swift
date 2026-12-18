@@ -36,13 +36,17 @@ public final class DataStreamEventCoalescer: @unchecked Sendable {
     /// when the tail entry has headroom under `maxCoalescedBytes`.
     public func enqueue(_ event: Event) {
         let shouldSchedule: Bool = lock.withLock {
-            if case .output(let chunk) = event,
-               !pending.isEmpty,
-               case .output(var existing) = pending[pending.count - 1],
-               existing.count + chunk.count <= maxCoalescedBytes
-            {
-                existing.append(chunk)
-                pending[pending.count - 1] = .output(existing)
+            if case .output(let chunk) = event, !pending.isEmpty {
+                // Pop the tail element out of `pending` before mutating so `Data`
+                // stays uniquely referenced (refcount == 1) and avoids O(N^2) COW copies.
+                switch pending.removeLast() {
+                case .output(var existing) where existing.count + chunk.count <= maxCoalescedBytes:
+                    existing.append(chunk)
+                    pending.append(.output(existing))
+                case let previous:
+                    pending.append(previous)
+                    pending.append(event)
+                }
             } else {
                 pending.append(event)
             }
@@ -234,14 +238,17 @@ public final class Nd7dDataStream: @unchecked Sendable {
         let fdBox = sharedFD
         let thread = Thread { [weak self] in
             defer { fdBox.release() }
-            while let self, !fdBox.isClosed {
+            while !fdBox.isClosed {
                 do {
+                    // Never hold a strong reference to `self` across the blocking read
+                    // so releasing the stream can run `deinit` and shut down the socket.
                     let (frameType, payload) = try Nd7dWire.readDataFrame(fd: handle)
+                    guard let self else { break }
                     switch frameType {
                     case .vtSnapshot:
-                        if !payload.isEmpty {
-                            self.onSnapshot(payload)
-                        }
+                        // Always deliver snapshots (including empty ones) so reattach/respawn
+                        // handlers still emit `\x1bc\x1b[3J` and clear stale terminal state.
+                        self.onSnapshot(payload)
                     case .ptyOutput:
                         if !payload.isEmpty {
                             self.onOutput(payload)
@@ -256,6 +263,7 @@ public final class Nd7dDataStream: @unchecked Sendable {
                         break
                     }
                 } catch {
+                    guard let self else { break }
                     self.stateLock.withLock { self.ended = true }
                     if !fdBox.isClosed {
                         self.onClose?()
