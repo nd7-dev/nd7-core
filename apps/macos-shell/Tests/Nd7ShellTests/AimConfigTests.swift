@@ -803,23 +803,4 @@ struct AimConfigTests {
         #expect(!updated.contains("settings ="))
         #expect(updated.contains("open_config = \"cmd+shift+,\""))
     }
-
-    @Test func sandboxPromptOnUnsandboxedAgentDefaultsTrueAndRoundTripsThroughTOML() {
-        #expect(AimConfig.Sandbox().promptOnUnsandboxedAgent == true)
-
-        let parsedFalse = AimConfig.parse("""
-        [sandbox]
-        prompt_on_unsandboxed_agent = false
-        """)
-        #expect(parsedFalse.succeeded)
-        #expect(parsedFalse.warnings.isEmpty)
-        #expect(parsedFalse.config.sandbox.promptOnUnsandboxedAgent == false)
-
-        var cfg = parsedFalse.config
-        cfg.sandbox.promptOnUnsandboxedAgent = true
-        let updated = AimConfig.updatingTOML("[sandbox]\nprompt_on_unsandboxed_agent = false\n", with: cfg)
-        let reparsed = AimConfig.parse(updated)
-        #expect(reparsed.succeeded)
-        #expect(reparsed.config.sandbox.promptOnUnsandboxedAgent == true)
-    }
 }

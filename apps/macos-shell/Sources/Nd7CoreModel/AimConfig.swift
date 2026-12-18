@@ -550,7 +550,6 @@ public struct AimConfig: Equatable, Sendable {
         public var sandboxShells: Bool
         public var sandboxAgents: Bool
         public var badgeMode: BadgeMode
-        public var promptOnUnsandboxedAgent: Bool
         public var agents: [String: Bool]
         public var policy: Policy
         public var workspaces: [String: Bool]
@@ -560,7 +559,6 @@ public struct AimConfig: Equatable, Sendable {
             sandboxShells: Bool = false,
             sandboxAgents: Bool = false,
             badgeMode: BadgeMode = .sandboxedOnly,
-            promptOnUnsandboxedAgent: Bool = true,
             agents: [String: Bool] = [
                 "antigravity": false,
                 "claude": false,
@@ -575,7 +573,6 @@ public struct AimConfig: Equatable, Sendable {
             self.sandboxShells = sandboxShells
             self.sandboxAgents = sandboxAgents
             self.badgeMode = badgeMode
-            self.promptOnUnsandboxedAgent = promptOnUnsandboxedAgent
             self.agents = agents
             self.policy = policy
             self.workspaces = workspaces
@@ -1071,11 +1068,6 @@ extension AimConfig {
             ("sandbox", "sandbox_agents", config.sandbox.sandboxAgents ? "true" : "false"),
             ("sandbox", "badge_mode", formatTOMLString(config.sandbox.badgeMode.rawValue)),
             (
-                "sandbox",
-                "prompt_on_unsandboxed_agent",
-                config.sandbox.promptOnUnsandboxedAgent ? "true" : "false"
-            ),
-            (
                 "sandbox.policy",
                 "allow_write_paths",
                 formatTOMLStringArray(config.sandbox.policy.allowWritePaths)
@@ -1544,7 +1536,6 @@ extension AimConfig {
     sandbox_shells = false
     sandbox_agents = false
     badge_mode = "sandboxed_only"   # "always" | "sandboxed_only" | "never"
-    prompt_on_unsandboxed_agent = true
 
     [sandbox.agents]
     antigravity = false
@@ -2059,9 +2050,6 @@ extension AimConfig {
                 } else {
                     warnings.append("aim config: sandbox.badge_mode must be 'always', 'sandboxed_only', or 'never'")
                 }
-            case "prompt_on_unsandboxed_agent":
-                if let b = value.boolValue { sandbox.promptOnUnsandboxedAgent = b }
-                else { warnings.append("aim config: sandbox.prompt_on_unsandboxed_agent must be a boolean") }
             case "agents":
                 guard let sub = value.tableValue else {
                     warnings.append("aim config: expected table for '[sandbox.agents]'")
