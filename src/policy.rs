@@ -357,6 +357,34 @@ pub fn render_block_profile_with_overrides(
             "(deny {WRITE_OPS} (regex #\"/Library/Keychains/login\\.keychain-db(\\.sb-[^/]*)?$\"))\n"
         ));
     }
+    if !overrides.allow_ssh_agent {
+        out.push_str(
+            "(deny network-outbound (regex #\"^(/private)?/(tmp|var/run)/com\\.apple\\.launchd\\.[^/]+/Listeners$\"))\n",
+        );
+        if let Some(home_dir) = nd7_dir.parent() {
+            out.push_str(&format!(
+                "(deny network-outbound (subpath {ssh_agent}) (literal {onepassword}))\n",
+                ssh_agent = sbpl_string(&home_dir.join(".ssh/agent")),
+                onepassword = sbpl_string(&home_dir.join(".1password/agent.sock")),
+            ));
+        }
+        if let Some(active_sock) = std::env::var_os("SSH_AUTH_SOCK")
+            && !active_sock.is_empty()
+        {
+            let sock_path = PathBuf::from(active_sock);
+            let canon = canonical_or_join(&sock_path);
+            out.push_str(&format!(
+                "(deny network-outbound (literal {}))\n",
+                sbpl_string(&canon)
+            ));
+            if canon != sock_path {
+                out.push_str(&format!(
+                    "(deny network-outbound (literal {}))\n",
+                    sbpl_string(&sock_path)
+                ));
+            }
+        }
+    }
     for denied in &overrides.deny_write_paths {
         let canon = canonical_or_join(denied);
         out.push_str(&format!(
@@ -1087,6 +1115,9 @@ mod tests {
         );
         assert!(profile.contains("(deny network-outbound (remote ip))"));
         assert!(profile.contains("Library/Keychains"));
+        assert!(profile.contains("com\\.apple\\.launchd\\.[^/]+/Listeners"));
+        assert!(profile.contains("/Users/tester/.ssh/agent"));
+        assert!(profile.contains("/Users/tester/.1password/agent.sock"));
         assert!(profile.contains("/Users/tester/.aws"));
         assert!(profile.contains("/Users/tester/.local/state/nd7"));
         assert!(profile.contains("/Users/tester/.config/aim"));
