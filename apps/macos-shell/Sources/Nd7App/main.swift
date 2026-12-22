@@ -70,6 +70,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var updater: AimUpdater?
     private var backend: (any Nd7Backend)?
     private var daemonBackend: Nd7dBackend?
+    private var daemonRunDir: URL?
+    private var localFallbackReason: String?
+    private var isSwappingBackend = false
+    private var isAutoProbingDaemon = false
     private var controller: MainWindowController?
     private var fallbackSettingsController: SettingsWindowController?
     private var fallbackOnboardingController: OnboardingWindowController?
@@ -118,6 +122,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         openMainWindow(presentOnboardingIfNeeded: true)
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard benchMode == nil,
+              localFallbackReason != nil,
+              !isSwappingBackend,
+              !isAutoProbingDaemon,
+              let runDir = daemonRunDir,
+              let local = backend as? LocalNd7Backend,
+              local.isUntouchedInitialSession
+        else { return }
+
+        isAutoProbingDaemon = true
+        let sockPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+        Task { @MainActor [weak self] in
+            let reachable = await Task.detached(priority: .utility) {
+                Nd7dLocator.probeVersion(socketPath: sockPath) != nil
+            }.value
+            guard let self else { return }
+            defer { self.isAutoProbingDaemon = false }
+            guard reachable,
+                  self.localFallbackReason != nil,
+                  !self.isSwappingBackend,
+                  let currentLocal = self.backend as? LocalNd7Backend,
+                  currentLocal.isUntouchedInitialSession
+            else { return }
+            _ = await self.reconnectToDaemon()
+        }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard benchMode == nil else { return true }
         if !flag || controller == nil {
@@ -140,12 +172,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // Disconnect cleanly from aimd WITHOUT killing the daemon or its panes.
         daemonBackend?.disconnect()
         daemonBackend = nil
+        (backend as? LocalNd7Backend)?.stopAll()
         backend = nil
         settings?.stopWatchingConfig()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        settings?.quitOnLastWindowClose ?? true
+        if isSwappingBackend { return false }
+        return settings?.quitOnLastWindowClose ?? true
     }
 
     // MARK: - App-level menu forwarding
@@ -270,7 +304,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
-    private func openMainWindow(presentOnboardingIfNeeded: Bool) {
+    private func openMainWindow(
+        presentOnboardingIfNeeded: Bool,
+        preferredFrame: NSRect? = nil
+    ) {
         guard let settings, let backend, let updater else { return }
 
         if let existing = controller {
@@ -301,16 +338,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             suppressFeedAnswerback: backend is Nd7dBackend
         )
 
+        let reconnectHandler: (@MainActor () async -> String?)?
+        if localFallbackReason != nil {
+            reconnectHandler = { [weak self] in
+                guard let self else { return "Application is closing" }
+                return await self.reconnectToDaemon()
+            }
+        } else {
+            reconnectHandler = nil
+        }
+
         let controller = MainWindowController(
             backend: backend,
             showing: initialWindowID,
             factory: factory,
             settings: settings,
-            updater: updater
+            updater: updater,
+            daemonFallbackReason: localFallbackReason,
+            onReconnectDaemon: reconnectHandler
         )
         self.controller = controller
         if let window = controller.window {
             window.setFrameAutosaveName("AimMainWindow")
+            if let preferredFrame {
+                window.setFrame(preferredFrame, display: true)
+            }
             NotificationCenter.default.removeObserver(
                 self,
                 name: NSWindow.willCloseNotification,
@@ -337,6 +389,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func reconnectToDaemon() async -> String? {
+        guard !isSwappingBackend else { return "Reconnect already in progress" }
+        guard let settings, let runDir = daemonRunDir else {
+            return "aimd is disabled in --local mode"
+        }
+
+        let autostartError: String? = await Task.detached(priority: .userInitiated) {
+            do {
+                _ = try Nd7dLocator.ensureDaemonRunning(runDir: runDir)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }.value
+        if let autostartError {
+            localFallbackReason = autostartError
+            return autostartError
+        }
+
+        do {
+            let daemon = try Nd7dBackend(
+                runDir: runDir,
+                shellPath: settings.config.terminal.shell,
+                autostart: false
+            )
+            daemon.closeOnCleanExit = settings.closeOnCleanExit
+            daemon.sandboxConfig = settings.sandboxConfig
+
+            let savedFrame = controller?.window?.frame
+            let previousLocal = backend as? LocalNd7Backend
+            let previousController = controller
+
+            isSwappingBackend = true
+            defer { isSwappingBackend = false }
+
+            self.daemonBackend = daemon
+            self.backend = daemon
+            self.localFallbackReason = nil
+            self.controller = nil
+
+            previousController?.close()
+            previousLocal?.stopAll()
+
+            openMainWindow(presentOnboardingIfNeeded: false, preferredFrame: savedFrame)
+            AimMenuBarLauncher.reconcile(enabled: settings.showMenuBarIcon, runDir: runDir)
+            return nil
+        } catch {
+            let message = error.localizedDescription
+            localFallbackReason = message
+            return message
+        }
+    }
+
     @objc private func handleMainWindowWillClose(_ notification: Notification) {
         guard let closedWindow = notification.object as? NSWindow else { return }
         if controller?.window === closedWindow {
@@ -353,6 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let forceLocal = arguments.contains("--local") || arguments.contains("--seed-demo")
         if !forceLocal {
             let runDir = Nd7dLocator.resolveRunDir(arguments: arguments)
+            self.daemonRunDir = runDir
             do {
                 let daemon = try Nd7dBackend(
                     runDir: runDir,
@@ -362,13 +468,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 daemon.closeOnCleanExit = settings.closeOnCleanExit
                 daemon.sandboxConfig = settings.sandboxConfig
                 self.daemonBackend = daemon
+                self.localFallbackReason = nil
                 return daemon
             } catch {
+                self.localFallbackReason = error.localizedDescription
                 fputs(
                     "aim: could not connect to aimd (\(error.localizedDescription)); falling back to --local\n",
                     stderr
                 )
             }
+        } else {
+            self.daemonRunDir = nil
+            self.localFallbackReason = nil
         }
 
         let local = LocalNd7Backend(shellPath: settings.config.terminal.shell)
