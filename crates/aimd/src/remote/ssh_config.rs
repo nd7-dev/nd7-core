@@ -12,7 +12,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -21,6 +24,92 @@ use tokio::io::AsyncReadExt;
 
 const SSH_G_TIMEOUT: Duration = Duration::from_secs(3);
 const SSH_G_MAX_STDOUT_BYTES: usize = 64 * 1024;
+
+/// Preferred hybrid post-quantum SSH key exchange algorithms in priority order.
+/// Stock macOS `/etc/ssh/crypto.conf` puts classical `ecdh-sha2-nistp256` first;
+/// prepending supported PQ algorithms via OpenSSH's `^` prefix ensures PQ kex
+/// is negotiated whenever the remote supports it while preserving all classical
+/// fallbacks.
+const PREFERRED_PQ_SSH_KEX: &[&str] = &[
+    "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+];
+
+/// Pure parser for `ssh -Q kex` output returning an OpenSSH `-o` option
+/// (`KexAlgorithms=^...`) that prepends locally supported PQ key exchanges.
+/// Returns `None` if local `ssh` advertises no supported PQ kex algorithm.
+pub fn select_pq_kex_override(ssh_q_kex_stdout: &str) -> Option<String> {
+    let supported: BTreeSet<&str> = ssh_q_kex_stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let chosen: Vec<&str> = PREFERRED_PQ_SSH_KEX
+        .iter()
+        .copied()
+        .filter(|alg| supported.contains(alg))
+        .collect();
+    if chosen.is_empty() {
+        None
+    } else {
+        Some(format!("KexAlgorithms=^{}", chosen.join(",")))
+    }
+}
+
+/// Probes local `ssh -Q kex` once per process and returns an optional OpenSSH
+/// `-o` argument (`KexAlgorithms=^...`) that prefers hybrid PQ key exchanges
+/// without removing any classical fallback algorithms.
+pub fn preferred_pq_ssh_kex_option() -> Option<&'static str> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut child = Command::new("ssh")
+                .args(["-Q", "kex"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout_pipe = child.stdout.take();
+            let reader_handle = stdout_pipe.map(|pipe| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = pipe
+                        .take(SSH_G_MAX_STDOUT_BYTES as u64)
+                        .read_to_end(&mut buf);
+                    buf
+                })
+            });
+            let deadline = Instant::now() + SSH_G_TIMEOUT;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                }
+            }?;
+            if !status.success() {
+                return None;
+            }
+            let bytes = reader_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            select_pq_kex_override(&String::from_utf8_lossy(&bytes))
+        })
+        .as_deref()
+}
 
 /// Persisted remote host entry in `~/.config/aim/hosts.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -865,5 +954,32 @@ tags = ["gpu", "prod"]
             );
         }
         assert!(validate_quic_host(&"a".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn select_pq_kex_override_preserves_priority_and_handles_legacy_openssh() {
+        let modern = "\
+curve25519-sha256
+sntrup761x25519-sha512@openssh.com
+ecdh-sha2-nistp256
+mlkem768x25519-sha256
+sntrup761x25519-sha512
+";
+        assert_eq!(
+            select_pq_kex_override(modern).as_deref(),
+            Some(
+                "KexAlgorithms=^mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com"
+            )
+        );
+
+        let openshh_9 = "curve25519-sha256\nsntrup761x25519-sha512@openssh.com\n";
+        assert_eq!(
+            select_pq_kex_override(openshh_9).as_deref(),
+            Some("KexAlgorithms=^sntrup761x25519-sha512@openssh.com")
+        );
+
+        let legacy = "curve25519-sha256\necdh-sha2-nistp256\n";
+        assert_eq!(select_pq_kex_override(legacy), None);
+        assert_eq!(select_pq_kex_override(""), None);
     }
 }
