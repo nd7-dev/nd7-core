@@ -685,6 +685,141 @@ struct Nd7dWireTests {
         #expect(backend.sessions.isEmpty)
     }
 
+    @Test @MainActor func concurrentRemoteWindowCreationsDoNotStealSiblingPlaceholders() async throws {
+        let runDir = URL(
+            fileURLWithPath: "/tmp/nd7-ph-\(String(UUID().uuidString.prefix(8)).lowercased())",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+        let sockPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+        unlink(sockPath)
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+        }
+        _ = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        _ = Darwin.listen(listenFD, 16)
+
+        let releaseRPC1 = DispatchSemaphore(value: 0)
+        let releaseRPC2 = DispatchSemaphore(value: 0)
+        let keepOpen = DispatchSemaphore(value: 0)
+
+        Thread {
+            while true {
+                let conn = Darwin.accept(listenFD, nil, nil)
+                if conn < 0 { break }
+                Thread.detachNewThread {
+                    while let reqData = try? Nd7dWire.readControlFrame(fd: conn) {
+                        guard let obj = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any],
+                              let id = obj["id"] as? Int,
+                              let method = obj["method"] as? String
+                        else { break }
+                        let reply: String
+                        switch method {
+                        case "server.version":
+                            reply = #"{"id":\#(id),"result":{"version":"0.1.0-mock","protocol_version":1,"pid":4242}}"#
+                        case "session.attach":
+                            reply = #"{"id":\#(id),"result":{"subscribed":true,"current_seq":1}}"#
+                            try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+                            _ = keepOpen.wait(timeout: .now() + 5)
+                            Darwin.close(conn)
+                            return
+                        case "session.list":
+                            if (obj["host"] as? String) == "gpu1" {
+                                reply = #"{"id":\#(id),"result":{"sessions":[{"id":"session:remote-1","label":"Remote","window_count":1,"block_count":1,"revision":1}]}}"#
+                            } else {
+                                reply = #"{"id":\#(id),"result":{"sessions":[]}}"#
+                            }
+                        case "session.view":
+                            reply = #"{"id":\#(id),"result":{"id":"session:remote-1","label":"Remote","revision":1,"active_window":"window:w0","windows":[{"id":"window:w0","label":"Initial","index":0,"focused_block":"block:b0","layout":{"kind":"leaf","block":"block:b0"},"blocks":[{"id":"block:b0","label":"Initial","cwd":"/tmp","argv":["/bin/sh"],"pid":1,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}"#
+                        case "permission.list":
+                            reply = #"{"id":\#(id),"result":{"requests":[]}}"#
+                        case "host.list":
+                            reply = #"{"id":\#(id),"result":{"hosts":[{"name":"gpu1","ssh_target":"gpu1","state":"connected","transport":"ssh"}]}}"#
+                        case "session.new_window":
+                            let reqLabel = (obj["params"] as? [String: Any])?["label"] as? String
+                            if reqLabel == "First" {
+                                _ = releaseRPC1.wait(timeout: .now() + 5)
+                                reply = #"{"id":\#(id),"result":{"window_id":"window:real-1","block_id":"block:real-1","session":{"id":"session:remote-1","label":"Remote","revision":2,"active_window":"window:real-1","windows":[{"id":"window:w0","label":"Initial","index":0,"focused_block":"block:b0","layout":{"kind":"leaf","block":"block:b0"},"blocks":[{"id":"block:b0","label":"Initial","cwd":"/tmp","argv":["/bin/sh"],"pid":1,"alive":true,"sandboxed":false,"cols":80,"rows":24}]},{"id":"window:real-1","label":"First","index":1,"focused_block":"block:real-1","layout":{"kind":"leaf","block":"block:real-1"},"blocks":[{"id":"block:real-1","label":"First","cwd":"/tmp","argv":["/bin/sh"],"pid":2,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}}"#
+                            } else {
+                                _ = releaseRPC2.wait(timeout: .now() + 5)
+                                reply = #"{"id":\#(id),"result":{"window_id":"window:real-2","block_id":"block:real-2","session":{"id":"session:remote-1","label":"Remote","revision":3,"active_window":"window:real-2","windows":[{"id":"window:w0","label":"Initial","index":0,"focused_block":"block:b0","layout":{"kind":"leaf","block":"block:b0"},"blocks":[{"id":"block:b0","label":"Initial","cwd":"/tmp","argv":["/bin/sh"],"pid":1,"alive":true,"sandboxed":false,"cols":80,"rows":24}]},{"id":"window:real-1","label":"First","index":1,"focused_block":"block:real-1","layout":{"kind":"leaf","block":"block:real-1"},"blocks":[{"id":"block:real-1","label":"First","cwd":"/tmp","argv":["/bin/sh"],"pid":2,"alive":true,"sandboxed":false,"cols":80,"rows":24}]},{"id":"window:real-2","label":"Second","index":2,"focused_block":"block:real-2","layout":{"kind":"leaf","block":"block:real-2"},"blocks":[{"id":"block:real-2","label":"Second","cwd":"/tmp","argv":["/bin/sh"],"pid":3,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}}"#
+                            }
+                        default:
+                            reply = #"{"id":\#(id),"result":{}}"#
+                        }
+                        try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+                    }
+                    Darwin.close(conn)
+                }
+            }
+        }.start()
+        defer {
+            releaseRPC1.signal()
+            releaseRPC2.signal()
+            keepOpen.signal()
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+        }
+
+        let backend = try Nd7dBackend(
+            runDir: runDir,
+            shellPath: "/bin/sh",
+            autostart: false,
+            hostsConfigURL: runDir.appendingPathComponent("hosts.toml")
+        )
+        defer { backend.disconnect() }
+
+        let sessionID = SessionID(rawValue: "session:remote-1")
+        let initDeadline = Date().addingTimeInterval(3.0)
+        while !backend.sessions.contains(where: { $0.id == sessionID }) && Date() < initDeadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        try #require(backend.sessions.contains(where: { $0.id == sessionID }))
+
+        let ph1 = try #require(backend.newWindow(in: sessionID, label: "First", workingDirectory: "/tmp", program: .shell))
+        let ph2 = try #require(backend.newWindow(in: sessionID, label: "Second", workingDirectory: "/tmp", program: .shell))
+        #expect(backend.sessions[0].windows.count == 3)
+
+        // Complete RPC 1 while RPC 2 is still in flight: placeholder 2 must remain preserved!
+        releaseRPC1.signal()
+        let deadline1 = Date().addingTimeInterval(3.0)
+        while !backend.sessions[0].windows.contains(where: { $0.id == WindowID(rawValue: "window:real-1") })
+            && Date() < deadline1
+        {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(backend.sessions[0].windows.contains(where: { $0.id == WindowID(rawValue: "window:real-1") }))
+        #expect(backend.sessions[0].windows.contains(where: { $0.id == ph2 }))
+        #expect(backend.sessions[0].windows.first(where: { $0.id == WindowID(rawValue: "window:real-1") })?.label == "First")
+        #expect(backend.consumeReplacedWindowID(for: ph1) == WindowID(rawValue: "window:real-1"))
+        #expect(backend.consumeReplacedWindowID(for: ph2) == nil)
+
+        // Complete RPC 2: placeholder 2 hands off cleanly to window:real-2.
+        releaseRPC2.signal()
+        let deadline2 = Date().addingTimeInterval(3.0)
+        while !backend.sessions[0].windows.contains(where: { $0.id == WindowID(rawValue: "window:real-2") })
+            && Date() < deadline2
+        {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(backend.consumeReplacedWindowID(for: ph2) == WindowID(rawValue: "window:real-2"))
+        #expect(backend.sessions[0].windows.map(\.id) == [
+            WindowID(rawValue: "window:w0"),
+            WindowID(rawValue: "window:real-1"),
+            WindowID(rawValue: "window:real-2"),
+        ])
+    }
+
     @Test func controlClientTransparentlyReconnectsAfterSocketDrop() throws {
         // Spin up a minimal local Unix domain socket server that closes the
         // first client connection immediately (simulating a dropped socket) and

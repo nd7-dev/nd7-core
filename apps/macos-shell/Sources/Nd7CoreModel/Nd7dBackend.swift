@@ -566,9 +566,11 @@ public final class Nd7dBackend: Nd7Backend {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self, self.isRemoteHostActive(host, generation: hostGen) else { return }
+                            let realSessionID = SessionID(rawValue: res.session.id)
                             let wasPending = self.pendingRemoteSessions.removeValue(
                                 forKey: placeholderSessionID
                             ) != nil
+                            self.recordConfirmedRemoteSessionID(realSessionID, host: host)
                             self.sessions.removeAll { $0.id == placeholderSessionID }
                             if wasPending, let firstWin = res.session.windows.first {
                                 self.replacedWindowIDs[placeholderWindowID] = WindowID(rawValue: firstWin.id)
@@ -700,6 +702,7 @@ public final class Nd7dBackend: Nd7Backend {
                             if self.pendingWindows.removeValue(forKey: placeholderWinID) != nil {
                                 self.replacedWindowIDs[placeholderWinID] = realWinID
                             }
+                            self.recordConfirmedRemoteWindowID(realWinID, in: session)
                             if let explicitLabel {
                                 self.windowLabels[realWinID] = explicitLabel
                             }
@@ -820,7 +823,13 @@ public final class Nd7dBackend: Nd7Backend {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self, self.isRemoteHostActive(targetHost, generation: hostGen) else { return }
+                            let realBlockID = BlockID(rawValue: res.blockId)
                             self.pendingSplits.removeValue(forKey: placeholderBlkID)
+                            self.recordConfirmedRemoteSplitBlockID(
+                                realBlockID,
+                                in: sessionID,
+                                window: windowID
+                            )
                             self.upsertSessionView(res.session, host: targetHost)
                         }
                     }
@@ -3072,6 +3081,7 @@ public final class Nd7dBackend: Nd7Backend {
                })
             {
                 pendingRemoteSessions.removeValue(forKey: match.key)
+                recordConfirmedRemoteSessionID(sid, host: host)
                 if let firstWin = mapped.windows.first {
                     replacedWindowIDs[match.value.placeholderWindowID] = firstWin.id
                 }
@@ -3081,6 +3091,31 @@ public final class Nd7dBackend: Nd7Backend {
                 }
             }
             sessions.append(mapped)
+        }
+    }
+
+    internal func recordConfirmedRemoteSessionID(_ sessionID: SessionID, host: String) {
+        for key in Array(pendingRemoteSessions.keys) where pendingRemoteSessions[key]?.host == host {
+            pendingRemoteSessions[key]?.existingSessionIDs.insert(sessionID)
+        }
+    }
+
+    internal func recordConfirmedRemoteWindowID(_ windowID: WindowID, in sessionID: SessionID) {
+        for key in Array(pendingWindows.keys) where pendingWindows[key]?.sessionID == sessionID {
+            pendingWindows[key]?.existingWindowIDs.insert(windowID)
+        }
+    }
+
+    internal func recordConfirmedRemoteSplitBlockID(
+        _ blockID: BlockID,
+        in sessionID: SessionID,
+        window windowID: WindowID
+    ) {
+        for key in Array(pendingSplits.keys)
+            where pendingSplits[key]?.sessionID == sessionID
+                && pendingSplits[key]?.windowID == windowID
+        {
+            pendingSplits[key]?.existingBlockIDs.insert(blockID)
         }
     }
 
@@ -3104,6 +3139,11 @@ public final class Nd7dBackend: Nd7Backend {
             }) {
                 claimedArrivedBlockIDs.insert(arrivedBlockID)
                 pendingSplits.removeValue(forKey: placeholderBlkID)
+                recordConfirmedRemoteSplitBlockID(
+                    arrivedBlockID,
+                    in: sid,
+                    window: pending.windowID
+                )
             } else if mapped.windows[winIdx].blocks[placeholderBlkID] == nil {
                 mapped.windows[winIdx].blocks[placeholderBlkID] = pending.block
                 mapped.windows[winIdx].layout = mapped.windows[winIdx].layout.splitting(
@@ -3127,6 +3167,7 @@ public final class Nd7dBackend: Nd7Backend {
                 let realWinID = mapped.windows[arrivedIdx].id
                 claimedArrivedWindowIDs.insert(realWinID)
                 pendingWindows.removeValue(forKey: placeholderWinID)
+                recordConfirmedRemoteWindowID(realWinID, in: sid)
                 replacedWindowIDs[placeholderWinID] = realWinID
                 if let explicitLabel = pendingWin.explicitLabel {
                     windowLabels[realWinID] = explicitLabel
