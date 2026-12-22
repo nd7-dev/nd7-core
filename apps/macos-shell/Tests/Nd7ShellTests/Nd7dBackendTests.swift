@@ -286,8 +286,32 @@ struct Nd7dWireTests {
             last exit code = 0
         }
         """
+        let pendingSpawnWithNestedPid = """
+        gui/501/dev.nd7.aimd.1234 = {
+            active count = 0
+            state = spawn scheduled
+            endpoints = {
+                0x1234 = {
+                    pid = 999
+                }
+            }
+        }
+        """
+        let notRunningWithNestedPid = """
+        gui/501/dev.nd7.aimd.1234 = {
+            active count = 0
+            endpoints = {
+                0x1234 = {
+                    pid = 999
+                }
+            }
+            state = not running
+        }
+        """
         #expect(AimMenuBarLauncher.isLaunchctlServiceRunning(runningPrint))
         #expect(!AimMenuBarLauncher.isLaunchctlServiceRunning(exitedPrint))
+        #expect(!AimMenuBarLauncher.isLaunchctlServiceRunning(pendingSpawnWithNestedPid))
+        #expect(!AimMenuBarLauncher.isLaunchctlServiceRunning(notRunningWithNestedPid))
         #expect(!AimMenuBarLauncher.isLaunchctlServiceRunning(""))
     }
 

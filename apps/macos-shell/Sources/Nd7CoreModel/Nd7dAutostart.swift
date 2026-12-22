@@ -370,20 +370,35 @@ public enum Nd7dLocator {
 
     /// Parses `launchctl print gui/<uid>/<label>` output to determine whether a
     /// service currently has an active running process.
+    ///
+    /// Only inspects top-level job properties (brace depth 1) so nested blocks
+    /// with unrelated `pid = ...` fields cannot false-positive, and treats an
+    /// explicit non-running `state` (e.g. `not running`, `spawn scheduled`) as
+    /// authoritative.
     public static func isLaunchctlServiceRunning(_ printOutput: String) -> Bool {
+        var depth = 0
+        var sawTopLevelPID = false
         for rawLine in printOutput.split(whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let opens = trimmed.filter { $0 == "{" }.count
+            let closes = trimmed.filter { $0 == "}" }.count
+            let effectiveDepth = depth
+            depth = max(0, depth + opens - closes)
+
+            guard effectiveDepth == 1, opens == 0, closes == 0 else { continue }
             guard let eq = trimmed.firstIndex(of: "=") else { continue }
             let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
-            let value = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces).lowercased()
-            if key == "state", value == "running" {
-                return true
+            let value = trimmed[trimmed.index(after: eq)...]
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            if key == "state" {
+                return value == "running"
             }
             if key == "pid", let pid = Int(value), pid > 0 {
-                return true
+                sawTopLevelPID = true
             }
         }
-        return false
+        return sawTopLevelPID
     }
 
     static func isDaemonLaunchdServiceRunning(runDir: URL) -> Bool {
