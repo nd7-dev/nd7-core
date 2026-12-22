@@ -73,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var daemonRunDir: URL?
     private var localFallbackReason: String?
     private var isSwappingBackend = false
+    private var isReconnectingToDaemon = false
     private var isAutoProbingDaemon = false
     private let menuBarQueue = DispatchQueue(label: "dev.nd7.aim.menubar-reconcile", qos: .utility)
     private var controller: MainWindowController?
@@ -144,10 +145,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard reachable,
                   self.localFallbackReason != nil,
                   !self.isSwappingBackend,
+                  !self.isReconnectingToDaemon,
                   let currentLocal = self.backend as? LocalNd7Backend,
                   currentLocal.isUntouchedInitialSession
             else { return }
-            _ = await self.reconnectToDaemon()
+            _ = await self.reconnectToDaemon(requireUntouchedLocal: true)
         }
     }
 
@@ -390,11 +392,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func reconnectToDaemon() async -> String? {
-        guard !isSwappingBackend else { return "Reconnect already in progress" }
+    private func reconnectToDaemon(requireUntouchedLocal: Bool = false) async -> String? {
+        guard !isSwappingBackend, !isReconnectingToDaemon else {
+            return "Reconnect already in progress"
+        }
+        guard localFallbackReason != nil, daemonBackend == nil else {
+            return nil
+        }
         guard let settings, let runDir = daemonRunDir else {
             return "aimd is disabled in --local mode"
         }
+
+        isReconnectingToDaemon = true
+        defer { isReconnectingToDaemon = false }
 
         let autostartError: String? = await Task.detached(priority: .userInitiated) {
             do {
@@ -407,6 +417,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if let autostartError {
             localFallbackReason = autostartError
             return autostartError
+        }
+
+        // Re-validate state after suspension: another reconnect may have already
+        // swapped backends, or the user may have started typing in the local
+        // fallback shell while an automatic activation probe was in flight.
+        guard localFallbackReason != nil, daemonBackend == nil else {
+            return nil
+        }
+        if requireUntouchedLocal {
+            guard let currentLocal = backend as? LocalNd7Backend,
+                  currentLocal.isUntouchedInitialSession
+            else {
+                return nil
+            }
         }
 
         do {
@@ -425,6 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             isSwappingBackend = true
             defer { isSwappingBackend = false }
 
+            self.daemonBackend?.disconnect()
             self.daemonBackend = daemon
             self.backend = daemon
             self.localFallbackReason = nil
