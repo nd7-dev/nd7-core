@@ -360,6 +360,23 @@ struct Nd7RenderSurfaceTests {
             TerminalPasteResolver.shellEscapePath("/Users/me/Desktop/Screenshot 2026 (1).png")
                 == "/Users/me/Desktop/Screenshot\\ 2026\\ \\(1\\).png"
         )
+        #expect(
+            TerminalPasteResolver.shellEscapePath("/tmp/hello\nworld.txt")
+                == "'/tmp/hello\nworld.txt'"
+        )
+        #expect(
+            TerminalPasteResolver.shellEscapePath("/tmp/hello\rworld.txt")
+                == "'/tmp/hello\rworld.txt'"
+        )
+        #expect(
+            TerminalPasteResolver.shellEscapePath("/tmp/it's\nhere.txt")
+                == "'/tmp/it'\\''s\nhere.txt'"
+        )
+        #expect(
+            TerminalPasteResolver.shellEscapePath("/tmp/a\tb.txt")
+                == "'/tmp/a\tb.txt'"
+        )
+        #expect(TerminalPasteResolver.shellEscapePath("") == "''")
 
         let pb = NSPasteboard.withUniqueName()
         defer { pb.releaseGlobally() }

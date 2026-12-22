@@ -66,13 +66,19 @@ public enum TerminalPasteResolver {
     /// Characters that require backslash-escaping in POSIX/fish shells and
     /// agent file-path parsers (matching Terminal.app, iTerm2, and Ghostty).
     private nonisolated static let escapableScalars: Set<UnicodeScalar> = Set(
-        " \t\n\r\"'\\$`!&*?()[]{};<>|#^".unicodeScalars
+        " \"'\\$`!&*?()[]{};<>|#^".unicodeScalars
     )
 
     /// Escapes spaces and shell metacharacters in a POSIX file path using
-    /// backslashes, leaving clean paths untouched.
+    /// backslashes, leaving clean paths untouched. Paths containing ASCII
+    /// control characters (including `\n`, `\r`, `\t`, or `0x7F`) are wrapped in
+    /// POSIX single quotes so `\` + newline is never interpreted as a shell
+    /// line continuation (matching `Nd7dFileUploader.shellEscapePOSIXPath`).
     public nonisolated static func shellEscapePath(_ path: String) -> String {
         guard !path.isEmpty else { return "''" }
+        if path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
         var out = String()
         out.reserveCapacity(path.count + 8)
         for scalar in path.unicodeScalars {
