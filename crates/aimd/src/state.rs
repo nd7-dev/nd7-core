@@ -6,9 +6,10 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -264,6 +265,7 @@ pub struct ServerState {
     /// Strict lock order: ALWAYS acquire `policy_io_lock` BEFORE `inner` (never `inner -> policy_io_lock`).
     pub(crate) policy_io_lock: Mutex<()>,
     pub(crate) inner: Mutex<InnerState>,
+    token_commit_cv: Condvar,
     next_seq: AtomicU64,
     next_runtime_gen: AtomicU64,
     event_tx: broadcast::Sender<EventFrame>,
@@ -284,6 +286,10 @@ pub(crate) struct InnerState {
     sessions: Vec<SessionEntry>,
     /// Fast token -> (BlockId, ProcessIdentity) lookup for `aimd.sock` authentication.
     tokens: HashMap<String, (BlockId, ProcessIdentity)>,
+    /// Tokens belonging to blocks currently mid-spawn (between `fork/exec` and
+    /// committing `tokens` + `sessions`). Lets `lookup_token` wait briefly
+    /// instead of rejecting a fast-starting child with `invalid ND7_TOKEN`.
+    pending_tokens: HashSet<String>,
     /// Creator lineage (`child -> creator`), retained so transitive creator checks work
     /// even if an intermediate block closes.
     creators: HashMap<BlockId, Option<BlockId>>,
@@ -291,6 +297,41 @@ pub(crate) struct InnerState {
     pub(crate) grants: BTreeMap<(BlockId, BlockId), BTreeSet<Capability>>,
     /// F6 interactive permission requests, TTL/once grants, and approve delegate tokens.
     pub(crate) permissions: PermissionStore,
+}
+
+/// RAII guard tracking a freshly generated block token while its PTY child is
+/// being spawned off-lock so `lookup_token` waits for commit instead of racing.
+struct PendingTokenGuard<'a> {
+    state: &'a ServerState,
+    token: Option<String>,
+}
+
+impl<'a> PendingTokenGuard<'a> {
+    fn register(state: &'a ServerState, token: &str) -> Self {
+        let mut inner = state.inner.lock().expect("state lock poisoned");
+        inner.pending_tokens.insert(token.to_owned());
+        Self {
+            state,
+            token: Some(token.to_owned()),
+        }
+    }
+
+    fn finish_locked(&mut self, inner: &mut InnerState) {
+        if let Some(tok) = self.token.take() {
+            inner.pending_tokens.remove(&tok);
+            self.state.token_commit_cv.notify_all();
+        }
+    }
+}
+
+impl Drop for PendingTokenGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tok) = self.token.take() {
+            let mut inner = self.state.inner.lock().expect("state lock poisoned");
+            inner.pending_tokens.remove(&tok);
+            self.state.token_commit_cv.notify_all();
+        }
+    }
 }
 
 impl InnerState {
@@ -768,6 +809,7 @@ impl ServerState {
             saved_vt_seqs: Mutex::new(HashMap::new()),
             policy_io_lock: Mutex::new(()),
             inner: Mutex::new(InnerState::default()),
+            token_commit_cv: Condvar::new(),
             next_seq: AtomicU64::new(1),
             next_runtime_gen: AtomicU64::new(1),
             event_tx,
@@ -1243,8 +1285,36 @@ impl ServerState {
     }
 
     /// Validates a block token on `aimd.sock`, returning `(block_id, ProcessIdentity)`.
+    ///
+    /// If the token belongs to a block currently mid-spawn, waits briefly for
+    /// the spawning call to commit both `tokens` and `sessions` before
+    /// answering, eliminating the startup race for children that invoke `aim`
+    /// immediately upon exec.
     pub fn lookup_token(&self, token: &str) -> Option<(BlockId, ProcessIdentity)> {
-        let inner = self.inner.lock().expect("state lock poisoned");
+        let mut inner = self.inner.lock().expect("state lock poisoned");
+        if let Some(found) = inner.tokens.get(token).copied() {
+            return Some(found);
+        }
+        if !inner.pending_tokens.contains(token) {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while inner.pending_tokens.contains(token) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, timeout_res) = self
+                .token_commit_cv
+                .wait_timeout(inner, remaining)
+                .expect("state lock poisoned");
+            inner = guard;
+            if let Some(found) = inner.tokens.get(token).copied() {
+                return Some(found);
+            }
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
         inner.tokens.get(token).copied()
     }
 
@@ -1541,6 +1611,7 @@ impl ServerState {
         let saved_policy = effective_policy.clone();
         let explicit_no_sandbox = principal == Principal::Owner && params.no_sandbox;
         let safe_env = filter_safe_env(&params.env);
+        let mut pending_token = PendingTokenGuard::register(self, &token);
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id,
             creator,
@@ -1618,6 +1689,7 @@ impl ServerState {
                 inner.tokens.insert(token, (block_id, proc_id));
                 inner.creators.insert(block_id, creator);
                 inner.sessions.push(session);
+                pending_token.finish_locked(&mut inner);
                 None
             }
         };
@@ -1922,6 +1994,7 @@ impl ServerState {
         let saved_policy = effective_policy.clone();
         let explicit_no_sandbox = principal == Principal::Owner && params.no_sandbox;
         let safe_env = filter_safe_env(&params.env);
+        let mut pending_token = PendingTokenGuard::register(self, &token);
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id,
             creator,
@@ -2004,6 +2077,7 @@ impl ServerState {
                         let view = session.view();
                         inner.tokens.insert(token, (block_id, proc_id));
                         inner.creators.insert(block_id, creator);
+                        pending_token.finish_locked(&mut inner);
                         Ok(view)
                     }
                 }
@@ -2137,6 +2211,7 @@ impl ServerState {
         let saved_policy = effective_policy.clone();
         let explicit_no_sandbox = principal == Principal::Owner && params.no_sandbox;
         let safe_env = filter_safe_env(&params.env);
+        let mut pending_token = PendingTokenGuard::register(self, &token);
         let runtime = self.spawn_block_runtime(SpawnOpts {
             block_id: new_block_id,
             creator,
@@ -2245,6 +2320,7 @@ impl ServerState {
                             let view = session.view();
                             inner.tokens.insert(token, (new_block_id, proc_id));
                             inner.creators.insert(new_block_id, creator);
+                            pending_token.finish_locked(&mut inner);
                             Ok((view, wid))
                         }
                     }
@@ -3135,6 +3211,7 @@ impl ServerState {
         let explicit_no_sandbox = principal == Principal::Owner && effective_no_sandbox;
         let safe_env = filter_safe_env(&params.env);
         let inherited_project_root = (!explicit_cwd).then_some(prev_project_root);
+        let mut pending_token = PendingTokenGuard::register(self, &token);
         let new_rt = self.spawn_block_runtime(SpawnOpts {
             block_id: params.block,
             creator,
@@ -3207,6 +3284,7 @@ impl ServerState {
                         // Clear dynamic per-process write grants on respawn so `policy.sb`
                         // and `active_write_grants` start cleanly aligned for the new runtime.
                         inner.permissions.active_write_grants.remove(&params.block);
+                        pending_token.finish_locked(&mut inner);
                         Ok((old, sid, rev, view))
                     }
                 }
