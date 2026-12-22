@@ -84,6 +84,8 @@ public final class Nd7dBackend: Nd7Backend {
     @ObservationIgnored private var remoteHostGeneration: [String: UInt64] = [:]
     @ObservationIgnored private var remoteHostsRefreshSeq: UInt64 = 0
     @ObservationIgnored private var pendingDataInput: [BlockID: Data] = [:]
+    @ObservationIgnored private var appliedSessionRevisions: [SessionID: UInt64] = [:]
+    @ObservationIgnored private var destroyedSessionIDs: Set<SessionID> = []
     @ObservationIgnored private var disconnected = false
     @ObservationIgnored private var isIntentionalDaemonRestart = false
 
@@ -951,7 +953,7 @@ public final class Nd7dBackend: Nd7Backend {
                             guard let self, self.isRemoteHostActive(targetHost, generation: hostGen) else { return }
                             if res.sessionDestroyed {
                                 if let owningSessionID {
-                                    self.sessions.removeAll { $0.id == owningSessionID }
+                                    self.markSessionDestroyed(owningSessionID)
                                 } else {
                                     self.removeSession(containingBlock: block)
                                 }
@@ -1030,7 +1032,7 @@ public final class Nd7dBackend: Nd7Backend {
                         MainActor.assumeIsolated {
                             guard let self, self.isRemoteHostActive(targetHost, generation: hostGen) else { return }
                             if res.sessionDestroyed {
-                                self.sessions.removeAll { $0.id == session }
+                                self.markSessionDestroyed(session)
                             } else if let view = res.session {
                                 self.upsertSessionView(view, host: targetHost)
                             }
@@ -1055,7 +1057,7 @@ public final class Nd7dBackend: Nd7Backend {
                 host: targetHost
             )
             if res.sessionDestroyed {
-                sessions.removeAll { $0.id == session }
+                markSessionDestroyed(session)
             } else if let view = res.session {
                 upsertSessionView(view, host: targetHost)
             }
@@ -1085,7 +1087,7 @@ public final class Nd7dBackend: Nd7Backend {
         }
         if let targetHost {
             let hostGen = remoteHostGeneration[targetHost] ?? 0
-            sessions.removeAll { $0.id == session }
+            markSessionDestroyed(session)
             let sockPath = socketPath
             remoteRpcQueue.async { [weak self] in
                 do {
@@ -1100,6 +1102,7 @@ public final class Nd7dBackend: Nd7Backend {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self, self.isRemoteHostActive(targetHost, generation: hostGen) else { return }
+                            self.destroyedSessionIDs.remove(session)
                             self.refreshAllSessionsAsync(host: targetHost)
                         }
                     }
@@ -1111,7 +1114,7 @@ public final class Nd7dBackend: Nd7Backend {
             let _: Nd7dSessionDestroyResult = try controlClient.call(
                 "session.destroy", params: Params(session: session.rawValue), host: targetHost
             )
-            sessions.removeAll { $0.id == session }
+            markSessionDestroyed(session)
         } catch {
             fputs("aim: session.destroy failed: \(error.localizedDescription)\n", stderr)
         }
@@ -1553,7 +1556,7 @@ public final class Nd7dBackend: Nd7Backend {
                             guard let self, self.isRemoteHostActive(targetHost, generation: hostGen) else { return }
                             self.upsertSessionView(res.targetSession, host: targetHost)
                             if res.sourceSessionDestroyed {
-                                self.sessions.removeAll { $0.id == srcSessionID }
+                                self.markSessionDestroyed(srcSessionID)
                             } else if let srcView = res.sourceSession {
                                 self.upsertSessionView(srcView, host: targetHost)
                             }
@@ -1587,7 +1590,7 @@ public final class Nd7dBackend: Nd7Backend {
             // sessions before updating/removing the source session.
             upsertSessionView(res.targetSession, host: targetHost)
             if res.sourceSessionDestroyed {
-                sessions.removeAll { $0.id == srcSessionID }
+                markSessionDestroyed(srcSessionID)
             } else if let srcView = res.sourceSession {
                 upsertSessionView(srcView, host: targetHost)
             }
@@ -2104,7 +2107,7 @@ public final class Nd7dBackend: Nd7Backend {
                         blockLinkStatus.removeValue(forKey: bid)
                     }
                 }
-                sessions.removeAll { $0.id == sid }
+                markSessionDestroyed(sid)
                 pendingPermissions.removeAll { $0.sessionID == sid }
             }
 
@@ -2929,9 +2932,22 @@ public final class Nd7dBackend: Nd7Backend {
                     if let host, !self.isRemoteHostActive(host, generation: hostGen ?? 0) {
                         return
                     }
-                    let refreshed: [Session] = views.enumerated().map { idx, view in
+                    let refreshed: [Session] = views.enumerated().compactMap { idx, view in
                         let sid = SessionID(rawValue: view.id)
+                        if self.destroyedSessionIDs.contains(sid) {
+                            return nil
+                        }
                         let existing = self.sessions.first(where: { $0.id == sid })
+                        if let prevRev = self.appliedSessionRevisions[sid],
+                           view.revision < prevRev,
+                           let existing
+                        {
+                            return existing
+                        }
+                        self.appliedSessionRevisions[sid] = max(
+                            self.appliedSessionRevisions[sid] ?? 0,
+                            view.revision
+                        )
                         var mapped = self.applyWindowLabelOverrides(
                             view.toSession(existing: existing, fallbackIndex: idx + 1),
                             from: view
@@ -3016,8 +3032,15 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
-    private func upsertSessionView(_ view: Nd7dSessionView, host: String? = nil) {
+    internal func upsertSessionView(_ view: Nd7dSessionView, host: String? = nil) {
         let sid = SessionID(rawValue: view.id)
+        if destroyedSessionIDs.contains(sid) {
+            return
+        }
+        if let prevRev = appliedSessionRevisions[sid], view.revision < prevRev {
+            return
+        }
+        appliedSessionRevisions[sid] = view.revision
         if let idx = sessions.firstIndex(where: { $0.id == sid }) {
             let resolvedHost = host ?? sessions[idx].host
             var mapped = applyWindowLabelOverrides(
@@ -3158,11 +3181,18 @@ public final class Nd7dBackend: Nd7Backend {
         return copy
     }
 
+    internal func markSessionDestroyed(_ sid: SessionID) {
+        destroyedSessionIDs.insert(sid)
+        appliedSessionRevisions.removeValue(forKey: sid)
+        sessions.removeAll { $0.id == sid }
+    }
+
     private func removeSession(containingBlock block: BlockID) {
         if let idx = sessions.firstIndex(where: {
             $0.windows.contains { $0.blocks[block] != nil }
         }) {
-            sessions.remove(at: idx)
+            let sid = sessions[idx].id
+            markSessionDestroyed(sid)
         }
     }
 

@@ -596,6 +596,95 @@ struct Nd7dWireTests {
         #expect(backend.daemonDisconnectReason == nil)
     }
 
+    @Test @MainActor func staleSessionViewNeverRevertsNewerRevisionOrResurrectsDestroyedSession() throws {
+        let runDir = URL(
+            fileURLWithPath: "/tmp/nd7-rev-\(String(UUID().uuidString.prefix(8)).lowercased())",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+        let sockPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+        unlink(sockPath)
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+        }
+        _ = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        _ = Darwin.listen(listenFD, 16)
+        let keepOpen = DispatchSemaphore(value: 0)
+        Thread {
+            while true {
+                let conn = Darwin.accept(listenFD, nil, nil)
+                if conn < 0 { break }
+                Thread.detachNewThread {
+                    Self.serveMockDaemonConnection(conn, holdEventStream: keepOpen)
+                }
+            }
+        }.start()
+        defer {
+            keepOpen.signal()
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+        }
+
+        let backend = try Nd7dBackend(runDir: runDir, shellPath: "/bin/sh", autostart: false)
+        defer { backend.disconnect() }
+
+        func makeView(revision: UInt64, label: String) throws -> Nd7dSessionView {
+            let json = """
+            {
+              "id": "session:rev-test-1",
+              "label": "\(label)",
+              "revision": \(revision),
+              "active_window": "window:w1",
+              "windows": [{
+                "id": "window:w1",
+                "label": "Shell",
+                "index": 0,
+                "focused_block": "block:b1",
+                "layout": { "kind": "leaf", "block": "block:b1" },
+                "blocks": [{
+                  "id": "block:b1",
+                  "label": "Shell",
+                  "cwd": "/tmp",
+                  "argv": ["/bin/sh"],
+                  "pid": 100,
+                  "alive": true,
+                  "sandboxed": false,
+                  "cols": 80,
+                  "rows": 24
+                }]
+              }]
+            }
+            """
+            return try JSONDecoder().decode(Nd7dSessionView.self, from: Data(json.utf8))
+        }
+
+        // Apply revision 5, then attempt to apply stale revision 4 -> must be ignored.
+        backend.upsertSessionView(try makeView(revision: 5, label: "Newer"))
+        #expect(backend.sessions.first?.label == "Newer")
+        backend.upsertSessionView(try makeView(revision: 4, label: "Stale"))
+        #expect(backend.sessions.first?.label == "Newer")
+
+        // Equal revision (e.g. process_changed refresh without revision bump) is still applied.
+        backend.upsertSessionView(try makeView(revision: 5, label: "SameRevUpdate"))
+        #expect(backend.sessions.first?.label == "SameRevUpdate")
+
+        // Destroy the session, then replay an in-flight view -> must NOT resurrect zombie session.
+        backend.markSessionDestroyed(SessionID(rawValue: "session:rev-test-1"))
+        #expect(backend.sessions.isEmpty)
+        backend.upsertSessionView(try makeView(revision: 6, label: "Zombie"))
+        #expect(backend.sessions.isEmpty)
+    }
+
     @Test func controlClientTransparentlyReconnectsAfterSocketDrop() throws {
         // Spin up a minimal local Unix domain socket server that closes the
         // first client connection immediately (simulating a dropped socket) and
