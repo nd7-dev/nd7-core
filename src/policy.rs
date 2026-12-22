@@ -374,8 +374,7 @@ pub fn render_block_profile_with_overrides(
         aim_config_dir.to_path_buf(),
     ];
     if !run_dir.starts_with(nd7_dir) {
-        immutable_write_denies.push(run_dir.join("blocks"));
-        immutable_write_denies.push(run_dir.join("once"));
+        immutable_write_denies.push(run_dir.to_path_buf());
     }
     out.push_str(&format!("(deny {WRITE_OPS}"));
     for p in &immutable_write_denies {
@@ -1102,6 +1101,29 @@ mod tests {
         assert!(state_deny_pos > custom_pos);
         assert!(aim_cfg_deny_pos > custom_pos);
         assert!(owner_sock_pos > custom_pos);
+    }
+
+    #[test]
+    fn block_profile_denies_writes_to_entire_custom_run_dir() {
+        let nd7_dir = PathBuf::from("/Users/tester/.nd7");
+        let custom_run_dir = PathBuf::from("/private/tmp/aim-custom-run");
+        let owner_sock = custom_run_dir.join("owner.sock");
+        let state_dir = PathBuf::from("/Users/tester/.local/state/nd7");
+        let aim_config_dir = PathBuf::from("/Users/tester/.config/aim");
+
+        let profile = render_block_profile_with_overrides(
+            &nd7_dir,
+            &owner_sock,
+            &custom_run_dir,
+            &state_dir,
+            &aim_config_dir,
+            None,
+            &SandboxPolicyOverrides::default(),
+        );
+        assert!(
+            profile.contains(r#"(subpath "/private/tmp/aim-custom-run")"#),
+            "custom run_dir itself must be write-denied so owner.sock/aimd.sock cannot be unlinked or hijacked:\n{profile}"
+        );
     }
 
     #[cfg(target_os = "macos")]
