@@ -135,6 +135,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var contextMenuTargetBlock: BlockID?
     private var contextMenuLinkTarget: (target: String, isFilePath: Bool)?
     private var dismissedDaemonUpdatePair: String?
+    private var dismissedLiveDaemonDisconnect = false
     private var isRestartingDaemon = false
     private var isReconnectingDaemon = false
     private var lastLaidOutWindowID: WindowID?
@@ -164,7 +165,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     public var isDaemonUpdateBannerVisible: Bool { !daemonUpdateBanner.isHidden }
 
     /// Whether the unintentional `--local` fallback warning banner is visible.
-    public var isLocalFallbackBannerVisible: Bool { !localFallbackBanner.isHidden }
+    public var isLocalFallbackBannerVisible: Bool {
+        daemonFallbackReason != nil && !localFallbackBanner.isHidden
+    }
+
+    /// Whether the live `aimd` disconnected warning banner is currently visible.
+    public var isDaemonDisconnectedBannerVisible: Bool {
+        daemonFallbackReason == nil && backend.isDaemonDisconnected && !localFallbackBanner.isHidden
+    }
 
     public init(
         backend: any Nd7Backend,
@@ -3589,6 +3597,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         withObservationTracking {
             layOut()
             updateDaemonUpdateBanner()
+            updateDaemonDisconnectedBanner()
         } onChange: { [weak self] in
             // The change is still being made, so the model is read back on the
             // next turn of the main actor, once it is in.
@@ -3652,35 +3661,87 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     /// Attempts to reconnect to `aimd` when the app fell back to `LocalNd7Backend`
-    /// unexpectedly at launch.
+    /// unexpectedly at launch, or restarts/reconnects `aimd` if a live daemon
+    /// connection dropped.
     @objc public func reconnectToDaemonAction(_ sender: Any?) {
-        guard let onReconnectDaemon else {
+        if let onReconnectDaemon {
+            guard !isReconnectingDaemon else { return }
+            isReconnectingDaemon = true
+            localFallbackBanner.setBusy(true)
+            showToast(symbol: "arrow.triangle.2.circlepath", message: "Connecting to aimd…")
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let errorMessage = await onReconnectDaemon()
+                self.isReconnectingDaemon = false
+                self.localFallbackBanner.setBusy(false)
+                if let errorMessage {
+                    self.localFallbackBanner.configure(reason: errorMessage, canReconnect: true)
+                    self.showToast(
+                        symbol: "exclamationmark.triangle",
+                        message: "Could not connect to aimd: \(errorMessage)"
+                    )
+                } else {
+                    self.localFallbackBanner.isHidden = true
+                }
+            }
+            return
+        }
+
+        guard let daemon = backend as? Nd7dBackend else {
             showToast(symbol: "exclamationmark.triangle", message: "Reconnect unavailable in --local mode")
             return
         }
         guard !isReconnectingDaemon else { return }
         isReconnectingDaemon = true
         localFallbackBanner.setBusy(true)
-        showToast(symbol: "arrow.triangle.2.circlepath", message: "Connecting to aimd…")
+        showToast(symbol: "arrow.triangle.2.circlepath", message: "Reconnecting to aimd…")
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let errorMessage = await onReconnectDaemon()
-            self.isReconnectingDaemon = false
-            self.localFallbackBanner.setBusy(false)
-            if let errorMessage {
-                self.localFallbackBanner.configure(reason: errorMessage, canReconnect: true)
+            defer {
+                self.isReconnectingDaemon = false
+                self.localFallbackBanner.setBusy(false)
+                self.updateDaemonDisconnectedBanner()
+            }
+            do {
+                let version = try await daemon.reconnectOrRestartDaemon()
+                self.dismissedLiveDaemonDisconnect = false
+                self.showToast(
+                    symbol: "checkmark.circle",
+                    message: "Connected to aimd v\(version.version)"
+                )
+            } catch {
+                self.localFallbackBanner.configureLiveDisconnect(reason: error.localizedDescription)
                 self.showToast(
                     symbol: "exclamationmark.triangle",
-                    message: "Could not connect to aimd: \(errorMessage)"
+                    message: "Could not start aimd: \(error.localizedDescription)"
                 )
-            } else {
-                self.localFallbackBanner.isHidden = true
             }
         }
     }
 
     public func dismissLocalFallbackBanner() {
+        if daemonFallbackReason == nil && backend.isDaemonDisconnected {
+            dismissedLiveDaemonDisconnect = true
+        }
         localFallbackBanner.isHidden = true
+    }
+
+    private func updateDaemonDisconnectedBanner() {
+        let isDisconnected = backend.isDaemonDisconnected
+        let reason = backend.daemonDisconnectReason
+        guard daemonFallbackReason == nil else { return }
+        guard isDisconnected else {
+            dismissedLiveDaemonDisconnect = false
+            localFallbackBanner.isHidden = true
+            return
+        }
+        daemonUpdateBanner.isHidden = true
+        guard !dismissedLiveDaemonDisconnect else {
+            localFallbackBanner.isHidden = true
+            return
+        }
+        localFallbackBanner.configureLiveDisconnect(reason: reason)
+        localFallbackBanner.isHidden = false
     }
 
     private func dismissDaemonUpdateBanner() {
@@ -4490,16 +4551,29 @@ private final class LocalFallbackBannerView: NSView {
         fatalError("LocalFallbackBannerView is created in code")
     }
 
+    private var idleButtonTitle = "Reconnect to aimd"
+
     func configure(reason: String, canReconnect: Bool) {
+        idleButtonTitle = "Reconnect to aimd"
         messageLabel.stringValue = "aimd unavailable — local fallback mode (no sandbox or agent detection)"
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         toolTip = trimmed.isEmpty ? nil : "aimd startup error: \(trimmed)"
+        reconnectButton.title = idleButtonTitle
         reconnectButton.isHidden = !canReconnect
+    }
+
+    func configureLiveDisconnect(reason: String?) {
+        idleButtonTitle = "Restart aimd"
+        messageLabel.stringValue = "aimd connection lost — panes are offline"
+        let trimmed = (reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        toolTip = trimmed.isEmpty ? nil : "aimd disconnect error: \(trimmed)"
+        reconnectButton.title = idleButtonTitle
+        reconnectButton.isHidden = false
     }
 
     func setBusy(_ busy: Bool) {
         reconnectButton.isEnabled = !busy
-        reconnectButton.title = busy ? "Connecting…" : "Reconnect to aimd"
+        reconnectButton.title = busy ? "Connecting…" : idleButtonTitle
     }
 
     func applyTheme(_ theme: AppTheme) {

@@ -803,4 +803,134 @@ struct MainWindowControllerTests {
         dismissibleShell.controller.dismissLocalFallbackBanner()
         #expect(!dismissibleShell.controller.isLocalFallbackBannerVisible)
     }
+
+    private nonisolated static func serveMockDisconnectedDaemon(
+        _ conn: Int32,
+        holdEventStream: DispatchSemaphore?
+    ) {
+        while let reqData = try? Nd7dWire.readControlFrame(fd: conn) {
+            guard let obj = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any],
+                  let id = obj["id"] as? Int,
+                  let method = obj["method"] as? String
+            else { break }
+            let reply: String
+            switch method {
+            case "server.version":
+                reply = #"{"id":\#(id),"result":{"version":"0.1.0-mock","protocol_version":1,"pid":4242}}"#
+            case "session.attach":
+                reply = #"{"id":\#(id),"result":{"subscribed":true,"current_seq":1}}"#
+                try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+                if let holdEventStream {
+                    _ = holdEventStream.wait(timeout: .now() + 5)
+                }
+                Darwin.close(conn)
+                return
+            case "session.list":
+                reply = #"{"id":\#(id),"result":{"sessions":[{"id":"session:mock-1","label":"Work","revision":1,"window_count":1,"block_count":1,"attention_state":"idle","completion_seq":0}]}}"#
+            case "session.view":
+                reply = #"{"id":\#(id),"result":{"id":"session:mock-1","label":"Work","revision":1,"active_window":"window:mock-1","windows":[{"id":"window:mock-1","label":"Shell","index":0,"focused_block":"block:mock-1","layout":{"kind":"leaf","block":"block:mock-1"},"blocks":[{"id":"block:mock-1","label":"Shell","cwd":"/tmp","argv":["/bin/sh"],"pid":100,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}"#
+            case "permission.list":
+                reply = #"{"id":\#(id),"result":{"requests":[]}}"#
+            case "host.list":
+                reply = #"{"id":\#(id),"result":{"hosts":[]}}"#
+            default:
+                reply = #"{"id":\#(id),"result":{}}"#
+            }
+            try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+        }
+        Darwin.close(conn)
+    }
+
+    @Test func liveDaemonDisconnectBannerShowsAndClearsWhenDaemonRecovers() async throws {
+        let runDir = URL(
+            fileURLWithPath: "/tmp/nd7-ui-disc-\(String(UUID().uuidString.prefix(8)).lowercased())",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+        let sockPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+
+        func makeListeningSocket() -> Int32 {
+            unlink(sockPath)
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+                _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+            }
+            _ = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            _ = Darwin.listen(fd, 16)
+            return fd
+        }
+
+        let listen1 = makeListeningSocket()
+        let dropEventStream = DispatchSemaphore(value: 0)
+        Thread {
+            while true {
+                let conn = Darwin.accept(listen1, nil, nil)
+                if conn < 0 { break }
+                Thread.detachNewThread {
+                    Self.serveMockDisconnectedDaemon(conn, holdEventStream: dropEventStream)
+                }
+            }
+        }.start()
+
+        let backend = try Nd7dBackend(runDir: runDir, shellPath: "/bin/sh", autostart: false)
+        defer { backend.disconnect() }
+
+        let suite = "dev.nd7.tests.window.disc.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let missingConfig = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("aim-win-disc-\(UUID().uuidString)/config.toml")
+        let settings = AppSettings(defaults: defaults, configURL: missingConfig, watchConfig: false)
+        let windowID = try #require(backend.sessions.first?.windows.first?.id)
+        let controller = MainWindowController(
+            backend: backend,
+            showing: windowID,
+            factory: FakeSurfaceFactory(),
+            settings: settings
+        )
+        defer { controller.close() }
+
+        #expect(!controller.isDaemonDisconnectedBannerVisible)
+        #expect(!controller.isLocalFallbackBannerVisible)
+
+        // Drop mock aimd -> live disconnect banner appears.
+        unlink(sockPath)
+        Darwin.shutdown(listen1, SHUT_RDWR)
+        Darwin.close(listen1)
+        dropEventStream.signal()
+
+        await waitFor("live daemon disconnect banner to appear") {
+            controller.isDaemonDisconnectedBannerVisible
+        }
+
+        // Bring mock aimd back -> banner clears automatically.
+        let listen2 = makeListeningSocket()
+        let keepOpen = DispatchSemaphore(value: 0)
+        Thread {
+            while true {
+                let conn = Darwin.accept(listen2, nil, nil)
+                if conn < 0 { break }
+                Thread.detachNewThread {
+                    Self.serveMockDisconnectedDaemon(conn, holdEventStream: keepOpen)
+                }
+            }
+        }.start()
+        defer {
+            keepOpen.signal()
+            Darwin.shutdown(listen2, SHUT_RDWR)
+            Darwin.close(listen2)
+        }
+
+        await waitFor("live daemon disconnect banner to clear on reconnect") {
+            !controller.isDaemonDisconnectedBannerVisible
+        }
+    }
 }
