@@ -10,7 +10,12 @@ use std::{
     env::{self, args},
     ffi::{c_char, c_int, c_void},
     fs::{self, OpenOptions},
-    os::unix::{io::AsRawFd, process::CommandExt},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        io::AsRawFd,
+        net::UnixStream,
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -125,48 +130,132 @@ fn run_in_block(run_dir: &Path, block_id: &str, cmd: &str) -> ExitCode {
 
 #[cfg(target_os = "macos")]
 fn find_block_in_run_dirs() -> Option<(PathBuf, String)> {
-    let mut candidates = Vec::new();
-    if let Ok(home) = nd7_core::session::home() {
-        candidates.push(home.join(".nd7/run"));
+    // 1. Default passwd-home `~/.nd7/run`: trusted by location (sandboxed
+    // processes cannot write under `~/.nd7`).
+    let default_run_dir = nd7_core::session::home().ok().map(|h| h.join(".nd7/run"));
+    if let Some(ref run_dir) = default_run_dir
+        && let Some(block_id) = find_block_in_ancestry(run_dir, None)
+    {
+        return Some((run_dir.clone(), block_id));
     }
+
+    // 2. Custom `ND7_RUN_DIR`: caller-controlled environment variable, so NEVER
+    // trust it blindly. Only accept it when backed by a live, *unconfined*
+    // same-UID daemon listening on a non-symlink, single-link `owner.sock`, AND
+    // the matched block root's direct parent PID is that daemon.
     if let Some(override_dir) = env::var_os("ND7_RUN_DIR")
         && !override_dir.is_empty()
     {
         let p = PathBuf::from(override_dir);
-        if !candidates.contains(&p) {
-            candidates.push(p);
-        }
-    }
-    for run_dir in candidates {
-        if let Some(block_id) = find_block_in_ancestry(&run_dir) {
-            return Some((run_dir, block_id));
+        if default_run_dir.as_ref() != Some(&p)
+            && let Some(daemon_pid) = verify_unconfined_daemon_run_dir(&p)
+            && let Some(block_id) = find_block_in_ancestry(&p, Some(daemon_pid))
+        {
+            return Some((p, block_id));
         }
     }
     None
 }
 
 #[cfg(target_os = "macos")]
-fn find_block_in_ancestry(run_dir: &Path) -> Option<String> {
-    let by_pid = run_dir.join("blocks").join("by-pid");
-    if !by_pid.is_dir() {
+fn is_owned_non_symlink_dir(path: &Path, expected_uid: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        !m.file_type().is_symlink() && m.file_type().is_dir() && m.uid() == expected_uid
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn is_owned_non_symlink_file(path: &Path, expected_uid: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        !m.file_type().is_symlink() && m.file_type().is_file() && m.uid() == expected_uid
+    })
+}
+
+/// Verifies that `run_dir` is genuinely owned by a live, unconfined, same-UID
+/// `aimd` process listening on `<run_dir>/owner.sock` (blocking forged `/tmp`
+/// directories, symlinked sockets, hardlinked sockets, and confined listeners).
+#[cfg(target_os = "macos")]
+fn verify_unconfined_daemon_run_dir(run_dir: &Path) -> Option<libc::pid_t> {
+    let my_uid = unsafe { libc::geteuid() };
+    if !is_owned_non_symlink_dir(run_dir, my_uid) {
+        return None;
+    }
+
+    let owner_sock = run_dir.join("owner.sock");
+    let sock_meta = fs::symlink_metadata(&owner_sock).ok()?;
+    if sock_meta.file_type().is_symlink()
+        || !sock_meta.file_type().is_socket()
+        || sock_meta.uid() != my_uid
+        || sock_meta.nlink() != 1
+    {
+        return None;
+    }
+
+    let stream = UnixStream::connect(&owner_sock).ok()?;
+    let fd = stream.as_raw_fd();
+
+    let mut peer_uid: libc::uid_t = 0;
+    let mut peer_gid: libc::gid_t = 0;
+    if unsafe { libc::getpeereid(fd, &mut peer_uid, &mut peer_gid) } != 0 || peer_uid != my_uid {
+        return None;
+    }
+
+    let mut peer_pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            0, // SOL_LOCAL
+            libc::LOCAL_PEERPID,
+            (&mut peer_pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || peer_pid <= 1 {
+        return None;
+    }
+
+    // A sandboxed process inside Seatbelt cannot spawn an unconfined listener.
+    if unsafe { sandbox_check(peer_pid, std::ptr::null(), 0) != 0 } {
+        return None;
+    }
+
+    Some(peer_pid)
+}
+
+#[cfg(target_os = "macos")]
+fn find_block_in_ancestry(
+    run_dir: &Path,
+    required_daemon_pid: Option<libc::pid_t>,
+) -> Option<String> {
+    let my_uid = unsafe { libc::geteuid() };
+    let blocks_dir = run_dir.join("blocks");
+    let by_pid = blocks_dir.join("by-pid");
+    if !is_owned_non_symlink_dir(&blocks_dir, my_uid) || !is_owned_non_symlink_dir(&by_pid, my_uid)
+    {
         return None;
     }
     let mut pid = unsafe { libc::getppid() };
     while pid > 1 {
         let marker = by_pid.join(pid.to_string());
-        if marker.is_file()
+        if is_owned_non_symlink_file(&marker, my_uid)
             && let Ok(raw) = fs::read_to_string(&marker)
         {
             let block_id = raw.trim();
+            let block_dir = blocks_dir.join(block_id);
+            let policy_path = block_dir.join("policy.sb");
             if !block_id.is_empty()
                 && !block_id.contains('/')
                 && !block_id.contains("..")
-                && run_dir
-                    .join("blocks")
-                    .join(block_id)
-                    .join("policy.sb")
-                    .is_file()
+                && is_owned_non_symlink_dir(&block_dir, my_uid)
+                && is_owned_non_symlink_file(&policy_path, my_uid)
             {
+                if let Some(daemon_pid) = required_daemon_pid {
+                    if parent_of(pid) != Some(daemon_pid) {
+                        pid = parent_of(pid)?;
+                        continue;
+                    }
+                }
                 return Some(block_id.to_owned());
             }
         }
@@ -513,5 +602,47 @@ mod tests {
         assert!(claim_once_grant(&dir, None, 500).unwrap().is_none());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verify_unconfined_daemon_run_dir_rejects_forged_symlink_and_hardlink_sockets() {
+        use std::os::unix::net::UnixListener;
+
+        // 1. Forged directory with no owner.sock is rejected.
+        let forged = scratch("forged-rundir");
+        assert_eq!(verify_unconfined_daemon_run_dir(&forged), None);
+
+        // 2. Directory with a symlinked owner.sock is rejected.
+        let real = scratch("real-rundir");
+        let real_sock = real.join("owner.sock");
+        let _listener = UnixListener::bind(&real_sock).unwrap();
+
+        let sym_dir = scratch("sym-rundir");
+        std::os::unix::fs::symlink(&real_sock, sym_dir.join("owner.sock")).unwrap();
+        assert_eq!(verify_unconfined_daemon_run_dir(&sym_dir), None);
+
+        // 3. Hardlinked owner.sock (nlink == 2) is rejected for both directories.
+        let hard_dir = scratch("hard-rundir");
+        if fs::hard_link(&real_sock, hard_dir.join("owner.sock")).is_ok() {
+            assert_eq!(verify_unconfined_daemon_run_dir(&hard_dir), None);
+            assert_eq!(verify_unconfined_daemon_run_dir(&real), None);
+        }
+
+        // 4. find_block_in_ancestry rejects mismatched required_daemon_pid.
+        let anc_dir = scratch("anc-mismatch");
+        let parent = unsafe { libc::getppid() };
+        fs::create_dir_all(anc_dir.join("blocks/by-pid")).unwrap();
+        fs::create_dir_all(anc_dir.join("blocks/b1")).unwrap();
+        fs::write(anc_dir.join("blocks/by-pid").join(parent.to_string()), "b1").unwrap();
+        fs::write(anc_dir.join("blocks/b1/policy.sb"), "(version 1)\n").unwrap();
+        assert_eq!(find_block_in_ancestry(&anc_dir, Some(999_999)), None);
+        assert_eq!(
+            find_block_in_ancestry(&anc_dir, None).as_deref(),
+            Some("b1")
+        );
+
+        for d in [&forged, &real, &sym_dir, &hard_dir, &anc_dir] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 }
