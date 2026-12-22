@@ -953,6 +953,10 @@ fn fuzz_live_isolated_aimd_unix_socket_chaos_and_regressions() {
         allow_keychain: Some(false),
         allow_ssh_agent: Some(false),
     };
+    #[cfg(target_os = "macos")]
+    let no_sandbox = nd7_core::sandbox::is_confined();
+    #[cfg(not(target_os = "macos"))]
+    let no_sandbox = true;
     let created: SessionCreateResult = owner
         .call(
             "session.create",
@@ -966,7 +970,7 @@ fn fuzz_live_isolated_aimd_unix_socket_chaos_and_regressions() {
                 ]),
                 cols: Some(80),
                 rows: Some(24),
-                no_sandbox: nd7_core::sandbox::is_confined(),
+                no_sandbox,
                 sandbox_policy: Some(strict_policy.clone()),
                 ..Default::default()
             },

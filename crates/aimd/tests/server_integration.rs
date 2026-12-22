@@ -11,19 +11,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
 use nd7_proto::{
-    client::{ClientError, ControlClient, DataClient},
+    client::ClientError,
+    methods::{BlockInputParams, BlockInputResult, InputPart},
+};
+use nd7_proto::{
+    client::{ControlClient, DataClient},
     data::{FRAME_PTY_OUTPUT, FRAME_VT_SNAPSHOT, ResizePayload},
     layout::{FocusDirection, LayoutNode, SessionView, SplitSide},
     methods::{
         BlockCaptureParams, BlockCaptureResult, BlockCloseParams, BlockCloseResult,
-        BlockInputParams, BlockInputResult, BlockWaitParams, BlockWaitResult, CaptureFormat,
-        EmptyParams, HelpAllResult, InputPart, PrincipalInfo, ServerStopResult,
-        ServerVersionResult, ServerWhoamiResult, SessionAttachParams, SessionAttachResult,
-        SessionCreateParams, SessionCreateResult, SessionListResult, SessionNewSplitParams,
-        SessionNewSplitResult, SessionNewWindowParams, SessionNewWindowResult,
-        SessionReorderParams, SessionResizePaneParams, SessionSwapBlocksParams, SessionViewParams,
-        SessionZoomBlockParams, WindowMoveParams, WindowMoveResult,
+        BlockWaitParams, BlockWaitResult, CaptureFormat, EmptyParams, HelpAllResult, PrincipalInfo,
+        ServerStopResult, ServerVersionResult, ServerWhoamiResult, SessionAttachParams,
+        SessionAttachResult, SessionCreateParams, SessionCreateResult, SessionListResult,
+        SessionNewSplitParams, SessionNewSplitResult, SessionNewWindowParams,
+        SessionNewWindowResult, SessionReorderParams, SessionResizePaneParams,
+        SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams, WindowMoveParams,
+        WindowMoveResult,
     },
 };
 
