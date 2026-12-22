@@ -200,7 +200,9 @@ struct FormatPipelines {
 /// one `Instance`, `Adapter`, `Device`, `Queue`, compiled WGSL shader & render
 /// pipelines (cached per surface format), and one shared dual-atlas texture pair.
 pub struct GpuContext {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     instance: wgpu::Instance,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1011,6 +1013,7 @@ impl GpuRenderer {
     ///
     /// Returns `None` when this renderer draws to a window surface instead.
     pub fn readback_offscreen(&self) -> Option<(u32, u32, Vec<u8>)> {
+        #[cfg_attr(not(target_os = "macos"), allow(irrefutable_let_patterns))]
         let GpuTarget::Offscreen {
             texture,
             width,
