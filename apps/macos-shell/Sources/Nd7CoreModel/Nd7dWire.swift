@@ -195,9 +195,12 @@ public enum Nd7dWire {
 
     // MARK: - POSIX Unix domain socket I/O
 
-    /// Connects a blocking `AF_UNIX` stream socket to `path`, with `SO_NOSIGPIPE`
-    /// and `FD_CLOEXEC` enabled.
-    public static func connectUnixSocket(path: String) throws -> Int32 {
+    /// Connects a blocking `AF_UNIX` stream socket to `path`, with `SO_NOSIGPIPE`,
+    /// `FD_CLOEXEC`, and optional `SO_RCVTIMEO`/`SO_SNDTIMEO` enabled.
+    public static func connectUnixSocket(
+        path: String,
+        ioTimeoutSeconds: Double? = nil
+    ) throws -> Int32 {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
@@ -216,6 +219,20 @@ public enum Nd7dWire {
         _ = setsockopt(
             fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size)
         )
+        if let timeout = ioTimeoutSeconds, timeout > 0 {
+            let wholeSec = Int(timeout.rounded(.down))
+            let usec = Int32(((timeout - Double(wholeSec)) * 1_000_000).rounded())
+            var tv = timeval(
+                tv_sec: wholeSec,
+                tv_usec: (wholeSec == 0 && usec == 0) ? 1 : usec
+            )
+            _ = setsockopt(
+                fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)
+            )
+            _ = setsockopt(
+                fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)
+            )
+        }
 
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             raw.initializeMemory(as: UInt8.self, repeating: 0)

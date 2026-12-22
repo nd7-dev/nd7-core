@@ -268,7 +268,8 @@ public enum Nd7dLocator {
         executableURL: URL? = Bundle.main.executableURL
     ) throws -> Nd7dServerVersionResult {
         let sockPath = ownerSocketURL(runDir: runDir).path
-        if let version = probeVersion(socketPath: sockPath) {
+        let probeTimeout = min(1.5, max(0.25, timeoutSeconds))
+        if let version = probeVersion(socketPath: sockPath, timeoutSeconds: probeTimeout) {
             return version
         }
 
@@ -294,7 +295,7 @@ public enum Nd7dLocator {
             timeoutSeconds: timeoutSeconds,
             launchdGraceSeconds: launchdGrace,
             shouldUseLaunchd: useLaunchd,
-            probe: { probeVersion(socketPath: sockPath) },
+            probe: { probeVersion(socketPath: sockPath, timeoutSeconds: probeTimeout) },
             bootstrapLaunchd: {
                 bootstrapDaemonViaLaunchd(
                     daemonURL: daemonURL,
@@ -414,9 +415,16 @@ public enum Nd7dLocator {
         _ = runLaunchctl(["bootout", domainTarget])
     }
 
-    /// Probes `server.version` on `socketPath`; returns `nil` if unreachable.
-    public static func probeVersion(socketPath: String) -> Nd7dServerVersionResult? {
-        guard let client = try? Nd7dControlClient(socketPath: socketPath) else { return nil }
+    /// Probes `server.version` on `socketPath` with a bounded socket I/O timeout
+    /// so a stalled or wedged listener can never block the caller indefinitely.
+    public static func probeVersion(
+        socketPath: String,
+        timeoutSeconds: Double = 1.5
+    ) -> Nd7dServerVersionResult? {
+        guard let client = try? Nd7dControlClient(
+            socketPath: socketPath,
+            ioTimeoutSeconds: timeoutSeconds
+        ) else { return nil }
         defer { client.close() }
         return try? client.call("server.version", params: Nd7dEmptyParams())
     }

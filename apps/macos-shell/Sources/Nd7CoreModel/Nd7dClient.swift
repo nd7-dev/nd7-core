@@ -8,6 +8,7 @@ import Foundation
 /// server-pushed events (`session.attach`).
 public final class Nd7dControlClient: @unchecked Sendable {
     public let socketPath: String
+    public let ioTimeoutSeconds: Double?
 
     private let rpcLock = NSLock()
     private let fdLock = NSLock()
@@ -18,9 +19,13 @@ public final class Nd7dControlClient: @unchecked Sendable {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    public init(socketPath: String) throws {
+    public init(socketPath: String, ioTimeoutSeconds: Double? = nil) throws {
         self.socketPath = socketPath
-        self.fd = try Nd7dWire.connectUnixSocket(path: socketPath)
+        self.ioTimeoutSeconds = ioTimeoutSeconds
+        self.fd = try Nd7dWire.connectUnixSocket(
+            path: socketPath,
+            ioTimeoutSeconds: ioTimeoutSeconds
+        )
     }
 
     deinit {
@@ -142,7 +147,10 @@ public final class Nd7dControlClient: @unchecked Sendable {
 
     private func reconnectLocked() throws {
         dropSocketLocked()
-        let newFD = try Nd7dWire.connectUnixSocket(path: socketPath)
+        let newFD = try Nd7dWire.connectUnixSocket(
+            path: socketPath,
+            ioTimeoutSeconds: ioTimeoutSeconds
+        )
         let installed: Bool = fdLock.withLock {
             guard !closed else { return false }
             fd = newFD

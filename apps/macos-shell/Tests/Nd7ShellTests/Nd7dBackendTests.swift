@@ -432,6 +432,48 @@ struct Nd7dWireTests {
         #expect(events == ["bootstrap", "spawnDetached"])
     }
 
+    @Test func probeVersionTimesOutPromptlyOnStalledSocket() throws {
+        let sockPath = "/tmp/nd7-probe-timeout-\(String(UUID().uuidString.prefix(8)).lowercased()).sock"
+        unlink(sockPath)
+        defer { unlink(sockPath) }
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { Darwin.close(listenFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+        }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(listenFD, 4) == 0)
+
+        let release = DispatchSemaphore(value: 0)
+        let serverThread = Thread {
+            let conn = Darwin.accept(listenFD, nil, nil)
+            if conn >= 0 {
+                _ = release.wait(timeout: .now() + 5)
+                Darwin.close(conn)
+            }
+        }
+        serverThread.start()
+        defer { release.signal() }
+
+        let start = Date()
+        let result = Nd7dLocator.probeVersion(socketPath: sockPath, timeoutSeconds: 0.15)
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(result == nil)
+        #expect(elapsed < 1.0)
+    }
+
     @Test func controlClientTransparentlyReconnectsAfterSocketDrop() throws {
         // Spin up a minimal local Unix domain socket server that closes the
         // first client connection immediately (simulating a dropped socket) and
