@@ -620,7 +620,11 @@ public struct AimConfig: Equatable, Sendable {
                     guard !normRule.isEmpty else { continue }
                     let prefix = normRule.hasSuffix("/") ? normRule : normRule + "/"
                     if normCwd == normRule || normCwd.hasPrefix(prefix) {
-                        if bestMatch == nil || normRule.count > bestMatch!.len {
+                        if let current = bestMatch {
+                            if normRule.count > current.len || (normRule.count == current.len && value) {
+                                bestMatch = (normRule.count, value)
+                            }
+                        } else {
                             bestMatch = (normRule.count, value)
                         }
                     }
@@ -644,6 +648,7 @@ public struct AimConfig: Equatable, Sendable {
 
         private static func expandAndNormalize(_ raw: String, home: String) -> String {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
             let expanded: String
             if trimmed == "~" {
                 expanded = home

@@ -461,11 +461,13 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
-    private func resolveSandboxDecision(
+    public nonisolated static func resolveSandboxDecision(
         launch: PaneLaunchSpec,
-        cwd: String?
+        cwd: String?,
+        sandboxConfig: AimConfig.Sandbox
     ) -> Bool {
-        let isAgent = launch.argv != nil || launch.program != .shell
+        let isAgent = !launch.program.isShell
+            || (launch.argv.map { !BlockProcessInfo.isInteractiveShellArgv($0) } ?? false)
         let agentKey: String? = switch launch.program {
         case .antigravity: "antigravity"
         case .claude: "claude"
@@ -480,6 +482,13 @@ public final class Nd7dBackend: Nd7Backend {
             cwd: cwd,
             explicitOverride: launch.sandboxed
         )
+    }
+
+    private func resolveSandboxDecision(
+        launch: PaneLaunchSpec,
+        cwd: String?
+    ) -> Bool {
+        Self.resolveSandboxDecision(launch: launch, cwd: cwd, sandboxConfig: sandboxConfig)
     }
 
     @discardableResult

@@ -843,4 +843,61 @@ struct AimConfigTests {
         #expect(!updated.contains("settings ="))
         #expect(updated.contains("open_config = \"cmd+shift+,\""))
     }
+
+    @Test func sandboxIgnoresEmptyWorkspaceRulesAndBreaksEqualLengthTiesDeterministically() {
+        let processCwd = FileManager.default.currentDirectoryPath
+        let config = AimConfig.Sandbox(
+            enabled: true,
+            sandboxShells: false,
+            sandboxAgents: true,
+            workspaces: [
+                "": false,
+                "   ": false,
+            ]
+        )
+        // Empty/whitespace workspace rules must NOT normalize to FileManager.currentDirectoryPath.
+        #expect(config.shouldSandbox(isAgent: true, cwd: processCwd))
+        #expect(config.shouldSandbox(isAgent: true, cwd: processCwd + "/sub"))
+
+        // Equal-length normalized workspace collisions deterministically prefer fail-closed (`true`).
+        let colliding = AimConfig.Sandbox(
+            enabled: true,
+            sandboxShells: false,
+            sandboxAgents: false,
+            workspaces: [
+                "~/repo": false,
+                "/Users/alice/repo": true,
+            ]
+        )
+        for _ in 0..<20 {
+            #expect(
+                colliding.shouldSandbox(
+                    isAgent: false,
+                    cwd: "/Users/alice/repo/src",
+                    homeDirectory: "/Users/alice"
+                ) == true
+            )
+        }
+    }
+
+    @Test func resolveSandboxDecisionTreatsAllShellProgramKindsAsShells() {
+        let sandbox = AimConfig.Sandbox(
+            enabled: true,
+            sandboxShells: false,
+            sandboxAgents: true,
+            agents: [:]
+        )
+        for shellKind in [ProgramKind.shell, .zsh, .bash, .fish] {
+            let launch = PaneLaunchSpec(program: shellKind)
+            #expect(!Nd7dBackend.resolveSandboxDecision(launch: launch, cwd: "/tmp", sandboxConfig: sandbox))
+        }
+        let zshWithArgv = PaneLaunchSpec(argv: ["/bin/zsh", "-l"], program: .zsh)
+        #expect(!Nd7dBackend.resolveSandboxDecision(launch: zshWithArgv, cwd: "/tmp", sandboxConfig: sandbox))
+
+        let customAgentWithShellIcon = PaneLaunchSpec(argv: ["claude"], program: .shell)
+        #expect(Nd7dBackend.resolveSandboxDecision(launch: customAgentWithShellIcon, cwd: "/tmp", sandboxConfig: sandbox))
+
+        let claude = PaneLaunchSpec(program: .claude)
+        #expect(Nd7dBackend.resolveSandboxDecision(launch: claude, cwd: "/tmp", sandboxConfig: sandbox))
+    }
 }
