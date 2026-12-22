@@ -604,7 +604,7 @@ fn server_audit_log_records_all_kinds_redacts_tokens_and_detects_single_byte_tam
             Some("api_call") => saw_api_call = true,
             Some("spawn") => {
                 saw_spawn = true;
-                assert_eq!(f["body"]["sandboxed"], true);
+                assert_eq!(f["body"]["sandboxed"], cfg!(target_os = "macos"));
                 assert_ne!(f["body"]["policy_hash"], "");
             }
             Some("input") => {

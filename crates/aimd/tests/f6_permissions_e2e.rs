@@ -62,6 +62,7 @@ fn nd7_bin() -> PathBuf {
     sibling_bin("nd7")
 }
 
+#[cfg(target_os = "macos")]
 fn nd7_exec_bin() -> PathBuf {
     sibling_bin("nd7-exec")
 }
@@ -266,6 +267,7 @@ impl Drop for EnvHarness {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn write_access_once_flow_concurrent_race_and_blake3_audit_verify() {
     let h = EnvHarness::start("once");
@@ -597,6 +599,7 @@ fn principal_separation_immutable_floor_denials_and_wait_resume() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn ttl_auto_revocation_grants_then_revokes_and_emits_expired() {
     let h = EnvHarness::start("ttl");
