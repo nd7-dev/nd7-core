@@ -258,7 +258,8 @@ public enum Nd7dLocator {
 
     /// Ensures `aimd` is listening on `<runDir>/owner.sock`, autostarting it
     /// via `launchctl bootstrap gui/<uid>` (falling back to `posix_spawn` when
-    /// `ND7_NO_LAUNCHD=1`, inside test runners, or if `launchctl` fails).
+    /// `ND7_NO_LAUNCHD=1`, inside test runners, if `launchctl` fails, or if
+    /// `launchd` defers the job as `pending spawn` in `on-demand-only mode`).
     @discardableResult
     public static func ensureDaemonRunning(
         runDir: URL,
@@ -286,28 +287,109 @@ public enum Nd7dLocator {
             attributes: [.posixPermissions: 0o700]
         )
 
-        var startedViaLaunchd = false
-        if shouldUseLaunchd(environment: environment, executableURL: executableURL) {
-            startedViaLaunchd = bootstrapDaemonViaLaunchd(
-                daemonURL: daemonURL,
-                runDir: runDir,
-                environment: environment
-            )
-        }
-        if !startedViaLaunchd {
-            try spawnDetached(daemonURL: daemonURL, runDir: runDir, environment: environment)
+        let useLaunchd = shouldUseLaunchd(environment: environment, executableURL: executableURL)
+        let launchdGrace = min(1.0, max(0.25, timeoutSeconds * 0.25))
+        return try ensureDaemonRunning(
+            socketPath: sockPath,
+            timeoutSeconds: timeoutSeconds,
+            launchdGraceSeconds: launchdGrace,
+            shouldUseLaunchd: useLaunchd,
+            probe: { probeVersion(socketPath: sockPath) },
+            bootstrapLaunchd: {
+                bootstrapDaemonViaLaunchd(
+                    daemonURL: daemonURL,
+                    runDir: runDir,
+                    environment: environment
+                )
+            },
+            isLaunchdRunning: { isDaemonLaunchdServiceRunning(runDir: runDir) },
+            bootoutLaunchd: { bootoutDaemonJob(runDir: runDir) },
+            spawnDetached: {
+                try spawnDetached(daemonURL: daemonURL, runDir: runDir, environment: environment)
+            }
+        )
+    }
+
+    static func ensureDaemonRunning(
+        socketPath: String,
+        timeoutSeconds: Double,
+        launchdGraceSeconds: Double,
+        shouldUseLaunchd: Bool,
+        probe: () -> Nd7dServerVersionResult?,
+        bootstrapLaunchd: () -> Bool,
+        isLaunchdRunning: () -> Bool,
+        bootoutLaunchd: () -> Void,
+        spawnDetached: () throws -> Void,
+        sleepInterval: Double = 0.025
+    ) throws -> Nd7dServerVersionResult {
+        if let version = probe() {
+            return version
         }
 
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        var startedViaLaunchd = false
+        if shouldUseLaunchd {
+            startedViaLaunchd = bootstrapLaunchd()
+        }
+        if !startedViaLaunchd {
+            try spawnDetached()
+        }
+
+        let start = Date()
+        var deadline = start.addingTimeInterval(timeoutSeconds)
+        let launchdCheckAt = start.addingTimeInterval(min(launchdGraceSeconds, timeoutSeconds * 0.5))
+        var checkedLaunchdSpawn = !startedViaLaunchd
+
         while Date() < deadline {
-            if let version = probeVersion(socketPath: sockPath) {
+            if let version = probe() {
                 return version
             }
-            Thread.sleep(forTimeInterval: 0.025)
+            if !checkedLaunchdSpawn && Date() >= launchdCheckAt {
+                checkedLaunchdSpawn = true
+                if !isLaunchdRunning() {
+                    // During macOS TAL pre-launch, `gui/<uid>` is in `on-demand-only mode`:
+                    // `launchctl bootstrap` returns 0 but defers `RunAtLoad` jobs as
+                    // `pending spawn`. Unload the deferred job so it cannot race later,
+                    // then spawn `aimd` detached directly.
+                    bootoutLaunchd()
+                    try spawnDetached()
+                    let minPostFallback = Date().addingTimeInterval(min(timeoutSeconds, 2.0))
+                    if deadline < minPostFallback {
+                        deadline = minPostFallback
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: sleepInterval)
+        }
+        if let version = probe() {
+            return version
         }
         throw Nd7dWireError.autostartFailed(
-            "timed out waiting for aimd to listen at \(sockPath)"
+            "timed out waiting for aimd to listen at \(socketPath)"
         )
+    }
+
+    /// Parses `launchctl print gui/<uid>/<label>` output to determine whether a
+    /// service currently has an active running process.
+    public static func isLaunchctlServiceRunning(_ printOutput: String) -> Bool {
+        for rawLine in printOutput.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces).lowercased()
+            if key == "state", value == "running" {
+                return true
+            }
+            if key == "pid", let pid = Int(value), pid > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isDaemonLaunchdServiceRunning(runDir: URL) -> Bool {
+        let target = "gui/\(getuid())/\(launchdLabel(for: runDir))"
+        let result = runLaunchctlCapturingOutput(["print", target])
+        return result.status == 0 && isLaunchctlServiceRunning(result.stdout)
     }
 
     /// Best-effort cleanup of the `nd7d` launchd service entry after stopping `nd7d`.
@@ -776,19 +858,7 @@ public enum AimMenuBarLauncher {
     /// Parses `launchctl print gui/<uid>/<label>` output to determine whether the
     /// service currently has an active running process.
     public static func isLaunchctlServiceRunning(_ printOutput: String) -> Bool {
-        for rawLine in printOutput.split(whereSeparator: \.isNewline) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            guard let eq = trimmed.firstIndex(of: "=") else { continue }
-            let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
-            let value = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces).lowercased()
-            if key == "state", value == "running" {
-                return true
-            }
-            if key == "pid", let pid = Int(value), pid > 0 {
-                return true
-            }
-        }
-        return false
+        Nd7dLocator.isLaunchctlServiceRunning(printOutput)
     }
 
     /// Bootstraps `AimMenuBar` via `launchctl` if not already loaded, revives it

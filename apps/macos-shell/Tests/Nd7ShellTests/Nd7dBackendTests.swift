@@ -291,6 +291,123 @@ struct Nd7dWireTests {
         #expect(!AimMenuBarLauncher.isLaunchctlServiceRunning(""))
     }
 
+    @Test func ensureDaemonRunningFallsBackToDetachedSpawnWhenLaunchdDefersJob() throws {
+        let expected = Nd7dServerVersionResult(
+            version: "0.1.0-test",
+            protocolVersion: 1,
+            pid: 9001,
+            auditSessionId: nil
+        )
+        var events: [String] = []
+        var detachedSpawned = false
+
+        let result = try Nd7dLocator.ensureDaemonRunning(
+            socketPath: "/tmp/test-deferred/owner.sock",
+            timeoutSeconds: 1.0,
+            launchdGraceSeconds: 0.03,
+            shouldUseLaunchd: true,
+            probe: { detachedSpawned ? expected : nil },
+            bootstrapLaunchd: {
+                events.append("bootstrap")
+                return true
+            },
+            isLaunchdRunning: {
+                events.append("check")
+                return false
+            },
+            bootoutLaunchd: {
+                events.append("bootout")
+            },
+            spawnDetached: {
+                events.append("spawnDetached")
+                detachedSpawned = true
+            },
+            sleepInterval: 0.005
+        )
+
+        #expect(result == expected)
+        #expect(events == ["bootstrap", "check", "bootout", "spawnDetached"])
+    }
+
+    @Test func ensureDaemonRunningWaitsWithoutDuplicateSpawnWhenLaunchdJobIsRunning() throws {
+        let expected = Nd7dServerVersionResult(
+            version: "0.1.0-test",
+            protocolVersion: 1,
+            pid: 9002,
+            auditSessionId: nil
+        )
+        var events: [String] = []
+        var probeCount = 0
+
+        let result = try Nd7dLocator.ensureDaemonRunning(
+            socketPath: "/tmp/test-slow-launchd/owner.sock",
+            timeoutSeconds: 1.0,
+            launchdGraceSeconds: 0.02,
+            shouldUseLaunchd: true,
+            probe: {
+                probeCount += 1
+                // Simulate aimd taking several polls to finish snapshot restore before accepting.
+                return events.contains("check") && probeCount >= 8 ? expected : nil
+            },
+            bootstrapLaunchd: {
+                events.append("bootstrap")
+                return true
+            },
+            isLaunchdRunning: {
+                events.append("check")
+                return true
+            },
+            bootoutLaunchd: {
+                events.append("bootout")
+            },
+            spawnDetached: {
+                events.append("spawnDetached")
+            },
+            sleepInterval: 0.005
+        )
+
+        #expect(result == expected)
+        #expect(events == ["bootstrap", "check"])
+    }
+
+    @Test func ensureDaemonRunningSpawnsDetachedImmediatelyWhenLaunchdBootstrapFails() throws {
+        let expected = Nd7dServerVersionResult(
+            version: "0.1.0-test",
+            protocolVersion: 1,
+            pid: 9003,
+            auditSessionId: nil
+        )
+        var events: [String] = []
+        var detachedSpawned = false
+
+        let result = try Nd7dLocator.ensureDaemonRunning(
+            socketPath: "/tmp/test-failed-bootstrap/owner.sock",
+            timeoutSeconds: 1.0,
+            launchdGraceSeconds: 0.2,
+            shouldUseLaunchd: true,
+            probe: { detachedSpawned ? expected : nil },
+            bootstrapLaunchd: {
+                events.append("bootstrap")
+                return false
+            },
+            isLaunchdRunning: {
+                events.append("check")
+                return false
+            },
+            bootoutLaunchd: {
+                events.append("bootout")
+            },
+            spawnDetached: {
+                events.append("spawnDetached")
+                detachedSpawned = true
+            },
+            sleepInterval: 0.005
+        )
+
+        #expect(result == expected)
+        #expect(events == ["bootstrap", "spawnDetached"])
+    }
+
     @Test func controlClientTransparentlyReconnectsAfterSocketDrop() throws {
         // Spin up a minimal local Unix domain socket server that closes the
         // first client connection immediately (simulating a dropped socket) and
