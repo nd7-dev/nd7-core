@@ -1052,7 +1052,10 @@ fn test_fallback_breakout_and_blank_spaces(geom: Geom) -> Result<(), String> {
     if !same_crop(&shot.crop(2, 0, 3), &shot.crop(6, 0, 3)) {
         return Err("ASCII after `❯`+NBSP stayed stuck in fallback font instead of primary".into());
     }
-    if !same_crop(&shot.crop(1, 1, 3), &shot.crop(5, 1, 3)) {
+    // Compare `hy` (cols 2..4 vs 6..8) in the same contiguous word after `⏻` so
+    // proportional Apple Symbols overhang from col 0 into col 1 on hosts without
+    // Nerd Fonts does not produce a false pixel diff when `why` is in primary font.
+    if !same_crop(&shot.crop(2, 1, 2), &shot.crop(6, 1, 2)) {
         return Err(
             "ASCII immediately after `⏻` stayed stuck in fallback font instead of primary".into(),
         );
