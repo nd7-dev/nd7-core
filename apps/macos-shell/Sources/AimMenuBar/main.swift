@@ -172,10 +172,12 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private var isDaemonOperationInFlight = false
     private var isRefreshingSnapshot = false
     private var needsAnotherSnapshotRefresh = false
+    private var eventRefreshTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt = 0
     private var pollTimer: Timer?
     private var appearanceObservation: NSKeyValueObservation?
+    private var lastRenderedIconKey: (MenuBarSnapshot.BadgeState, Bool)?
     private var shuttingDown = false
 
     private static let backoffSeconds: [Double] = [0.5, 1.0, 2.0, 5.0]
@@ -207,12 +209,14 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         connectEventStreamAsync()
         refreshSnapshotAsync()
 
-        // Gentle fallback poll (every 5s) when nd7d is stopped so the icon
-        // updates quickly if a user starts nd7d from CLI.
+        // Gentle fallback poll (every 5s) only while disconnected from nd7d so
+        // the icon updates quickly if a user starts nd7d from CLI without
+        // hammering the daemon while the live event stream is connected.
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.eventStream == nil && !self.isConnectingEventStream && !self.isDaemonOperationInFlight {
+                guard self.eventStream == nil else { return }
+                if !self.isConnectingEventStream && !self.isDaemonOperationInFlight {
                     self.connectEventStreamAsync()
                 }
                 self.refreshSnapshotAsync()
@@ -224,6 +228,8 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         shuttingDown = true
         pollTimer?.invalidate()
         pollTimer = nil
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
         appearanceObservation?.invalidate()
         appearanceObservation = nil
         teardownEventStream()
@@ -241,10 +247,29 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private func teardownEventStream() {
         eventStreamGeneration &+= 1
         isConnectingEventStream = false
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         eventStream?.stop()
         eventStream = nil
+    }
+
+    private nonisolated static func shouldRefreshForEvent(_ eventName: String) -> Bool {
+        // High-frequency foreground process/cwd ticks do not affect session
+        // counts, pane counts, pending approvals, or attention badges.
+        eventName != "block.process_changed"
+    }
+
+    private func scheduleEventRefresh() {
+        guard !shuttingDown else { return }
+        if eventRefreshTask != nil { return }
+        eventRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self, !self.shuttingDown else { return }
+            self.eventRefreshTask = nil
+            self.refreshSnapshotAsync()
+        }
     }
 
     private func connectEventStreamAsync() {
@@ -264,11 +289,12 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 let stream = try Nd7dEventStream(
                     socketPath: sock,
                     autoStart: false,
-                    onEvent: { [weak self] _ in
+                    onEvent: { [weak self] event in
+                        guard Self.shouldRefreshForEvent(event.event) else { return }
                         DispatchQueue.main.async {
                             MainActor.assumeIsolated {
                                 guard let self, self.eventStreamGeneration == generation else { return }
-                                self.refreshSnapshotAsync()
+                                self.scheduleEventRefresh()
                             }
                         }
                     },
@@ -367,7 +393,10 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     private nonisolated static func fetchSnapshot(socketPath: String) -> MenuBarSnapshot {
-        guard let client = try? Nd7dControlClient(socketPath: socketPath) else {
+        guard let client = try? Nd7dControlClient(
+            socketPath: socketPath,
+            ioTimeoutSeconds: 2.0
+        ) else {
             return MenuBarSnapshot(running: false)
         }
         defer { client.close() }
@@ -432,11 +461,15 @@ final class AimMenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private func updateStatusIcon() {
         guard let button = statusItem.button else { return }
         let isDark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        button.image = StatusBarIconRenderer.icon(
-            badge: snapshot.overallBadge,
-            darkMenuBar: isDark
-        )
-        button.imagePosition = .imageOnly
+        let badge = snapshot.overallBadge
+        if lastRenderedIconKey?.0 != badge || lastRenderedIconKey?.1 != isDark {
+            lastRenderedIconKey = (badge, isDark)
+            button.image = StatusBarIconRenderer.icon(
+                badge: badge,
+                darkMenuBar: isDark
+            )
+            button.imagePosition = .imageOnly
+        }
         if snapshot.running {
             let sCount = snapshot.sessions.count
             let pCount = snapshot.totalPanes
