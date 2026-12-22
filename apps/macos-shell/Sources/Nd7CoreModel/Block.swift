@@ -167,13 +167,12 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
             return classifyForegroundNonAgent(fg, cwd: fg.cwd ?? cwd, homeDirectory: homeDirectory)
         }
 
-        if let agentName, let agent = classifyAgentToken(agentName) {
+        if let agentName, let agent = classifyAgentName(agentName) {
             return (agent.kind, agent.label, false)
         }
 
         // Fallback when no live foreground info is present (e.g. local backend or tests).
-        let joined = fallbackArgv.joined(separator: " ").lowercased()
-        if let agent = classifyAgentToken(joined) {
+        if let agent = classifyFallbackArgvAgent(fallbackArgv) {
             return (agent.kind, agent.label, false)
         }
         if let firstArg = fallbackArgv.first, !firstArg.isEmpty {
@@ -185,53 +184,132 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         return (.shell, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), false)
     }
 
-    private static func candidateTokens(for info: BlockProcessInfo) -> [String] {
-        var tokens: [String] = []
-        if let script = info.script, !script.isEmpty {
-            tokens.append(URL(fileURLWithPath: script).lastPathComponent.lowercased())
-            tokens.append(script.lowercased())
+    private static func classifyFallbackArgvAgent(_ argv: [String]) -> (kind: ProgramKind, label: String)? {
+        guard !argv.isEmpty else { return nil }
+        // Wrapper form used when launching agents via login shell:
+        // e.g. `["/bin/zsh", "-lc", "exec \"$@\"", "--", "claude", ...]`
+        if let sepIdx = argv.firstIndex(of: "--"), sepIdx + 1 < argv.count {
+            let target = argv[sepIdx + 1]
+            if let match = classifyAgentExecutableOrPath(target) {
+                return match
+            }
         }
-        if let invoked = info.invokedPath, !invoked.isEmpty {
-            tokens.append(URL(fileURLWithPath: invoked).lastPathComponent.lowercased())
-            tokens.append(invoked.lowercased())
+        if let first = argv.first, let match = classifyAgentExecutableOrPath(first) {
+            return match
         }
-        if let argv0 = info.argv0, !argv0.isEmpty {
-            let trimmed = argv0.hasPrefix("-") ? String(argv0.dropFirst()) : argv0
-            tokens.append(URL(fileURLWithPath: trimmed).lastPathComponent.lowercased())
+        // Runtime launcher form: `node /path/to/claude-code/cli.js` or `env claude`.
+        if argv.count >= 2, let first = argv.first {
+            let base = URL(fileURLWithPath: first).lastPathComponent.lowercased()
+            let runtimes: Set<String> = ["env", "node", "nodejs", "bun", "deno", "python", "python3", "npx"]
+            if runtimes.contains(base) || base.hasPrefix("python3.") {
+                for arg in argv.dropFirst() where !arg.hasPrefix("-") {
+                    return classifyAgentExecutableOrPath(arg)
+                }
+            }
         }
-        if !info.name.isEmpty {
-            tokens.append(info.name.lowercased())
+        return nil
+    }
+
+    private static func classifyAgentExecutableOrPath(_ raw: String) -> (kind: ProgramKind, label: String)? {
+        let trimmed = raw.hasPrefix("-") ? String(raw.dropFirst()) : raw
+        guard !trimmed.isEmpty else { return nil }
+        let base = URL(fileURLWithPath: trimmed).lastPathComponent
+        if let match = classifyAgentName(base) {
+            return match
         }
-        if let path = info.path, !path.isEmpty {
-            tokens.append(path.lowercased())
-        }
-        return tokens
+        return classifyAgentInstallPath(trimmed)
     }
 
     private static func classifyAgent(_ info: BlockProcessInfo) -> (kind: ProgramKind, label: String)? {
-        for token in candidateTokens(for: info) {
-            if let match = classifyAgentToken(token) {
+        // Check explicit executable/script basenames first so e.g. `/Users/claude/bin/codex`
+        // classifies as Codex (basename) rather than being hijacked by a parent directory name.
+        var basenames: [String] = []
+        var fullPaths: [String] = []
+        if let script = info.script, !script.isEmpty {
+            basenames.append(URL(fileURLWithPath: script).lastPathComponent)
+            fullPaths.append(script)
+        }
+        if let invoked = info.invokedPath, !invoked.isEmpty {
+            basenames.append(URL(fileURLWithPath: invoked).lastPathComponent)
+            fullPaths.append(invoked)
+        }
+        if let argv0 = info.argv0, !argv0.isEmpty {
+            let trimmed = argv0.hasPrefix("-") ? String(argv0.dropFirst()) : argv0
+            basenames.append(URL(fileURLWithPath: trimmed).lastPathComponent)
+            if trimmed.contains("/") {
+                fullPaths.append(trimmed)
+            }
+        }
+        if !info.name.isEmpty {
+            basenames.append(info.name)
+        }
+        if let path = info.path, !path.isEmpty {
+            basenames.append(URL(fileURLWithPath: path).lastPathComponent)
+            fullPaths.append(path)
+        }
+
+        for name in basenames {
+            if let match = classifyAgentName(name) {
+                return match
+            }
+        }
+        for path in fullPaths {
+            if let match = classifyAgentInstallPath(path) {
                 return match
             }
         }
         return nil
     }
 
-    private static func classifyAgentToken(_ raw: String) -> (kind: ProgramKind, label: String)? {
-        let lower = raw.lowercased()
-        if lower == "claude" || lower.contains("claude-code") || lower.contains("/claude") || lower.hasPrefix("claude") {
+    private static func classifyAgentName(_ raw: String) -> (kind: ProgramKind, label: String)? {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        if lower == "claude" || lower == "claude-code" || lower == "claude code"
+            || lower == "claude.js" || lower == "claude.mjs"
+            || lower.hasPrefix("claude-")
+        {
             return (.claude, "Claude Code")
         }
-        if lower == "agy" || lower.hasPrefix("agy-") || lower.contains("antigravity") || lower.contains("/agy") {
+        if lower == "agy" || lower.hasPrefix("agy-")
+            || lower == "antigravity" || lower.hasPrefix("antigravity-")
+        {
             return (.antigravity, "Antigravity")
         }
-        if lower == "codex" || lower.contains("/codex") || lower.hasPrefix("codex-") {
+        if lower == "codex" || lower == "codex-cli" || lower.hasPrefix("codex-") {
             return (.codex, "Codex")
         }
-        if lower == "gemini" || lower.contains("gemini-cli") || lower.contains("/gemini") {
+        if lower == "gemini" || lower == "gemini-cli" || lower == "gemini cli"
+            || lower.hasPrefix("gemini-")
+        {
             return (.gemini, "Gemini")
         }
-        if lower == "opencode" || lower.contains("/opencode") {
+        if lower == "opencode" || lower == "open code" || lower.hasPrefix("opencode-") {
+            return (.opencode, "OpenCode")
+        }
+        return nil
+    }
+
+    private static func classifyAgentInstallPath(_ rawPath: String) -> (kind: ProgramKind, label: String)? {
+        let lower = rawPath.lowercased()
+        if lower.contains("/@anthropic-ai/claude-code/")
+            || lower.contains("/claude-code/")
+            || lower.contains("/claude/versions/")
+        {
+            return (.claude, "Claude Code")
+        }
+        if lower.contains("/antigravity.app/")
+            || lower.contains("/@google/antigravity/")
+            || lower.contains("/antigravity-cli/")
+        {
+            return (.antigravity, "Antigravity")
+        }
+        if lower.contains("/@openai/codex/") || lower.contains("/codex-cli/") {
+            return (.codex, "Codex")
+        }
+        if lower.contains("/@google/gemini-cli/") || lower.contains("/gemini-cli/") {
+            return (.gemini, "Gemini")
+        }
+        if lower.contains("/opencode-ai/") || lower.contains("/.opencode/bin/") {
             return (.opencode, "OpenCode")
         }
         return nil
@@ -242,6 +320,7 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         cwd: String?,
         homeDirectory: String
     ) -> (kind: ProgramKind, displayName: String, isAtShellPrompt: Bool) {
+        let hasScript = info.script.map { !$0.isEmpty } ?? false
         let primaryName: String = {
             if let script = info.script, !script.isEmpty {
                 let base = URL(fileURLWithPath: script).lastPathComponent
@@ -262,7 +341,7 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
         let lower = primaryName.lowercased()
         let execLower = info.name.lowercased()
 
-        if let shellKind = classifyShellKind(lower), isShellName(execLower) {
+        if !hasScript, let shellKind = classifyShellKind(lower), isShellName(execLower) {
             return (shellKind, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), true)
         }
         if lower == "nvim" || lower == "neovim" || execLower == "nvim" {
@@ -303,6 +382,9 @@ public struct BlockProcessInfo: Codable, Hashable, Sendable {
             return (.pager, primaryName, false)
         }
         if let shellKind = classifyShellKind(execLower) {
+            if hasScript {
+                return (shellKind, primaryName.isEmpty ? "Shell" : primaryName, false)
+            }
             return (shellKind, shellDirectoryLabel(cwd: cwd, homeDirectory: homeDirectory), true)
         }
         return (.shell, primaryName.isEmpty ? "Shell" : primaryName, false)

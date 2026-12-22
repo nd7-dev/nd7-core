@@ -99,6 +99,72 @@ struct SidebarTests {
         #expect(backAtShell.isAtShellPrompt)
     }
 
+    @Test func classifyAvoidsPathSubstringFalsePositivesAndMarksShellScriptsBusy() {
+        // Parent directory names containing agent names must NOT trigger agent badges.
+        let pyInGeminiDir = BlockProcessInfo(
+            pid: 500, name: "python3", script: "/Users/me/gemini/train.py", cwd: "/Users/me/gemini"
+        )
+        let pyRes = BlockProcessInfo.classify(foreground: pyInGeminiDir)
+        #expect(pyRes.kind != .gemini)
+        #expect(pyRes.displayName == "train.py")
+
+        let nodeInClaudeDir = BlockProcessInfo(
+            pid: 501, name: "node", script: "/Users/me/claude-notes/server.js", cwd: "/Users/me/claude-notes"
+        )
+        let nodeRes = BlockProcessInfo.classify(foreground: nodeInClaudeDir)
+        #expect(nodeRes.kind != .claude)
+        #expect(nodeRes.displayName == "server.js")
+
+        // Executable basename wins over a parent directory named after another agent.
+        let codexUnderClaudeUser = BlockProcessInfo(
+            pid: 502, name: "codex", path: "/Users/claude/bin/codex"
+        )
+        let codexRes = BlockProcessInfo.classify(foreground: codexUnderClaudeUser)
+        #expect(codexRes.kind == .codex)
+        #expect(codexRes.displayName == "Codex")
+
+        // Real package install paths still classify properly even when script basename is cli.js.
+        let claudePkg = BlockProcessInfo(
+            pid: 503,
+            name: "node",
+            script: "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+        )
+        #expect(BlockProcessInfo.classify(foreground: claudePkg).kind == .claude)
+
+        let claudeNative = BlockProcessInfo(
+            pid: 504,
+            name: "2.1.114",
+            path: "/Users/me/.local/share/claude/versions/2.1.114"
+        )
+        #expect(BlockProcessInfo.classify(foreground: claudeNative).kind == .claude)
+
+        // Running a shell script (`bash deploy.sh`) is NOT an idle shell prompt.
+        let bashScript = BlockProcessInfo(
+            pid: 505,
+            name: "bash",
+            script: "/Users/me/proj/deploy.sh",
+            cwd: "/Users/me/proj"
+        )
+        let scriptRes = BlockProcessInfo.classify(foreground: bashScript, homeDirectory: "/Users/me")
+        #expect(scriptRes.kind == .bash)
+        #expect(scriptRes.displayName == "deploy.sh")
+        #expect(!scriptRes.isAtShellPrompt)
+
+        // Fallback argv with shell-wrapped agent still detects the agent, while
+        // a script inside a directory named after an agent does not.
+        let wrappedAgent = BlockProcessInfo.classify(
+            foreground: nil,
+            fallbackArgv: ["/bin/zsh", "-lc", "exec \"$@\"", "--", "claude"]
+        )
+        #expect(wrappedAgent.kind == .claude)
+
+        let fallbackScript = BlockProcessInfo.classify(
+            foreground: nil,
+            fallbackArgv: ["python3", "/Users/me/codex/run.py"]
+        )
+        #expect(fallbackScript.kind != .codex)
+    }
+
     @Test func everyProgramKindHasValidNerdGlyphAndTint() {
         for kind in ProgramKind.allCases {
             let badge = sidebarBadge(for: kind)
