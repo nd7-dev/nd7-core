@@ -1350,6 +1350,8 @@ fn open_pty_pair(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // macOS libc::openpty takes `*mut winsize`; Linux glibc takes `*const winsize`.
+    #[allow(clippy::unnecessary_mut_passed)]
     let rc = unsafe {
         libc::openpty(
             &mut master,
