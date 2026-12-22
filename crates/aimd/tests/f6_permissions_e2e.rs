@@ -242,6 +242,30 @@ impl EnvHarness {
         self.wait_capture_contains(block, sentinel)
     }
 
+    fn read_audit_frames_best_effort(&self) -> Vec<Value> {
+        let Ok(raw) = fs::read_to_string(self.audit_log_path()) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    }
+
+    fn wait_audit_chain(&self, desc: &str, pred: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let frames = self.read_audit_frames_best_effort();
+            if pred(&frames) {
+                return self.verify_audit_chain();
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let frames = self.verify_audit_chain();
+        assert!(pred(&frames), "{desc}");
+        frames
+    }
+
     fn verify_audit_chain(&self) -> Vec<Value> {
         let out = self.run_nd7_sandbox(&["verify", &self.audit_session_id]);
         assert!(
@@ -590,12 +614,15 @@ fn principal_separation_immutable_floor_denials_and_wait_resume() {
     assert_eq!(perm_res_count, 1);
 
     // Verify block's rejected permission.resolve was recorded in BLAKE3 audit log.
-    let frames = h.verify_audit_chain();
-    assert!(
-        frames.iter().any(|f| f["kind"] == "api_call"
-            && f["body"]["method"] == "permission.resolve"
-            && f["body"]["result_code"] == "permission_denied"),
-        "expected audited permission_denied for block calling permission.resolve"
+    h.wait_audit_chain(
+        "expected audited permission_denied for block calling permission.resolve",
+        |frames| {
+            frames.iter().any(|f| {
+                f["kind"] == "api_call"
+                    && f["body"]["method"] == "permission.resolve"
+                    && f["body"]["result_code"] == "permission_denied"
+            })
+        },
     );
 }
 
@@ -1080,11 +1107,12 @@ fn mcp_stdio_end_to_end_and_once_block_access_grant() {
     h.send_and_wait(block_a, &cap2_cmd, "CAP2_RC_5");
 
     // 5. Audit log verifies cleanly and contains `permission_consumed` for `block_access`.
-    let frames = h.verify_audit_chain();
-    assert!(
-        frames
-            .iter()
-            .any(|f| f["kind"] == "permission_consumed" && f["body"]["kind"] == "block_access"),
-        "expected permission_consumed audit frame for once block_access"
+    h.wait_audit_chain(
+        "expected permission_consumed audit frame for once block_access",
+        |frames| {
+            frames
+                .iter()
+                .any(|f| f["kind"] == "permission_consumed" && f["body"]["kind"] == "block_access")
+        },
     );
 }

@@ -237,15 +237,25 @@ fn agent_self_rename_session_window_block_and_cross_session_denied_exit_5() {
     );
 
     // BLAKE3 audit log verifies cleanly and recorded the denied cross-session rename.
+    // Wait briefly for the off-Tokio `aimd-audit` worker thread to flush queued frames.
+    let events_path = env
+        .state_dir
+        .join("sessions")
+        .join(&audit_id)
+        .join("events.ndjson");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events_raw = String::new();
+    while Instant::now() < deadline {
+        events_raw = fs::read_to_string(&events_path).unwrap_or_default();
+        if events_raw.contains("\"method\":\"session.set_label\"")
+            && events_raw.contains("\"result_code\":\"permission_denied\"")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     let verify = env.run_nd7(&["verify", &audit_id]);
     assert!(verify.status.success(), "stderr: {}", stderr(&verify));
-    let events_raw = fs::read_to_string(
-        env.state_dir
-            .join("sessions")
-            .join(&audit_id)
-            .join("events.ndjson"),
-    )
-    .unwrap();
     assert!(
         events_raw.contains("\"method\":\"session.set_label\"")
             && events_raw.contains("\"result_code\":\"permission_denied\""),
