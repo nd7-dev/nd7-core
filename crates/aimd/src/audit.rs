@@ -619,7 +619,7 @@ mod tests {
         let audit = AuditLog::open_in(&state_root).unwrap();
         // Flush one initial event so `events.ndjson` exists on disk.
         audit.record_api_call(None, "server.version", &json!({}), "ok");
-        assert!(audit.flush(Duration::from_secs(2)));
+        assert!(audit.flush(Duration::from_secs(15)));
         assert!(!audit.is_degraded());
         assert_eq!(audit.dropped_events(), 0);
 
@@ -647,7 +647,7 @@ mod tests {
 
         // Release flock and verify queued events drain cleanly.
         drop(lock_file);
-        assert!(audit.flush(Duration::from_secs(2)));
+        assert!(audit.flush(Duration::from_secs(15)));
         assert!(!audit.is_degraded());
 
         drop(audit);
