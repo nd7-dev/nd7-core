@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var localFallbackReason: String?
     private var isSwappingBackend = false
     private var isAutoProbingDaemon = false
+    private let menuBarQueue = DispatchQueue(label: "dev.nd7.aim.menubar-reconcile", qos: .utility)
     private var controller: MainWindowController?
     private var fallbackSettingsController: SettingsWindowController?
     private var fallbackOnboardingController: OnboardingWindowController?
@@ -107,9 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let runDir = Nd7dLocator.resolveRunDir(arguments: arguments)
         let forceLocal = arguments.contains("--local") || arguments.contains("--seed-demo")
         if !forceLocal {
-            AimMenuBarLauncher.reconcile(enabled: settings.showMenuBarIcon, runDir: runDir)
-            settings.onMenuBarChanged = { enabled in
-                AimMenuBarLauncher.reconcile(enabled: enabled, runDir: runDir)
+            reconcileMenuBarAsync(enabled: settings.showMenuBarIcon, runDir: runDir)
+            settings.onMenuBarChanged = { [weak self] enabled in
+                self?.reconcileMenuBarAsync(enabled: enabled, runDir: runDir)
             }
         }
 
@@ -433,7 +434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             previousLocal?.stopAll()
 
             openMainWindow(presentOnboardingIfNeeded: false, preferredFrame: savedFrame)
-            AimMenuBarLauncher.reconcile(enabled: settings.showMenuBarIcon, runDir: runDir)
+            reconcileMenuBarAsync(enabled: settings.showMenuBarIcon, runDir: runDir)
             return nil
         } catch {
             let message = error.localizedDescription
@@ -452,6 +453,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             name: NSWindow.willCloseNotification,
             object: closedWindow
         )
+    }
+
+    private func reconcileMenuBarAsync(enabled: Bool, runDir: URL) {
+        menuBarQueue.async {
+            AimMenuBarLauncher.reconcile(enabled: enabled, runDir: runDir)
+        }
     }
 
     private func makeBackend(settings: AppSettings) -> any Nd7Backend {
