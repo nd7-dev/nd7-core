@@ -12,6 +12,8 @@
 //!   opens a URL from outside the sandbox the shim's caller is in.
 //! - [`policy`]: what a session may do, rendered as the two Seatbelt
 //!   profiles that enforce it. Pure; no I/O.
+//! - [`pqc`]: hybrid post-quantum (`X25519MLKEM768`) `rustls` crypto provider
+//!   combining `ring` with formally verified pure-Rust `libcrux-ml-kem`.
 //! - [`sandbox`]: applying a Seatbelt profile, to this process or to one it
 //!   spawns. macOS only.
 //! - [`session`]: the directory one `nd7 run` owns, where `nd7-exec` finds
@@ -33,6 +35,7 @@ pub mod hook;
 pub mod hook_prefix;
 pub mod open_proxy;
 pub mod policy;
+pub mod pqc;
 #[cfg(target_os = "macos")]
 pub mod sandbox;
 pub mod session;
