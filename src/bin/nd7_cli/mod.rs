@@ -3667,24 +3667,37 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
         start_args.push("--no-save");
     }
 
+    let remote_host = remote_cli::active_rpc_host();
     match sub.as_str() {
-        "start" => match start_daemon_background_with_args(&start_args) {
-            Ok(ver) => {
-                if json_mode {
-                    print_json(&json!({
-                        "running": true,
-                        "version": ver.version,
-                        "protocol_version": ver.protocol_version,
-                        "pid": ver.pid,
-                        "audit_session_id": ver.audit_session_id,
-                    }))
-                } else {
-                    println!("aimd running (pid {}, version {})", ver.pid, ver.version);
-                    ExitCode::SUCCESS
-                }
+        "start" => {
+            if let Some(host) = remote_host {
+                return emit_error(
+                    "server start",
+                    &format!(
+                        "remote host '@{host}' cannot be started via local `server start`; run `aim host connect {host}` instead"
+                    ),
+                    2,
+                    json_mode,
+                );
             }
-            Err(e) => emit_error("server start", &e, 1, json_mode),
-        },
+            match start_daemon_background_with_args(&start_args) {
+                Ok(ver) => {
+                    if json_mode {
+                        print_json(&json!({
+                            "running": true,
+                            "version": ver.version,
+                            "protocol_version": ver.protocol_version,
+                            "pid": ver.pid,
+                            "audit_session_id": ver.audit_session_id,
+                        }))
+                    } else {
+                        println!("aimd running (pid {}, version {})", ver.pid, ver.version);
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => emit_error("server start", &e, 1, json_mode),
+            }
+        }
         "stop" => {
             let mut client = match connect_client(false) {
                 Ok(c) => c,
@@ -3692,14 +3705,25 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
             };
             match client.call::<_, ServerStopResult>("server.stop", &ServerStopParams { discard }) {
                 Ok(res) => {
-                    // Wait briefly for the daemon to unlink both sockets cleanly.
-                    if let Ok(run_dir) = session::run_dir() {
+                    // Only wait on local sockets and unload launchd when stopping the LOCAL daemon.
+                    // When targeting `@<host>`, `server.stop` stopped the remote aimd; touching
+                    // local launchd here would kill the local daemon.
+                    if remote_host.is_none()
+                        && let Ok(run_dir) = session::run_dir()
+                    {
                         wait_for_sockets_removed(&run_dir);
                         #[cfg(target_os = "macos")]
                         bootout_daemon_launchd_job(&run_dir);
                     }
                     if json_mode {
                         print_json(&res)
+                    } else if let Some(host) = remote_host {
+                        if discard {
+                            println!("aimd on @{host} stopped (session snapshot discarded)");
+                        } else {
+                            println!("aimd on @{host} stopped (sessions saved for next start)");
+                        }
+                        ExitCode::SUCCESS
                     } else if discard {
                         println!("aimd stopped (session snapshot discarded)");
                         ExitCode::SUCCESS
@@ -3712,7 +3736,17 @@ pub fn cmd_server(mut args: impl Iterator<Item = String>) -> ExitCode {
             }
         }
         "restart" => {
-            // Stop any running daemon gracefully so it flushes its final snapshot.
+            if let Some(host) = remote_host {
+                return emit_error(
+                    "server restart",
+                    &format!(
+                        "remote host '@{host}' cannot be restarted via local `server restart`; run `aim @{host} server stop` followed by `aim host connect {host}`"
+                    ),
+                    2,
+                    json_mode,
+                );
+            }
+            // Stop any running local daemon gracefully so it flushes its final snapshot.
             if let Ok(mut client) = connect_client(false) {
                 if let Err(e) = client.call::<_, ServerStopResult>(
                     "server.stop",
@@ -4784,5 +4818,15 @@ gui/501/dev.nd7.aimd.1234 = {
         assert!(!parse_launchctl_service_running(exited));
         assert!(!parse_launchctl_service_running(deferred_with_nested_pid));
         assert!(!parse_launchctl_service_running(""));
+    }
+
+    #[test]
+    fn remote_server_start_and_restart_refuse_touching_local_daemon() {
+        remote_cli::set_active_host(Some("gpu1".to_owned()));
+        let start_code = cmd_server(["start".to_owned(), "--json".to_owned()].into_iter());
+        let restart_code = cmd_server(["restart".to_owned(), "--json".to_owned()].into_iter());
+        remote_cli::set_active_host(None);
+        assert_eq!(start_code, ExitCode::from(2));
+        assert_eq!(restart_code, ExitCode::from(2));
     }
 }
