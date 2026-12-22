@@ -119,6 +119,14 @@ public protocol Nd7Backend: AnyObject {
     /// with `--no-sandbox`.
     var isSandboxed: Bool { get }
 
+    /// True when a live daemon-backed session has lost its connection to `aimd`
+    /// (for example after `aim server stop` or a daemon crash) and reconnect
+    /// attempts are failing.
+    var isDaemonDisconnected: Bool { get }
+
+    /// Optional error detail from the most recent failed reconnect to `aimd`.
+    var daemonDisconnectReason: String? { get }
+
     /// Starts a session with one window and one block in it.
     @discardableResult
     func createSession(
@@ -417,6 +425,8 @@ public extension Nd7Backend {
     func restoreHiddenSSHHost(_ name: String) {}
     func restoreAllHiddenSSHHosts() {}
     func consumeReplacedWindowID(for windowID: WindowID) -> WindowID? { nil }
+    var isDaemonDisconnected: Bool { false }
+    var daemonDisconnectReason: String? { nil }
 
     func hostName(forBlock block: BlockID) -> String? { nil }
 

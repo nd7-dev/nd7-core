@@ -474,6 +474,128 @@ struct Nd7dWireTests {
         #expect(elapsed < 1.0)
     }
 
+    private static func serveMockDaemonConnection(
+        _ conn: Int32,
+        holdEventStream: DispatchSemaphore?
+    ) {
+        while let reqData = try? Nd7dWire.readControlFrame(fd: conn) {
+            guard let obj = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any],
+                  let id = obj["id"] as? Int,
+                  let method = obj["method"] as? String
+            else { break }
+            let reply: String
+            switch method {
+            case "server.version":
+                reply = #"{"id":\#(id),"result":{"version":"0.1.0-mock","protocol_version":1,"pid":4242}}"#
+            case "session.attach":
+                reply = #"{"id":\#(id),"result":{"subscribed":true,"current_seq":1}}"#
+                try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+                if let holdEventStream {
+                    _ = holdEventStream.wait(timeout: .now() + 5)
+                }
+                Darwin.close(conn)
+                return
+            case "session.list":
+                reply = #"{"id":\#(id),"result":{"sessions":[]}}"#
+            case "permission.list":
+                reply = #"{"id":\#(id),"result":{"requests":[]}}"#
+            case "host.list":
+                reply = #"{"id":\#(id),"result":{"hosts":[]}}"#
+            default:
+                reply = #"{"id":\#(id),"result":{}}"#
+            }
+            try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+        }
+        Darwin.close(conn)
+    }
+
+    @Test @MainActor func backendExposesLiveDaemonDisconnectAndClearsOnReconnect() async throws {
+        let runDir = URL(
+            fileURLWithPath: "/tmp/nd7-disc-\(String(UUID().uuidString.prefix(8)).lowercased())",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+        let sockPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+
+        func makeListeningSocket() -> Int32 {
+            unlink(sockPath)
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+                _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+            }
+            _ = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            _ = Darwin.listen(fd, 16)
+            return fd
+        }
+
+        // Phase 1: listen and accept initial backend startup, then drop event stream & unlink socket.
+        let listen1 = makeListeningSocket()
+        let dropEventStream = DispatchSemaphore(value: 0)
+        let acceptThread1 = Thread {
+            while true {
+                let conn = Darwin.accept(listen1, nil, nil)
+                if conn < 0 { break }
+                Thread.detachNewThread {
+                    Self.serveMockDaemonConnection(conn, holdEventStream: dropEventStream)
+                }
+            }
+        }
+        acceptThread1.start()
+
+        let backend = try Nd7dBackend(runDir: runDir, shellPath: "/bin/sh", autostart: false)
+        defer { backend.disconnect() }
+        #expect(!backend.isDaemonDisconnected)
+
+        // Simulate aimd stopping/crashing: unlink socket, close listener, and drop event stream.
+        unlink(sockPath)
+        Darwin.shutdown(listen1, SHUT_RDWR)
+        Darwin.close(listen1)
+        dropEventStream.signal()
+
+        // Wait for first reconnect attempt (~0.25s) to fail and flip isDaemonDisconnected = true.
+        let discDeadline = Date().addingTimeInterval(3.0)
+        while !backend.isDaemonDisconnected && Date() < discDeadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(backend.isDaemonDisconnected)
+        #expect(backend.daemonDisconnectReason != nil)
+
+        // Phase 2: bring mock aimd back online and verify backend automatically recovers.
+        let listen2 = makeListeningSocket()
+        let keepPhase2Open = DispatchSemaphore(value: 0)
+        let acceptThread2 = Thread {
+            while true {
+                let conn = Darwin.accept(listen2, nil, nil)
+                if conn < 0 { break }
+                Thread.detachNewThread {
+                    Self.serveMockDaemonConnection(conn, holdEventStream: keepPhase2Open)
+                }
+            }
+        }
+        acceptThread2.start()
+        defer {
+            keepPhase2Open.signal()
+            Darwin.shutdown(listen2, SHUT_RDWR)
+            Darwin.close(listen2)
+        }
+
+        let reconnDeadline = Date().addingTimeInterval(4.0)
+        while backend.isDaemonDisconnected && Date() < reconnDeadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!backend.isDaemonDisconnected)
+        #expect(backend.daemonDisconnectReason == nil)
+    }
+
     @Test func controlClientTransparentlyReconnectsAfterSocketDrop() throws {
         // Spin up a minimal local Unix domain socket server that closes the
         // first client connection immediately (simulating a dropped socket) and

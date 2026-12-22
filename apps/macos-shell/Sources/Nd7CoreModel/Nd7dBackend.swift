@@ -38,6 +38,8 @@ public final class Nd7dBackend: Nd7Backend {
     public let socketPath: String
     public let hostsConfigURL: URL
     public private(set) var serverVersion: Nd7dServerVersionResult
+    public private(set) var isDaemonDisconnected: Bool = false
+    public private(set) var daemonDisconnectReason: String? = nil
 
     @ObservationIgnored private let controlClient: Nd7dControlClient
     @ObservationIgnored private var eventStream: Nd7dEventStream?
@@ -83,6 +85,7 @@ public final class Nd7dBackend: Nd7Backend {
     @ObservationIgnored private var remoteHostsRefreshSeq: UInt64 = 0
     @ObservationIgnored private var pendingDataInput: [BlockID: Data] = [:]
     @ObservationIgnored private var disconnected = false
+    @ObservationIgnored private var isIntentionalDaemonRestart = false
 
     private static func isPendingID(_ raw: String) -> Bool {
         raw.hasPrefix("pending-")
@@ -258,6 +261,8 @@ public final class Nd7dBackend: Nd7Backend {
         let queue = refreshQueue
 
         // Cancel pending reconnect timers before stopping so they don't race the restart.
+        isIntentionalDaemonRestart = true
+        defer { isIntentionalDaemonRestart = false }
         eventReconnectTask?.cancel()
         eventReconnectTask = nil
         eventStream?.stop()
@@ -281,6 +286,8 @@ public final class Nd7dBackend: Nd7Backend {
             }
         } catch {
             if !disconnected {
+                isDaemonDisconnected = true
+                daemonDisconnectReason = error.localizedDescription
                 scheduleEventStreamReconnect()
             }
             throw error
@@ -288,6 +295,61 @@ public final class Nd7dBackend: Nd7Backend {
 
         guard !disconnected else { return newVersion }
         self.serverVersion = newVersion
+        self.isDaemonDisconnected = false
+        self.daemonDisconnectReason = nil
+        self.eventReconnectAttempt = 0
+        self.connectEventStreamNow(socketPath: sockPath)
+        self.refreshAllSessionsAsync(reattachDataStreams: true)
+        self.refreshPendingPermissionsAsync()
+        return newVersion
+    }
+
+    /// Reconnects to `aimd` (autostarting it via `Nd7dLocator.ensureDaemonRunning`
+    /// if the daemon exited or crashed), then reattaches the event stream and
+    /// all live pane data streams.
+    @discardableResult
+    public func reconnectOrRestartDaemon(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async throws -> Nd7dServerVersionResult {
+        let dir = runDir
+        let sockPath = socketPath
+        let queue = refreshQueue
+
+        isIntentionalDaemonRestart = true
+        defer { isIntentionalDaemonRestart = false }
+        eventReconnectTask?.cancel()
+        eventReconnectTask = nil
+        eventStream?.stop()
+        eventStream = nil
+
+        let newVersion: Nd7dServerVersionResult
+        do {
+            newVersion = try await withCheckedThrowingContinuation { cont in
+                queue.async {
+                    do {
+                        let version = try Nd7dLocator.ensureDaemonRunning(
+                            runDir: dir,
+                            environment: environment
+                        )
+                        cont.resume(returning: version)
+                    } catch {
+                        cont.resume(throwing: error)
+                    }
+                }
+            }
+        } catch {
+            if !disconnected {
+                isDaemonDisconnected = true
+                daemonDisconnectReason = error.localizedDescription
+                scheduleEventStreamReconnect()
+            }
+            throw error
+        }
+
+        guard !disconnected else { return newVersion }
+        self.serverVersion = newVersion
+        self.isDaemonDisconnected = false
+        self.daemonDisconnectReason = nil
         self.eventReconnectAttempt = 0
         self.connectEventStreamNow(socketPath: sockPath)
         self.refreshAllSessionsAsync(reattachDataStreams: true)
@@ -335,13 +397,20 @@ public final class Nd7dBackend: Nd7Backend {
                         }
                         self.eventStream = stream
                         self.eventReconnectAttempt = 0
+                        self.isDaemonDisconnected = false
+                        self.daemonDisconnectReason = nil
                         stream.start()
                     }
                 }
             } catch {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.scheduleEventStreamReconnect()
+                        guard let self, !self.disconnected else { return }
+                        if !self.isIntentionalDaemonRestart {
+                            self.isDaemonDisconnected = true
+                            self.daemonDisconnectReason = error.localizedDescription
+                        }
+                        self.scheduleEventStreamReconnect()
                     }
                 }
             }
@@ -1877,6 +1946,8 @@ public final class Nd7dBackend: Nd7Backend {
                             }
                             self.eventStream = stream
                             self.eventReconnectAttempt = 0
+                            self.isDaemonDisconnected = false
+                            self.daemonDisconnectReason = nil
                             stream.start()
                             self.refreshAllSessionsAsync(reattachDataStreams: true)
                             self.refreshPendingPermissionsAsync()
@@ -1885,7 +1956,12 @@ public final class Nd7dBackend: Nd7Backend {
                 } catch {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            self?.scheduleEventStreamReconnect()
+                            guard let self, !self.disconnected else { return }
+                            if !self.isIntentionalDaemonRestart {
+                                self.isDaemonDisconnected = true
+                                self.daemonDisconnectReason = error.localizedDescription
+                            }
+                            self.scheduleEventStreamReconnect()
                         }
                     }
                 }
