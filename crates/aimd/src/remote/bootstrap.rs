@@ -12,7 +12,9 @@ use tokio::{
     process::Command,
 };
 
-use super::ssh_config::{ResolvedSshTarget, build_remote_aimd_command, validate_ssh_target};
+use super::ssh_config::{
+    ResolvedSshTarget, build_remote_aimd_command, preferred_pq_ssh_kex_option, validate_ssh_target,
+};
 
 /// Single-line sentinel emitted by `aimd remote-accept` on stdout.
 pub const AIM_BOOTSTRAP_PREFIX: &str = "AIM_BOOTSTRAP_V1 ";
@@ -65,14 +67,15 @@ pub async fn run_ssh_bootstrap(
         "BatchMode=yes",
         "-o",
         "ConnectTimeout=8",
-        "--",
-        &target,
-        &remote_cmd,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    ]);
+    if let Some(kex_opt) = preferred_pq_ssh_kex_option() {
+        cmd.args(["-o", kex_opt]);
+    }
+    cmd.args(["--", &target, &remote_cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
