@@ -436,6 +436,7 @@ fn start_daemon_background_with_args(extra_args: &[&str]) -> Result<ServerVersio
     }
 
     let start = Instant::now();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut deadline = start + Duration::from_secs(5);
     #[cfg(target_os = "macos")]
     let launchd_check_at = start + Duration::from_secs(1);
