@@ -504,8 +504,13 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     fn scratch(name: &str) -> PathBuf {
+        let tmp_root = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
         let dir = PathBuf::from(format!(
-            "/private/tmp/aim-staging-test-{name}-{}-{}",
+            "{tmp_root}/aim-staging-test-{name}-{}-{}",
             std::process::id(),
             generate_upload_id()
         ));

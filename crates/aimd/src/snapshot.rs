@@ -94,9 +94,15 @@ impl RestorePolicy {
     /// Loads optional `[session]` preferences from `~/.config/aim/config.toml`
     /// (honoring `AIM_CONFIG` and `XDG_CONFIG_HOME`), falling back cleanly to defaults.
     pub fn load_from_config(home: &Path) -> Self {
-        let mut policy = Self::default();
         let config_path = resolve_aim_config_path(home);
-        let Ok(raw) = fs::read_to_string(&config_path) else {
+        Self::load_from_path(&config_path)
+    }
+
+    /// Loads optional `[session]` preferences directly from `config_path`,
+    /// falling back cleanly to defaults when the file is absent or malformed.
+    pub fn load_from_path(config_path: &Path) -> Self {
+        let mut policy = Self::default();
+        let Ok(raw) = fs::read_to_string(config_path) else {
             return policy;
         };
         let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
@@ -925,7 +931,7 @@ mod tests {
         )
         .unwrap();
 
-        let policy = RestorePolicy::load_from_config(&base);
+        let policy = RestorePolicy::load_from_path(&cfg_dir.join("config.toml"));
         assert!(policy.restore);
         assert!(!policy.restore_scrollback);
         assert!(!policy.restore_agents);

@@ -604,8 +604,13 @@ mod tests {
 
     #[test]
     fn audit_append_never_blocks_caller_even_when_events_file_is_flocked() {
+        let tmp_root = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
         let state_root = PathBuf::from(format!(
-            "/private/tmp/aim-audit-flock-test-{}",
+            "{tmp_root}/aim-audit-flock-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&state_root);
