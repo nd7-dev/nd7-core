@@ -337,8 +337,37 @@ public final class LocalNd7Backend: Nd7Backend {
     public private(set) var grids: [BlockID: GridSize] = [:]
 
     public func sendInput(_ data: Data, to block: BlockID) {
+        if !data.isEmpty {
+            receivedAnyUserInput = true
+        }
         lastInput[block] = now()
         ptys[block]?.write(data)
+    }
+
+    /// True when the local fallback backend still holds only its single initial
+    /// pane and has never received user input (safe to upgrade transparently to
+    /// `aimd` without discarding user work).
+    public var isUntouchedInitialSession: Bool {
+        guard !receivedAnyUserInput,
+              sessions.count == 1,
+              sessions[0].windows.count == 1,
+              sessions[0].windows[0].blocks.count == 1
+        else { return false }
+        return true
+    }
+
+    /// Stops all live local PTYs and clears subscriptions when tearing down a
+    /// fallback local backend (for example after reconnecting to `aimd`).
+    public func stopAll() {
+        let running = Array(ptys.values)
+        ptys.removeAll()
+        listeners.removeAll()
+        lastInput.removeAll()
+        lastOutput.removeAll()
+        osc7Directories.removeAll()
+        for pty in running {
+            pty.stop()
+        }
     }
 
     public func resizeBlock(_ block: BlockID, to grid: GridSize) {
@@ -448,6 +477,7 @@ public final class LocalNd7Backend: Nd7Backend {
     /// which is the user working rather than the shell.
     private static let echoPeriod: TimeInterval = 0.3
 
+    @ObservationIgnored private var receivedAnyUserInput = false
     @ObservationIgnored private var lastInput: [BlockID: Date] = [:]
     @ObservationIgnored private var lastOutput: [BlockID: Date] = [:]
 

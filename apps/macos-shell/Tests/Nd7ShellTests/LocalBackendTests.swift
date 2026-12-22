@@ -234,4 +234,24 @@ struct LocalBackendTests {
         backend.swapBlocks(firstBlock, secondBlock, in: w1)
         #expect(backend.sessions[0].windows.last?.layout.leaves == [secondBlock, firstBlock])
     }
+
+    @Test func tracksUntouchedInitialSessionAndStopsAllOnTeardown() throws {
+        let (backend, window) = backendWithOneBlock()
+        let block = try #require(window.layout.leaves.first)
+        #expect(backend.isUntouchedInitialSession)
+
+        // Splitting or opening a second window marks the session as modified.
+        let splitBlock = try #require(backend.splitBlock(block, axis: .horizontal))
+        #expect(!backend.isUntouchedInitialSession)
+        backend.closeBlock(splitBlock)
+        #expect(backend.isUntouchedInitialSession)
+
+        // Any non-empty user input permanently marks the session as touched.
+        backend.sendInput(Data("ls\n".utf8), to: block)
+        #expect(!backend.isUntouchedInitialSession)
+
+        // stopAll() tears down safely without crashing.
+        backend.stopAll()
+        #expect(!backend.isUntouchedInitialSession)
+    }
 }
