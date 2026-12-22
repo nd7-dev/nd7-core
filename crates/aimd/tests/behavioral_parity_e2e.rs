@@ -284,7 +284,7 @@ fn osc_7501_working_to_idle_does_not_increment_completion_seq_but_working_to_don
                 "--submit",
                 "-b",
                 &bid_str,
-                r#"printf '\033]7501;state=working:app=agy\007\033]7501;state=idle\007IDLE_MARK\n'"#,
+                r#"printf '\033]7501;state=working:app=agy\007\033]7501;state=idle\007IDLE_%s\n' MARK"#,
             ])
             .status
             .success()
@@ -310,7 +310,7 @@ fn osc_7501_working_to_idle_does_not_increment_completion_seq_but_working_to_don
                 "--submit",
                 "-b",
                 &bid_str,
-                r#"printf '\033]7501;state=working\007\033]7501;state=done\007DONE_MARK\n'"#,
+                r#"printf '\033]7501;state=working\007\033]7501;state=done\007DONE_%s\n' MARK"#,
             ])
             .status
             .success()

@@ -583,7 +583,7 @@ fn subagent_hooks_and_non_idle_stop_do_not_spam_parent_completions() {
 
     // Bind the block to Antigravity root conversation `root-ocr` via internal hook.
     let bind_cmd = format!(
-        r#"printf '%s' '{{"conversationId":"root-ocr","rootConversationId":"root-ocr","cwd":"{work_cwd}","hookEventName":"PreInvocation"}}' | "{nd7}" record; printf 'BIND_OK\n'"#,
+        r#"printf '%s' '{{"conversationId":"root-ocr","rootConversationId":"root-ocr","cwd":"{work_cwd}","hookEventName":"PreInvocation"}}' | "{nd7}" record; printf 'BIND_%s\n' OK"#,
         nd7 = nd7.display()
     );
     assert!(
