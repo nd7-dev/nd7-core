@@ -1,4 +1,4 @@
-//! Aim Roam QUIC transport (`quinn` + `rustls` ring + `rcgen` Ed25519):
+//! Aim Roam QUIC transport (`quinn` + `rustls` hybrid `X25519MLKEM768` + `rcgen` Ed25519):
 //!
 //! - **Zero PKI:** ephemeral in-memory Ed25519 cert pinned by SHA-256 fingerprint
 //!   delivered inside the authenticated SSH bootstrap response.
@@ -636,7 +636,7 @@ fn start_quic_endpoint(requested_port: Option<u16>) -> Result<(Endpoint, u16, St
     let cert_sha256 = hex_encode(&Sha256::digest(cert_der.as_ref()));
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = nd7_core::pqc::crypto_provider();
     let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("rustls server version config failed: {e}"))?
@@ -958,7 +958,7 @@ fn build_pinned_client_config(expected_sha256_hex: &str) -> Result<ClientConfig,
         .ok_or_else(|| "invalid pinned cert SHA-256 hex".to_owned())?;
     let expected_sha256: [u8; 32] = bytes.try_into().map_err(|_| "invalid sha256 length")?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = nd7_core::pqc::crypto_provider();
     let verifier = Arc::new(PinnedCertVerifier {
         expected_sha256,
         provider: Arc::clone(&provider),
@@ -1367,5 +1367,145 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    fn pq_only_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![nd7_core::pqc::X25519MLKEM768];
+        Arc::new(provider)
+    }
+
+    #[tokio::test]
+    async fn quic_loopback_handshake_uses_x25519_mlkem768() {
+        // 1. Default PQ server <-> default PQ client over real loopback UDP
+        //    (exercises multi-packet QUIC Initial framing for the 1216 B ClientHello share).
+        let (server_ep, port, cert_sha256) = start_quic_endpoint(Some(0)).unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.expect("incoming QUIC conn");
+            let conn = incoming.await.expect("server QUIC handshake");
+            (server_ep, conn)
+        });
+
+        let client_cfg = build_pinned_client_config(&cert_sha256).unwrap();
+        let mut client_ep =
+            Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+        let client_conn = client_ep
+            .connect(addr, "aim-roam.local")
+            .unwrap()
+            .await
+            .expect("client PQ QUIC handshake");
+
+        let (server_ep, server_conn) = server_task.await.unwrap();
+        let hd = client_conn
+            .handshake_data()
+            .expect("client handshake_data")
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .expect("rustls HandshakeData");
+        assert_eq!(hd.protocol.as_deref(), Some(ALPN_AIM_ROAM));
+
+        client_conn.close(0u32.into(), b"done");
+        server_conn.close(0u32.into(), b"done");
+        client_ep.close(0u32.into(), b"done");
+        server_ep.close(0u32.into(), b"done");
+
+        // 2. Prove `build_pinned_client_config` actually negotiates X25519MLKEM768 by
+        //    connecting to a server that ONLY accepts X25519MLKEM768 (no classical groups).
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["aim-roam.local".to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let pq_cert_sha256 = hex_encode(&Sha256::digest(cert_der.as_ref()));
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(pq_only_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![ALPN_AIM_ROAM.to_vec()];
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).unwrap();
+        let pq_server_ep = Endpoint::server(
+            ServerConfig::with_crypto(Arc::new(quic_crypto)),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let pq_addr = pq_server_ep.local_addr().unwrap();
+
+        let pq_server_task = tokio::spawn(async move {
+            let incoming = pq_server_ep.accept().await.expect("incoming PQ-only conn");
+            let conn = incoming.await.expect("PQ-only server handshake");
+            (pq_server_ep, conn)
+        });
+
+        let client_cfg = build_pinned_client_config(&pq_cert_sha256).unwrap();
+        let mut client_ep =
+            Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+        let client_conn = client_ep
+            .connect(pq_addr, "aim-roam.local")
+            .unwrap()
+            .await
+            .expect("client must negotiate X25519MLKEM768 with PQ-only server");
+
+        let (pq_server_ep, pq_server_conn) = pq_server_task.await.unwrap();
+        client_conn.close(0u32.into(), b"done");
+        pq_server_conn.close(0u32.into(), b"done");
+        client_ep.close(0u32.into(), b"done");
+        pq_server_ep.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn quic_pq_client_falls_back_to_x25519_against_classical_server() {
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["aim-roam.local".to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let cert_sha256 = hex_encode(&Sha256::digest(cert_der.as_ref()));
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+
+        let classical_provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(classical_provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![ALPN_AIM_ROAM.to_vec()];
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).unwrap();
+        let server_cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let server_ep = Endpoint::server(
+            server_cfg,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .unwrap();
+        let addr = server_ep.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.expect("incoming QUIC conn");
+            let conn = incoming.await.expect("classical server QUIC handshake");
+            (server_ep, conn)
+        });
+
+        let client_cfg = build_pinned_client_config(&cert_sha256).unwrap();
+        let mut client_ep =
+            Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+        let client_conn = client_ep
+            .connect(addr, "aim-roam.local")
+            .unwrap()
+            .await
+            .expect("PQ client fallback handshake");
+
+        let (server_ep, server_conn) = server_task.await.unwrap();
+        client_conn.close(0u32.into(), b"done");
+        server_conn.close(0u32.into(), b"done");
+        client_ep.close(0u32.into(), b"done");
+        server_ep.close(0u32.into(), b"done");
     }
 }
