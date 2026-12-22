@@ -643,10 +643,15 @@ fn send(
 /// rather than raised; a request that takes too long is a vault that cannot
 /// be reached.
 fn agent() -> ureq::Agent {
+    let tls_config = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(crate::pqc::crypto_provider())
+        .build();
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(TIMEOUT))
+            .tls_config(tls_config)
             .build(),
     )
 }
@@ -787,5 +792,83 @@ mod tests {
         assert_eq!(frame_ts(frame), Some(1_700_000_000_000_000_001));
         assert_eq!(member(b"{}", "host"), None);
         assert_eq!(frame_ts(b"{}"), None);
+    }
+
+    #[test]
+    fn vault_https_client_negotiates_x25519_mlkem768() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        // Verify the production `agent()` wires the shared PQC crypto provider.
+        let prod = agent();
+        let prod_provider = prod
+            .config()
+            .tls_config()
+            .unversioned_rustls_crypto_provider()
+            .as_ref()
+            .expect("agent must set custom rustls CryptoProvider");
+        assert!(Arc::ptr_eq(prod_provider, &crate::pqc::crypto_provider()));
+
+        // Live loopback HTTPS request confirming ureq + our provider negotiates X25519MLKEM768.
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(crate::pqc::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_handle = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf).unwrap();
+            let negotiated = stream.conn.negotiated_key_exchange_group().unwrap().name();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            stream.flush().unwrap();
+            negotiated
+        });
+
+        let root_cert = ureq::tls::Certificate::from_der(cert_der.as_ref()).to_owned();
+        let tls_config = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(crate::pqc::crypto_provider())
+            .root_certs(ureq::tls::RootCerts::new_with_certs(&[root_cert]))
+            .build();
+        let test_agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .tls_config(tls_config)
+                .build(),
+        );
+
+        let body = test_agent
+            .get(format!("https://localhost:{port}/health"))
+            .call()
+            .unwrap()
+            .into_body()
+            .read_to_string()
+            .unwrap();
+        assert_eq!(body, "ok");
+
+        let negotiated = server_handle.join().unwrap();
+        assert_eq!(negotiated, rustls::NamedGroup::X25519MLKEM768);
     }
 }
