@@ -287,6 +287,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// already consumed a `⌘`-click link open.
     private var suppressNextLeftMouseUp = false
 
+    /// Tracks whether `rightMouseDown` actually dispatched a press to `nd7-render`
+    /// (as opposed to opening a context menu), so `rightMouseUp` never leaks an
+    /// orphan right-button release and cannot get stuck suppressed when
+    /// `NSMenu.popUpContextMenu` consumes the release internally.
+    private var rightMousePressedInTerminal = false
+
+    /// Test seam overriding `NSMenu.popUpContextMenu` to avoid modal menu loops in unit tests.
+    internal var presentContextMenu: ((NSMenu, NSEvent, NSView) -> Void)?
+
     /// Whether macOS line/word editing shortcuts translate to Emacs sequences.
     private var macosEditingShortcuts: Bool
 
@@ -736,6 +745,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         if !focused {
             clearHoverLinkIfNeeded()
             suppressNextLeftMouseUp = false
+            rightMousePressedInTerminal = false
             if !markedText.isEmpty {
                 inputContext?.discardMarkedText()
                 unmarkText()
@@ -1063,6 +1073,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func rightMouseDown(with event: NSEvent) {
         delegate?.surfaceDidReceiveClick(self)
+        rightMousePressedInTerminal = false
         let capturesMouse = surface.map { nd7_surface_captures_mouse($0) } ?? false
         if !capturesMouse || event.modifierFlags.contains(.shift) {
             let link = detectLink(windowPoint: event.locationInWindow)
@@ -1073,14 +1084,21 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                 linkTarget: link?.target,
                 isFilePath: link?.isFilePath ?? false
             ) {
-                NSMenu.popUpContextMenu(menu, with: event, for: self)
+                if let presentContextMenu {
+                    presentContextMenu(menu, event, self)
+                } else {
+                    NSMenu.popUpContextMenu(menu, with: event, for: self)
+                }
                 return
             }
         }
+        rightMousePressedInTerminal = true
         sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Right)
     }
 
     public override func rightMouseUp(with event: NSEvent) {
+        guard rightMousePressedInTerminal else { return }
+        rightMousePressedInTerminal = false
         sendMouse(event, action: Nd7MouseAction_Release, button: Nd7MouseButton_Right)
     }
 
@@ -1445,6 +1463,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         clearHoverLinkIfNeeded(restoreCursor: window == nil ? .arrow : .iBeam)
         if window == nil {
             suppressNextLeftMouseUp = false
+            rightMousePressedInTerminal = false
         }
         guard window != nil else { return }
         if bounds.width >= 1, bounds.height >= 1 {

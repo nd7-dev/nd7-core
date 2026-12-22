@@ -19,6 +19,7 @@ struct Nd7RenderSurfaceTests {
         var remoteHostLabel: String?
         var acceptFileTransfer = false
         var transferRequests: [[StagedDropItem]] = []
+        var contextMenuToReturn: NSMenu?
 
         func surface(_ surface: any TerminalSurface, didProduceInput data: Data) {
             input.append(data)
@@ -51,6 +52,14 @@ struct Nd7RenderSurfaceTests {
         func surface(_ surface: any TerminalSurface, didRequestFileTransfer items: [StagedDropItem]) -> Bool {
             transferRequests.append(items)
             return acceptFileTransfer
+        }
+        func surface(
+            _ surface: any TerminalSurface,
+            contextMenuAt point: NSPoint,
+            linkTarget: String?,
+            isFilePath: Bool
+        ) -> NSMenu? {
+            contextMenuToReturn
         }
     }
 
@@ -1019,5 +1028,79 @@ struct Nd7RenderSurfaceTests {
         surface.feed(echoChunk)
         #expect(presentedChunks.count == 1)
         #expect(presentedChunks.first == echoChunk)
+    }
+
+    @Test func shiftRightClickContextMenuDoesNotLeakOrphanRightMouseRelease() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        surface.resize(pixelSize: CGSize(width: 800, height: 480), scale: 2)
+        // Enable X10 button reporting + SGR extended mouse encoding (`?1000h`, `?1006h`).
+        surface.feed(Data("\u{1B}[?1000h\u{1B}[?1006h".utf8))
+        recorder.input.removeAll()
+
+        recorder.contextMenuToReturn = NSMenu(title: "Test")
+        var presentedMenus = 0
+        surface.presentContextMenu = { _, _, _ in
+            presentedMenus += 1
+        }
+
+        let shiftDown = try #require(NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: [.shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let plainUp = try #require(NSEvent.mouseEvent(
+            with: .rightMouseUp,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0
+        ))
+
+        // 1. Shift-right-click opens context menu; releasing right button after
+        //    releasing Shift must NOT leak an orphan SGR right-button release.
+        surface.rightMouseDown(with: shiftDown)
+        #expect(presentedMenus == 1)
+        #expect(recorder.input.isEmpty)
+
+        surface.rightMouseUp(with: plainUp)
+        #expect(recorder.input.isEmpty)
+
+        // 2. If a context menu consumes `rightMouseUp` internally (never delivered
+        //    to the view), the next normal right-click press + release still works.
+        surface.rightMouseDown(with: shiftDown)
+        #expect(presentedMenus == 2)
+        #expect(recorder.input.isEmpty)
+
+        let plainDown = try #require(NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 1,
+            pressure: 1
+        ))
+        surface.rightMouseDown(with: plainDown)
+        let pressOutput = String(decoding: recorder.input, as: UTF8.self)
+        #expect(pressOutput.hasPrefix("\u{1B}[<2;"))
+        #expect(pressOutput.hasSuffix("M"))
+
+        recorder.input.removeAll()
+        surface.rightMouseUp(with: plainUp)
+        let releaseOutput = String(decoding: recorder.input, as: UTF8.self)
+        #expect(releaseOutput.hasPrefix("\u{1B}[<2;"))
+        #expect(releaseOutput.hasSuffix("m"))
     }
 }
