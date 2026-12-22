@@ -816,7 +816,10 @@ fn osc_7501_program_status_updates_attention_and_emits_block_status_changed() {
         .unwrap();
 
     // Simulate an `agy` turn: working -> blocked (command approval) -> working -> done.
+    // Brief leading pause ensures `session.create` finishes committing the block
+    // before the first OSC 7501 status event arrives from the PTY reader thread.
     let script = concat!(
+        "sleep 0.05; ",
         "printf '\\033]7501;state=working:app=agy\\007'; sleep 0.05; ",
         "printf '\\033]7501;state=blocked:kind=permission:app=agy\\007'; sleep 0.05; ",
         "printf '\\033]7501;state=working:app=agy\\007'; sleep 0.05; ",
