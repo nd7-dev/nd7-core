@@ -336,6 +336,79 @@ fn bootout_daemon_launchd_job(run_dir: &Path) {
         .status();
 }
 
+/// Parses `launchctl print gui/<uid>/<label>` output to determine whether a
+/// service currently has an active running process.
+///
+/// Only inspects top-level job properties (brace depth 1) so nested blocks
+/// with unrelated `pid = ...` fields cannot false-positive, and treats an
+/// explicit non-running `state` (e.g. `not running`, `spawn scheduled`) as
+/// authoritative.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_launchctl_service_running(output: &str) -> bool {
+    let mut depth: usize = 0;
+    let mut saw_top_level_pid = false;
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+        let effective_depth = depth;
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+
+        if effective_depth != 1 || opens != 0 || closes != 0 {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim().to_ascii_lowercase();
+        if key == "state" {
+            return val == "running";
+        }
+        if key == "pid" && val.parse::<u32>().is_ok_and(|pid| pid > 0) {
+            saw_top_level_pid = true;
+        }
+    }
+    saw_top_level_pid
+}
+
+#[cfg(target_os = "macos")]
+fn is_daemon_launchd_service_running(run_dir: &Path) -> bool {
+    let label = aimd_launchd_label(run_dir);
+    let uid = unsafe { libc::geteuid() };
+    let Ok(output) = Command::new("/bin/launchctl")
+        .args(["print", &format!("gui/{uid}/{label}")])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && parse_launchctl_service_running(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn spawn_daemon_detached(
+    aimd: &Path,
+    run_dir: &Path,
+    extra_args: &[&str],
+) -> Result<std::process::Child, String> {
+    let mut cmd = Command::new(aimd);
+    cmd.args(["--run-dir", &run_dir.to_string_lossy()])
+        .args(extra_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map_err(|e| format!("spawn {}: {e}", aimd.display()))
+}
+
 fn start_daemon_background() -> Result<ServerVersionResult, String> {
     start_daemon_background_with_args(&[])
 }
@@ -359,25 +432,16 @@ fn start_daemon_background_with_args(extra_args: &[&str]) -> Result<ServerVersio
     let via_launchd = false;
 
     if !via_launchd {
-        let mut cmd = Command::new(&aimd);
-        cmd.args(["--run-dir", &run_dir.to_string_lossy()])
-            .args(extra_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        launched_child = Some(
-            cmd.spawn()
-                .map_err(|e| format!("spawn {}: {e}", aimd.display()))?,
-        );
+        launched_child = Some(spawn_daemon_detached(&aimd, &run_dir, extra_args)?);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let start = Instant::now();
+    let mut deadline = start + Duration::from_secs(5);
+    #[cfg(target_os = "macos")]
+    let launchd_check_at = start + Duration::from_secs(1);
+    #[cfg(target_os = "macos")]
+    let mut checked_launchd_spawn = !via_launchd;
+
     while Instant::now() < deadline {
         if let Some(child) = launched_child.as_mut()
             && let Ok(Some(status)) = child.try_wait()
@@ -390,7 +454,27 @@ fn start_daemon_background_with_args(extra_args: &[&str]) -> Result<ServerVersio
         {
             return Ok(ver);
         }
+        #[cfg(target_os = "macos")]
+        if !checked_launchd_spawn && Instant::now() >= launchd_check_at {
+            checked_launchd_spawn = true;
+            if !is_daemon_launchd_service_running(&run_dir) {
+                // If `gui/<uid>` is in macOS `on-demand-only mode`, `launchctl bootstrap`
+                // returns 0 but defers `RunAtLoad` jobs as `pending spawn`. Unload the
+                // deferred job so it cannot race later, then spawn detached directly.
+                bootout_daemon_launchd_job(&run_dir);
+                launched_child = Some(spawn_daemon_detached(&aimd, &run_dir, extra_args)?);
+                let min_post_fallback = Instant::now() + Duration::from_secs(2);
+                if deadline < min_post_fallback {
+                    deadline = min_post_fallback;
+                }
+            }
+        }
         thread::sleep(Duration::from_millis(20));
+    }
+    if let Ok(mut client) = ControlClient::connect(&owner_sock, None)
+        && let Ok(ver) = client.call::<_, ServerVersionResult>("server.version", &EmptyParams {})
+    {
+        return Ok(ver);
     }
     Err(format!(
         "timed out waiting for aimd to listen at {}",
@@ -4669,5 +4753,35 @@ mod tests {
         assert_eq!(find_parent_split(&nested, b2), Some(inner));
         assert_eq!(find_parent_split(&nested, b3), Some(inner));
         assert_eq!(find_parent_split(&nested, BlockId::new_v7()), None);
+    }
+
+    #[test]
+    fn parse_launchctl_service_running_distinguishes_running_and_deferred_jobs() {
+        let running = "\
+gui/501/dev.nd7.aimd.1234 = {
+    active count = 1
+    state = running
+    pid = 4219
+}";
+        let exited = "\
+gui/501/dev.nd7.aimd.1234 = {
+    active count = 0
+    state = not running
+    last exit code = 0
+}";
+        let deferred_with_nested_pid = "\
+gui/501/dev.nd7.aimd.1234 = {
+    active count = 0
+    endpoints = {
+        0x1234 = {
+            pid = 999
+        }
+    }
+    state = spawn scheduled
+}";
+        assert!(parse_launchctl_service_running(running));
+        assert!(!parse_launchctl_service_running(exited));
+        assert!(!parse_launchctl_service_running(deferred_with_nested_pid));
+        assert!(!parse_launchctl_service_running(""));
     }
 }
