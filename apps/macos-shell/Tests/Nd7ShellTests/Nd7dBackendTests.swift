@@ -981,6 +981,141 @@ struct Nd7dWireTests {
         #expect(receivedChunks.contains(where: { $0.contains("stream-2") }))
     }
 
+    @Test @MainActor func refreshAllSessionsPreservesSessionOnTransientViewErrorAndDropsNotFound() async throws {
+        let runDir = URL(
+            fileURLWithPath: "/tmp/nd7-part-\(String(UUID().uuidString.prefix(8)).lowercased())",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+        let sockPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+        unlink(sockPath)
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+        }
+        _ = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        _ = Darwin.listen(listenFD, 16)
+
+        final class ModeBox: @unchecked Sendable {
+            let lock = NSLock()
+            var failS2WithTransient = false
+            var failS3WithNotFound = false
+            var eventFD: Int32 = -1
+        }
+        let mode = ModeBox()
+        let keepOpen = DispatchSemaphore(value: 0)
+
+        Thread {
+            while true {
+                let conn = Darwin.accept(listenFD, nil, nil)
+                if conn < 0 { break }
+                Thread.detachNewThread {
+                    while let reqData = try? Nd7dWire.readControlFrame(fd: conn) {
+                        guard let obj = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any],
+                              let id = obj["id"] as? Int,
+                              let method = obj["method"] as? String
+                        else { break }
+                        let params = obj["params"] as? [String: Any]
+                        let reply: String
+                        switch method {
+                        case "server.version":
+                            reply = #"{"id":\#(id),"result":{"version":"0.1.0-mock","protocol_version":1,"pid":4242}}"#
+                        case "session.attach":
+                            reply = #"{"id":\#(id),"result":{"subscribed":true,"current_seq":1}}"#
+                            try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+                            mode.lock.withLock { mode.eventFD = conn }
+                            _ = keepOpen.wait(timeout: .now() + 5)
+                            Darwin.close(conn)
+                            return
+                        case "session.list":
+                            reply = #"{"id":\#(id),"result":{"sessions":[{"id":"session:s1","label":"One","window_count":1,"block_count":1,"revision":1},{"id":"session:s2","label":"Two","window_count":1,"block_count":1,"revision":1},{"id":"session:s3","label":"Three","window_count":1,"block_count":1,"revision":1}]}}"#
+                        case "session.view":
+                            let sid = params?["session"] as? String ?? ""
+                            let (transient, notFound) = mode.lock.withLock {
+                                (mode.failS2WithTransient, mode.failS3WithNotFound)
+                            }
+                            if sid == "session:s2" && transient {
+                                reply = #"{"id":\#(id),"error":{"code":"internal_error","message":"transient timeout"}}"#
+                            } else if sid == "session:s3" && notFound {
+                                reply = #"{"id":\#(id),"error":{"code":"not_found","message":"session gone"}}"#
+                            } else if sid == "session:s1" {
+                                reply = #"{"id":\#(id),"result":{"id":"session:s1","label":"One","revision":2,"active_window":"window:w1","windows":[{"id":"window:w1","label":"W1","index":0,"focused_block":"block:b1","layout":{"kind":"leaf","block":"block:b1"},"blocks":[{"id":"block:b1","label":"B1","cwd":"/tmp","argv":["/bin/sh"],"pid":1,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}"#
+                            } else if sid == "session:s2" {
+                                reply = #"{"id":\#(id),"result":{"id":"session:s2","label":"Two","revision":1,"active_window":"window:w2","windows":[{"id":"window:w2","label":"W2","index":0,"focused_block":"block:b2","layout":{"kind":"leaf","block":"block:b2"},"blocks":[{"id":"block:b2","label":"B2","cwd":"/tmp","argv":["/bin/sh"],"pid":2,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}"#
+                            } else {
+                                reply = #"{"id":\#(id),"result":{"id":"session:s3","label":"Three","revision":1,"active_window":"window:w3","windows":[{"id":"window:w3","label":"W3","index":0,"focused_block":"block:b3","layout":{"kind":"leaf","block":"block:b3"},"blocks":[{"id":"block:b3","label":"B3","cwd":"/tmp","argv":["/bin/sh"],"pid":3,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}"#
+                            }
+                        case "permission.list":
+                            reply = #"{"id":\#(id),"result":{"requests":[]}}"#
+                        case "host.list":
+                            reply = #"{"id":\#(id),"result":{"hosts":[]}}"#
+                        default:
+                            reply = #"{"id":\#(id),"result":{}}"#
+                        }
+                        try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+                    }
+                    Darwin.close(conn)
+                }
+            }
+        }.start()
+        defer {
+            keepOpen.signal()
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+        }
+
+        let backend = try Nd7dBackend(
+            runDir: runDir,
+            shellPath: "/bin/sh",
+            autostart: false,
+            hostsConfigURL: runDir.appendingPathComponent("hosts.toml")
+        )
+        defer { backend.disconnect() }
+        #expect(backend.sessions.map(\.id) == [
+            SessionID(rawValue: "session:s1"),
+            SessionID(rawValue: "session:s2"),
+            SessionID(rawValue: "session:s3"),
+        ])
+
+        // Trigger async full refresh via an event with no session field:
+        // session:s2 returns a transient error (must be preserved);
+        // session:s3 returns not_found (must be removed).
+        mode.lock.withLock {
+            mode.failS2WithTransient = true
+            mode.failS3WithNotFound = true
+        }
+        let eventFD = mode.lock.withLock { mode.eventFD }
+        let ev = #"{"seq":2,"event":"server.resync","payload":{}}"#
+        try? Nd7dWire.writeControlFrame(fd: eventFD, payload: Data(ev.utf8))
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while backend.sessions.contains(where: { $0.id == SessionID(rawValue: "session:s3") })
+            && Date() < deadline
+        {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(backend.sessions.map(\.id) == [
+            SessionID(rawValue: "session:s1"),
+            SessionID(rawValue: "session:s2"),
+        ])
+
+        // Also verify synchronous refresh preserves s2 on transient error.
+        try backend.refreshAllSessionsSync()
+        #expect(backend.sessions.map(\.id) == [
+            SessionID(rawValue: "session:s1"),
+            SessionID(rawValue: "session:s2"),
+        ])
+    }
+
     @Test func controlClientTransparentlyReconnectsAfterSocketDrop() throws {
         // Spin up a minimal local Unix domain socket server that closes the
         // first client connection immediately (simulating a dropped socket) and

@@ -2188,19 +2188,30 @@ public final class Nd7dBackend: Nd7Backend {
         let list: Nd7dSessionListResult = try controlClient.call(
             "session.list", params: Nd7dEmptyParams()
         )
+        let existingByID: [SessionID: Session] = Dictionary(
+            uniqueKeysWithValues: sessions
+                .filter { $0.host == nil }
+                .map { ($0.id, $0) }
+        )
         var loaded: [Session] = []
         for (idx, summary) in list.sessions.enumerated() {
-            if let view: Nd7dSessionView = try? controlClient.call(
-                "session.view", params: ViewParams(session: summary.id)
-            ) {
-                let sid = SessionID(rawValue: view.id)
-                let existing = sessions.first(where: { $0.id == sid })
+            let sid = SessionID(rawValue: summary.id)
+            do {
+                let view: Nd7dSessionView = try controlClient.call(
+                    "session.view", params: ViewParams(session: summary.id)
+                )
                 var mapped = applyWindowLabelOverrides(
-                    view.toSession(existing: existing, fallbackIndex: idx + 1),
+                    view.toSession(existing: existingByID[sid], fallbackIndex: idx + 1),
                     from: view
                 )
                 mapped.host = nil
                 loaded.append(mapped)
+            } catch let Nd7dWireError.rpcError(code, _) where code == "not_found" {
+                continue
+            } catch {
+                if let preserved = existingByID[sid] {
+                    loaded.append(preserved)
+                }
             }
         }
         let remoteSessions = sessions.filter { $0.host != nil }
@@ -2937,44 +2948,65 @@ public final class Nd7dBackend: Nd7Backend {
                 "session.list", params: Nd7dEmptyParams(), host: host
             ) else { return }
             var views: [Nd7dSessionView] = []
+            var failedSessionIDs: Set<SessionID> = []
             for summary in list.sessions {
-                if let view: Nd7dSessionView = try? rpcClient.call(
-                    "session.view", params: ViewParams(session: summary.id), host: host
-                ) {
+                do {
+                    let view: Nd7dSessionView = try rpcClient.call(
+                        "session.view", params: ViewParams(session: summary.id), host: host
+                    )
                     views.append(view)
+                } catch let Nd7dWireError.rpcError(code, _) where code == "not_found" {
+                    continue
+                } catch {
+                    failedSessionIDs.insert(SessionID(rawValue: summary.id))
                 }
             }
+            let orderedSessionIDs = list.sessions.map { SessionID(rawValue: $0.id) }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, !self.disconnected else { return }
                     if let host, !self.isRemoteHostActive(host, generation: hostGen ?? 0) {
                         return
                     }
-                    let refreshed: [Session] = views.enumerated().compactMap { idx, view in
-                        let sid = SessionID(rawValue: view.id)
+                    let existingByID: [SessionID: Session] = Dictionary(
+                        uniqueKeysWithValues: self.sessions
+                            .filter { $0.host == host }
+                            .map { ($0.id, $0) }
+                    )
+                    let viewsByID: [SessionID: Nd7dSessionView] = Dictionary(
+                        uniqueKeysWithValues: views.map { (SessionID(rawValue: $0.id), $0) }
+                    )
+                    var refreshed: [Session] = []
+                    refreshed.reserveCapacity(orderedSessionIDs.count)
+                    for (idx, sid) in orderedSessionIDs.enumerated() {
                         if self.destroyedSessionIDs.contains(sid) {
-                            return nil
+                            continue
                         }
-                        let existing = self.sessions.first(where: { $0.id == sid })
-                        if let prevRev = self.appliedSessionRevisions[sid],
-                           view.revision < prevRev,
-                           let existing
-                        {
-                            return existing
+                        if let view = viewsByID[sid] {
+                            let existing = existingByID[sid]
+                            if let prevRev = self.appliedSessionRevisions[sid],
+                               view.revision < prevRev,
+                               let existing
+                            {
+                                refreshed.append(existing)
+                                continue
+                            }
+                            self.appliedSessionRevisions[sid] = max(
+                                self.appliedSessionRevisions[sid] ?? 0,
+                                view.revision
+                            )
+                            var mapped = self.applyWindowLabelOverrides(
+                                view.toSession(existing: existing, fallbackIndex: idx + 1),
+                                from: view
+                            )
+                            mapped.host = host
+                            if host != nil {
+                                self.reconcilePendingPlaceholders(into: &mapped)
+                            }
+                            refreshed.append(mapped)
+                        } else if failedSessionIDs.contains(sid), let preserved = existingByID[sid] {
+                            refreshed.append(preserved)
                         }
-                        self.appliedSessionRevisions[sid] = max(
-                            self.appliedSessionRevisions[sid] ?? 0,
-                            view.revision
-                        )
-                        var mapped = self.applyWindowLabelOverrides(
-                            view.toSession(existing: existing, fallbackIndex: idx + 1),
-                            from: view
-                        )
-                        mapped.host = host
-                        if host != nil {
-                            self.reconcilePendingPlaceholders(into: &mapped)
-                        }
-                        return mapped
                     }
                     let previousBlocksForScope = Set(
                         self.sessions
