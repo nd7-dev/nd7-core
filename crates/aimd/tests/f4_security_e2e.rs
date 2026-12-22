@@ -569,7 +569,38 @@ fn server_audit_log_records_all_kinds_redacts_tokens_and_detects_single_byte_tam
         .unwrap();
     drop(owner);
 
-    // 5. `nd7 verify aimd-<uuidv7>` passes cleanly on the live server audit log!
+    // 5. Wait for the off-Tokio `aimd-audit` worker thread to flush all expected
+    // frames to `events.ndjson` before verifying and inspecting the live log.
+    let events_path = env
+        .state_dir
+        .join("sessions")
+        .join(&audit_id)
+        .join("events.ndjson");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(&events_path) {
+            let frames: Vec<Value> = raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .collect();
+            let has_api = frames.iter().any(|f| f["kind"] == "api_call");
+            let has_spawn = frames.iter().any(|f| f["kind"] == "spawn");
+            let has_input = frames.iter().any(|f| f["kind"] == "input");
+            let has_grant_add = frames
+                .iter()
+                .any(|f| f["kind"] == "grant_change" && f["body"]["verb"] == "add");
+            let has_grant_remove = frames
+                .iter()
+                .any(|f| f["kind"] == "grant_change" && f["body"]["verb"] == "remove");
+            if has_api && has_spawn && has_input && has_grant_add && has_grant_remove {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 6. `nd7 verify aimd-<uuidv7>` passes cleanly on the live server audit log!
     let verify_ok = env.run_nd7(&["verify", &audit_id]);
     assert!(
         verify_ok.status.success(),
@@ -579,12 +610,7 @@ fn server_audit_log_records_all_kinds_redacts_tokens_and_detects_single_byte_tam
     );
     assert!(stdout(&verify_ok).contains("verified:"));
 
-    // 6. Inspect frames in `events.ndjson`.
-    let events_path = env
-        .state_dir
-        .join("sessions")
-        .join(&audit_id)
-        .join("events.ndjson");
+    // 7. Inspect frames in `events.ndjson`.
     let raw = fs::read_to_string(&events_path).expect("read audit events.ndjson");
     let frames: Vec<Value> = raw
         .lines()
