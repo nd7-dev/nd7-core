@@ -78,9 +78,14 @@ impl EnvHarness {
     fn start(tag: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let run_dir = PathBuf::from(format!("/private/tmp/nd7f6-{tag}-{pid}-{n}"));
-        let work_dir = PathBuf::from(format!("/private/tmp/nd7f6w-{tag}-{pid}-{n}"));
-        let protected_dir = PathBuf::from(format!("/private/tmp/nd7f6p-{tag}-{pid}-{n}"));
+        let tmp_root = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
+        let run_dir = PathBuf::from(format!("{tmp_root}/nd7f6-{tag}-{pid}-{n}"));
+        let work_dir = PathBuf::from(format!("{tmp_root}/nd7f6w-{tag}-{pid}-{n}"));
+        let protected_dir = PathBuf::from(format!("{tmp_root}/nd7f6p-{tag}-{pid}-{n}"));
         let state_dir = run_dir.join("state");
 
         for d in [&run_dir, &work_dir, &protected_dir] {

@@ -70,8 +70,13 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
+        let tmp_root = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
         let path = PathBuf::from(format!(
-            "/private/tmp/aim-fuzz-{tag}-{}-{}",
+            "{tmp_root}/aim-fuzz-{tag}-{}-{}",
             std::process::id(),
             aimd::file_staging::generate_upload_id()
         ));

@@ -527,10 +527,16 @@ fn fuzz_layout_node_deep_drop_validation_and_10k_json_inputs() {
     }
 }
 
+const TEST_TMP: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
+
 #[test]
 fn control_client_caps_pending_events_and_preserves_fifo_order() {
     let sock_path = PathBuf::from(format!(
-        "/private/tmp/nd7-proto-d2-13-{}.sock",
+        "{TEST_TMP}/nd7-proto-d2-13-{}.sock",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&sock_path);
@@ -592,10 +598,7 @@ fn control_client_caps_pending_events_and_preserves_fifo_order() {
 
 #[test]
 fn upload_file_uses_single_pinned_fd_for_hash_and_stream() {
-    let dir = PathBuf::from(format!(
-        "/private/tmp/nd7-proto-d2-18-{}",
-        std::process::id()
-    ));
+    let dir = PathBuf::from(format!("{TEST_TMP}/nd7-proto-d2-18-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file_path = dir.join("sample.txt");

@@ -53,10 +53,12 @@ struct F4Env {
 impl F4Env {
     fn new(tag: &str) -> Self {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let run_dir = PathBuf::from(format!(
-            "/private/tmp/nd7f4-{tag}-{}-{n}",
-            std::process::id()
-        ));
+        let tmp_root = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
+        let run_dir = PathBuf::from(format!("{tmp_root}/nd7f4-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&run_dir);
         let state_dir = run_dir.join("state");
         Self { run_dir, state_dir }

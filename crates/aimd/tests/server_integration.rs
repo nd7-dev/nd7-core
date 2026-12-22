@@ -33,6 +33,11 @@ use nd7_proto::{
 };
 
 const AIMD: &str = env!("CARGO_BIN_EXE_aimd");
+const TEST_TMP: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct DaemonGuard {
@@ -43,10 +48,7 @@ struct DaemonGuard {
 impl DaemonGuard {
     fn start(tag: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let run_dir = PathBuf::from(format!(
-            "/private/tmp/aimd-{tag}-{}-{n}",
-            std::process::id()
-        ));
+        let run_dir = PathBuf::from(format!("{TEST_TMP}/aimd-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&run_dir);
 
         let mut child = Command::new(AIMD)
@@ -149,7 +151,7 @@ fn daemon_permissions_persistence_layout_data_plane_and_clean_stop() {
                         "-c".to_owned(),
                         "printf 'PERSIST_MARKER\\n'; sleep 30".to_owned(),
                     ]),
-                    cwd: Some("/private/tmp".to_owned()),
+                    cwd: Some(TEST_TMP.to_owned()),
                     cols: Some(80),
                     rows: Some(24),
                     no_sandbox: false,
@@ -222,7 +224,7 @@ fn daemon_permissions_persistence_layout_data_plane_and_clean_stop() {
                     "-c".to_owned(),
                     "cat".to_owned(),
                 ]),
-                cwd: Some("/private/tmp".to_owned()),
+                cwd: Some(TEST_TMP.to_owned()),
                 cols: Some(80),
                 rows: Some(24),
                 focus: true,
@@ -396,7 +398,7 @@ test -n "$ND7_TOKEN" && echo "ENV_TOKEN=set" || echo "ENV_TOKEN=unset"
             &SessionCreateParams {
                 label: Some("f2-check".to_owned()),
                 argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), script]),
-                cwd: Some("/private/tmp".to_owned()),
+                cwd: Some(TEST_TMP.to_owned()),
                 cols: Some(120),
                 rows: Some(40),
                 no_sandbox: false,
@@ -482,7 +484,7 @@ test -n "$ND7_TOKEN" && echo "ENV_TOKEN=set" || echo "ENV_TOKEN=unset"
                     "-c".to_owned(),
                     "read line; echo GOT:$line".to_owned(),
                 ]),
-                cwd: Some("/private/tmp".to_owned()),
+                cwd: Some(TEST_TMP.to_owned()),
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: false,
@@ -555,7 +557,7 @@ fn session_reorder_and_window_move_persist_and_emit_events() {
             &SessionCreateParams {
                 label: Some("One".to_owned()),
                 argv: Some(vec!["/bin/sh".to_owned()]),
-                cwd: Some("/private/tmp".to_owned()),
+                cwd: Some(TEST_TMP.to_owned()),
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: true,
@@ -570,7 +572,7 @@ fn session_reorder_and_window_move_persist_and_emit_events() {
             &SessionCreateParams {
                 label: Some("Two".to_owned()),
                 argv: Some(vec!["/bin/sh".to_owned()]),
-                cwd: Some("/private/tmp".to_owned()),
+                cwd: Some(TEST_TMP.to_owned()),
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: true,
@@ -585,7 +587,7 @@ fn session_reorder_and_window_move_persist_and_emit_events() {
             &SessionCreateParams {
                 label: Some("Three".to_owned()),
                 argv: Some(vec!["/bin/sh".to_owned()]),
-                cwd: Some("/private/tmp".to_owned()),
+                cwd: Some(TEST_TMP.to_owned()),
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: true,
@@ -616,7 +618,7 @@ fn session_reorder_and_window_move_persist_and_emit_events() {
                 session: s1.session.id,
                 label: Some("Second".to_owned()),
                 argv: Some(vec!["/bin/sh".to_owned()]),
-                cwd: Some("/private/tmp".to_owned()),
+                cwd: Some(TEST_TMP.to_owned()),
                 cols: Some(80),
                 rows: Some(24),
                 focus: false,
@@ -724,7 +726,7 @@ printf '\033[1;1HFINAL_CLEAN_LINE_1\033[K\r\n\033[2;1HFINAL_CLEAN_LINE_2\033[K\r
                     "-c".to_owned(),
                     script.to_owned(),
                 ]),
-                cwd: Some("/private/tmp".to_owned()),
+                cwd: Some(TEST_TMP.to_owned()),
                 cols: Some(80),
                 rows: Some(12),
                 no_sandbox: true,
@@ -830,7 +832,7 @@ fn osc_7501_program_status_updates_attention_and_emits_block_status_changed() {
                     "-c".to_owned(),
                     script.to_owned(),
                 ]),
-                cwd: Some("/private/tmp".to_owned()),
+                cwd: Some(TEST_TMP.to_owned()),
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: true,
