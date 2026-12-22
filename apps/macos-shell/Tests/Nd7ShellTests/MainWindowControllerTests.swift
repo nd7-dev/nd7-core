@@ -66,7 +66,10 @@ struct MainWindowControllerTests {
     }
 
     /// Two windows of one block each, the first of them on screen.
-    private func makeShell() -> Shell {
+    private func makeShell(
+        daemonFallbackReason: String? = nil,
+        onReconnectDaemon: (@MainActor () async -> String?)? = nil
+    ) -> Shell {
         let backend = LocalNd7Backend(shellPath: "/bin/sh")
         let session = backend.createSession(
             label: "Caffeine", workingDirectory: "/tmp", program: .shell
@@ -82,7 +85,9 @@ struct MainWindowControllerTests {
             backend: backend,
             showing: backend.sessions[0].windows[0].id,
             factory: factory,
-            settings: settings
+            settings: settings,
+            daemonFallbackReason: daemonFallbackReason,
+            onReconnectDaemon: onReconnectDaemon
         )
         return Shell(backend: backend, controller: controller, factory: factory, settings: settings)
     }
@@ -759,5 +764,43 @@ struct MainWindowControllerTests {
         shell.controller.closeWindowAction(nil)
         #expect(!shell.controller.isSandboxLauncherVisible)
         #expect(shell.windows.count == initialWindowCount)
+    }
+
+    @Test func localFallbackBannerVisibilityDismissAndReconnectFlow() async {
+        // Explicit --local mode (no fallback reason) keeps the warning banner hidden.
+        let normalShell = makeShell()
+        defer { normalShell.stop() }
+        #expect(!normalShell.controller.isLocalFallbackBannerVisible)
+
+        // Unintentional daemon fallback displays the banner and invokes reconnect.
+        var attempts = 0
+        let fallbackShell = makeShell(
+            daemonFallbackReason: "timed out waiting for aimd",
+            onReconnectDaemon: {
+                attempts += 1
+                return attempts == 1 ? "still offline" : nil
+            }
+        )
+        defer { fallbackShell.stop() }
+        #expect(fallbackShell.controller.isLocalFallbackBannerVisible)
+
+        // First attempt fails -> banner stays visible for retry.
+        fallbackShell.controller.reconnectToDaemonAction(nil)
+        await waitFor("first reconnect attempt") { attempts == 1 }
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(fallbackShell.controller.isLocalFallbackBannerVisible)
+
+        // Second attempt succeeds -> banner hides.
+        fallbackShell.controller.reconnectToDaemonAction(nil)
+        await waitFor("banner to hide after reconnect") {
+            attempts == 2 && !fallbackShell.controller.isLocalFallbackBannerVisible
+        }
+
+        // Manual dismissal hides the banner cleanly.
+        let dismissibleShell = makeShell(daemonFallbackReason: "socket refused")
+        defer { dismissibleShell.stop() }
+        #expect(dismissibleShell.controller.isLocalFallbackBannerVisible)
+        dismissibleShell.controller.dismissLocalFallbackBanner()
+        #expect(!dismissibleShell.controller.isLocalFallbackBannerVisible)
     }
 }

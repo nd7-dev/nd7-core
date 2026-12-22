@@ -71,6 +71,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let paneLayout = PaneLayoutView()
     private let toastHUD = ToastHUDView()
     private let daemonUpdateBanner = DaemonUpdateBannerView()
+    private let localFallbackBanner = LocalFallbackBannerView()
+    private let daemonFallbackReason: String?
+    private let onReconnectDaemon: (@MainActor () async -> String?)?
     private let shown: ShownWindow
     private let railEditing = RailEditingState()
     private let statsMonitor = SystemStatsMonitor()
@@ -133,6 +136,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var contextMenuLinkTarget: (target: String, isFilePath: Bool)?
     private var dismissedDaemonUpdatePair: String?
     private var isRestartingDaemon = false
+    private var isReconnectingDaemon = false
     private var lastLaidOutWindowID: WindowID?
     private var lastLaidOutFocusedBlockID: BlockID?
 
@@ -159,19 +163,26 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Whether the Chrome-style `aimd` update banner is currently visible.
     public var isDaemonUpdateBannerVisible: Bool { !daemonUpdateBanner.isHidden }
 
+    /// Whether the unintentional `--local` fallback warning banner is visible.
+    public var isLocalFallbackBannerVisible: Bool { !localFallbackBanner.isHidden }
+
     public init(
         backend: any Nd7Backend,
         showing window: WindowID,
         factory: any TerminalSurfaceFactory,
         settings: AppSettings = AppSettings(),
         notificationCenter: AimNotificationCenter? = nil,
-        updater: AimUpdater? = nil
+        updater: AimUpdater? = nil,
+        daemonFallbackReason: String? = nil,
+        onReconnectDaemon: (@MainActor () async -> String?)? = nil
     ) {
         self.backend = backend
         self.factory = factory
         self.settings = settings
         self.notifications = notificationCenter ?? AimNotificationCenter(settings: settings)
         self.updater = updater
+        self.daemonFallbackReason = daemonFallbackReason
+        self.onReconnectDaemon = onReconnectDaemon
         self.registry = PaneRegistry(backend: backend, factory: factory)
         self.shown = ShownWindow(id: window)
         self.mruWindowOrder = [window]
@@ -678,6 +689,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         rootView.addSubview(daemonUpdateBanner)
 
+        localFallbackBanner.translatesAutoresizingMaskIntoConstraints = false
+        localFallbackBanner.isHidden = true
+        localFallbackBanner.onReconnect = { [weak self] in
+            self?.reconnectToDaemonAction(nil)
+        }
+        localFallbackBanner.onDismiss = { [weak self] in
+            self?.dismissLocalFallbackBanner()
+        }
+        if let reason = daemonFallbackReason {
+            localFallbackBanner.configure(reason: reason, canReconnect: onReconnectDaemon != nil)
+            localFallbackBanner.isHidden = false
+        }
+        rootView.addSubview(localFallbackBanner)
+
         let railWidth = rail.view.widthAnchor.constraint(
             equalToConstant: isRailCollapsed ? 0 : self.railWidth
         )
@@ -744,6 +769,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             daemonUpdateBanner.centerXAnchor.constraint(equalTo: paneLayout.centerXAnchor),
             daemonUpdateBanner.topAnchor.constraint(equalTo: paneLayout.topAnchor, constant: 12),
             daemonUpdateBanner.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
+
+            localFallbackBanner.centerXAnchor.constraint(equalTo: paneLayout.centerXAnchor),
+            localFallbackBanner.topAnchor.constraint(equalTo: paneLayout.topAnchor, constant: 12),
+            localFallbackBanner.widthAnchor.constraint(lessThanOrEqualToConstant: 580),
         ])
 
         updateRailVisibility()
@@ -3499,6 +3528,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             applyWindowBackdrop()
             toastHUD.applyTheme(theme)
             daemonUpdateBanner.applyTheme(theme)
+            localFallbackBanner.applyTheme(theme)
             collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)
             paneLayout.animationStyle = settings.animationStyle
             paneLayout.applyTheme(
@@ -3619,6 +3649,38 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 message: "Snapshot failed: \(error.localizedDescription)"
             )
         }
+    }
+
+    /// Attempts to reconnect to `aimd` when the app fell back to `LocalNd7Backend`
+    /// unexpectedly at launch.
+    @objc public func reconnectToDaemonAction(_ sender: Any?) {
+        guard let onReconnectDaemon else {
+            showToast(symbol: "exclamationmark.triangle", message: "Reconnect unavailable in --local mode")
+            return
+        }
+        guard !isReconnectingDaemon else { return }
+        isReconnectingDaemon = true
+        localFallbackBanner.setBusy(true)
+        showToast(symbol: "arrow.triangle.2.circlepath", message: "Connecting to aimd…")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let errorMessage = await onReconnectDaemon()
+            self.isReconnectingDaemon = false
+            self.localFallbackBanner.setBusy(false)
+            if let errorMessage {
+                self.localFallbackBanner.configure(reason: errorMessage, canReconnect: true)
+                self.showToast(
+                    symbol: "exclamationmark.triangle",
+                    message: "Could not connect to aimd: \(errorMessage)"
+                )
+            } else {
+                self.localFallbackBanner.isHidden = true
+            }
+        }
+    }
+
+    public func dismissLocalFallbackBanner() {
+        localFallbackBanner.isHidden = true
     }
 
     private func dismissDaemonUpdateBanner() {
@@ -4336,6 +4398,119 @@ private final class DaemonUpdateBannerView: NSView {
 
     @objc private func handleRestart() {
         onRestart?()
+    }
+
+    @objc private func handleDismiss() {
+        onDismiss?()
+    }
+}
+
+/// Compact floating Liquid Glass warning banner shown when `Aim` could not
+/// connect to `aimd` at launch and had to fall back to `LocalNd7Backend`
+/// (where live agent detection, session persistence, and sandboxing are disabled).
+@MainActor
+private final class LocalFallbackBannerView: NSView {
+    var onReconnect: (() -> Void)?
+    var onDismiss: (() -> Void)?
+
+    private let glass = NSGlassEffectView()
+    private let iconView = NSImageView()
+    private let messageLabel = NSTextField(labelWithString: "")
+    private let reconnectButton = NSButton(title: "Reconnect to aimd", target: nil, action: nil)
+    private let dismissButton = NSButton(title: "", target: nil, action: nil)
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        iconView.image = NSImage(
+            systemSymbolName: "exclamationmark.triangle.fill",
+            accessibilityDescription: "aimd unavailable"
+        )
+        iconView.contentTintColor = .systemOrange
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        messageLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        messageLabel.lineBreakMode = .byTruncatingTail
+        messageLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        reconnectButton.bezelStyle = .rounded
+        reconnectButton.controlSize = .small
+        reconnectButton.target = self
+        reconnectButton.action = #selector(handleReconnect)
+        reconnectButton.translatesAutoresizingMaskIntoConstraints = false
+
+        dismissButton.image = NSImage(
+            systemSymbolName: "xmark",
+            accessibilityDescription: "Dismiss"
+        )
+        dismissButton.isBordered = false
+        dismissButton.target = self
+        dismissButton.action = #selector(handleDismiss)
+        dismissButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [iconView, messageLabel, reconnectButton, dismissButton])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 11, bottom: 6, right: 8)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView()
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: container.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        glass.style = .regular
+        glass.tintColor = nil
+        glass.cornerRadius = 8
+        glass.contentView = container
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glass)
+
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glass.topAnchor.constraint(equalTo: topAnchor),
+            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            iconView.widthAnchor.constraint(equalToConstant: 15),
+            iconView.heightAnchor.constraint(equalToConstant: 15),
+            dismissButton.widthAnchor.constraint(equalToConstant: 18),
+            dismissButton.heightAnchor.constraint(equalToConstant: 18),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("LocalFallbackBannerView is created in code")
+    }
+
+    func configure(reason: String, canReconnect: Bool) {
+        messageLabel.stringValue = "aimd unavailable — local fallback mode (no sandbox or agent detection)"
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        toolTip = trimmed.isEmpty ? nil : "aimd startup error: \(trimmed)"
+        reconnectButton.isHidden = !canReconnect
+    }
+
+    func setBusy(_ busy: Bool) {
+        reconnectButton.isEnabled = !busy
+        reconnectButton.title = busy ? "Connecting…" : "Reconnect to aimd"
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        glass.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        glass.tintColor = nil
+        messageLabel.textColor = theme.foregroundNSColor.withAlphaComponent(0.92)
+        dismissButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.55)
+    }
+
+    @objc private func handleReconnect() {
+        onReconnect?()
     }
 
     @objc private func handleDismiss() {
