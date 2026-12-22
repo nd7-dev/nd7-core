@@ -170,7 +170,9 @@ fn fuzz_validate_open_url_10k_and_authority_regressions() {
         "dot.",
         "",
     ];
-    let ports = ["", ":80", ":443", ":0", ":65535", ":65536", ":abc", ":+443", ":"];
+    let ports = [
+        "", ":80", ":443", ":0", ":65535", ":65536", ":abc", ":+443", ":",
+    ];
     let tails = [
         "",
         "/",
@@ -316,16 +318,7 @@ fn fuzz_immutable_floor_denial_8k_and_ancestor_blocking() {
 
     // 8,000 randomized paths testing traversal, `~`, symlinks, ancestors, and children.
     let mut rng = Rng::from_env_or(0xD203_0002);
-    let prefixes = [
-        "/",
-        "~",
-        "~/",
-        "",
-        "./",
-        "../",
-        "../../",
-        "link-ssh/",
-    ];
+    let prefixes = ["/", "~", "~/", "", "./", "../", "../../", "link-ssh/"];
     let segs = [
         "",
         ".",
@@ -442,7 +435,10 @@ fn fuzz_staging_upload_ids_filenames_and_sweep_8k() {
     let part = staging.join(".0011223344556677.part");
     fs::write(&part, vec![b'P'; 512]).unwrap();
     let _ = sweep_staging_dir(&staging, Duration::from_secs(3600), 100).unwrap();
-    assert!(part.exists(), "active unexpired .part must survive quota sweep");
+    assert!(
+        part.exists(),
+        "active unexpired .part must survive quota sweep"
+    );
 }
 
 #[test]
@@ -729,7 +725,10 @@ async fn permission_state_machine_regressions_d2_4_d2_14_d2_15_and_peer_d2_17() 
             Err(e) => panic!("unexpected error in rate-limit test: {e}"),
         }
     }
-    assert!(hit_rate_limit, "expected sliding-window rate limit to trigger");
+    assert!(
+        hit_rate_limit,
+        "expected sliding-window rate limit to trigger"
+    );
 
     // --- D2-15: Deadline check in permission_resolve & permission_wait, and block_exists on OpenUrl ---
     let sess2 = state

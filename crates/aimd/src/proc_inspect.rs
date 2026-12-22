@@ -763,7 +763,12 @@ mod linux {
             return (None, None);
         };
         let mut bytes = Vec::new();
-        if file.take(MAX_PROC_CMDLINE_BYTES).read_to_end(&mut bytes).is_err() || bytes.is_empty() {
+        if file
+            .take(MAX_PROC_CMDLINE_BYTES)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.is_empty()
+        {
             return (None, None);
         }
         let args: Vec<&str> = bytes

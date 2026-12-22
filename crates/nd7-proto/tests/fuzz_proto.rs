@@ -80,7 +80,10 @@ struct ChaoticReader<'a> {
 impl<'a> Read for ChaoticReader<'a> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.rng.next_usize(5) == 0 {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "simulated EINTR",
+            ));
         }
         if self.pos >= self.data.len() || buf.is_empty() {
             return Ok(0);
@@ -104,7 +107,10 @@ struct FuzzWriter {
 impl Write for FuzzWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.rng.next_usize(4) == 0 {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "simulated EINTR",
+            ));
         }
         if self.inject_write_zero && self.rng.next_usize(8) == 0 {
             return Ok(0);
@@ -122,7 +128,10 @@ impl Write for FuzzWriter {
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         if self.rng.next_usize(4) == 0 {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "simulated EINTR",
+            ));
         }
         let total: usize = bufs.iter().map(|s| s.len()).sum();
         if self.inject_write_zero && self.rng.next_usize(8) == 0 {
@@ -196,7 +205,9 @@ fn fuzz_framing_readers_no_upfront_oom_and_15k_mutations() {
             match iter % 7 {
                 0 => raw[..4].copy_from_slice(&0u32.to_be_bytes()),
                 1 => raw[..4].copy_from_slice(&(MAX_CONTROL_FRAME_BYTES as u32).to_be_bytes()),
-                2 => raw[..4].copy_from_slice(&((MAX_CONTROL_FRAME_BYTES + 1) as u32).to_be_bytes()),
+                2 => {
+                    raw[..4].copy_from_slice(&((MAX_CONTROL_FRAME_BYTES + 1) as u32).to_be_bytes())
+                }
                 3 => raw[..4].copy_from_slice(&((MAX_DATA_FRAME_BYTES + 1) as u32).to_be_bytes()),
                 4 => raw[..4].copy_from_slice(&u32::MAX.to_be_bytes()),
                 5 => {
@@ -237,13 +248,20 @@ fn fuzz_zstd_window_cap_and_12k_mutations() {
     // (windowLog = 27 -> exponent 17 -> Window_Descriptor = 17 << 3 = 0x88)
     // and a 2 GiB window (windowLog = 31 -> exponent 21 -> 0xA8), with an empty
     // final raw block (`0x01 0x00 0x00`). Must be rejected cleanly with InvalidData!
-    for &(window_desc, label) in &[(0x88u8, "128 MiB windowLog=27"), (0xA8u8, "2 GiB windowLog=31")]
-    {
+    for &(window_desc, label) in &[
+        (0x88u8, "128 MiB windowLog=27"),
+        (0xA8u8, "2 GiB windowLog=31"),
+    ] {
         let bomb: [u8; 9] = [
-            0x28, 0xB5, 0x2F, 0xFD, // Zstd magic
-            0x00, // Frame_Header_Descriptor: Single_Segment=0, no checksum/dict
+            0x28,
+            0xB5,
+            0x2F,
+            0xFD,        // Zstd magic
+            0x00,        // Frame_Header_Descriptor: Single_Segment=0, no checksum/dict
             window_desc, // Window_Descriptor
-            0x01, 0x00, 0x00, // Last_Block=1, Raw_Block, size=0
+            0x01,
+            0x00,
+            0x00, // Last_Block=1, Raw_Block, size=0
         ];
         let err = decompress_frame_payload(&bomb, 256 * 1024).unwrap_err();
         assert_eq!(
@@ -262,8 +280,8 @@ fn fuzz_zstd_window_cap_and_12k_mutations() {
         .map(|i| ((i.wrapping_mul(31) ^ (i >> 4)) & 0xFF) as u8)
         .collect();
     for level in [1, 3, 10] {
-        let compressed = zstd::stream::encode_all(&streaming_payload[..], level)
-            .expect("streaming zstd encode");
+        let compressed =
+            zstd::stream::encode_all(&streaming_payload[..], level).expect("streaming zstd encode");
         let decoded = decompress_frame_payload(&compressed, MAX_FILE_CHUNK_BYTES)
             .unwrap_or_else(|e| panic!("streaming zstd level {level} failed: {e}"));
         assert_eq!(decoded, streaming_payload);
@@ -394,7 +412,10 @@ fn fuzz_sanitize_reason_bidi_controls_and_15k_random_unicode() {
         sanitize_reason("allow \u{202E}txt.exe\u{202C} \u{200B}now\u{FEFF}"),
         "allow txt.exe now"
     );
-    assert_eq!(sanitize_reason("\u{2066}\u{202E}\u{200B}\u{061C}\u{FEFF}"), "");
+    assert_eq!(
+        sanitize_reason("\u{2066}\u{202E}\u{200B}\u{061C}\u{FEFF}"),
+        ""
+    );
 
     // 15,000 randomized Unicode strings mixing ASCII, controls, whitespace, Bidi, and multi-byte chars.
     for _ in 0..15_000 {
@@ -460,7 +481,15 @@ fn fuzz_layout_node_deep_drop_validation_and_10k_json_inputs() {
     }
 
     // Ratio validation checks.
-    for bad_ratio in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5, 0.0, 1.0, 1.5] {
+    for bad_ratio in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.5,
+        0.0,
+        1.0,
+        1.5,
+    ] {
         let tree = LayoutNode::Split {
             id: SplitId::new_v7(),
             direction: SplitDirection::Vertical,

@@ -96,10 +96,7 @@ impl RemoteTransport {
                 tokio::time::timeout(PROBE_TIMEOUT, m.ping_once())
                     .await
                     .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "SSH-Mux liveness probe timed out",
-                        )
+                        io::Error::new(io::ErrorKind::TimedOut, "SSH-Mux liveness probe timed out")
                     })??;
                 Ok(())
             }

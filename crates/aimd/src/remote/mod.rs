@@ -436,8 +436,7 @@ impl RemoteHub {
             .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e))?;
         let quic_host = match params.quic_host.as_deref() {
             Some(raw) => Some(
-                validate_quic_host(raw)
-                    .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e))?,
+                validate_quic_host(raw).map_err(|e| RpcError::new(ErrorCode::InvalidParams, e))?,
             ),
             None => None,
         };
@@ -460,9 +459,8 @@ impl RemoteHub {
                 })?;
                 cfg.ignored_ssh_hosts.remove(&name_for_cfg);
                 cfg.hosts.insert(name_for_cfg, entry);
-                save_hosts_config(&config_path, &cfg).map_err(|e| {
-                    io::Error::new(e.kind(), format!("failed saving hosts.toml: {e}"))
-                })
+                save_hosts_config(&config_path, &cfg)
+                    .map_err(|e| io::Error::new(e.kind(), format!("failed saving hosts.toml: {e}")))
             })
         })
         .await
@@ -541,8 +539,7 @@ impl RemoteHub {
                     io::Error::new(e.kind(), format!("failed reading hosts.toml: {e}"))
                 })?;
                 let removed_cfg = cfg.hosts.remove(&name_for_cfg).is_some();
-                let added_ignored =
-                    is_discovered_ssh && cfg.ignored_ssh_hosts.insert(name_for_cfg);
+                let added_ignored = is_discovered_ssh && cfg.ignored_ssh_hosts.insert(name_for_cfg);
                 if removed_cfg || added_ignored {
                     save_hosts_config(&config_path, &cfg).map_err(|e| {
                         io::Error::new(e.kind(), format!("failed saving hosts.toml: {e}"))
@@ -1171,8 +1168,11 @@ impl RemoteHub {
             token: None,
             host: None,
         };
-        match tokio::time::timeout(REMOTE_RPC_TIMEOUT, write_json_frame(&mut stream, &remote_req))
-            .await
+        match tokio::time::timeout(
+            REMOTE_RPC_TIMEOUT,
+            write_json_frame(&mut stream, &remote_req),
+        )
+        .await
         {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -1191,28 +1191,24 @@ impl RemoteHub {
             }
         }
 
-        let first_msg: ServerMessage = match tokio::time::timeout(
-            REMOTE_RPC_TIMEOUT,
-            read_json_frame(&mut stream),
-        )
-        .await
-        {
-            Ok(Ok(msg)) => msg,
-            Ok(Err(e)) => {
-                self.mark_transport_broken(raw_host, stream_gen, &e.to_string())
-                    .await;
-                return Err(RpcError::new(
-                    ErrorCode::Internal,
-                    format!("remote attach read failed: {e}"),
-                ));
-            }
-            Err(_) => {
-                return Err(RpcError::new(
-                    ErrorCode::Internal,
-                    "remote attach read timed out",
-                ));
-            }
-        };
+        let first_msg: ServerMessage =
+            match tokio::time::timeout(REMOTE_RPC_TIMEOUT, read_json_frame(&mut stream)).await {
+                Ok(Ok(msg)) => msg,
+                Ok(Err(e)) => {
+                    self.mark_transport_broken(raw_host, stream_gen, &e.to_string())
+                        .await;
+                    return Err(RpcError::new(
+                        ErrorCode::Internal,
+                        format!("remote attach read failed: {e}"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(RpcError::new(
+                        ErrorCode::Internal,
+                        "remote attach read timed out",
+                    ));
+                }
+            };
         let mut resp = match first_msg {
             ServerMessage::Response(r) => r,
             ServerMessage::Event(_) => {
@@ -1224,8 +1220,9 @@ impl RemoteHub {
         };
         resp.id = req_id;
 
-        let ack_bytes = serde_json::to_vec(&resp)
-            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("serialize ack failed: {e}")))?;
+        let ack_bytes = serde_json::to_vec(&resp).map_err(|e| {
+            RpcError::new(ErrorCode::Internal, format!("serialize ack failed: {e}"))
+        })?;
         if out_tx.send(ack_bytes).await.is_err() {
             return Ok(None);
         }
@@ -1471,7 +1468,12 @@ impl RemoteHub {
         true
     }
 
-    pub(super) async fn mark_transport_broken(&self, raw_host: &str, failed_gen: u64, reason: &str) {
+    pub(super) async fn mark_transport_broken(
+        &self,
+        raw_host: &str,
+        failed_gen: u64,
+        reason: &str,
+    ) {
         let key = normalize_request_host(raw_host).unwrap_or_else(|_| raw_host.to_owned());
         if let Some(rec) = self.hosts.read().await.get(&key).cloned() {
             let mut g = rec.lock().await;
@@ -1652,11 +1654,13 @@ async fn run_shadow_event_loop(
             .await
             .ok()?
             .ok()?;
-        let ServerMessage::Response(ack) =
-            tokio::time::timeout(SHADOW_REFRESH_TIMEOUT, read_json_frame::<_, ServerMessage>(&mut stream))
-                .await
-                .ok()?
-                .ok()?
+        let ServerMessage::Response(ack) = tokio::time::timeout(
+            SHADOW_REFRESH_TIMEOUT,
+            read_json_frame::<_, ServerMessage>(&mut stream),
+        )
+        .await
+        .ok()?
+        .ok()?
         else {
             return None;
         };
@@ -2062,7 +2066,10 @@ mod tests {
             .into_iter()
             .map(|h| h.name)
             .collect();
-        assert_eq!(initial_names, vec!["build-box".to_owned(), "gpu1".to_owned()]);
+        assert_eq!(
+            initial_names,
+            vec!["build-box".to_owned(), "gpu1".to_owned()]
+        );
 
         // Removing a discovered SSH alias hides it via `ignored_ssh_hosts` and returns removed=true.
         let remove_res = hub
@@ -2116,7 +2123,10 @@ mod tests {
             .into_iter()
             .map(|h| h.name)
             .collect();
-        assert_eq!(after_restore, vec!["build-box".to_owned(), "gpu1".to_owned()]);
+        assert_eq!(
+            after_restore,
+            vec!["build-box".to_owned(), "gpu1".to_owned()]
+        );
     }
 
     #[tokio::test]
@@ -2309,7 +2319,14 @@ mod tests {
         let config_path = hosts_config_in_dir(&tmp.0);
         let hub = RemoteHub::new_with_config_path(tmp.0.clone(), config_path);
 
-        for bad in ["gpu1:4433", "https://gpu1", "gpu1/path", "", "   ", "[::1]:4433"] {
+        for bad in [
+            "gpu1:4433",
+            "https://gpu1",
+            "gpu1/path",
+            "",
+            "   ",
+            "[::1]:4433",
+        ] {
             let err = hub
                 .host_add(HostAddParams {
                     name: "gpu1".to_owned(),
@@ -2389,7 +2406,10 @@ mod tests {
             let g = rec.lock().await;
             assert!(g.transport.is_none());
             assert_eq!(g.shadow.state, HostConnectionState::Disconnected);
-            assert!(!g.udp_blocked_hint, "stale metadata must not overwrite host");
+            assert!(
+                !g.udp_blocked_hint,
+                "stale metadata must not overwrite host"
+            );
             assert!(g.shadow.server_version.is_none());
             assert_eq!(g.generation, after_disconnect_gen);
         }
@@ -2416,6 +2436,8 @@ mod tests {
             assert!(g.udp_blocked_hint);
             assert!(g.generation > after_disconnect_gen);
         }
-        hub.disconnect_host("gpu1").await.expect("cleanup disconnect");
+        hub.disconnect_host("gpu1")
+            .await
+            .expect("cleanup disconnect");
     }
 }

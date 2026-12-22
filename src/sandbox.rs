@@ -70,7 +70,10 @@ pub fn spawn_with_profile(
     if params.len() > MAX_PARAMS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("too many sandbox parameters ({} > {MAX_PARAMS})", params.len()),
+            format!(
+                "too many sandbox parameters ({} > {MAX_PARAMS})",
+                params.len()
+            ),
         ));
     }
     let profile = CString::new(profile).map_err(|e| {
@@ -122,8 +125,8 @@ mod tests {
 
     #[test]
     fn spawn_with_profile_rejects_nul_bytes_without_panicking() {
-        let err = spawn_with_profile("(version 1)\0(allow default)", "/usr/bin/true", &[])
-            .unwrap_err();
+        let err =
+            spawn_with_profile("(version 1)\0(allow default)", "/usr/bin/true", &[]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         let err = spawn_with_profile("(version 1)", "/usr/bin/true", &[("K\0", "V")]).unwrap_err();

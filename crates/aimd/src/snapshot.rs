@@ -503,8 +503,7 @@ pub fn sanitize_persisted_state(
             let Some(mut layout) = crate::tree::sanitize_layout(pw.layout, &mut seen_blocks) else {
                 continue;
             };
-            let referenced: HashSet<BlockId> =
-                crate::tree::leaf_ids(&layout).into_iter().collect();
+            let referenced: HashSet<BlockId> = crate::tree::leaf_ids(&layout).into_iter().collect();
 
             // Keep only blocks referenced in the validated layout, respecting caps.
             let mut kept_blocks: Vec<PersistedBlock> = Vec::new();

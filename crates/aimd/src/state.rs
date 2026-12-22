@@ -594,7 +594,9 @@ pub(crate) fn tighten_sandbox_policy(
         (None, None) => None,
         (Some(b), None) => Some(sanitize_sandbox_policy_spec(b)),
         (base_opt, Some(req)) => {
-            let b = base_opt.map(sanitize_sandbox_policy_spec).unwrap_or_default();
+            let b = base_opt
+                .map(sanitize_sandbox_policy_spec)
+                .unwrap_or_default();
             let req = sanitize_sandbox_policy_spec(req);
             let allow_network =
                 Some(b.allow_network.unwrap_or(true) && req.allow_network.unwrap_or(true));
@@ -631,7 +633,9 @@ pub(crate) fn tighten_sandbox_policy(
                     continue;
                 }
                 let canon = nd7_core::policy::canonical_or_join(&expand_tilde(trimmed, home));
-                if base_allowed.iter().any(|allowed| canon.starts_with(allowed))
+                if base_allowed
+                    .iter()
+                    .any(|allowed| canon.starts_with(allowed))
                     && allow_seen.insert(canon.clone())
                 {
                     allow_write_paths.push(canon.to_string_lossy().into_owned());
@@ -1372,8 +1376,7 @@ impl ServerState {
         if will_sandbox {
             let cmd_policy =
                 self.block_command_policy_for(&project_root, &sandbox_policy, Vec::new());
-            if let Err(e) =
-                self.write_block_policy_before_spawn_locked(opts.block_id, &cmd_policy)
+            if let Err(e) = self.write_block_policy_before_spawn_locked(opts.block_id, &cmd_policy)
             {
                 eprintln!(
                     "aimd: failed to write command policy for {}: {e}",
@@ -2100,7 +2103,12 @@ impl ServerState {
                 Principal::Block(caller) => inner.find_block_sandbox_policy(caller),
                 _ => None,
             };
-            (validated_cwd, inherited_project_root, consumed, caller_policy)
+            (
+                validated_cwd,
+                inherited_project_root,
+                consumed,
+                caller_policy,
+            )
         };
         if let Some(consumed) = consumed_grant {
             self.record_consumed_block_grant(consumed);
@@ -2434,11 +2442,8 @@ impl ServerState {
                 })?;
             let focused = inner.sessions[si].windows[wi].focused_block;
             inner.require_capability(principal, focused, Capability::Lifecycle)?;
-            let next = tree::focus_direction(
-                &inner.sessions[si].windows[wi].layout,
-                focused,
-                direction,
-            );
+            let next =
+                tree::focus_direction(&inner.sessions[si].windows[wi].layout, focused, direction);
             let changed = if let Some(next_id) = next {
                 inner.require_capability(principal, next_id, Capability::Lifecycle)?;
                 let session = &mut inner.sessions[si];
@@ -3184,8 +3189,8 @@ impl ServerState {
                             .expect("block present");
                         let old = std::mem::replace(&mut block.runtime, new_rt);
                         block.sandbox_policy = saved_policy;
-                        block.sandbox_project_root = inherited_project_root
-                            .unwrap_or_else(|| block.runtime.cwd.clone());
+                        block.sandbox_project_root =
+                            inherited_project_root.unwrap_or_else(|| block.runtime.cwd.clone());
                         block.explicit_no_sandbox = explicit_no_sandbox;
                         if !safe_env.is_empty() {
                             block.safe_env = safe_env;
@@ -3667,8 +3672,16 @@ mod tests {
         assert_eq!(eff.allow_keychain, Some(false));
         assert_eq!(eff.allow_ssh_agent, Some(false));
         assert!(eff.deny_write_paths.iter().any(|p| p.ends_with("/secret")));
-        assert!(eff.deny_write_paths.iter().any(|p| p.ends_with("/extra-deny")));
-        assert!(eff.allow_write_paths.iter().any(|p| p.ends_with("/allowed/sub")));
+        assert!(
+            eff.deny_write_paths
+                .iter()
+                .any(|p| p.ends_with("/extra-deny"))
+        );
+        assert!(
+            eff.allow_write_paths
+                .iter()
+                .any(|p| p.ends_with("/allowed/sub"))
+        );
         assert!(!eff.allow_write_paths.iter().any(|p| p.contains("/etc")));
 
         // `None` requested inherits caller policy verbatim.

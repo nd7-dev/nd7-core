@@ -350,10 +350,7 @@ where
     Ok(())
 }
 
-fn spawn_local_reader<R>(
-    mut local_reader: R,
-    client_tx: mpsc::Sender<ClientEvent>,
-) -> AbortOnDrop
+fn spawn_local_reader<R>(mut local_reader: R, client_tx: mpsc::Sender<ClientEvent>) -> AbortOnDrop
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -491,7 +488,16 @@ async fn open_remote_attach(
     host: &str,
     params: &DataAttachParams,
     last_seq: Option<u64>,
-) -> Result<(super::transport::BoxedStream, u64, DataAttachResult, u8, Vec<u8>), RpcError> {
+) -> Result<
+    (
+        super::transport::BoxedStream,
+        u64,
+        DataAttachResult,
+        u8,
+        Vec<u8>,
+    ),
+    RpcError,
+> {
     let (mut remote_stream, stream_gen) = hub.open_host_stream(host).await?;
     let remote_req = Request {
         id: 1,

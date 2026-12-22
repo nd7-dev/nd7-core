@@ -22,9 +22,7 @@ use aimd::{
         RemoteHub,
         bootstrap::{MAX_TICKET_REMOTE_ADDRS, resolve_udp_candidates},
         is_idempotent_rpc_method,
-        quic::{
-            MAX_TRACKED_AUTH_IPS, QuicServerManager, QuicTransport, compute_resume_expires_at,
-        },
+        quic::{MAX_TRACKED_AUTH_IPS, QuicServerManager, QuicTransport, compute_resume_expires_at},
         shadow::ShadowHostState,
         splicer::splice_bidirectional_once,
         ssh_config::{
@@ -158,10 +156,7 @@ fn fuzz_ssh_config_validators_and_parsers_20000_iters() {
         validate_ssh_target("ssh://[2001:db8::1]:2222").unwrap(),
         "ssh://[2001:db8::1]:2222"
     );
-    assert_eq!(
-        validate_ssh_target("[2001:db8::1]").unwrap(),
-        "2001:db8::1"
-    );
+    assert_eq!(validate_ssh_target("[2001:db8::1]").unwrap(), "2001:db8::1");
     assert_eq!(
         validate_ssh_target("ssh://[2001:db8::1]").unwrap(),
         "2001:db8::1"
@@ -277,7 +272,11 @@ fn fuzz_ssh_config_validators_and_parsers_20000_iters() {
                 rng.gen_string(adversarial_alphabet, 12),
                 rng.gen_range(99_999),
                 if iter % 8 == 0 { "none" } else { "bastion" },
-                if iter % 12 == 0 { "ssh -W %h:%p" } else { "none" },
+                if iter % 12 == 0 {
+                    "ssh -W %h:%p"
+                } else {
+                    "none"
+                },
             );
             let parsed = parse_ssh_g_output(
                 &ssh_g,
@@ -527,9 +526,8 @@ async fn chaos_splicer_cancel_safety_fragmented_frames_under_input_blast() {
     let (local_client, local_hub) = tokio::io::duplex(64 * 1024);
     let (remote_hub, remote_server) = tokio::io::duplex(64 * 1024);
 
-    let splicer_task = tokio::spawn(async move {
-        splice_bidirectional_once(local_hub, remote_hub, true).await
-    });
+    let splicer_task =
+        tokio::spawn(async move { splice_bidirectional_once(local_hub, remote_hub, true).await });
 
     const NUM_OUT_FRAMES: usize = 400;
     const NUM_IN_FRAMES: usize = 300;
@@ -915,7 +913,10 @@ async fn regression_d3_7_yamux_too_many_streams_keeps_connection_alive() {
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(reopened, "should be able to open a new stream after closing one");
+    assert!(
+        reopened,
+        "should be able to open a new stream after closing one"
+    );
 
     drop(held_streams);
     mux.close().await;
@@ -965,7 +966,10 @@ async fn regression_d3_16_active_stream_prevents_ad_hoc_idle_reaping() {
     // Release active stream guard -> reap with 0s idle threshold MUST now reap cleanly!
     drop(active_guard);
     hub.reap_idle_ad_hoc_with_threshold(Duration::ZERO).await;
-    assert!(mux.is_closed(), "idle ad-hoc host with 0 active streams should be reaped");
+    assert!(
+        mux.is_closed(),
+        "idle ad-hoc host with 0 active streams should be reaped"
+    );
     let list_after = hub.host_list().await;
     let status_after = list_after
         .hosts

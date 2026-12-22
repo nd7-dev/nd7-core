@@ -29,7 +29,9 @@ use aimd::{
         PersistedBlock, PersistedSession, PersistedState, PersistedWindow, RestorePolicy,
         SNAPSHOT_SCHEMA_VERSION, SnapshotStore, sanitize_persisted_state,
     },
-    state::{MAX_BLOCKS_PER_WINDOW, MAX_SESSIONS, MAX_TOTAL_BLOCKS, MAX_WINDOWS_PER_SESSION, ServerState},
+    state::{
+        MAX_BLOCKS_PER_WINDOW, MAX_SESSIONS, MAX_TOTAL_BLOCKS, MAX_WINDOWS_PER_SESSION, ServerState,
+    },
     tree::{self, MAX_RATIO, MIN_RATIO},
 };
 use nd7_proto::{
@@ -227,7 +229,10 @@ fn fuzz_split_tree_invariants_25000_iters() {
                 || abs.is_some_and(|v| !v.is_finite())
                 || delta.is_some_and(|v| !v.is_finite())
             {
-                assert!(res.is_err(), "expected error for abs={abs:?} delta={delta:?}");
+                assert!(
+                    res.is_err(),
+                    "expected error for abs={abs:?} delta={delta:?}"
+                );
             } else {
                 assert!(res.is_ok(), "unexpected error: {res:?}");
             }
@@ -445,7 +450,10 @@ fn fuzz_snapshot_json_sanitize_and_concurrent_save_5000_iters() {
                 let block_ids: HashSet<BlockId> = w.blocks.iter().map(|b| b.id).collect();
                 assert_eq!(block_ids.len(), w.blocks.len(), "duplicate block in window");
                 for &bid in &block_ids {
-                    assert!(seen_b.insert(bid), "duplicate BlockId across windows/sessions");
+                    assert!(
+                        seen_b.insert(bid),
+                        "duplicate BlockId across windows/sessions"
+                    );
                 }
                 assert_layout_invariants(&w.layout, &block_ids);
                 assert!(block_ids.contains(&w.focused_block));
@@ -465,7 +473,11 @@ fn fuzz_snapshot_json_sanitize_and_concurrent_save_5000_iters() {
                     assert!(!b.safe_env.contains_key("ANTHROPIC_API_KEY"));
                     assert!(!b.safe_env.contains_key("CLAUDE_CONFIG_DIR"));
                     if let Some(ref sp) = b.sandbox_policy {
-                        for p in sp.allow_write_paths.iter().chain(sp.deny_write_paths.iter()) {
+                        for p in sp
+                            .allow_write_paths
+                            .iter()
+                            .chain(sp.deny_write_paths.iter())
+                        {
                             assert!(!p.contains('\0') && !p.chars().any(|c| c.is_control()));
                         }
                     }
@@ -589,10 +601,16 @@ fn fuzz_snapshot_json_sanitize_and_concurrent_save_5000_iters() {
 
     // Symlink in place of state.json must be refused (falls back cleanly to valid backup).
     let decoy = tmp.path().join("decoy.json");
-    fs::write(&decoy, b"{\"version\":1,\"saved_at_ms\":999,\"daemon_version\":\"evil\",\"sessions\":[]}").unwrap();
+    fs::write(
+        &decoy,
+        b"{\"version\":1,\"saved_at_ms\":999,\"daemon_version\":\"evil\",\"sessions\":[]}",
+    )
+    .unwrap();
     fs::remove_file(store.state_path()).unwrap();
     std::os::unix::fs::symlink(&decoy, store.state_path()).unwrap();
-    let loaded = store.load().expect("should fall back to non-symlink backup");
+    let loaded = store
+        .load()
+        .expect("should fall back to non-symlink backup");
     assert_eq!(loaded.daemon_version, "stress");
 }
 
@@ -770,7 +788,8 @@ fn read_control_resp(stream: &mut UnixStream) -> std::io::Result<Response> {
     assert!(len <= MAX_CONTROL_FRAME_BYTES);
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf)?;
-    serde_json::from_slice(&buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    serde_json::from_slice(&buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[test]
@@ -885,7 +904,11 @@ fn fuzz_live_isolated_aimd_unix_socket_chaos_and_regressions() {
             "session.create",
             &SessionCreateParams {
                 cwd: Some(work_dir.to_string_lossy().into_owned()),
-                argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()]),
+                argv: Some(vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "sleep 30".to_owned(),
+                ]),
                 cols: Some(u16::MAX),
                 rows: Some(u16::MAX),
                 no_sandbox: true,
@@ -903,7 +926,11 @@ fn fuzz_live_isolated_aimd_unix_socket_chaos_and_regressions() {
             "session.create",
             &SessionCreateParams {
                 cwd: Some(work_dir.to_string_lossy().into_owned()),
-                argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()]),
+                argv: Some(vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "sleep 30".to_owned(),
+                ]),
                 no_sandbox: false,
                 sandbox_policy: Some(SandboxPolicySpec {
                     deny_write_paths: vec!["/tmp/bad\0nul".to_owned()],
@@ -933,7 +960,11 @@ fn fuzz_live_isolated_aimd_unix_socket_chaos_and_regressions() {
             &SessionCreateParams {
                 label: Some("chaos".to_owned()),
                 cwd: Some(work_dir.to_string_lossy().into_owned()),
-                argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()]),
+                argv: Some(vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "sleep 30".to_owned(),
+                ]),
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: nd7_core::sandbox::is_confined(),
@@ -1024,7 +1055,10 @@ fn fuzz_live_isolated_aimd_unix_socket_chaos_and_regressions() {
     let new_pid = respawned.pid.expect("respawned pid");
     thread::sleep(Duration::from_millis(120));
     if respawned.sandboxed {
-        let pid_marker = run_dir.join("blocks").join("by-pid").join(new_pid.to_string());
+        let pid_marker = run_dir
+            .join("blocks")
+            .join("by-pid")
+            .join(new_pid.to_string());
         assert!(
             pid_marker.exists(),
             "stale pre-respawn exit must NOT wipe respawned PID marker {}",
@@ -1032,7 +1066,9 @@ fn fuzz_live_isolated_aimd_unix_socket_chaos_and_regressions() {
         );
     }
     // Verify `block.respawn(sandbox_policy: None)` preserved `strict_policy` in daemon state!
-    let _ = state.save_snapshot_now(false, false).expect("snapshot after respawn");
+    let _ = state
+        .save_snapshot_now(false, false)
+        .expect("snapshot after respawn");
     let snap_store = SnapshotStore::for_run_dir(&state_dir, &run_dir);
     let saved = snap_store.load().expect("load saved snapshot");
     assert_eq!(
@@ -1085,7 +1121,9 @@ fn fuzz_live_isolated_aimd_unix_socket_chaos_and_regressions() {
     let mut got_stop_ok = false;
     while Instant::now() < stop_deadline {
         let mut hdr = [0u8; 4];
-        attached.read_exact(&mut hdr).expect("read stop response frame");
+        attached
+            .read_exact(&mut hdr)
+            .expect("read stop response frame");
         let len = u32::from_be_bytes(hdr) as usize;
         let mut buf = vec![0u8; len];
         attached.read_exact(&mut buf).expect("read stop payload");

@@ -447,7 +447,11 @@ fn legacy_snapshot_without_explicit_no_sandbox_restores_unsandboxed_blocks_unsan
             &SessionCreateParams {
                 label: Some("Plain".to_owned()),
                 cwd: Some(work_dir_str),
-                argv: Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()]),
+                argv: Some(vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "sleep 30".to_owned(),
+                ]),
                 cols: Some(80),
                 rows: Some(24),
                 no_sandbox: true,

@@ -281,7 +281,8 @@ impl StagedPartGuard {
             )
         })?;
 
-        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         let fd = unsafe {
             libc::openat(
                 dirfd.as_raw_fd(),
@@ -419,8 +420,14 @@ fn sweep_staging_dirfd(dirfd: RawFd, max_age: Duration, max_total_bytes: u64) ->
         }
 
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(dirfd, name_cstr.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
-            != 0
+        if unsafe {
+            libc::fstatat(
+                dirfd,
+                name_cstr.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
         {
             continue;
         }
@@ -478,7 +485,12 @@ fn sweep_staging_dirfd(dirfd: RawFd, max_age: Duration, max_total_bytes: u64) ->
 pub fn sweep_staging_dir(dir: &Path, max_age: Duration, max_total_bytes: u64) -> io::Result<usize> {
     let dirfd = match open_verified_staging_dir(dir, false) {
         Ok(fd) => fd,
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
             return Ok(0);
         }
         Err(e) => return Err(e),
@@ -651,7 +663,10 @@ mod tests {
             fs::rename(&dir, &moved).unwrap();
             std::os::unix::fs::symlink(&victim, &dir).unwrap();
         }
-        assert!(decoy.exists(), "Drop must NOT unlink files in symlink target");
+        assert!(
+            decoy.exists(),
+            "Drop must NOT unlink files in symlink target"
+        );
         assert!(!moved.join(".fedcba9876543210.part").exists());
 
         let _ = fs::remove_file(&dir);

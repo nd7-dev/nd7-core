@@ -63,13 +63,17 @@ fn is_safe_ssh_token_byte(b: u8) -> bool {
 
 fn parse_nonzero_port(port_str: &str, raw: &str) -> Result<u16, String> {
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid SSH target `{raw}`: invalid port `{port_str}`"));
+        return Err(format!(
+            "invalid SSH target `{raw}`: invalid port `{port_str}`"
+        ));
     }
     let port = port_str
         .parse::<u16>()
         .map_err(|_| format!("invalid SSH target `{raw}`: port `{port_str}` out of range"))?;
     if port == 0 {
-        return Err(format!("invalid SSH target `{raw}`: port must be 1..=65535"));
+        return Err(format!(
+            "invalid SSH target `{raw}`: port must be 1..=65535"
+        ));
     }
     Ok(port)
 }
@@ -105,9 +109,7 @@ fn parse_ssh_target_parts(raw: &str) -> Result<(Option<String>, String, Option<u
 
     let (user_opt, host_port) = match rest.split_once('@') {
         Some((user, hp)) => {
-            if user.is_empty()
-                || user.starts_with('-')
-                || !user.bytes().all(is_safe_ssh_token_byte)
+            if user.is_empty() || user.starts_with('-') || !user.bytes().all(is_safe_ssh_token_byte)
             {
                 return Err(format!(
                     "invalid SSH target `{trimmed}`: invalid username `{user}`"
@@ -364,7 +366,9 @@ pub fn resolve_ssh_config(target: &str) -> ResolvedSshTarget {
     let reader_handle = stdout_pipe.map(|pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.take(SSH_G_MAX_STDOUT_BYTES as u64).read_to_end(&mut buf);
+            let _ = pipe
+                .take(SSH_G_MAX_STDOUT_BYTES as u64)
+                .read_to_end(&mut buf);
             buf
         })
     });
@@ -521,10 +525,7 @@ pub fn hosts_config_lock_path(path: &Path) -> PathBuf {
 /// Executes `f` while holding an exclusive advisory `flock(LOCK_EX)` on the sibling
 /// `hosts.toml.lock` file (created mode `0600`), coordinating concurrent reads/writes
 /// between `aimd` and external writers such as `Aim.app`.
-pub fn with_hosts_config_lock<T>(
-    path: &Path,
-    f: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
+pub fn with_hosts_config_lock<T>(path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -705,10 +706,7 @@ mod tests {
             validate_ssh_target("alice@[2001:db8::1]:2222").unwrap(),
             "ssh://alice@[2001:db8::1]:2222"
         );
-        assert_eq!(
-            validate_ssh_target("[2001:db8::1]").unwrap(),
-            "2001:db8::1"
-        );
+        assert_eq!(validate_ssh_target("[2001:db8::1]").unwrap(), "2001:db8::1");
         assert_eq!(
             validate_ssh_target("ssh://[2001:db8::1]").unwrap(),
             "2001:db8::1"

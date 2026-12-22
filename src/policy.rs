@@ -1052,7 +1052,10 @@ mod tests {
             .find(&expected_deny)
             .expect("BlockCommandPolicy must deny reading snapshots and aimd-* sessions");
         let grant_pos = rendered
-            .find(&format!("(allow file-write* (subpath {}))", sbpl_string(&extra_grant)))
+            .find(&format!(
+                "(allow file-write* (subpath {}))",
+                sbpl_string(&extra_grant)
+            ))
             .expect("extra grant must be emitted");
         assert!(
             deny_pos > grant_pos,

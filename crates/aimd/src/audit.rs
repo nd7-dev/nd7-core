@@ -136,11 +136,7 @@ impl AuditLog {
 
     /// Returns the most recent audit failure or drop reason, if any.
     pub fn last_error(&self) -> Option<String> {
-        self.health
-            .last_error
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        self.health.last_error.lock().ok().and_then(|g| g.clone())
     }
 
     /// Waits up to `timeout` for all previously enqueued audit events to be
@@ -443,8 +439,10 @@ fn redact_tokens_depth(value: &Value, depth: usize) -> Value {
                             .filter_map(|item| item.as_str().map(str::to_owned))
                             .collect();
                         if raw_args.len() == items.len() {
-                            let redacted: Vec<Value> =
-                                redact_argv(&raw_args).into_iter().map(Value::String).collect();
+                            let redacted: Vec<Value> = redact_argv(&raw_args)
+                                .into_iter()
+                                .map(Value::String)
+                                .collect();
                             out.insert(k.clone(), Value::Array(redacted));
                         } else {
                             out.insert(k.clone(), redact_all_values(v));
@@ -510,10 +508,8 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
             continue;
         }
         if let Some((lhs, _rhs)) = arg.split_once('=') {
-            let looks_like_env = !lhs.is_empty()
-                && lhs
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let looks_like_env =
+                !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
             if looks_like_env || is_sensitive_key(lhs) {
                 out.push(format!("{lhs}=[REDACTED]"));
                 continue;
@@ -626,7 +622,10 @@ mod tests {
             .join("sessions")
             .join(audit.session_id())
             .join("events.ndjson");
-        let lock_file = fs::OpenOptions::new().read(true).open(&events_path).unwrap();
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .open(&events_path)
+            .unwrap();
         let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_SH) };
         assert_eq!(rc, 0, "failed to acquire shared flock on events.ndjson");
 

@@ -300,11 +300,8 @@ async fn resolve_host_ips_async(host: &str) -> Vec<IpAddr> {
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return vec![ip];
     }
-    let lookup = tokio::time::timeout(
-        DNS_LOOKUP_TIMEOUT,
-        tokio::net::lookup_host((trimmed, 0u16)),
-    )
-    .await;
+    let lookup =
+        tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((trimmed, 0u16))).await;
     let Ok(Ok(iter)) = lookup else {
         return Vec::new();
     };

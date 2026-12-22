@@ -334,7 +334,9 @@ pub fn validate_open_url(raw: &str) -> Result<String, String> {
         .ok_or_else(|| "open_url must use http:// or https:// scheme".to_owned())?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
-        return Err("open_url must specify a valid host without userinfo or backslashes".to_owned());
+        return Err(
+            "open_url must specify a valid host without userinfo or backslashes".to_owned(),
+        );
     }
     if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6_str, tail)) = after_open.split_once(']') else {
@@ -345,7 +347,9 @@ pub fn validate_open_url(raw: &str) -> Result<String, String> {
         }
         if !tail.is_empty() {
             let Some(port_str) = tail.strip_prefix(':') else {
-                return Err("open_url has unexpected trailing characters after IPv6 host".to_owned());
+                return Err(
+                    "open_url has unexpected trailing characters after IPv6 host".to_owned(),
+                );
             };
             validate_port(port_str)?;
         }
@@ -431,10 +435,7 @@ fn write_atomic_private_opts(path: &Path, bytes: &[u8], fsync: bool) -> io::Resu
         )
     })?;
     ensure_private_dir(parent)?;
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
     let mut guard = TempUnlinkGuard::new(tmp.clone());
@@ -872,9 +873,7 @@ impl ServerState {
                 let rem_s = (cooldown - now.saturating_sub(denied_at)).div_ceil(1000);
                 return Err(RpcError::new(
                     ErrorCode::LimitExceeded,
-                    format!(
-                        "identical permission request is on cooldown; retry after {rem_s}s"
-                    ),
+                    format!("identical permission request is on cooldown; retry after {rem_s}s"),
                 ));
             }
 
@@ -1606,13 +1605,8 @@ impl ServerState {
                         &[],
                     )
                 };
-                let write_res = write_once_grant_files(
-                    &self.run_dir,
-                    block_id,
-                    &meta,
-                    &policy,
-                    &target_path,
-                );
+                let write_res =
+                    write_once_grant_files(&self.run_dir, block_id, &meta, &policy, &target_path);
                 let (sb_path, json_path, hash) = match write_res {
                     Ok(ok) => ok,
                     Err(e) => {
@@ -1865,8 +1859,7 @@ impl ServerState {
                         err,
                         rollback_policy,
                     } => {
-                        let _ =
-                            update_block_policy_file(&self.run_dir, block_id, &rollback_policy);
+                        let _ = update_block_policy_file(&self.run_dir, block_id, &rollback_policy);
                         return Err(err);
                     }
                     ActiveCommit::Committed { updated, refresh } => {
@@ -2152,7 +2145,9 @@ impl ServerState {
                 .request_order
                 .iter()
                 .filter_map(|id| inner.permissions.requests.get(id))
-                .filter(|r| r.view.block_id == block_id && r.view.status == PermissionStatus::Pending)
+                .filter(|r| {
+                    r.view.block_id == block_id && r.view.status == PermissionStatus::Pending
+                })
                 .map(|r| r.view.clone())
                 .collect();
             (
@@ -2551,8 +2546,7 @@ impl ServerState {
                 pid = matched_pid;
 
                 for rec in inner.permissions.requests.values_mut() {
-                    if rec.view.status == PermissionStatus::Pending
-                        && rec.view.block_id == block_id
+                    if rec.view.status == PermissionStatus::Pending && rec.view.block_id == block_id
                     {
                         rec.view.status = PermissionStatus::Cancelled;
                         rec.view.channel = Some(PermissionChannel::Server);
@@ -2967,10 +2961,8 @@ mod tests {
     impl TestEnv {
         fn new(tag: &str) -> Self {
             let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let root = env::temp_dir().join(format!(
-                "aimd-perm-df4-{tag}-{}-{seq}",
-                std::process::id()
-            ));
+            let root =
+                env::temp_dir().join(format!("aimd-perm-df4-{tag}-{}-{seq}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             let home = root.join("home");
             let run_dir = root.join("run");
@@ -3048,7 +3040,9 @@ mod tests {
 
     impl Drop for TestEnv {
         fn drop(&mut self) {
-            let _ = self.state.session_destroy(Principal::Owner, self.session_id);
+            let _ = self
+                .state
+                .session_destroy(Principal::Owner, self.session_id);
             let _ = fs::remove_dir_all(&self.root);
         }
     }
@@ -3075,7 +3069,10 @@ mod tests {
         // 1. `permission_cancel` must reject with InvalidParams while resolving.
         let cancel_err = env
             .state
-            .permission_cancel(Principal::Owner, PermissionCancelParams { request_id: req_id })
+            .permission_cancel(
+                Principal::Owner,
+                PermissionCancelParams { request_id: req_id },
+            )
             .expect_err("cancel must fail while request is resolving");
         assert_eq!(cancel_err.code, ErrorCode::InvalidParams);
 
@@ -3150,7 +3147,15 @@ mod tests {
 
                 // Wait deterministically for worker to enter `resolving` and block on policy_io_lock.
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while !env.state.inner.lock().unwrap().permissions.resolving.contains(&req_id) {
+                while !env
+                    .state
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .permissions
+                    .resolving
+                    .contains(&req_id)
+                {
                     assert!(Instant::now() < deadline, "worker never entered resolving");
                     thread::yield_now();
                 }
@@ -3186,7 +3191,11 @@ mod tests {
             let env = TestEnv::new("block-removed-race");
             let target = env.make_target_dir("gone-dir");
             let req_id = env.request_write(&target, PermissionScope::Session);
-            let block_dir = env.state.run_dir.join("blocks").join(env.block_id.to_string());
+            let block_dir = env
+                .state
+                .run_dir
+                .join("blocks")
+                .join(env.block_id.to_string());
             let _ = fs::remove_dir_all(&block_dir);
 
             let io_guard = env.state.policy_io_lock.lock().unwrap();
@@ -3205,7 +3214,15 @@ mod tests {
             });
 
             let deadline = Instant::now() + Duration::from_secs(2);
-            while !env.state.inner.lock().unwrap().permissions.resolving.contains(&req_id) {
+            while !env
+                .state
+                .inner
+                .lock()
+                .unwrap()
+                .permissions
+                .resolving
+                .contains(&req_id)
+            {
                 assert!(Instant::now() < deadline, "worker never entered resolving");
                 thread::yield_now();
             }
@@ -3236,7 +3253,11 @@ mod tests {
         let env = TestEnv::new("sweep-serialize");
         let dir_expired = env.make_target_dir("expired-dir");
         let dir_keep = env.make_target_dir("keep-dir");
-        let block_dir = env.state.run_dir.join("blocks").join(env.block_id.to_string());
+        let block_dir = env
+            .state
+            .run_dir
+            .join("blocks")
+            .join(env.block_id.to_string());
         let policy_path = block_dir.join("policy.sb");
 
         // Seed an expired TTL write grant on the live block.
@@ -3445,7 +3466,15 @@ mod tests {
                 target.display()
             );
         }
-        assert!(env.state.inner.lock().unwrap().permissions.resolving.is_empty());
+        assert!(
+            env.state
+                .inner
+                .lock()
+                .unwrap()
+                .permissions
+                .resolving
+                .is_empty()
+        );
         let _ = &env.home;
     }
 }

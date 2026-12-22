@@ -222,23 +222,26 @@ impl SshMuxTransport {
             }
         }));
 
-        let collect_stderr = |stderr_guard: &mut AbortOnDrop,
-                              stderr_capture: &Arc<std::sync::Mutex<Vec<u8>>>| {
-            let handle = stderr_guard.take();
-            let capture = Arc::clone(stderr_capture);
-            async move {
-                if let Some(mut h) = handle {
-                    if tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut h)
-                        .await
-                        .is_err()
-                    {
-                        h.abort();
+        let collect_stderr =
+            |stderr_guard: &mut AbortOnDrop, stderr_capture: &Arc<std::sync::Mutex<Vec<u8>>>| {
+                let handle = stderr_guard.take();
+                let capture = Arc::clone(stderr_capture);
+                async move {
+                    if let Some(mut h) = handle {
+                        if tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut h)
+                            .await
+                            .is_err()
+                        {
+                            h.abort();
+                        }
                     }
+                    let bytes = capture
+                        .lock()
+                        .expect("stderr capture lock poisoned")
+                        .clone();
+                    String::from_utf8_lossy(&bytes).trim().to_owned()
                 }
-                let bytes = capture.lock().expect("stderr capture lock poisoned").clone();
-                String::from_utf8_lossy(&bytes).trim().to_owned()
-            }
-        };
+            };
 
         let preamble_res =
             tokio::time::timeout(Duration::from_secs(10), read_until_preamble(&mut stdout)).await;
