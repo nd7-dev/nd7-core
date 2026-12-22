@@ -1,10 +1,11 @@
 //! End-to-end tests driving the real `aim` CLI binary against a real `aimd`
 //! daemon over a short temporary Unix socket directory (covering F1, F2, F3).
 
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
     io::{BufRead, BufReader},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
