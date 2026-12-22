@@ -419,15 +419,24 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
-    private func reattachMissingDataStreams() {
+    private func reattachMissingDataStreams(forBlocks candidateBlocks: Set<BlockID>? = nil) {
         guard !disconnected else { return }
         let activeListenerBlocks = Set(listeners.map(\.block))
-        for block in activeListenerBlocks {
-            guard hostForBlock(block) == nil,
-                  place(ofBlock: block) != nil,
+        let targetBlocks = candidateBlocks.map { activeListenerBlocks.intersection($0) } ?? activeListenerBlocks
+        guard !targetBlocks.isEmpty else { return }
+        let connectedRemoteHosts = Set(
+            remoteHosts.filter { $0.state == .connected }.map(\.name)
+        )
+        for block in targetBlocks {
+            guard place(ofBlock: block) != nil,
                   dataStreams[block] == nil,
                   !connectingDataStreams.contains(block)
             else { continue }
+            if let host = hostForBlock(block) {
+                guard connectedRemoteHosts.contains(host) else { continue }
+            } else if isDaemonDisconnected {
+                continue
+            }
             dataReconnectTasks.removeValue(forKey: block)?.cancel()
             dataReconnectAttempts[block] = 0
             ensureDataStream(for: block)
@@ -2978,6 +2987,9 @@ public final class Nd7dBackend: Nd7Backend {
                         self.sessions = refreshed + remotes
                         if reattachDataStreams {
                             self.reattachMissingDataStreams()
+                        } else {
+                            let refreshedBlocks = Set(refreshed.flatMap(\.windows).flatMap(\.layout.leaves))
+                            self.reattachMissingDataStreams(forBlocks: refreshedBlocks)
                         }
                     } else {
                         let others = self.sessions.filter { $0.host != host }
@@ -3004,6 +3016,8 @@ public final class Nd7dBackend: Nd7Backend {
                             $0.host == host && stillPendingIDs.contains($0.id)
                         }
                         self.sessions = others + refreshed + pendingForHost
+                        let refreshedBlocks = Set(refreshed.flatMap(\.windows).flatMap(\.layout.leaves))
+                        self.reattachMissingDataStreams(forBlocks: refreshedBlocks)
                     }
                     let currentLiveBlocks = Set(
                         self.sessions
@@ -3067,12 +3081,18 @@ public final class Nd7dBackend: Nd7Backend {
                 closeDataStream(for: bid)
                 blockLinkStatus.removeValue(forKey: bid)
             }
+            // If a moved window's source session updated first and closed its
+            // data stream before the destination session's update arrived,
+            // reattach any active-listener blocks now present in `mapped`.
+            let mappedBlocks = Set(mapped.windows.flatMap(\.layout.leaves))
+            reattachMissingDataStreams(forBlocks: mappedBlocks)
         } else {
             var mapped = applyWindowLabelOverrides(
                 view.toSession(existing: nil, fallbackIndex: sessions.count + 1),
                 from: view
             )
             mapped.host = host
+            let mappedBlocks = Set(mapped.windows.flatMap(\.layout.leaves))
             // If this newly arrived remote session fulfills an in-flight
             // optimistic placeholder session, swap it in place cleanly.
             if let host,
@@ -3087,10 +3107,12 @@ public final class Nd7dBackend: Nd7Backend {
                 }
                 if let placeholderIdx = sessions.firstIndex(where: { $0.id == match.key }) {
                     sessions[placeholderIdx] = mapped
+                    reattachMissingDataStreams(forBlocks: mappedBlocks)
                     return
                 }
             }
             sessions.append(mapped)
+            reattachMissingDataStreams(forBlocks: mappedBlocks)
         }
     }
 

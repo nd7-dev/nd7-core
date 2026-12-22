@@ -820,6 +820,167 @@ struct Nd7dWireTests {
         ])
     }
 
+    @Test @MainActor func movedWindowReattachesClosedDataStreamWhenDestinationArrives() async throws {
+        let runDir = URL(
+            fileURLWithPath: "/tmp/nd7-move-\(String(UUID().uuidString.prefix(8)).lowercased())",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+        let sockPath = Nd7dLocator.ownerSocketURL(runDir: runDir).path
+        unlink(sockPath)
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sunPathSize = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            _ = sockPath.withCString { strncpy(raw, $0, sunPathSize - 1) }
+        }
+        _ = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        _ = Darwin.listen(listenFD, 16)
+
+        final class MockState: @unchecked Sendable {
+            let lock = NSLock()
+            var stage = 0 // 0=initial, 1=removed from A, 2=added to B
+            var attachCount = 0
+            var eventFD: Int32 = -1
+        }
+        let state = MockState()
+        let keepOpen = DispatchSemaphore(value: 0)
+
+        Thread {
+            while true {
+                let conn = Darwin.accept(listenFD, nil, nil)
+                if conn < 0 { break }
+                Thread.detachNewThread {
+                    while let reqData = try? Nd7dWire.readControlFrame(fd: conn) {
+                        guard let obj = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any],
+                              let id = obj["id"] as? Int,
+                              let method = obj["method"] as? String
+                        else { break }
+                        let params = obj["params"] as? [String: Any]
+                        let reply: String
+                        switch method {
+                        case "server.version":
+                            reply = #"{"id":\#(id),"result":{"version":"0.1.0-mock","protocol_version":1,"pid":4242}}"#
+                        case "session.attach":
+                            reply = #"{"id":\#(id),"result":{"subscribed":true,"current_seq":1}}"#
+                            try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+                            state.lock.withLock { state.eventFD = conn }
+                            _ = keepOpen.wait(timeout: .now() + 5)
+                            Darwin.close(conn)
+                            return
+                        case "data.attach":
+                            let count = state.lock.withLock { () -> Int in
+                                state.attachCount += 1
+                                return state.attachCount
+                            }
+                            reply = #"{"id":\#(id),"result":{"block":"block:b1","cols":80,"rows":24}}"#
+                            try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+                            let payload = Data("stream-\(count)".utf8)
+                            try? Nd7dWire.writeDataFrame(fd: conn, type: .ptyOutput, payload: payload)
+                            _ = keepOpen.wait(timeout: .now() + 5)
+                            Darwin.close(conn)
+                            return
+                        case "session.list":
+                            reply = #"{"id":\#(id),"result":{"sessions":[{"id":"session:a","label":"A","window_count":2,"block_count":2,"revision":1},{"id":"session:b","label":"B","window_count":1,"block_count":1,"revision":1}]}}"#
+                        case "session.view":
+                            let sid = params?["session"] as? String ?? ""
+                            let stage = state.lock.withLock { state.stage }
+                            if sid == "session:a" {
+                                if stage == 0 {
+                                    reply = #"{"id":\#(id),"result":{"id":"session:a","label":"A","revision":1,"active_window":"window:w1","windows":[{"id":"window:w0","label":"Keep","index":0,"focused_block":"block:b0","layout":{"kind":"leaf","block":"block:b0"},"blocks":[{"id":"block:b0","label":"Keep","cwd":"/tmp","argv":["/bin/sh"],"pid":1,"alive":true,"sandboxed":false,"cols":80,"rows":24}]},{"id":"window:w1","label":"Moved","index":1,"focused_block":"block:b1","layout":{"kind":"leaf","block":"block:b1"},"blocks":[{"id":"block:b1","label":"Moved","cwd":"/tmp","argv":["/bin/sh"],"pid":2,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}"#
+                                } else {
+                                    reply = #"{"id":\#(id),"result":{"id":"session:a","label":"A","revision":2,"active_window":"window:w0","windows":[{"id":"window:w0","label":"Keep","index":0,"focused_block":"block:b0","layout":{"kind":"leaf","block":"block:b0"},"blocks":[{"id":"block:b0","label":"Keep","cwd":"/tmp","argv":["/bin/sh"],"pid":1,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}"#
+                                }
+                            } else {
+                                if stage < 2 {
+                                    reply = #"{"id":\#(id),"result":{"id":"session:b","label":"B","revision":1,"active_window":"window:w2","windows":[{"id":"window:w2","label":"B","index":0,"focused_block":"block:b2","layout":{"kind":"leaf","block":"block:b2"},"blocks":[{"id":"block:b2","label":"B","cwd":"/tmp","argv":["/bin/sh"],"pid":3,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}"#
+                                } else {
+                                    reply = #"{"id":\#(id),"result":{"id":"session:b","label":"B","revision":2,"active_window":"window:w1","windows":[{"id":"window:w2","label":"B","index":0,"focused_block":"block:b2","layout":{"kind":"leaf","block":"block:b2"},"blocks":[{"id":"block:b2","label":"B","cwd":"/tmp","argv":["/bin/sh"],"pid":3,"alive":true,"sandboxed":false,"cols":80,"rows":24}]},{"id":"window:w1","label":"Moved","index":1,"focused_block":"block:b1","layout":{"kind":"leaf","block":"block:b1"},"blocks":[{"id":"block:b1","label":"Moved","cwd":"/tmp","argv":["/bin/sh"],"pid":2,"alive":true,"sandboxed":false,"cols":80,"rows":24}]}]}}"#
+                                }
+                            }
+                        case "permission.list":
+                            reply = #"{"id":\#(id),"result":{"requests":[]}}"#
+                        case "host.list":
+                            reply = #"{"id":\#(id),"result":{"hosts":[]}}"#
+                        default:
+                            reply = #"{"id":\#(id),"result":{}}"#
+                        }
+                        try? Nd7dWire.writeControlFrame(fd: conn, payload: Data(reply.utf8))
+                    }
+                    Darwin.close(conn)
+                }
+            }
+        }.start()
+        defer {
+            keepOpen.signal()
+            keepOpen.signal()
+            keepOpen.signal()
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+        }
+
+        let backend = try Nd7dBackend(
+            runDir: runDir,
+            shellPath: "/bin/sh",
+            autostart: false,
+            hostsConfigURL: runDir.appendingPathComponent("hosts.toml")
+        )
+        defer { backend.disconnect() }
+
+        var receivedChunks: [String] = []
+        let sub = backend.subscribeToOutput(of: BlockID(rawValue: "block:b1")) { data in
+            if let s = String(data: data, encoding: .utf8) {
+                receivedChunks.append(s)
+            }
+        }
+        defer { _ = sub }
+
+        let d1 = Date().addingTimeInterval(3.0)
+        while !receivedChunks.contains(where: { $0.contains("stream-1") }) && Date() < d1 {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(receivedChunks.contains(where: { $0.contains("stream-1") }))
+
+        // Step 1: source session A drops window:w1 BEFORE destination session B adds it.
+        state.lock.withLock { state.stage = 1 }
+        let eventFD = state.lock.withLock { state.eventFD }
+        let ev1 = #"{"seq":2,"event":"session.updated","payload":{"session":"session:a","revision":2}}"#
+        try? Nd7dWire.writeControlFrame(fd: eventFD, payload: Data(ev1.utf8))
+
+        let blockID = BlockID(rawValue: "block:b1")
+        func ownerSession(of target: BlockID) -> SessionID? {
+            backend.sessions.first { session in
+                session.windows.contains { $0.blocks[target] != nil }
+            }?.id
+        }
+
+        let d2 = Date().addingTimeInterval(3.0)
+        while ownerSession(of: blockID) != nil && Date() < d2 {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(ownerSession(of: blockID) == nil)
+
+        // Step 2: destination session B receives window:w1; data stream must reattach automatically.
+        state.lock.withLock { state.stage = 2 }
+        let ev2 = #"{"seq":3,"event":"session.updated","payload":{"session":"session:b","revision":2}}"#
+        try? Nd7dWire.writeControlFrame(fd: eventFD, payload: Data(ev2.utf8))
+
+        let d3 = Date().addingTimeInterval(3.0)
+        while !receivedChunks.contains(where: { $0.contains("stream-2") }) && Date() < d3 {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(ownerSession(of: blockID) == SessionID(rawValue: "session:b"))
+        #expect(state.lock.withLock { state.attachCount } >= 2)
+        #expect(receivedChunks.contains(where: { $0.contains("stream-2") }))
+    }
+
     @Test func controlClientTransparentlyReconnectsAfterSocketDrop() throws {
         // Spin up a minimal local Unix domain socket server that closes the
         // first client connection immediately (simulating a dropped socket) and
