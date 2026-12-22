@@ -31,7 +31,9 @@ use tokio::{
 };
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-use super::ssh_config::{build_remote_aimd_command, validate_ssh_target};
+use super::ssh_config::{
+    build_remote_aimd_command, preferred_pq_ssh_kex_option, validate_ssh_target,
+};
 
 /// Magic framing preamble emitted by `aimd remote-stdio` before yamux bytes begin.
 /// Allows the client to skip any stray shell profile/MOTD lines safely.
@@ -178,14 +180,15 @@ impl SshMuxTransport {
             "ServerAliveInterval=5",
             "-o",
             "ServerAliveCountMax=2",
-            "--",
-            &target,
-            &remote_cmd,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        ]);
+        if let Some(kex_opt) = preferred_pq_ssh_kex_option() {
+            cmd.args(["-o", kex_opt]);
+        }
+        cmd.args(["--", &target, &remote_cmd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = cmd
             .spawn()
