@@ -93,7 +93,7 @@ impl XorShift64 {
 
 #[test]
 fn fuzz_ssh_config_validators_and_parsers_20000_iters() {
-    let mut rng = XorShift64::new(0xD3_10_F0_0D_CAFE_BABE);
+    let mut rng = XorShift64::new(0xD310_F00D_CAFE_BABE);
     let adversarial_alphabet: &[u8] =
         b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:@[]/;$|`'\"\\<>()%*?{}~!#=\t\r\n ";
 
@@ -313,7 +313,7 @@ fn fuzz_ssh_config_validators_and_parsers_20000_iters() {
 
 #[test]
 fn fuzz_bootstrap_candidates_and_shadow_10000_iters() {
-    let mut rng = XorShift64::new(0xD3_09_D3_04_D3_20_1234);
+    let mut rng = XorShift64::new(0xD309_D304_D320_1234);
     let resolved = ResolvedSshTarget {
         hostname: "203.0.113.9".into(),
         port: Some(22),
@@ -552,7 +552,7 @@ async fn chaos_splicer_cancel_safety_fragmented_frames_under_input_blast() {
 
     // Remote server streams fragmented multi-chunk PTY & zstd frames.
     let remote_send_task = tokio::spawn(async move {
-        let mut rng = XorShift64::new(0xD3_01_C4_05_9999);
+        let mut rng = XorShift64::new(0xD301_C405_9999);
         for (idx, payload) in expected_for_sender.iter().enumerate() {
             let (ft, wire_payload) = if idx % 2 == 0 {
                 (FRAME_PTY_OUTPUT, payload.clone())
@@ -844,25 +844,20 @@ async fn regression_d3_7_yamux_too_many_streams_keeps_connection_alive() {
         let mut cfg = yamux::Config::default();
         cfg.set_max_num_streams(144);
         let mut conn = yamux::Connection::new(server_io.compat(), cfg, yamux::Mode::Server);
-        loop {
-            match poll_fn(|cx| conn.poll_next_inbound(cx)).await {
-                Some(Ok(stream)) => {
-                    tokio::spawn(async move {
-                        let mut s = stream.compat();
-                        let mut buf = [0u8; 64];
-                        while let Ok(n) = s.read(&mut buf).await {
-                            if n == 0 {
-                                break;
-                            }
-                            if s.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                            let _ = s.flush().await;
-                        }
-                    });
+        while let Some(Ok(stream)) = poll_fn(|cx| conn.poll_next_inbound(cx)).await {
+            tokio::spawn(async move {
+                let mut s = stream.compat();
+                let mut buf = [0u8; 64];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    let _ = s.flush().await;
                 }
-                Some(Err(_)) | None => break,
-            }
+            });
         }
     });
 
@@ -1006,73 +1001,68 @@ async fn regression_d3_19_non_idempotent_rpc_not_double_executed() {
         let mut cfg = yamux::Config::default();
         cfg.set_max_num_streams(144);
         let mut conn = yamux::Connection::new(server_io.compat(), cfg, yamux::Mode::Server);
-        loop {
-            match poll_fn(|cx| conn.poll_next_inbound(cx)).await {
-                Some(Ok(stream)) => {
-                    let count = Arc::clone(&create_count_srv);
-                    tokio::spawn(async move {
-                        let mut s = stream.compat();
-                        loop {
-                            let mut len_buf = [0u8; 4];
-                            if s.read_exact(&mut len_buf).await.is_err() {
-                                return;
-                            }
-                            let len = u32::from_be_bytes(len_buf) as usize;
-                            let mut body = vec![0u8; len];
-                            if s.read_exact(&mut body).await.is_err() {
-                                return;
-                            }
-                            let Ok(req) = serde_json::from_slice::<Request>(&body) else {
-                                return;
-                            };
-                            let reply_json = match req.method.as_str() {
-                                "session.create" => {
-                                    count.fetch_add(1, Ordering::SeqCst);
-                                    // Simulate link drop AFTER server executed the mutation
-                                    // but BEFORE the response reached the client!
-                                    let _ = s.shutdown().await;
-                                    return;
-                                }
-                                "server.version" => serde_json::json!({
-                                    "id": req.id,
-                                    "result": {
-                                        "version": "0.1.0-mock",
-                                        "protocol_version": PROTOCOL_VERSION,
-                                        "pid": 1
-                                    }
-                                }),
-                                "session.list" => serde_json::json!({
-                                    "id": req.id,
-                                    "result": { "sessions": [] }
-                                }),
-                                "session.attach" => serde_json::json!({
-                                    "id": req.id,
-                                    "result": { "current_seq": 0 }
-                                }),
-                                _ => serde_json::json!({
-                                    "id": req.id,
-                                    "result": {}
-                                }),
-                            };
-                            let bytes = serde_json::to_vec(&reply_json).unwrap();
-                            let hdr = (bytes.len() as u32).to_be_bytes();
-                            if s.write_all(&hdr).await.is_err()
-                                || s.write_all(&bytes).await.is_err()
-                                || s.flush().await.is_err()
-                            {
-                                return;
-                            }
-                            if req.method == "session.attach" {
-                                // Keep the shadow event subscription open until transport closes.
-                                let mut sink = [0u8; 16];
-                                let _ = s.read(&mut sink).await;
-                                return;
-                            }
+        while let Some(Ok(stream)) = poll_fn(|cx| conn.poll_next_inbound(cx)).await {
+            let count = Arc::clone(&create_count_srv);
+            tokio::spawn(async move {
+                let mut s = stream.compat();
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    if s.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut body = vec![0u8; len];
+                    if s.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_slice::<Request>(&body) else {
+                        return;
+                    };
+                    let reply_json = match req.method.as_str() {
+                        "session.create" => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            // Simulate link drop AFTER server executed the mutation
+                            // but BEFORE the response reached the client!
+                            let _ = s.shutdown().await;
+                            return;
                         }
-                    });
+                        "server.version" => serde_json::json!({
+                            "id": req.id,
+                            "result": {
+                                "version": "0.1.0-mock",
+                                "protocol_version": PROTOCOL_VERSION,
+                                "pid": 1
+                            }
+                        }),
+                        "session.list" => serde_json::json!({
+                            "id": req.id,
+                            "result": { "sessions": [] }
+                        }),
+                        "session.attach" => serde_json::json!({
+                            "id": req.id,
+                            "result": { "current_seq": 0 }
+                        }),
+                        _ => serde_json::json!({
+                            "id": req.id,
+                            "result": {}
+                        }),
+                    };
+                    let bytes = serde_json::to_vec(&reply_json).unwrap();
+                    let hdr = (bytes.len() as u32).to_be_bytes();
+                    if s.write_all(&hdr).await.is_err()
+                        || s.write_all(&bytes).await.is_err()
+                        || s.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    if req.method == "session.attach" {
+                        // Keep the shadow event subscription open until transport closes.
+                        let mut sink = [0u8; 16];
+                        let _ = s.read(&mut sink).await;
+                        return;
+                    }
                 }
-                Some(Err(_)) | None => break,
-            }
+            });
         }
     });
 

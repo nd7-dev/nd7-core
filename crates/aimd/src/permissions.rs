@@ -1760,7 +1760,7 @@ impl ServerState {
                 };
                 enum ActiveCommit {
                     Committed {
-                        updated: PermissionRequestView,
+                        updated: Box<PermissionRequestView>,
                         refresh: Option<BlockCommandPolicy>,
                     },
                     BlockRemoved(RpcError),
@@ -1841,7 +1841,10 @@ impl ServerState {
                                 let _ = rec.watch_tx.send(updated.clone());
                                 inner.permissions.prune_resolved_history();
                             }
-                            ActiveCommit::Committed { updated, refresh }
+                            ActiveCommit::Committed {
+                                updated: Box::new(updated),
+                                refresh,
+                            }
                         }
                     } else {
                         ActiveCommit::BlockRemoved(RpcError::new(
@@ -1863,6 +1866,7 @@ impl ServerState {
                         return Err(err);
                     }
                     ActiveCommit::Committed { updated, refresh } => {
+                        let updated = *updated;
                         let h = if let Some(refresh) = refresh {
                             let still_exists = self
                                 .inner
@@ -2534,11 +2538,8 @@ impl ServerState {
             let pid: u32;
             {
                 let mut inner = self.inner.lock().expect("state lock poisoned");
-                let Some((sid, live_gen, matched_pid, _, _, _)) =
-                    inner.find_block_runtime_info(block_id)
-                else {
-                    return None;
-                };
+                let (sid, live_gen, matched_pid, _, _, _) =
+                    inner.find_block_runtime_info(block_id)?;
                 if live_gen != expected_runtime_gen {
                     return None;
                 }

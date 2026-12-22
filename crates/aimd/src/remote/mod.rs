@@ -194,10 +194,10 @@ impl RemoteHub {
                 });
             }
         });
-        if let Ok(mut guard) = self.wake_task.try_lock() {
-            if let Some(old) = guard.replace(wake_handle) {
-                old.abort();
-            }
+        if let Ok(mut guard) = self.wake_task.try_lock()
+            && let Some(old) = guard.replace(wake_handle)
+        {
+            old.abort();
         }
 
         // Autoconnect configured hosts asynchronously.
@@ -232,10 +232,10 @@ impl RemoteHub {
                 hub_reap.reap_idle_ad_hoc().await;
             }
         });
-        if let Ok(mut guard) = self.reaper_task.try_lock() {
-            if let Some(old) = guard.replace(reaper_handle) {
-                old.abort();
-            }
+        if let Ok(mut guard) = self.reaper_task.try_lock()
+            && let Some(old) = guard.replace(reaper_handle)
+        {
+            old.abort();
         }
     }
 

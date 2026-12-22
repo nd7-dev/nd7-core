@@ -397,15 +397,10 @@ where
     let (remote_tx, mut remote_rx) = mpsc::channel::<(u8, Vec<u8>)>(64);
     let _remote_read_guard = AbortOnDrop(tokio::spawn(async move {
         let mut buf = Vec::with_capacity(16 * 1024);
-        loop {
-            match read_data_frame_async(&mut remote_reader, &mut buf).await {
-                Ok(Some(ft)) => {
-                    let payload = std::mem::take(&mut buf);
-                    if remote_tx.send((ft, payload)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) | Err(_) => break,
+        while let Ok(Some(ft)) = read_data_frame_async(&mut remote_reader, &mut buf).await {
+            let payload = std::mem::take(&mut buf);
+            if remote_tx.send((ft, payload)).await.is_err() {
+                break;
             }
         }
     }));

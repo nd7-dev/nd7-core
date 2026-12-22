@@ -541,6 +541,7 @@ pub fn with_hosts_config_lock<T>(path: &Path, f: impl FnOnce() -> io::Result<T>)
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
         .open(&lock_path)?;
     let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));

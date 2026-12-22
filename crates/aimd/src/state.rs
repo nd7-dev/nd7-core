@@ -3153,10 +3153,11 @@ impl ServerState {
         let new_proc_id = new_rt.process_identity();
         let new_runtime_gen = new_rt.runtime_gen();
 
-        let commit_res: Result<
+        type RespawnCommit = Result<
             (Arc<BlockRuntime>, SessionId, u64, BlockView),
             (Arc<BlockRuntime>, bool, RpcError),
-        > = {
+        >;
+        let commit_res: RespawnCommit = {
             let mut inner = self.inner.lock().expect("state lock poisoned");
             let mut found = None;
             'outer: for (si, s) in inner.sessions.iter().enumerate() {

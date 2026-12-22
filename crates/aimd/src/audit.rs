@@ -40,7 +40,7 @@ const MAX_REDACT_DEPTH: usize = 64;
 const DROP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum AuditCmd {
-    Append(ServerEvent),
+    Append(Box<ServerEvent>),
     Flush(SyncSender<()>),
 }
 
@@ -97,7 +97,7 @@ impl AuditLog {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         AuditCmd::Append(event) => {
-                            if let Err(e) = log.append_server_event(event) {
+                            if let Err(e) = log.append_server_event(*event) {
                                 let msg = format!("audit log append failed: {e}");
                                 eprintln!("aimd: {msg}");
                                 worker_health.record_error(msg);
@@ -163,7 +163,7 @@ impl AuditLog {
             self.health.record_drop("audit log worker is shut down");
             return;
         };
-        match tx.try_send(AuditCmd::Append(event)) {
+        match tx.try_send(AuditCmd::Append(Box::new(event))) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 self.health.record_drop(format!(

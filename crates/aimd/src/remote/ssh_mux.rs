@@ -227,13 +227,12 @@ impl SshMuxTransport {
                 let handle = stderr_guard.take();
                 let capture = Arc::clone(stderr_capture);
                 async move {
-                    if let Some(mut h) = handle {
-                        if tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut h)
+                    if let Some(mut h) = handle
+                        && tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut h)
                             .await
                             .is_err()
-                        {
-                            h.abort();
-                        }
+                    {
+                        h.abort();
                     }
                     let bytes = capture
                         .lock()

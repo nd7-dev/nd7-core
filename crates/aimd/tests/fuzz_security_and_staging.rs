@@ -195,7 +195,7 @@ fn fuzz_validate_open_url_10k_and_authority_regressions() {
         if !raw.is_empty() && rng.next_usize(3) == 0 {
             let mut bytes = raw.into_bytes();
             let idx = rng.next_usize(bytes.len());
-            bytes[idx] = *rng.pick(&[b'@', b'\\', b':', b'[', b']', b'\n', b' ', b'0', b'a']);
+            bytes[idx] = *rng.pick(b"@\\:[]\n 0a");
             raw = String::from_utf8_lossy(&bytes).into_owned();
         }
 

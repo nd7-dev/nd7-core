@@ -92,10 +92,7 @@ impl Rng {
             7 => 5.0,
             8 => f64::MIN_POSITIVE,
             9 => 0.5,
-            _ => {
-                let raw = (self.next_u64() % 2000) as f64 / 1000.0 - 0.5;
-                raw
-            }
+            _ => (self.next_u64() % 2000) as f64 / 1000.0 - 0.5,
         }
     }
 }
@@ -816,9 +813,11 @@ fn fuzz_live_isolated_aimd_unix_socket_chaos_and_regressions() {
         None,
         audit,
     );
-    let mut rp = RestorePolicy::default();
-    rp.restore = false;
-    rp.save_enabled = false;
+    let rp = RestorePolicy {
+        restore: false,
+        save_enabled: false,
+        ..RestorePolicy::default()
+    };
     state.set_restore_policy(rp);
 
     let state_for_server = Arc::clone(&state);
