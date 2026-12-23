@@ -299,6 +299,42 @@ struct MainWindowControllerTests {
         #expect(!shell.controller.isSwitcherVisible)
     }
 
+    @Test func commandPaletteGuardsTerminalShortcutsAndDismissesOnCloseOrWindowSwitch() throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let initialBlockCount = shell.windows[0].layout.leaves.count
+        let initialWindowCount = shell.windows.count
+
+        shell.controller.toggleSwitcherAction(nil)
+        #expect(shell.controller.isCommandPaletteVisible)
+
+        // Pane-mutating actions are blocked while Command Palette is open.
+        shell.controller.splitRightAction(nil)
+        shell.controller.splitDownAction(nil)
+        shell.controller.toggleZoomAction(nil)
+        #expect(shell.windows[0].layout.leaves.count == initialBlockCount)
+        #expect(shell.windows[0].zoomedBlock == nil)
+
+        // ⌘W dismisses the Command Palette instead of closing the underlying pane.
+        shell.controller.closePaneAction(nil)
+        #expect(!shell.controller.isCommandPaletteVisible)
+        #expect(shell.windows[0].layout.leaves.count == initialBlockCount)
+        #expect(shell.windows.count == initialWindowCount)
+
+        // ⇧⌘W also dismisses the Command Palette instead of closing the window.
+        shell.controller.toggleQuickActionsAction(nil)
+        #expect(shell.controller.isCommandPaletteVisible)
+        shell.controller.closeWindowAction(nil)
+        #expect(!shell.controller.isCommandPaletteVisible)
+        #expect(shell.windows.count == initialWindowCount)
+
+        // Switching windows via show(_:) dismisses the Command Palette cleanly.
+        shell.controller.toggleSwitcherAction(nil)
+        #expect(shell.controller.isCommandPaletteVisible)
+        shell.controller.show(shell.windows[1].id)
+        #expect(!shell.controller.isCommandPaletteVisible)
+    }
+
     @Test func supportsFullscreenAndResizesBothWidthAndHeightFreely() throws {
         let shell = makeShell()
         defer { shell.stop() }

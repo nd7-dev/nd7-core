@@ -305,6 +305,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Puts a workspace window on screen, auto-unfolding its parent session in
     /// the rail if folded, with the keyboard in the pane it left the focus in.
     public func show(_ window: WindowID) {
+        if commandPaletteView != nil {
+            dismissCommandPalette(refocusTerminal: false)
+        }
         if sandboxLauncherView != nil {
             dismissSandboxLauncher(refocusTerminal: false)
         }
@@ -913,15 +916,19 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         paneLayout.focus(focused)
     }
 
+    private var isBlockingOverlayOpen: Bool {
+        sandboxLauncherView != nil || commandPaletteView != nil
+    }
+
     /// Splits the focused pane side by side (⌘D).
     @objc public func splitRightAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
+        guard !isBlockingOverlayOpen, let block = currentFocusedBlock() else { return }
         backend.splitBlock(block, axis: .horizontal)
     }
 
     /// Splits the focused pane top and bottom (⇧⌘D).
     @objc public func splitDownAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
+        guard !isBlockingOverlayOpen, let block = currentFocusedBlock() else { return }
         backend.splitBlock(block, axis: .vertical)
     }
 
@@ -935,6 +942,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             } else if keyWindow.styleMask.contains(.closable) {
                 keyWindow.performClose(sender)
             }
+            return
+        }
+        if commandPaletteView != nil {
+            dismissCommandPalette(refocusTerminal: true)
             return
         }
         if sandboxLauncherView != nil {
@@ -960,6 +971,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc public func closeWindowAction(_ sender: Any?) {
+        if commandPaletteView != nil {
+            dismissCommandPalette(refocusTerminal: true)
+            return
+        }
         if sandboxLauncherView != nil {
             dismissSandboxLauncher(refocusTerminal: true)
             return
@@ -968,12 +983,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc public func equalizeSplitsAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil else { return }
+        guard !isBlockingOverlayOpen else { return }
         equalizeSplits()
     }
 
     @objc public func clearTerminalAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil else { return }
+        guard !isBlockingOverlayOpen else { return }
         if let block = currentFocusedBlock() {
             backend.sendInput(Data([0x0C]), to: block)
         }
@@ -981,43 +996,43 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Zooms the focused pane to fill the window, or restores the split (⇧⌘↩).
     @objc public func toggleZoomAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil else { return }
+        guard !isBlockingOverlayOpen else { return }
         backend.toggleZoom(in: shown.id)
     }
 
     /// Moves focus to the pane on the left (⌥⌘←).
     @objc public func focusLeftAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil else { return }
+        guard !isBlockingOverlayOpen else { return }
         backend.moveFocus(.left, in: shown.id)
     }
 
     /// Moves focus to the pane on the right (⌥⌘→).
     @objc public func focusRightAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil else { return }
+        guard !isBlockingOverlayOpen else { return }
         backend.moveFocus(.right, in: shown.id)
     }
 
     /// Moves focus to the pane above (⌥⌘↑).
     @objc public func focusUpAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil else { return }
+        guard !isBlockingOverlayOpen else { return }
         backend.moveFocus(.up, in: shown.id)
     }
 
     /// Moves focus to the pane below (⌥⌘↓).
     @objc public func focusDownAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil else { return }
+        guard !isBlockingOverlayOpen else { return }
         backend.moveFocus(.down, in: shown.id)
     }
 
     /// Moves focus to the next pane in layout order (`⌘]`).
     @objc public func focusNextPaneAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil else { return }
+        guard !isBlockingOverlayOpen else { return }
         cycleFocusedPane(delta: 1)
     }
 
     /// Moves focus to the previous pane in layout order (`⌘[`).
     @objc public func focusPreviousPaneAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil else { return }
+        guard !isBlockingOverlayOpen else { return }
         cycleFocusedPane(delta: -1)
     }
 
@@ -1100,25 +1115,25 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Opens the floating Terminal Find bar inside the focused pane (`⌘F`).
     @objc public func openFindAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
+        guard !isBlockingOverlayOpen, let block = currentFocusedBlock() else { return }
         paneLayout.openFind(for: block)
     }
 
     /// Steps to the next Find match inside the focused pane (`⌘G`).
     @objc public func findNextAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
+        guard !isBlockingOverlayOpen, let block = currentFocusedBlock() else { return }
         paneLayout.stepFind(for: block, forward: true)
     }
 
     /// Steps to the previous Find match inside the focused pane (`⇧⌘G`).
     @objc public func findPreviousAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
+        guard !isBlockingOverlayOpen, let block = currentFocusedBlock() else { return }
         paneLayout.stepFind(for: block, forward: false)
     }
 
     /// Opens a native file picker and inserts shell-escaped path(s) into the focused pane (`⌃⌘I`).
     @objc public func insertPathAction(_ sender: Any?) {
-        guard sandboxLauncherView == nil, let block = currentFocusedBlock() else { return }
+        guard !isBlockingOverlayOpen, let block = currentFocusedBlock() else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
