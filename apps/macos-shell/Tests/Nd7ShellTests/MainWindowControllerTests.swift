@@ -426,6 +426,39 @@ struct MainWindowControllerTests {
         #expect(MainWindowController.isEditingTextInput(in: window))
     }
 
+    @Test func windowDidBecomeKeyRefocusesCurrentFocusedSplitPane() async throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let window = try #require(shell.controller.window)
+        window.orderFront(nil)
+        window.layoutIfNeeded()
+
+        let paneA = shell.block(inWindow: 0)
+        shell.controller.splitRightAction(nil)
+        let paneB = try #require(shell.windows[0].focusedBlock)
+        #expect(paneB != paneA)
+        await waitFor("split pane B mounted") {
+            shell.factory.surfacesByBlock[paneB.rawValue] != nil
+        }
+
+        let surfaceA = try #require(shell.factory.surfacesByBlock[paneA.rawValue])
+        let surfaceB = try #require(shell.factory.surfacesByBlock[paneB.rawValue])
+
+        // Simulate stale firstResponder on pane A while model focus is on pane B
+        // (e.g. pane B became focused while the app was inactive).
+        window.makeFirstResponder(surfaceA.view)
+        #expect(window.firstResponder === surfaceA.view)
+
+        shell.controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+        #expect(window.firstResponder === surfaceB.view)
+
+        // When a text input (such as Find) IS active, windowDidBecomeKey must NOT steal focus.
+        shell.controller.openFindAction(nil)
+        #expect(MainWindowController.isEditingTextInput(in: window))
+        shell.controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+        #expect(MainWindowController.isEditingTextInput(in: window))
+    }
+
     @Test func switchingWindowsClearsOpenFindHighlightsOnDepartingSurface() throws {
         let shell = makeShell()
         defer { shell.stop() }

@@ -448,7 +448,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             && railEditing.target == nil
             && host.attachedSheet == nil
             && !Self.isEditingTextInput(in: host)
-            && host.firstResponder === host
         {
             refocusCurrentTerminal()
         }
