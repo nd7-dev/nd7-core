@@ -335,6 +335,34 @@ struct MainWindowControllerTests {
         #expect(!shell.controller.isCommandPaletteVisible)
     }
 
+    @Test func nonCommandSwitcherKeybindingTogglesPaletteClosed() throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let window = try #require(shell.controller.window)
+        window.orderFront(nil)
+
+        shell.settings.keybindings["switcher"] = "ctrl+p"
+        let ctrlP = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.control],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\u{10}",
+            charactersIgnoringModifiers: "p",
+            isARepeat: false,
+            keyCode: 35
+        ))
+
+        window.sendEvent(ctrlP)
+        #expect(shell.controller.isSwitcherVisible)
+
+        // Pressing the same non-Command `switcher` binding again must toggle the palette closed.
+        window.sendEvent(ctrlP)
+        #expect(!shell.controller.isSwitcherVisible)
+    }
+
     @Test func supportsFullscreenAndResizesBothWidthAndHeightFreely() throws {
         let shell = makeShell()
         defer { shell.stop() }

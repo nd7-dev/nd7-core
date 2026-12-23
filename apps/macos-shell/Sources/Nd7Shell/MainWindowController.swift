@@ -1516,7 +1516,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             else { continue }
             if paletteOpen {
                 let canonical = AimConfig.Keybindings.canonicalCommand(spec.id)
-                guard canonical == "quick_actions" || canonical == "window_switcher" else {
+                guard canonical == "quick_actions" || canonical == "switcher" else {
                     return false
                 }
             }
