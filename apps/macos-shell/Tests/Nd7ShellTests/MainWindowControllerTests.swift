@@ -363,6 +363,21 @@ struct MainWindowControllerTests {
         #expect(!shell.controller.isSwitcherVisible)
     }
 
+    @Test func closingMainWindowClosesOwnedSettingsAndOnboardingWindows() throws {
+        let shell = makeShell()
+        defer { shell.stop() }
+        let window = try #require(shell.controller.window)
+
+        shell.controller.openSettingsAction(nil)
+        shell.controller.openOnboardingAction(nil)
+        #expect(shell.controller.isSettingsWindowVisible)
+        #expect(shell.controller.isOnboardingWindowVisible)
+
+        shell.controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+        #expect(!shell.controller.isSettingsWindowVisible)
+        #expect(!shell.controller.isOnboardingWindowVisible)
+    }
+
     @Test func supportsFullscreenAndResizesBothWidthAndHeightFreely() throws {
         let shell = makeShell()
         defer { shell.stop() }

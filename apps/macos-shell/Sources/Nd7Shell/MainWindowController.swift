@@ -164,6 +164,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// Whether the Chrome-style `aimd` update banner is currently visible.
     public var isDaemonUpdateBannerVisible: Bool { !daemonUpdateBanner.isHidden }
 
+    /// Whether the Settings window owned by this controller is currently open.
+    public var isSettingsWindowVisible: Bool { settingsController?.window?.isVisible == true }
+
+    /// Whether the Welcome & Agent Setup window owned by this controller is currently open.
+    public var isOnboardingWindowVisible: Bool { onboardingController?.window?.isVisible == true }
+
     /// Whether the unintentional `--local` fallback warning banner is visible.
     public var isLocalFallbackBannerVisible: Bool {
         daemonFallbackReason != nil && !localFallbackBanner.isHidden
@@ -418,6 +424,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     public func windowWillClose(_ notification: Notification) {
         dismissSandboxLauncher(refocusTerminal: false)
         dismissCommandPalette(refocusTerminal: false)
+        settingsController?.close()
+        settingsController = nil
+        onboardingController?.close()
+        onboardingController = nil
         statsMonitor.stop()
         registry.closeAll()
     }

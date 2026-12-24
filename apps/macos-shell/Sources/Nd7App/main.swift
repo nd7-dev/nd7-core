@@ -250,6 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         settings.ensureConfigFileExists()
         let settingsWin = fallbackSettingsController ?? SettingsWindowController(
             settings: settings,
+            backend: backend,
             updater: updater,
             onOpenOnboarding: { [weak self] in
                 self?.openOnboardingAction(nil)
@@ -307,6 +308,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
+    private func closeFallbackUtilityWindows() {
+        fallbackSettingsController?.close()
+        fallbackSettingsController = nil
+        fallbackOnboardingController?.close()
+        fallbackOnboardingController = nil
+    }
+
     private func openMainWindow(
         presentOnboardingIfNeeded: Bool,
         preferredFrame: NSRect? = nil
@@ -321,6 +329,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             NSApp.activate(ignoringOtherApps: true)
             return
         }
+
+        closeFallbackUtilityWindows()
 
         guard let initialWindowID = MainWindowController.resolveInitialWindow(
             in: backend,
@@ -455,6 +465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             self.localFallbackReason = nil
             self.controller = nil
 
+            closeFallbackUtilityWindows()
             previousController?.close()
             previousLocal?.stopAll()
 
