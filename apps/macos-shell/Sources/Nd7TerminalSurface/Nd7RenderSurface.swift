@@ -303,8 +303,10 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     /// Latches at `mouseDown` whether the active left-button gesture started
     /// local selection (as opposed to PTY mouse tracking), so releasing `Shift`
-    /// before `mouseUp` still honors `copyOnSelect`.
-    private var leftMouseStartedLocalSelection = false
+    /// before `mouseUp` still honors `copyOnSelect`. `nil` when no `mouseDown`
+    /// is in flight (e.g. standalone/synthetic `mouseUp`), falling back to the
+    /// live mouse-capture + Shift state.
+    private var leftMouseStartedLocalSelection: Bool?
 
     /// Tracks whether `rightMouseDown` actually dispatched a press to `nd7-render`
     /// (as opposed to opening a context menu), so `rightMouseUp` never leaks an
@@ -1049,7 +1051,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     public override func mouseDown(with event: NSEvent) {
         discardActiveMarkedTextIfNeeded()
         suppressNextLeftMouseUp = false
-        leftMouseStartedLocalSelection = false
+        leftMouseStartedLocalSelection = nil
         // The pane has no other way to learn it was clicked: the surface sits
         // over the whole pane, so the click stops here.
         delegate?.surfaceDidReceiveClick(self)
@@ -1076,13 +1078,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     public override func mouseUp(with event: NSEvent) {
         if suppressNextLeftMouseUp {
             suppressNextLeftMouseUp = false
-            leftMouseStartedLocalSelection = false
+            leftMouseStartedLocalSelection = nil
             return
         }
         let startedLocalSelection = leftMouseStartedLocalSelection
-        leftMouseStartedLocalSelection = false
+        leftMouseStartedLocalSelection = nil
         sendMouse(event, action: Nd7MouseAction_Release, button: Nd7MouseButton_Left)
-        if copyOnSelect, startedLocalSelection {
+        let capturesMouse = surface.map { nd7_surface_captures_mouse($0) } ?? false
+        let shouldCopy = startedLocalSelection ?? (!capturesMouse || event.modifierFlags.contains(.shift))
+        if copyOnSelect, shouldCopy {
             copy(nil)
         }
     }
@@ -1527,7 +1531,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         clearHoverLinkIfNeeded(restoreCursor: window == nil ? .arrow : .iBeam)
         if window == nil {
             suppressNextLeftMouseUp = false
-            leftMouseStartedLocalSelection = false
+            leftMouseStartedLocalSelection = nil
             rightMousePressedInTerminal = false
             discardActiveMarkedTextIfNeeded()
         }
