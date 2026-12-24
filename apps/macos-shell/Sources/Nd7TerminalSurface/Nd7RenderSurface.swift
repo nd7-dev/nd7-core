@@ -259,6 +259,12 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// that never emits `\x1b[?2026l` automatically flushes after 550 ms.
     nonisolated(unsafe) private var syncOutputFallbackWork: DispatchWorkItem?
 
+    /// Whether DEC mode 2026 (`render_hold`) is currently asserted by the surface.
+    private var isRenderHeld = false
+
+    /// Test helper exposing whether the DEC 2026 safety fallback timer is armed.
+    internal var hasPendingSyncOutputFallback: Bool { syncOutputFallbackWork != nil }
+
     /// The size the surface draws cells at. The composition overlay matches it.
     private var fontSize: CGFloat = 13
 
@@ -1477,6 +1483,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             rightMousePressedInTerminal = false
         }
         guard window != nil else { return }
+        if isRenderHeld {
+            armSyncOutputFallbackIfNeeded()
+        }
         if bounds.width >= 1, bounds.height >= 1 {
             // Re-attaching a previously hidden window's CAMetalLayer can leave
             // its drawable stale if bounds did not change; render a fresh frame
@@ -1616,11 +1625,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         syncOutputFallbackWork = nil
     }
 
-    private func handleRenderHold(_ held: Bool) {
-        if !held {
-            cancelSyncOutputFallback()
-            return
-        }
+    private func armSyncOutputFallbackIfNeeded() {
         guard syncOutputFallbackWork == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -1635,6 +1640,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         }
         syncOutputFallbackWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(550), execute: work)
+    }
+
+    private func handleRenderHold(_ held: Bool) {
+        isRenderHeld = held
+        if !held {
+            cancelSyncOutputFallback()
+            return
+        }
+        armSyncOutputFallbackIfNeeded()
     }
 
     private func cancelTransientEraseHold() {

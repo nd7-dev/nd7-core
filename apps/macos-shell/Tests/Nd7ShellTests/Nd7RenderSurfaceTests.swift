@@ -1166,4 +1166,34 @@ struct Nd7RenderSurfaceTests {
         let copied = pb.string(forType: .string) ?? ""
         #expect(copied.contains("hello"))
     }
+
+    @Test func reattachingSurfaceReArmsSyncOutputFallbackWhenRenderIsHeld() {
+        let (surface, _) = surfaceAndRecorder()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView?.addSubview(surface)
+        defer { surface.removeFromSuperview() }
+
+        // Assert DEC 2026 synchronized output hold while attached -> fallback timer armed.
+        surface.feed(Data("\u{1B}[?2026hhello".utf8))
+        #expect(surface.hasPendingSyncOutputFallback)
+
+        // Detaching cancels the timer while hidden.
+        surface.removeFromSuperview()
+        #expect(!surface.hasPendingSyncOutputFallback)
+
+        // Re-attaching while still held (without triggering a backing-size resize
+        // that clears DEC 2026) must re-arm the safety fallback timer.
+        surface.setFrameSize(.zero)
+        window.contentView?.addSubview(surface)
+        #expect(surface.hasPendingSyncOutputFallback)
+
+        // Releasing DEC 2026 cancels the fallback timer cleanly.
+        surface.feed(Data("\u{1B}[?2026l".utf8))
+        #expect(!surface.hasPendingSyncOutputFallback)
+    }
 }
