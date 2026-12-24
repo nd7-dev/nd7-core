@@ -1,8 +1,15 @@
 import Foundation
+import Observation
 import Testing
 
 import Nd7CoreModel
 @testable import Nd7Shell
+
+@MainActor
+@Observable
+private final class LiveRemoteHostsBox {
+    var remoteHosts: [RemoteHostInfo] = []
+}
 
 struct RemoteHostUITests {
     private let macLabHost = RemoteHostInfo(
@@ -324,6 +331,38 @@ struct RemoteHostUITests {
         #expect(ConnectRemoteHostSheet.actionLabel(for: .authFailed) == "Retry")
         #expect(ConnectRemoteHostSheet.actionLabel(for: .disconnected) == "Connect")
         #expect(ConnectRemoteHostSheet.actionLabel(for: .unknown) == "Connect")
+    }
+
+    @MainActor
+    @Test func connectSheetObservesLiveRemoteHostUpdates() {
+        let box = LiveRemoteHostsBox()
+        let sheet = ConnectRemoteHostSheet(
+            hostsProvider: { box.remoteHosts },
+            theme: AppSettings().theme,
+            onConnectExisting: { _ in },
+            onSubmitCustom: { _, _, _ in },
+            onCancel: {}
+        )
+        #expect(sheet.hosts.isEmpty)
+
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() { lock.withLock { value = true } }
+            var isSet: Bool { lock.withLock { value } }
+        }
+        let observedChange = FlagBox()
+        withObservationTracking {
+            _ = sheet.hosts
+        } onChange: {
+            observedChange.set()
+        }
+
+        box.remoteHosts = [
+            RemoteHostInfo(name: "gpu-eu", sshTarget: "ubuntu@gpu-eu.internal", state: .disconnected),
+        ]
+        #expect(observedChange.isSet)
+        #expect(sheet.hosts.map(\.name) == ["gpu-eu"])
     }
 
     @Test func remoteHostFormDraftValidatesNormalizesAndRejectsInvalidInput() throws {

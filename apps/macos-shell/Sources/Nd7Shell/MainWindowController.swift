@@ -4122,9 +4122,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         let appearanceName: NSAppearance.Name = settings.theme.isDark ? .darkAqua : .aqua
         sheetWindow.appearance = NSAppearance(named: appearanceName)
         var pendingEditHost: RemoteHostInfo?
+        let backendRef = backend
         let controller = NSHostingController(
             rootView: ConnectRemoteHostSheet(
-                hosts: backend.remoteHosts,
+                hostsProvider: { backendRef.remoteHosts },
                 theme: settings.theme,
                 onConnectExisting: { [weak self, weak sheetWindow] hostName in
                     if let sheetWindow {

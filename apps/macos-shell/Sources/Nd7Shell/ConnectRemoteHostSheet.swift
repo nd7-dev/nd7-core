@@ -180,7 +180,7 @@ struct RemoteHostFormDraft: Equatable, Sendable {
 /// Sheet for connecting to a discovered `~/.ssh/config` host or adding a new
 /// Aim Roam remote host (`hosts.toml`) without leaving Aim.app.
 struct ConnectRemoteHostSheet: View {
-    let hosts: [RemoteHostInfo]
+    private let hostsProvider: () -> [RemoteHostInfo]
     let theme: AppTheme
     let onConnectExisting: (String) -> Void
     let onEditExisting: ((RemoteHostInfo) -> Void)?
@@ -192,6 +192,26 @@ struct ConnectRemoteHostSheet: View {
     @State private var isSubmitting = false
     @State private var rpcError: String?
 
+    var hosts: [RemoteHostInfo] {
+        hostsProvider()
+    }
+
+    init(
+        hostsProvider: @escaping () -> [RemoteHostInfo],
+        theme: AppTheme,
+        onConnectExisting: @escaping (String) -> Void,
+        onEditExisting: ((RemoteHostInfo) -> Void)? = nil,
+        onSubmitCustom: @escaping (ValidatedRemoteHostInput, Bool, @escaping @MainActor (String?) -> Void) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.hostsProvider = hostsProvider
+        self.theme = theme
+        self.onConnectExisting = onConnectExisting
+        self.onEditExisting = onEditExisting
+        self.onSubmitCustom = onSubmitCustom
+        self.onCancel = onCancel
+    }
+
     init(
         hosts: [RemoteHostInfo],
         theme: AppTheme,
@@ -200,12 +220,14 @@ struct ConnectRemoteHostSheet: View {
         onSubmitCustom: @escaping (ValidatedRemoteHostInput, Bool, @escaping @MainActor (String?) -> Void) -> Void,
         onCancel: @escaping () -> Void
     ) {
-        self.hosts = hosts
-        self.theme = theme
-        self.onConnectExisting = onConnectExisting
-        self.onEditExisting = onEditExisting
-        self.onSubmitCustom = onSubmitCustom
-        self.onCancel = onCancel
+        self.init(
+            hostsProvider: { hosts },
+            theme: theme,
+            onConnectExisting: onConnectExisting,
+            onEditExisting: onEditExisting,
+            onSubmitCustom: onSubmitCustom,
+            onCancel: onCancel
+        )
     }
 
     private var validationResult: Result<ValidatedRemoteHostInput, AimHostValidationError> {
@@ -232,6 +254,7 @@ struct ConnectRemoteHostSheet: View {
     }
 
     var body: some View {
+        let currentHosts = hosts
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 9) {
                 Image(systemName: "network")
@@ -252,7 +275,7 @@ struct ConnectRemoteHostSheet: View {
                 Spacer()
             }
 
-            if !hosts.isEmpty {
+            if !currentHosts.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("DISCOVERED & SAVED HOSTS")
                         .font(.system(size: 10, weight: .semibold))
@@ -261,7 +284,7 @@ struct ConnectRemoteHostSheet: View {
 
                     ScrollView(.vertical, showsIndicators: true) {
                         VStack(spacing: 3) {
-                            ForEach(hosts) { host in
+                            ForEach(currentHosts) { host in
                                 ConnectHostCandidateRow(
                                     host: host,
                                     onConnect: {
