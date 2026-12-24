@@ -43,6 +43,10 @@ use crate::proc_inspect::{
 
 /// Default server-side scrollback cap in lines (per F1 specification).
 pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+/// Default server-side scrollback byte cap (10 MiB, matching `nd7-render`).
+/// Overrides `libnd7term`'s 10 KiB default so wide panes retain thousands of
+/// scrollback lines rather than pruning to ~7 lines while remaining bounded.
+pub const DEFAULT_SCROLLBACK_BYTES: usize = 10 * 1024 * 1024;
 /// Default initial PTY width.
 pub const DEFAULT_COLS: u16 = 80;
 /// Default initial PTY height.
@@ -221,6 +225,7 @@ fn new_daemon_terminal(cols: u16, rows: u16) -> Terminal {
     // clustering) as the reset default so ZWJ emoji and combining clusters
     // agree across aimd, nd7-render, and DECRQM `?2027$p`.
     term.set_mode_default(Mode::GraphemeCluster, true);
+    term.set_scrollback_max_bytes(Some(DEFAULT_SCROLLBACK_BYTES));
     term.set_scrollback_max_lines(Some(DEFAULT_SCROLLBACK_LINES));
     term.set_default_background(Some(DEFAULT_BG));
     term.set_default_foreground(Some(DEFAULT_FG));
@@ -1783,6 +1788,19 @@ mod tests {
         client.feed(&snap);
         client.feed(b"\x1b[H\tA");
         assert_eq!(client.cursor_x(), 5);
+    }
+
+    #[test]
+    fn daemon_terminal_retains_full_scrollback_on_wide_pane() {
+        let mut term = new_daemon_terminal(160, 53);
+        for i in 0..500 {
+            term.feed(format!("line-{i:04}\r\n").as_bytes());
+        }
+        assert!(
+            term.scrollback_rows() >= 400,
+            "expected wide daemon terminal to retain scrollback lines, got {}",
+            term.scrollback_rows()
+        );
     }
 
     #[test]
