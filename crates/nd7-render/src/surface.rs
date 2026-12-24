@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use nd7term::clipboard::{ClipboardReadRequest, ClipboardWriteReply, ClipboardWriteRequest};
 use nd7term::formatter::{Format, FormatterOptions, extras, format_terminal};
-use nd7term::grid::{ColorScheme, Effects, MouseEventMode};
+use nd7term::grid::{CellWide, ColorScheme, Effects, MouseEventMode};
 use nd7term::input::focus::FocusEvent;
 use nd7term::input::key::{KeyEncoderOptions, KeyEvent, OptionAsAlt};
 use nd7term::input::mouse::{
@@ -1199,18 +1199,32 @@ impl Surface {
             return SearchStatus::default();
         }
 
-        let full_text = self.extract_plain_rows_text();
         let needle_chars: Vec<char> = needle.chars().collect();
         let needle_len = needle_chars.len();
+        let mut raw_chars: Vec<char> = Vec::new();
+        let mut raw_spans: Vec<(u16, u16)> = Vec::new();
+        let mut folded_chars: Vec<char> = Vec::new();
+        let mut folded_spans: Vec<(u16, u16)> = Vec::new();
 
-        for (abs_row, raw_line) in full_text.split('\n').enumerate() {
-            if abs_row >= total_rows {
-                break;
+        for abs_row in 0..total_rows {
+            raw_chars.clear();
+            raw_spans.clear();
+            self.extract_row_chars_with_cols(abs_row, &mut raw_chars, &mut raw_spans);
+            if raw_chars.is_empty() {
+                continue;
             }
-            let line_chars: Vec<char> = if case_sensitive {
-                raw_line.chars().collect()
+            let (line_chars, line_spans): (&[char], &[(u16, u16)]) = if case_sensitive {
+                (&raw_chars, &raw_spans)
             } else {
-                raw_line.to_lowercase().chars().collect()
+                folded_chars.clear();
+                folded_spans.clear();
+                for (&ch, &span) in raw_chars.iter().zip(raw_spans.iter()) {
+                    for lc in ch.to_lowercase() {
+                        folded_chars.push(lc);
+                        folded_spans.push(span);
+                    }
+                }
+                (&folded_chars, &folded_spans)
             };
             if line_chars.len() < needle_len {
                 continue;
@@ -1218,8 +1232,8 @@ impl Surface {
             let mut idx = 0usize;
             while idx + needle_len <= line_chars.len() {
                 if line_chars[idx..idx + needle_len] == needle_chars[..] {
-                    let start_col = (idx as u16).min(cols - 1);
-                    let end_col = ((idx + needle_len - 1) as u16).min(cols - 1);
+                    let start_col = line_spans[idx].0.min(cols - 1);
+                    let end_col = line_spans[idx + needle_len - 1].1.min(cols - 1);
                     self.search_matches.push(SearchMatch {
                         abs_row,
                         start_col,
@@ -1300,8 +1314,13 @@ impl Surface {
         let col = usize::from(self.scene.visual_to_logical(vp_row as u16, vis_col as u16));
         let abs_row = (self.terminal.viewport_row_offset() + vp_row)
             .min(self.terminal.total_rows().saturating_sub(1));
-        let row_text = self.extract_single_row_text(abs_row);
-        detect_link_in_row(&row_text, col, vp_row as u16, cols)
+        let mut chars = Vec::new();
+        let mut col_spans = Vec::new();
+        self.extract_row_chars_with_cols(abs_row, &mut chars, &mut col_spans);
+        let char_idx = col_spans.iter().position(|&(start_c, end_c)| {
+            col >= usize::from(start_c) && col <= usize::from(end_c)
+        })?;
+        detect_link_in_mapped_row(&chars, &col_spans, char_idx, vp_row as u16, cols)
     }
 
     /// Sets or clears the hovered link underline overlay. Returns `true` when changed.
@@ -1359,51 +1378,71 @@ impl Surface {
         }
     }
 
-    fn extract_plain_rows_text(&self) -> String {
-        let total = self.terminal.total_rows();
-        let cols = self.terminal.cols();
-        if total == 0 || cols == 0 {
-            return String::new();
-        }
-        let sel = Selection::new(
-            ScreenPoint::new(0, 0),
-            ScreenPoint::new(total - 1, cols - 1),
-            false,
-        );
-        let opts = FormatterOptions {
-            emit: Format::Plain,
-            unwrap: false,
-            trim: false,
-            selection: Some(sel),
-            extras: extras::NONE,
-            ..FormatterOptions::default()
-        };
-        let bytes = format_terminal(&self.terminal, &opts);
-        String::from_utf8(bytes)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-    }
-
-    fn extract_single_row_text(&self, abs_row: usize) -> String {
+    /// Extracts a row's plain-text `char`s alongside each character's exact
+    /// `(start_col, end_col)` logical terminal cell column span, properly
+    /// accounting for double-width glyphs (CJK/emoji) and multi-codepoint
+    /// grapheme/ZWJ clusters.
+    fn extract_row_chars_with_cols(
+        &self,
+        abs_row: usize,
+        chars: &mut Vec<char>,
+        col_spans: &mut Vec<(u16, u16)>,
+    ) {
         let cols = self.terminal.cols();
         if cols == 0 || abs_row >= self.terminal.total_rows() {
-            return String::new();
+            return;
         }
-        let sel = Selection::new(
-            ScreenPoint::new(abs_row, 0),
-            ScreenPoint::new(abs_row, cols - 1),
-            false,
-        );
-        let opts = FormatterOptions {
-            emit: Format::Plain,
-            unwrap: false,
-            trim: false,
-            selection: Some(sel),
-            extras: extras::NONE,
-            ..FormatterOptions::default()
+        let Some((page, ly)) = self.terminal.resolve_screen_page(abs_row) else {
+            return;
         };
-        let bytes = format_terminal(&self.terminal, &opts);
-        String::from_utf8(bytes)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        let Some(row) = page.row(ly) else {
+            return;
+        };
+        let row_cells = page.row_cells(ly);
+        let mut eff_cols = usize::from(cols).min(row_cells.len());
+        while eff_cols > 0
+            && !row_cells[eff_cols - 1].has_text()
+            && row_cells[eff_cols - 1].wide() == CellWide::Narrow
+        {
+            eff_cols -= 1;
+        }
+        if eff_cols == 0 {
+            return;
+        }
+        let slice = &row_cells[..eff_cols];
+        if !slice.iter().any(|c| c.has_text()) {
+            return;
+        }
+        let row_has_grapheme = row.grapheme();
+        for (x, &cell) in slice.iter().enumerate() {
+            match cell.wide() {
+                CellWide::SpacerHead | CellWide::SpacerTail => continue,
+                CellWide::Narrow | CellWide::Wide => {}
+            }
+            let col_start = x as u16;
+            let col_end = if cell.wide() == CellWide::Wide {
+                col_start.saturating_add(1).min(cols - 1)
+            } else {
+                col_start
+            };
+            let span = (col_start, col_end);
+            if !cell.has_text() {
+                chars.push(' ');
+                col_spans.push(span);
+            } else {
+                chars.push(char::from_u32(cell.cp()).unwrap_or('\u{FFFD}'));
+                col_spans.push(span);
+                if row_has_grapheme
+                    && cell.has_grapheme()
+                    && let Some(suffix) = page.cell_graphemes(col_start, ly)
+                {
+                    for &cp in suffix {
+                        chars.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                        col_spans.push(span);
+                    }
+                }
+            }
+        }
     }
 
     fn size_report_size(&self) -> SizeReportSize {
@@ -1493,24 +1532,26 @@ fn compute_grid_size(
     }
 }
 
-/// Scans a single terminal row for a URL or file path covering `col`.
-fn detect_link_in_row(
-    row_text: &str,
-    col: usize,
+/// Scans a single terminal row (with per-character `(start_col, end_col)` cell
+/// spans) for a URL or file path covering `char_idx`.
+fn detect_link_in_mapped_row(
+    chars: &[char],
+    col_spans: &[(u16, u16)],
+    char_idx: usize,
     vp_row: u16,
     max_cols: u16,
 ) -> Option<DetectedLink> {
-    let chars: Vec<char> = row_text.chars().collect();
-    if col >= chars.len() || chars[col].is_whitespace() {
+    if char_idx >= chars.len() || chars.len() != col_spans.len() || chars[char_idx].is_whitespace()
+    {
         return None;
     }
 
-    // Expand to whitespace-delimited token containing `col`.
-    let mut start = col;
+    // Expand to whitespace-delimited token containing `char_idx`.
+    let mut start = char_idx;
     while start > 0 && !chars[start - 1].is_whitespace() {
         start -= 1;
     }
-    let mut end = col;
+    let mut end = char_idx;
     while end + 1 < chars.len() && !chars[end + 1].is_whitespace() {
         end += 1;
     }
@@ -1543,26 +1584,28 @@ fn detect_link_in_row(
         break;
     }
 
-    if col < start || col > end {
+    if char_idx < start || char_idx > end {
         return None;
     }
 
     let token: String = chars[start..=end].iter().collect();
-    let clamp_col = |c: usize| (c as u16).min(max_cols.saturating_sub(1));
+    let max_col = max_cols.saturating_sub(1);
+    let span_start = |idx: usize| col_spans[idx].0.min(max_col);
+    let span_end = |idx: usize| col_spans[idx].1.min(max_col);
 
     // 1. Explicit URL schemes (`https://`, `http://`, `file://`).
     for scheme in ["https://", "http://", "file://"] {
         if let Some(byte_off) = token.find(scheme) {
             let char_off = token[..byte_off].chars().count();
             let url_start = start + char_off;
-            if col >= url_start && col <= end {
+            if char_idx >= url_start && char_idx <= end {
                 let target = token[byte_off..].to_owned();
                 if target.len() > scheme.len() {
                     return Some(DetectedLink {
                         target,
                         vp_row,
-                        start_col: clamp_col(url_start),
-                        end_col: clamp_col(end),
+                        start_col: span_start(url_start),
+                        end_col: span_end(end),
                         kind: LinkKind::Url,
                     });
                 }
@@ -1575,13 +1618,26 @@ fn detect_link_in_row(
         return Some(DetectedLink {
             target: token,
             vp_row,
-            start_col: clamp_col(start),
-            end_col: clamp_col(end),
+            start_col: span_start(start),
+            end_col: span_end(end),
             kind: LinkKind::FilePath,
         });
     }
 
     None
+}
+
+/// Scans a single narrow-cell plain-text row for a URL or file path covering `col`.
+#[cfg(test)]
+fn detect_link_in_row(
+    row_text: &str,
+    col: usize,
+    vp_row: u16,
+    max_cols: u16,
+) -> Option<DetectedLink> {
+    let chars: Vec<char> = row_text.chars().collect();
+    let col_spans: Vec<(u16, u16)> = (0..chars.len()).map(|i| (i as u16, i as u16)).collect();
+    detect_link_in_mapped_row(&chars, &col_spans, col, vp_row, max_cols)
 }
 
 fn looks_like_file_path(token: &str) -> bool {
@@ -2128,5 +2184,71 @@ mod tests {
             "expected PTY release even when Shift held on up, got {pty_str:?}"
         );
         assert!(!surface.left_mouse_in_pty);
+    }
+
+    #[test]
+    fn wide_chars_and_zwj_clusters_align_search_highlights_and_link_hit_testing() {
+        let mut surface = Surface::new_headless(
+            SurfaceConfig {
+                width_px: 800,
+                height_px: 200,
+                scale_factor: 1.0,
+                ..SurfaceConfig::default()
+            },
+            Box::new(NullHost),
+        );
+        // Row 0: "✅ src/server.rs:42"   ('✅' cols 0..=1, ' ' col 2, path cols 3..=18)
+        // Row 1: "👨‍👩‍👧‍👦 https://example.com" (ZWJ emoji cols 0..=1, ' ' col 2, url cols 3..=21)
+        // Row 2: "日本語 hello"           ('日' 0..=1, '本' 2..=3, '語' 4..=5, ' ' 6, "hello" 7..=11)
+        surface.feed(
+            "✅ src/server.rs:42\r\n👨\u{200D}👩\u{200D}👧\u{200D}👦 https://example.com\r\n日本語 hello"
+                .as_bytes(),
+        );
+        assert!(surface.render(true).expect("initial render"));
+
+        let m = surface.metrics;
+        let cell_pos = |row: usize, col: usize| MousePosition {
+            x: surface.padding_px.0 + (col as f32 + 0.5) * m.width_px,
+            y: surface.padding_px.1 + (row as f32 + 0.5) * m.height_px,
+        };
+
+        // 1. Link hit-testing after double-width emoji (including rightmost cell of link!).
+        let path_start = surface
+            .link_at_point(cell_pos(0, 3))
+            .expect("should hit path at col 3");
+        assert_eq!(path_start.kind, LinkKind::FilePath);
+        assert_eq!(path_start.target, "src/server.rs:42");
+        assert_eq!((path_start.start_col, path_start.end_col), (3, 18));
+
+        let path_end = surface
+            .link_at_point(cell_pos(0, 18))
+            .expect("should hit rightmost cell of path at col 18");
+        assert_eq!(path_end.target, "src/server.rs:42");
+        assert_eq!((path_end.start_col, path_end.end_col), (3, 18));
+
+        // 2. Link hit-testing after multi-codepoint ZWJ emoji cluster (7 chars in 2 cells).
+        let url_hit = surface
+            .link_at_point(cell_pos(1, 3))
+            .expect("should hit URL at col 3 after ZWJ emoji");
+        assert_eq!(url_hit.kind, LinkKind::Url);
+        assert_eq!(url_hit.target, "https://example.com");
+        assert_eq!((url_hit.start_col, url_hit.end_col), (3, 21));
+
+        let url_tail = surface
+            .link_at_point(cell_pos(1, 21))
+            .expect("should hit rightmost cell of URL at col 21");
+        assert_eq!(url_tail.target, "https://example.com");
+
+        // 3. Search highlight columns after CJK double-width prefix.
+        let st = surface.search_set_query("hello", false);
+        assert_eq!(st.total, 1);
+        assert_eq!(surface.search_matches[0].start_col, 7);
+        assert_eq!(surface.search_matches[0].end_col, 11);
+
+        // 4. Searching for CJK text itself spans all 6 cells (0..=5), not 0..=2.
+        let st_cjk = surface.search_set_query("日本語", false);
+        assert_eq!(st_cjk.total, 1);
+        assert_eq!(surface.search_matches[0].start_col, 0);
+        assert_eq!(surface.search_matches[0].end_col, 5);
     }
 }
