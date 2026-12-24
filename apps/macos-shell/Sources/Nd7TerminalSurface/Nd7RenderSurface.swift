@@ -289,6 +289,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Currently hovered link while `⌘` is held.
     private var hoveredLink: (target: String, isFilePath: Bool)?
 
+    /// Lightweight local `flagsChanged` monitor installed ONLY while
+    /// `hoveredLink != nil` so releasing `⌘` clears hover state even when this
+    /// split pane is not first responder (and thus never receives `flagsChanged`).
+    nonisolated(unsafe) private var hoverFlagsMonitor: Any?
+
+    internal var isHoveringLinkForTesting: Bool { hoveredLink != nil }
+    internal var hasActiveHoverFlagsMonitor: Bool { hoverFlagsMonitor != nil }
+
     /// Suppresses the matching `mouseUp` (and `mouseDragged`) when `mouseDown`
     /// already consumed a `⌘`-click link open.
     private var suppressNextLeftMouseUp = false
@@ -440,6 +448,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         renderLink?.invalidate()
         transientEraseFallbackWork?.cancel()
         syncOutputFallbackWork?.cancel()
+        if let hoverFlagsMonitor {
+            NSEvent.removeMonitor(hoverFlagsMonitor)
+        }
         if let accessibilityObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
         }
@@ -1194,12 +1205,26 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         return (target, hit.kind == 2, hit.vp_row, hit.start_col, hit.end_col)
     }
 
+    internal func handleObservedFlagsChanged(_ event: NSEvent) {
+        if !event.modifierFlags.contains(.command) {
+            clearHoverLinkIfNeeded()
+        }
+    }
+
     private func updateHoverLink(windowPoint: NSPoint, commandHeld: Bool) {
         guard commandHeld, let surface, let hit = detectLink(windowPoint: windowPoint) else {
             clearHoverLinkIfNeeded()
             return
         }
         hoveredLink = (hit.target, hit.isFilePath)
+        if hoverFlagsMonitor == nil {
+            hoverFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handleObservedFlagsChanged(event)
+                }
+                return event
+            }
+        }
         if nd7_surface_set_hover_link(surface, true, hit.vpRow, hit.startCol, hit.endCol) {
             scheduleRender()
         }
@@ -1207,6 +1232,10 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     private func clearHoverLinkIfNeeded(restoreCursor: NSCursor = .iBeam) {
+        if let monitor = hoverFlagsMonitor {
+            NSEvent.removeMonitor(monitor)
+            hoverFlagsMonitor = nil
+        }
         let hadHover = hoveredLink != nil
         hoveredLink = nil
         if let surface, nd7_surface_set_hover_link(surface, false, 0, 0, 0) {

@@ -1338,4 +1338,55 @@ struct Nd7RenderSurfaceTests {
         surface.scrollWheel(with: scrollEvent)
         #expect(!surface.hasMarkedText())
     }
+
+    @Test func unfocusedPaneInstallsAndCleansUpHoverFlagsMonitorOnCmdRelease() throws {
+        let (surface, _) = surfaceAndRecorder()
+        surface.resize(pixelSize: CGSize(width: 800, height: 480), scale: 2)
+        surface.feed(Data("https://example.com/docs\r\n".utf8))
+        surface.renderForced()
+        #expect(!surface.isHoveringLinkForTesting)
+        #expect(!surface.hasActiveHoverFlagsMonitor)
+
+        // Hover over the URL with Command held -> link underlined & flags monitor armed.
+        let y = surface.bounds.height - 14
+        let cmdMove = try #require(NSEvent.mouseEvent(
+            with: .mouseMoved,
+            location: NSPoint(x: 40, y: y),
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 0,
+            pressure: 0
+        ))
+        surface.mouseMoved(with: cmdMove)
+        #expect(surface.isHoveringLinkForTesting)
+        #expect(surface.hasActiveHoverFlagsMonitor)
+
+        // Releasing Command (delivered via local flagsChanged monitor even when unfocused)
+        // clears the hovered link and removes the monitor immediately.
+        let cmdReleased = try #require(NSEvent.keyEvent(
+            with: .flagsChanged,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 55 // kVK_Command
+        ))
+        surface.handleObservedFlagsChanged(cmdReleased)
+        #expect(!surface.isHoveringLinkForTesting)
+        #expect(!surface.hasActiveHoverFlagsMonitor)
+
+        // Hover again and verify invalidate() also tears down the monitor cleanly.
+        surface.mouseMoved(with: cmdMove)
+        #expect(surface.hasActiveHoverFlagsMonitor)
+        surface.invalidate()
+        #expect(!surface.isHoveringLinkForTesting)
+        #expect(!surface.hasActiveHoverFlagsMonitor)
+    }
 }
