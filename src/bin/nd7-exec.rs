@@ -250,11 +250,11 @@ fn find_block_in_ancestry(
                 && is_owned_non_symlink_dir(&block_dir, my_uid)
                 && is_owned_non_symlink_file(&policy_path, my_uid)
             {
-                if let Some(daemon_pid) = required_daemon_pid {
-                    if parent_of(pid) != Some(daemon_pid) {
-                        pid = parent_of(pid)?;
-                        continue;
-                    }
+                if let Some(daemon_pid) = required_daemon_pid
+                    && parent_of(pid) != Some(daemon_pid)
+                {
+                    pid = parent_of(pid)?;
+                    continue;
                 }
                 return Some(block_id.to_owned());
             }
