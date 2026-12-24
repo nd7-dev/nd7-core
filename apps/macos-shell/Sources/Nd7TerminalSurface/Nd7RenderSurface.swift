@@ -757,10 +757,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             clearHoverLinkIfNeeded()
             suppressNextLeftMouseUp = false
             rightMousePressedInTerminal = false
-            if !markedText.isEmpty {
-                inputContext?.discardMarkedText()
-                unmarkText()
-            }
+            discardActiveMarkedTextIfNeeded()
         }
         nd7_surface_focus(surface, focused)
         scheduleRender()
@@ -1039,6 +1036,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     public override func mouseDown(with event: NSEvent) {
+        discardActiveMarkedTextIfNeeded()
         suppressNextLeftMouseUp = false
         leftMouseStartedLocalSelection = false
         // The pane has no other way to learn it was clicked: the surface sits
@@ -1088,6 +1086,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     public override func rightMouseDown(with event: NSEvent) {
+        discardActiveMarkedTextIfNeeded()
         delegate?.surfaceDidReceiveClick(self)
         rightMousePressedInTerminal = false
         let capturesMouse = surface.map { nd7_surface_captures_mouse($0) } ?? false
@@ -1129,6 +1128,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             super.otherMouseDown(with: event)
             return
         }
+        discardActiveMarkedTextIfNeeded()
         delegate?.surfaceDidReceiveClick(self)
         sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Middle)
     }
@@ -1164,6 +1164,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             momentumPhase: event.momentumPhase
         )
         guard scrolled != 0 else { return }
+        discardActiveMarkedTextIfNeeded()
         clearHoverLinkIfNeeded()
 
         let point = pixelPoint(of: event)
@@ -1291,6 +1292,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             case let .text(text):
                 pasteResolvedText(text)
             case let .files(items):
+                discardActiveMarkedTextIfNeeded()
                 if delegate?.surface(self, didRequestFileTransfer: items) == true {
                     return
                 }
@@ -1314,6 +1316,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     private func pasteResolvedText(_ text: String) {
+        discardActiveMarkedTextIfNeeded()
         guard let surface, !text.isEmpty else { return }
         let handled = Array(text.utf8).withUnsafeBufferPointer { buffer in
             nd7_surface_paste(surface, buffer.baseAddress, UInt(buffer.count))
@@ -1432,6 +1435,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
                 pasteResolvedText(text)
                 return true
             case let .files(items):
+                discardActiveMarkedTextIfNeeded()
                 if delegate?.surface(self, didRequestFileTransfer: items) == true {
                     return true
                 }
@@ -1496,6 +1500,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             suppressNextLeftMouseUp = false
             leftMouseStartedLocalSelection = false
             rightMousePressedInTerminal = false
+            discardActiveMarkedTextIfNeeded()
         }
         guard window != nil else { return }
         if isRenderHeld {
@@ -1916,6 +1921,12 @@ extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
         keyWasInterpreted = true
         markedText = Self.plainText(string)
         showComposition()
+    }
+
+    private func discardActiveMarkedTextIfNeeded() {
+        guard !markedText.isEmpty else { return }
+        inputContext?.discardMarkedText()
+        unmarkText()
     }
 
     public func unmarkText() {

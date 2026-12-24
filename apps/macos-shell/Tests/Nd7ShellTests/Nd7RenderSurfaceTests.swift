@@ -1283,4 +1283,59 @@ struct Nd7RenderSurfaceTests {
         #expect(midMotion.hasSuffix("M"))
         surface.otherMouseUp(with: midUp)
     }
+
+    @Test func mousePasteAndScrollDiscardActiveIMEComposition() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        surface.pasteboard = pb
+        surface.resize(pixelSize: CGSize(width: 800, height: 480), scale: 2)
+        // Populate scrollback so scrollWheel actually scrolls.
+        let lines = (0..<60).map { "line \($0)\r\n" }.joined()
+        surface.feed(Data(lines.utf8))
+        surface.renderForced()
+        let noRange = NSRange(location: NSNotFound, length: 0)
+
+        // 1. Clicking with the mouse discards an in-flight IME composition.
+        surface.setMarkedText("かん", selectedRange: NSRange(location: 2, length: 0), replacementRange: noRange)
+        #expect(surface.hasMarkedText())
+        let click = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        surface.mouseDown(with: click)
+        #expect(!surface.hasMarkedText())
+
+        // 2. Pasting text discards an in-flight IME composition and sends the pasted text.
+        surface.setMarkedText("かん", selectedRange: NSRange(location: 2, length: 0), replacementRange: noRange)
+        #expect(surface.hasMarkedText())
+        pb.clearContents()
+        pb.setString("pasted-value", forType: .string)
+        recorder.input.removeAll()
+        surface.paste(nil)
+        #expect(!surface.hasMarkedText())
+        #expect(String(decoding: recorder.input, as: UTF8.self).contains("pasted-value"))
+
+        // 3. Scrolling discards an in-flight IME composition.
+        surface.setMarkedText("かん", selectedRange: NSRange(location: 2, length: 0), replacementRange: noRange)
+        #expect(surface.hasMarkedText())
+        let scrollCG = try #require(CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .line,
+            wheelCount: 1,
+            wheel1: 3,
+            wheel2: 0,
+            wheel3: 0
+        ))
+        let scrollEvent = try #require(NSEvent(cgEvent: scrollCG))
+        surface.scrollWheel(with: scrollEvent)
+        #expect(!surface.hasMarkedText())
+    }
 }
