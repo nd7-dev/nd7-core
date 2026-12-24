@@ -142,6 +142,40 @@ impl TerminalState {
     }
 }
 
+/// Returns `true` when `term` has the standard 8-column default tabstops
+/// (`8, 16, ... < cols - 1`), matching `libnd7term`'s `Tabstops::reset(8)`.
+fn has_default_tabstops(term: &Terminal) -> bool {
+    let cols = usize::from(term.cols());
+    (0..cols).all(|col| {
+        let expected = col > 0 && col + 1 < cols && col % 8 == 0;
+        term.tabstop_at(col) == expected
+    })
+}
+
+/// Generates a full `0x04` VT replay snapshot for newly attached or resyncing
+/// clients.
+///
+/// Omits `extras::TABSTOPS` when `term` still has standard 8-column default
+/// tabstops. Emitting `TBC 3` (`\x1b[3g`) + `HTS` only for `0..term.cols()`
+/// permanently wipes tabstops at `>= term.cols()` on clients that are already
+/// wider than the server's pre-resize width (e.g. a 160-col window attaching
+/// to a newly spawned 80-col block), breaking `HT` (`\t`) and `CBT` (`CSI Z`).
+pub fn format_snapshot_vt(term: &Terminal) -> Vec<u8> {
+    let mut ex = extras::ALL;
+    if has_default_tabstops(term) {
+        ex &= !extras::TABSTOPS;
+    }
+    let opts = FormatterOptions {
+        emit: Format::Vt,
+        unwrap: false,
+        trim: false,
+        selection: None,
+        extras: ex,
+        ..FormatterOptions::default()
+    };
+    format_terminal(term, &opts)
+}
+
 /// Renders only the visible viewport (`rows x cols`) plus active terminal modes
 /// and cursor state in O(rows) time, avoiding 10,000-line scrollback serialization
 /// during active WAN congestion bursts.
@@ -828,7 +862,7 @@ impl BlockRuntime {
     /// together with the monotonic `output_seq` watermark it covers.
     pub fn snapshot_vt_with_seq(&self) -> (Vec<u8>, u64) {
         let state = self.terminal.lock().expect("terminal lock poisoned");
-        (state.terminal.snapshot_vt(), state.output_seq)
+        (format_snapshot_vt(&state.terminal), state.output_seq)
     }
 
     /// Generates a mid-session resync `0x04` VT snapshot prefixed with full
@@ -1698,6 +1732,57 @@ mod tests {
         client.feed(&viewport_raw);
         let client_text = client.format_text(true, false);
         assert!(client_text.contains("[04999]"));
+    }
+
+    #[test]
+    fn snapshot_vt_preserves_wide_client_tabstops_for_ht_and_cbt() {
+        // Server block spawns at default 80x24 before receiving the client's
+        // initial resize to 160x53.
+        let mut server = new_daemon_terminal(80, 24);
+        let mut client = new_daemon_terminal(160, 53);
+
+        let initial_snap = format_snapshot_vt(&server);
+        assert!(
+            !initial_snap.windows(4).any(|w| w == b"\x1b[3g"),
+            "default-tabstop snapshot must not emit TBC 3 and wipe wider client tabstops"
+        );
+        client.feed(&initial_snap);
+
+        // Server then receives the client's 160x53 resize.
+        server.resize(160, 53, None).unwrap();
+
+        // Emit HT (`\t`) past col 72 and CBT (`CSI n Z`) across cols 80..120;
+        // both terminals must land on identical columns and render identically.
+        let seq = b"\x1b[1;121H\tX\x1b[1;113H\x1b[4ZY\x1b[1;137H\x1b[4ZZ";
+        server.feed(seq);
+        client.feed(seq);
+
+        assert_eq!(
+            client.format_text(true, false),
+            server.format_text(true, false),
+            "wide client must keep cols 80..152 tabstops after 80-col initial snapshot"
+        );
+        assert_eq!(client.cursor_x(), server.cursor_x());
+        assert_eq!(client.cursor_y(), server.cursor_y());
+    }
+
+    #[test]
+    fn snapshot_vt_preserves_custom_tabstops() {
+        let mut server = new_daemon_terminal(80, 24);
+        // Clear default stops and set a custom stop at col 4 (1-based col 5).
+        server.feed(b"\x1b[3g\x1b[5G\x1bH\x1b[H");
+        assert!(!has_default_tabstops(&server));
+
+        let snap = format_snapshot_vt(&server);
+        assert!(
+            snap.windows(4).any(|w| w == b"\x1b[3g"),
+            "custom tabstops must still be serialized in snapshot_vt"
+        );
+
+        let mut client = new_daemon_terminal(80, 24);
+        client.feed(&snap);
+        client.feed(b"\x1b[H\tA");
+        assert_eq!(client.cursor_x(), 5);
     }
 
     #[test]
