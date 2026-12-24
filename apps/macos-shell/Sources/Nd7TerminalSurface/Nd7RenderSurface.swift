@@ -345,7 +345,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     /// The key `interpretKeyEvents(_:)` is working on, so the text an input
     /// method makes carries the physical key that made it.
-    private var keyInFlight: NSEvent?
+    internal var keyInFlight: NSEvent?
 
     /// Whether the input system turned the key in flight into text, a marked
     /// composition or a command. It decides whether `keyDown(with:)` still has
@@ -1835,14 +1835,18 @@ extension Nd7RenderSurface: @preconcurrency NSTextInputClient {
     /// as what it typed.
     public func insertText(_ string: Any, replacementRange: NSRange) {
         keyWasInterpreted = true
+        let wasMarked = !markedText.isEmpty
         let text = Self.plainText(string)
         unmarkText()
         guard !text.isEmpty else { return }
 
-        if let event = keyInFlight {
+        if !wasMarked, let event = keyInFlight {
             send(event, text: text)
         } else {
-            // Text with no key behind it: the Character Viewer, dictation.
+            // Committed IME composition (including Ctrl+M/J/K/L commits) or
+            // text with no key behind it (Character Viewer, dictation): emit
+            // pure text without the trigger key/modifiers so Ctrl-based IME
+            // commits do not drop the composed string for a raw control byte.
             send(
                 action: Nd7KeyAction_Press,
                 key: 0,

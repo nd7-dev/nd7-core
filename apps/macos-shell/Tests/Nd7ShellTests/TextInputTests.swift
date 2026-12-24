@@ -216,4 +216,40 @@ struct TextInputTests {
         surface.keyDown(with: ctrlN)
         #expect(recorder.input == Data([0x0E]))
     }
+
+    /// Committing an active IME composition via Ctrl+M / Ctrl+J / Ctrl+K / Ctrl+L
+    /// must emit the composed text instead of dropping it and encoding a raw Ctrl byte.
+    @Test func committingIMECompositionWithControlKeyEmitsComposedText() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        surface.setMarkedText(
+            "かんじ",
+            selectedRange: NSRange(location: 3, length: 0),
+            replacementRange: noRange
+        )
+
+        let ctrlM = try #require(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.control],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "m",
+                isARepeat: false,
+                keyCode: 46 // kVK_ANSI_M
+            )
+        )
+
+        // Simulate `interpretKeyEvents` invoking `insertText(_:replacementRange:)`
+        // while `Ctrl+M` is in flight to commit the Japanese IME composition.
+        surface.keyInFlight = ctrlM
+        surface.insertText("漢字", replacementRange: noRange)
+        surface.keyInFlight = nil
+
+        #expect(!surface.hasMarkedText())
+        #expect(recorder.text == "漢字")
+        #expect(recorder.input == Data("漢字".utf8))
+    }
 }
