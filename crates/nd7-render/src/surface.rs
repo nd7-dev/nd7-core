@@ -299,6 +299,7 @@ pub struct Surface {
     option_as_alt: OptionAsAlt,
     origin_instant: Instant,
     left_button_down: bool,
+    left_mouse_in_pty: bool,
     stats: FrameStats,
     search_query: String,
     search_case_sensitive: bool,
@@ -461,6 +462,7 @@ impl Surface {
             option_as_alt: config.option_as_alt,
             origin_instant: Instant::now(),
             left_button_down: false,
+            left_mouse_in_pty: false,
             stats: FrameStats::default(),
             search_query: String::new(),
             search_case_sensitive: false,
@@ -922,8 +924,45 @@ impl Surface {
     pub fn handle_mouse(&mut self, event: MouseEvent) -> bool {
         let shift_held = (event.mods & mod_bits::SHIFT) != 0;
         let mouse_mode = self.terminal.mouse_event_mode();
+        let is_left = event.button == Some(MouseButton::Left);
 
-        if mouse_mode != MouseEventMode::None && !shift_held {
+        // Latch left-button gesture routing at Press time so releasing or
+        // pressing Shift mid-drag never splits a single gesture between local
+        // selection and PTY mouse tracking.
+        let route_to_pty = if is_left {
+            match event.action {
+                MouseAction::Press => {
+                    let to_pty = mouse_mode != MouseEventMode::None && !shift_held;
+                    self.left_mouse_in_pty = to_pty;
+                    if to_pty {
+                        self.left_button_down = false;
+                    }
+                    to_pty
+                }
+                MouseAction::Motion => {
+                    if self.left_button_down {
+                        false
+                    } else if self.left_mouse_in_pty {
+                        mouse_mode != MouseEventMode::None
+                    } else {
+                        mouse_mode != MouseEventMode::None && !shift_held
+                    }
+                }
+                MouseAction::Release => {
+                    if self.left_button_down {
+                        false
+                    } else {
+                        let was_in_pty = self.left_mouse_in_pty;
+                        self.left_mouse_in_pty = false;
+                        was_in_pty && mouse_mode != MouseEventMode::None
+                    }
+                }
+            }
+        } else {
+            mouse_mode != MouseEventMode::None && !shift_held && !self.left_button_down
+        };
+
+        if route_to_pty {
             self.mouse_encoder.set_from_terminal(&self.terminal);
             match event.action {
                 MouseAction::Press => self.mouse_encoder.set_any_button_pressed(true),
@@ -941,12 +980,16 @@ impl Surface {
 
         // Local selection gesture handling (Left button press / drag / release).
         let Some((pin, logical_xpos)) = self.pixel_to_screen_point(event.pos) else {
+            if is_left && event.action == MouseAction::Release {
+                self.left_button_down = false;
+            }
             return false;
         };
         let geom = self.gesture_geometry();
         match event.action {
-            MouseAction::Press if event.button == Some(MouseButton::Left) => {
+            MouseAction::Press if is_left => {
                 self.left_button_down = true;
+                self.left_mouse_in_pty = false;
                 let now_ns = self.origin_instant.elapsed().as_nanos() as i128;
                 let sel = self.selection_gesture.press(
                     &mut self.terminal,
@@ -987,7 +1030,7 @@ impl Surface {
                 }
                 true
             }
-            MouseAction::Release if event.button == Some(MouseButton::Left) => {
+            MouseAction::Release if is_left && self.left_button_down => {
                 self.left_button_down = false;
                 self.selection_gesture
                     .release(&self.terminal, GestureRelease { pin: Some(pin) });
@@ -1995,5 +2038,95 @@ mod tests {
         );
         // Once settled with no dirty terminal output, render(false) is a no-op.
         assert!(!surface.render(false).expect("idle render"));
+    }
+
+    #[test]
+    fn shift_drag_selection_latches_when_shift_released_mid_drag() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingHost(Arc<Mutex<Vec<u8>>>);
+        impl SurfaceHost for RecordingHost {
+            fn write_pty(&mut self, bytes: &[u8]) {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+            }
+        }
+
+        let pty = Arc::new(Mutex::new(Vec::new()));
+        let mut surface = Surface::new_headless(
+            SurfaceConfig {
+                width_px: 400,
+                height_px: 200,
+                scale_factor: 1.0,
+                ..SurfaceConfig::default()
+            },
+            Box::new(RecordingHost(Arc::clone(&pty))),
+        );
+        surface.feed(b"hello world from nd7\r\n");
+        // Enable button-event mouse tracking + SGR extended encoding.
+        surface.feed(b"\x1b[?1002h\x1b[?1006h");
+        pty.lock().unwrap().clear();
+
+        let m = surface.metrics;
+        let y = surface.padding_px.1 + 0.5 * m.height_px;
+        let x1 = surface.padding_px.0 + 0.5 * m.width_px;
+        let x2 = surface.padding_px.0 + 5.5 * m.width_px;
+
+        // 1. Shift+Left press starts local selection; releasing Shift before
+        //    drag + release must NOT leak motion/release into PTY and must
+        //    keep the local selection intact.
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: mod_bits::SHIFT,
+            pos: MousePosition { x: x1, y },
+        });
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Motion,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: MousePosition { x: x2, y },
+        });
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: MousePosition { x: x2, y },
+        });
+
+        assert!(
+            pty.lock().unwrap().is_empty(),
+            "releasing Shift mid-drag must not leak mouse bytes to PTY"
+        );
+        assert!(
+            !surface.left_button_down,
+            "local left_button_down must clear on release even after Shift is released"
+        );
+        let selected = surface
+            .selection_text()
+            .expect("shift-drag selection should be preserved");
+        assert!(selected.contains("hello"), "got selection: {selected:?}");
+
+        // 2. Normal Left press (no Shift) routes to PTY; holding Shift before
+        //    releasing must still deliver the release to PTY.
+        pty.lock().unwrap().clear();
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: MousePosition { x: x1, y },
+        });
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            mods: mod_bits::SHIFT,
+            pos: MousePosition { x: x1, y },
+        });
+        let pty_str = String::from_utf8_lossy(&pty.lock().unwrap()).into_owned();
+        assert!(pty_str.contains('M'), "expected PTY press, got {pty_str:?}");
+        assert!(
+            pty_str.contains('m'),
+            "expected PTY release even when Shift held on up, got {pty_str:?}"
+        );
+        assert!(!surface.left_mouse_in_pty);
     }
 }

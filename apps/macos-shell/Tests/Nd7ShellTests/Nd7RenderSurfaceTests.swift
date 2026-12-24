@@ -1103,4 +1103,67 @@ struct Nd7RenderSurfaceTests {
         #expect(releaseOutput.hasPrefix("\u{1B}[<2;"))
         #expect(releaseOutput.hasSuffix("m"))
     }
+
+    @Test func copyOnSelectHonorsShiftLatchedAtMouseDownWhenShiftReleasedBeforeMouseUp() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        surface.pasteboard = pb
+        surface.applyAppearance(TerminalAppearance(
+            font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            foreground: .white,
+            background: .black,
+            cursorColor: .green,
+            selectionColor: .gray,
+            copyOnSelect: true
+        ))
+        surface.resize(pixelSize: CGSize(width: 800, height: 480), scale: 2)
+        surface.feed(Data("hello world\r\n".utf8))
+        surface.feed(Data("\u{1B}[?1002h\u{1B}[?1006h".utf8))
+        surface.renderForced()
+        recorder.input.removeAll()
+
+        let y = surface.bounds.height - 14
+        let shiftDown = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 10, y: y),
+            modifierFlags: [.shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let shiftDrag = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: NSPoint(x: 65, y: y),
+            modifierFlags: [.shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1
+        ))
+        // Release Shift BEFORE releasing left mouse button.
+        let plainUp = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: NSPoint(x: 65, y: y),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 1,
+            pressure: 0
+        ))
+
+        surface.mouseDown(with: shiftDown)
+        surface.mouseDragged(with: shiftDrag)
+        surface.mouseUp(with: plainUp)
+
+        let copied = pb.string(forType: .string) ?? ""
+        #expect(copied.contains("hello"))
+    }
 }
