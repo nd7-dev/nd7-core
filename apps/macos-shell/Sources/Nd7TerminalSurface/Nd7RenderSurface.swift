@@ -1112,6 +1112,12 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Right)
     }
 
+    public override func rightMouseDragged(with event: NSEvent) {
+        clearHoverLinkIfNeeded()
+        guard rightMousePressedInTerminal else { return }
+        sendMouse(event, action: Nd7MouseAction_Motion, button: Nd7MouseButton_Right)
+    }
+
     public override func rightMouseUp(with event: NSEvent) {
         guard rightMousePressedInTerminal else { return }
         rightMousePressedInTerminal = false
@@ -1125,6 +1131,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         }
         delegate?.surfaceDidReceiveClick(self)
         sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Middle)
+    }
+
+    public override func otherMouseDragged(with event: NSEvent) {
+        guard event.buttonNumber == 2 else {
+            super.otherMouseDragged(with: event)
+            return
+        }
+        clearHoverLinkIfNeeded()
+        sendMouse(event, action: Nd7MouseAction_Motion, button: Nd7MouseButton_Middle)
     }
 
     public override func otherMouseUp(with event: NSEvent) {

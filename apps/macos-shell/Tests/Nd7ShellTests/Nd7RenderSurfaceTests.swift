@@ -1196,4 +1196,91 @@ struct Nd7RenderSurfaceTests {
         surface.feed(Data("\u{1B}[?2026l".utf8))
         #expect(!surface.hasPendingSyncOutputFallback)
     }
+
+    @Test func rightAndMiddleMouseDraggedEmitSGRMotionEvents() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        surface.resize(pixelSize: CGSize(width: 800, height: 480), scale: 2)
+        // Enable button-event mouse motion reporting + SGR extended encoding (`?1002h`, `?1006h`).
+        surface.feed(Data("\u{1B}[?1002h\u{1B}[?1006h".utf8))
+        recorder.input.removeAll()
+
+        // 1. Right-button drag after normal rightMouseDown emits SGR button 2+32=34 motion.
+        let rightDown = try #require(NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: NSPoint(x: 20, y: 200),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let rightDrag = try #require(NSEvent.mouseEvent(
+            with: .rightMouseDragged,
+            location: NSPoint(x: 90, y: 200),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let rightUp = try #require(NSEvent.mouseEvent(
+            with: .rightMouseUp,
+            location: NSPoint(x: 90, y: 200),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 1,
+            pressure: 0
+        ))
+        surface.rightMouseDown(with: rightDown)
+        recorder.input.removeAll()
+        surface.rightMouseDragged(with: rightDrag)
+        let rightMotion = String(decoding: recorder.input, as: UTF8.self)
+        #expect(rightMotion.hasPrefix("\u{1B}[<34;"))
+        #expect(rightMotion.hasSuffix("M"))
+        surface.rightMouseUp(with: rightUp)
+
+        // 2. Right-button drag without an active terminal right press (e.g. context menu) is ignored.
+        recorder.input.removeAll()
+        surface.rightMouseDragged(with: rightDrag)
+        #expect(recorder.input.isEmpty)
+
+        // 3. Middle-button (`buttonNumber == 2`) drag emits SGR button 1+32=33 motion.
+        let midDownCG = try #require(CGEvent(
+            mouseEventSource: nil,
+            mouseType: .otherMouseDown,
+            mouseCursorPosition: CGPoint(x: 20, y: 200),
+            mouseButton: .center
+        ))
+        let midDragCG = try #require(CGEvent(
+            mouseEventSource: nil,
+            mouseType: .otherMouseDragged,
+            mouseCursorPosition: CGPoint(x: 90, y: 200),
+            mouseButton: .center
+        ))
+        let midUpCG = try #require(CGEvent(
+            mouseEventSource: nil,
+            mouseType: .otherMouseUp,
+            mouseCursorPosition: CGPoint(x: 90, y: 200),
+            mouseButton: .center
+        ))
+        let midDown = try #require(NSEvent(cgEvent: midDownCG))
+        let midDrag = try #require(NSEvent(cgEvent: midDragCG))
+        let midUp = try #require(NSEvent(cgEvent: midUpCG))
+        #expect(midDown.buttonNumber == 2)
+        #expect(midDrag.buttonNumber == 2)
+        surface.otherMouseDown(with: midDown)
+        recorder.input.removeAll()
+        surface.otherMouseDragged(with: midDrag)
+        let midMotion = String(decoding: recorder.input, as: UTF8.self)
+        #expect(midMotion.hasPrefix("\u{1B}[<33;"))
+        #expect(midMotion.hasSuffix("M"))
+        surface.otherMouseUp(with: midUp)
+    }
 }
