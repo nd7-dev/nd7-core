@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "nd7-core"
-version = "0.1.0-canary.18"
+version = "0.1.0-canary.19"
 edition = "2024"
 license = "MIT"
 description = "Kernel sandbox and secure audit log for AI coding agents"
