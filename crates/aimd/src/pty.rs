@@ -88,8 +88,13 @@ const DEFAULT_CURSOR: Rgb = Rgb::new(0x24, 0xA1, 0x48);
 /// so attached clients reset modes/screen/cursor and clear scrollback before replaying.
 pub const VT_RESYNC_RESET_PREFIX: &[u8] = b"\x1bc\x1b[3J";
 /// Prefix prepended to viewport-only congestion resync (`0x07`) frames so clients
-/// reset visible screen cells (`CSI H` + `CSI 2 J` + `SGR 0`) without wiping scrollback.
-pub const VT_VIEWPORT_RESET_PREFIX: &[u8] = b"\x1b[0m\x1b[H\x1b[2J";
+/// reset visible screen cells, volatile modes/margins, and any open OSC 8 hyperlink
+/// without wiping scrollback.
+///
+/// Must begin with `SGR 0 + CUP + ED 2` (`\x1b[0m\x1b[H\x1b[2J`) so client-side
+/// `viewportResetPrefix` detection remains backward-compatible.
+pub const VT_VIEWPORT_RESET_PREFIX: &[u8] =
+    b"\x1b[0m\x1b[H\x1b[2J\x1b[?2026l\x1b[?6l\x1b[?69l\x1b[r\x1b[4l\x1b[?7h\x1b]8;;\x1b\\\x1b[H";
 /// Maximum total bytes retained per block in the gapless reconnect replay ring.
 pub const REPLAY_RING_MAX_BYTES: usize = 64 * 1024;
 
@@ -1801,6 +1806,70 @@ mod tests {
             "expected wide daemon terminal to retain scrollback lines, got {}",
             term.scrollback_rows()
         );
+    }
+
+    #[test]
+    fn viewport_resync_resets_stuck_modes_margins_and_hyperlinks_without_wiping_scrollback() {
+        let mut server = new_daemon_terminal(80, 10);
+        let mut client = new_daemon_terminal(80, 10);
+
+        // Push scrollback lines into both server and client.
+        for i in 0..20 {
+            let line = format!("hist-{i:02}\r\n");
+            server.feed(line.as_bytes());
+            client.feed(line.as_bytes());
+        }
+        let sb_before = client.scrollback_rows();
+        assert!(sb_before >= 10);
+
+        // Simulate client left in dirty non-default modes/margins/hyperlink
+        // right before dropped chunks during a remote congestion burst.
+        client.feed(
+            b"\x1b[?2026h\x1b[?69h\x1b[2;6r\x1b[5;40s\x1b[?6h\x1b[4h\x1b[?7l\x1b]8;;https://stale.example\x1b\\",
+        );
+
+        // Server received clean text after exiting those modes.
+        server.feed(b"\x1b[H\x1b[2Jclean-row-0\r\nclean-row-1");
+
+        let vp = format_viewport_vt(&server);
+        assert!(
+            vp.starts_with(b"\x1b[0m\x1b[H\x1b[2J"),
+            "viewport reset prefix must stay backward-compatible with Swift starts(with:) check"
+        );
+        client.feed(&vp);
+
+        assert!(
+            !client.get_mode(Mode::SynchronizedOutput),
+            "DEC 2026 hold must be cleared by viewport resync"
+        );
+        assert!(
+            !client.get_mode(Mode::Origin),
+            "Origin mode must be cleared by viewport resync"
+        );
+        assert!(
+            !client.get_mode(Mode::EnableLeftAndRightMargin),
+            "DECSLRM must be cleared by viewport resync"
+        );
+        assert!(
+            !client.get_mode(Mode::Insert),
+            "Insert mode must be cleared by viewport resync"
+        );
+        assert!(
+            client.get_mode(Mode::Wraparound),
+            "Wraparound must be restored by viewport resync"
+        );
+        assert!(
+            client.active_hyperlink().is_none(),
+            "stale OSC 8 hyperlink must be closed by viewport resync"
+        );
+        assert_eq!(
+            client.scrollback_rows(),
+            sb_before,
+            "viewport resync must preserve client scrollback"
+        );
+        let text = client.format_text(true, false);
+        assert!(text.contains("hist-00"));
+        assert!(text.contains("clean-row-0\nclean-row-1"));
     }
 
     #[test]
