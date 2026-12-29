@@ -50,6 +50,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "ureq",
  "yamux",
  "zstd 0.13.5",
 ]

@@ -30,14 +30,14 @@ use nd7_proto::{
         BlockRespawnParams, BlockSetLabelParams, BlockWaitParams, BlockWaitResult,
         DataAttachParams, DataAttachResult, FileUploadCompleteResult, FileUploadParams,
         FileUploadReadyResult, GrantListParams, GrantModifyParams, HelpAllResult, HostAddParams,
-        HostRemoveParams, HostSessionsParams, HostTargetParams, RemoteIssueTicketParams,
-        ServerSnapshotResult, ServerStopParams, ServerStopResult, ServerVersionResult,
-        ServerWhoamiResult, SessionAttachParams, SessionAttachResult, SessionCloseWindowParams,
-        SessionCreateParams, SessionDestroyParams, SessionDestroyResult, SessionFocusBlockParams,
-        SessionFocusDirectionParams, SessionNewSplitParams, SessionNewWindowParams,
-        SessionReorderParams, SessionResizePaneParams, SessionSetLabelParams,
-        SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams, WindowMoveParams,
-        WindowSetLabelParams, all_method_docs,
+        HostRemoveParams, HostSessionsParams, HostTargetParams, HostUpgradeParams,
+        RemoteIssueTicketParams, ServerSnapshotResult, ServerStopParams, ServerStopResult,
+        ServerVersionResult, ServerWhoamiResult, SessionAttachParams, SessionAttachResult,
+        SessionCloseWindowParams, SessionCreateParams, SessionDestroyParams, SessionDestroyResult,
+        SessionFocusBlockParams, SessionFocusDirectionParams, SessionNewSplitParams,
+        SessionNewWindowParams, SessionReorderParams, SessionResizePaneParams,
+        SessionSetLabelParams, SessionSwapBlocksParams, SessionViewParams, SessionZoomBlockParams,
+        WindowMoveParams, WindowSetLabelParams, all_method_docs,
     },
     permissions::{
         PermissionCancelParams, PermissionIssueDelegateTokenParams, PermissionListParams,
@@ -1963,6 +1963,19 @@ async fn dispatch_rpc(
             } else {
                 match parse_params::<HostTargetParams>(req.params) {
                     Ok(p) => state.remote_hub.host_doctor(&p.host).await.and_then(to_val),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "host.upgrade" => {
+            if principal != Principal::Owner {
+                Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "host.upgrade is only permitted on owner.sock",
+                ))
+            } else {
+                match parse_params::<HostUpgradeParams>(req.params) {
+                    Ok(p) => state.remote_hub.host_upgrade(&p).await.and_then(to_val),
                     Err(e) => Err(e),
                 }
             }

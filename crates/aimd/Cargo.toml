@@ -35,5 +35,6 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "signal", "macros", "process"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = "0.8"
+ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 yamux = "0.13"
 zstd = "0.13"

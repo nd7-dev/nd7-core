@@ -3,6 +3,7 @@
 //! fallback), transparent data-stream splicing, and sleep/wake probing.
 
 pub mod bootstrap;
+pub mod deploy;
 pub mod quic;
 pub mod shadow;
 pub mod splicer;
@@ -33,8 +34,8 @@ use nd7_proto::{
         EmptyParams, HelpAllResult, HostAddParams, HostConnectionState, HostDoctorCheck,
         HostDoctorResult, HostListResult, HostRemoveParams, HostRemoveResult, HostSessionsEntry,
         HostSessionsParams, HostSessionsResult, HostStatusView, HostTransportKind,
-        RemoteIssueTicketResult, ServerVersionResult, SessionAttachParams, SessionListResult,
-        SessionViewParams,
+        HostUpgradeParams, HostUpgradeResult, RemoteIssueTicketResult, ServerVersionResult,
+        SessionAttachParams, SessionListResult, SessionViewParams,
     },
 };
 use rand_core::OsRng;
@@ -778,6 +779,29 @@ impl RemoteHub {
                     hint: None,
                 });
 
+                let local_ver = env!("CARGO_PKG_VERSION");
+                let outdated = deploy::is_version_newer(local_ver, &ticket.server_version);
+                checks.push(HostDoctorCheck {
+                    name: "version_parity".into(),
+                    ok: !outdated,
+                    detail: if outdated {
+                        format!(
+                            "remote aimd {} is behind local aimd {local_ver}",
+                            ticket.server_version
+                        )
+                    } else {
+                        format!(
+                            "remote aimd {} is up to date with local aimd {local_ver}",
+                            ticket.server_version
+                        )
+                    },
+                    hint: outdated.then(|| {
+                        format!(
+                            "Run `aim host upgrade {name}` to update remote aimd to {local_ver}"
+                        )
+                    }),
+                });
+
                 if ticket.os == "linux" {
                     let linger_ok = ticket.linger_enabled != Some(false);
                     checks.push(HostDoctorCheck {
@@ -840,9 +864,9 @@ impl RemoteHub {
                     name: "ssh_bootstrap".into(),
                     ok: false,
                     detail: e,
-                    hint: Some(
-                        "Verify `ssh <host>` works non-interactively and `aimd` is in PATH / ~/.local/bin".into(),
-                    ),
+                    hint: Some(format!(
+                        "Verify `ssh {name}` works non-interactively, or run `aim host install {name}` to deploy aimd over SSH"
+                    )),
                 });
             }
         }
@@ -902,6 +926,107 @@ impl RemoteHub {
             transport: winning_transport,
             rtt_ms: measured_rtt,
             checks,
+        })
+    }
+
+    /// Installs or upgrades `aimd` and `aim` on a remote Linux or macOS host over
+    /// hardened SSH, verifying SHA-256 checksums locally before streaming the archive
+    /// over SSH stdin, then gracefully restarting and reconnecting `aimd`.
+    pub async fn host_upgrade(
+        self: &Arc<Self>,
+        params: &HostUpgradeParams,
+    ) -> Result<HostUpgradeResult, RpcError> {
+        let rec = self.ensure_host_record(&params.host, true).await?;
+        let (name, ssh_target) = {
+            let g = rec.lock().await;
+            (g.shadow.name.clone(), g.shadow.ssh_target.clone())
+        };
+
+        let probe = deploy::probe_remote_platform(&ssh_target)
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+
+        let target_version = deploy::resolve_target_version(params.version.as_deref())
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e))?;
+
+        let archive_bytes = deploy::fetch_verified_archive(
+            &probe.os,
+            &probe.arch,
+            &target_version,
+            params.archive_path.as_deref(),
+        )
+        .await
+        .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+
+        let installed = deploy::stream_install_archive(&ssh_target, &probe.os, &archive_bytes)
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+
+        let installed_version = installed
+            .installed_version
+            .unwrap_or_else(|| target_version.clone());
+
+        let mut restarted = false;
+        let mut reconnected = false;
+        let (linger_enabled, status) = if !params.no_restart {
+            let had_active_transport = {
+                let g = rec.lock().await;
+                g.transport.is_some()
+            };
+            if probe.previous_version.is_some() || had_active_transport {
+                let _ = deploy::stop_remote_aimd_gracefully(&ssh_target).await;
+                // Tear down cached transport and stale QUIC resume credential because the
+                // restarted remote `aimd` mints a fresh ephemeral Ed25519 certificate.
+                {
+                    let mut g = rec.lock().await;
+                    g.bump_generation();
+                    if let Some(h) = g.event_task.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = g.reconnect_task.take() {
+                        h.abort();
+                    }
+                    if let Some(t) = g.transport.take() {
+                        t.close().await;
+                    }
+                    g.resume_cred = None;
+                    g.shadow.state = HostConnectionState::Disconnected;
+                    g.shadow.transport = HostTransportKind::None;
+                }
+                restarted = true;
+            }
+
+            match self.connect_host(&name).await {
+                Ok(view) => {
+                    reconnected = true;
+                    (view.linger_enabled, Some(view))
+                }
+                Err(_) => {
+                    let view = rec.lock().await.shadow.to_status_view();
+                    (view.linger_enabled, Some(view))
+                }
+            }
+        } else {
+            let mut g = rec.lock().await;
+            g.shadow.os = Some(probe.os.clone());
+            g.shadow.arch = Some(probe.arch.clone());
+            let view = g.shadow.to_status_view();
+            (view.linger_enabled, Some(view))
+        };
+
+        Ok(HostUpgradeResult {
+            host: name,
+            ssh_target,
+            os: probe.os,
+            arch: probe.arch,
+            previous_version: probe.previous_version,
+            installed_version,
+            install_path: installed.install_path,
+            restarted,
+            reconnected,
+            linger_enabled,
+            status,
         })
     }
 
