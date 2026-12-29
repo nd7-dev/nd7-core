@@ -14,7 +14,7 @@ const USAGE: &str = "usage: aim [@HOST | --host HOST] <command>
 remote targeting:
   @<host> | --host <host>    route any command to a remote aimd via Aim Roam (QUIC / SSH-Mux)
   @all | @tag:<tag>          instant fleet-wide Shadow Cache query (works offline: `aim @all ls`)
-  host <ls|add|rm|connect|disconnect|probe|doctor|revoke-all>  manage remote hosts
+  host <ls|add|rm|connect|disconnect|probe|doctor|install|upgrade|revoke-all>  manage remote hosts
   attach [TARGET]            interactively attach to a local or remote block (Ctrl-] detaches)
 
 multiplexer commands:

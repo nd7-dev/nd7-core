@@ -24,8 +24,8 @@ use nd7_proto::{
     methods::{
         EmptyParams, HostAddParams, HostConnectionState, HostDoctorResult, HostListResult,
         HostRemoveParams, HostRemoveResult, HostSessionsParams, HostSessionsResult, HostStatusView,
-        HostTargetParams, HostTransportKind, RemoteRevokeAllResult, SessionListResult,
-        SessionViewParams,
+        HostTargetParams, HostTransportKind, HostUpgradeParams, HostUpgradeResult,
+        RemoteRevokeAllResult, SessionListResult, SessionViewParams,
     },
 };
 
@@ -251,12 +251,12 @@ pub fn cmd_ls_fleet(spec: &str, args: impl Iterator<Item = String>) -> ExitCode 
     ExitCode::SUCCESS
 }
 
-/// `aim host <ls|add|rm|connect|disconnect|probe|doctor|revoke-all>`
+/// `aim host <ls|add|rm|connect|disconnect|probe|doctor|install|upgrade|revoke-all>`
 pub fn cmd_host(mut args: impl Iterator<Item = String>) -> ExitCode {
     let Some(sub) = args.next() else {
         return emit_error(
             "host",
-            "usage: aim host <ls|add|rm|connect|disconnect|probe|doctor|revoke-all>",
+            "usage: aim host <ls|add|rm|connect|disconnect|probe|doctor|install|upgrade|revoke-all>",
             2,
             false,
         );
@@ -269,11 +269,13 @@ pub fn cmd_host(mut args: impl Iterator<Item = String>) -> ExitCode {
         "disconnect" => cmd_host_simple_target("host.disconnect", "host disconnect", args),
         "probe" => cmd_host_simple_target("host.probe", "host probe", args),
         "doctor" => cmd_host_doctor(args),
+        "install" => cmd_host_upgrade("host install", args),
+        "upgrade" | "update" => cmd_host_upgrade("host upgrade", args),
         "revoke-all" => cmd_host_revoke_all(args),
         other => emit_error(
             "host",
             &format!(
-                "unknown subcommand `{other}` (expected ls, add, rm, connect, disconnect, probe, doctor, or revoke-all)"
+                "unknown subcommand `{other}` (expected ls, add, rm, connect, disconnect, probe, doctor, install, upgrade, or revoke-all)"
             ),
             2,
             false,
@@ -555,6 +557,150 @@ fn cmd_host_doctor(args: impl Iterator<Item = String>) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn cmd_host_upgrade(cmd_label: &str, mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut json_mode = false;
+    let mut no_restart = false;
+    let mut host: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut archive_path: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => json_mode = true,
+            "--no-restart" => no_restart = true,
+            "--version" => match args.next() {
+                Some(v) if !v.is_empty() => version = Some(v),
+                _ => {
+                    return emit_error(
+                        cmd_label,
+                        "--version requires a version string (or `latest`)",
+                        2,
+                        json_mode,
+                    );
+                }
+            },
+            s if s.starts_with("--version=") => {
+                let v = &s["--version=".len()..];
+                if v.is_empty() {
+                    return emit_error(
+                        cmd_label,
+                        "--version= requires a version string (or `latest`)",
+                        2,
+                        json_mode,
+                    );
+                }
+                version = Some(v.to_owned());
+            }
+            "--archive" => match args.next() {
+                Some(p) if !p.is_empty() => archive_path = Some(p),
+                _ => {
+                    return emit_error(
+                        cmd_label,
+                        "--archive requires a local release archive path",
+                        2,
+                        json_mode,
+                    );
+                }
+            },
+            s if s.starts_with("--archive=") => {
+                let p = &s["--archive=".len()..];
+                if p.is_empty() {
+                    return emit_error(
+                        cmd_label,
+                        "--archive= requires a local release archive path",
+                        2,
+                        json_mode,
+                    );
+                }
+                archive_path = Some(p.to_owned());
+            }
+            s if s.starts_with('-') => {
+                return emit_error(cmd_label, &format!("unknown flag `{s}`"), 2, json_mode);
+            }
+            other if host.is_none() => host = Some(other.to_owned()),
+            other => {
+                return emit_error(
+                    cmd_label,
+                    &format!("unexpected argument `{other}`"),
+                    2,
+                    json_mode,
+                );
+            }
+        }
+    }
+
+    let Some(host) = host else {
+        return emit_error(
+            cmd_label,
+            &format!(
+                "usage: aim {cmd_label} <host> [--version <ver>|latest] [--archive <path>] [--no-restart] [--json]"
+            ),
+            2,
+            json_mode,
+        );
+    };
+
+    let mut client = match connect_local_owner() {
+        Ok(c) => c,
+        Err(e) => return emit_client_error(cmd_label, &e, json_mode),
+    };
+    let _ = client.set_read_timeout(Some(Duration::from_secs(240)));
+
+    if !json_mode {
+        eprintln!(
+            "Deploying aimd to @{host} ({})...",
+            version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    let res: HostUpgradeResult = match client.call(
+        "host.upgrade",
+        &HostUpgradeParams {
+            host,
+            version,
+            archive_path,
+            no_restart,
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => return emit_client_error(cmd_label, &e, json_mode),
+    };
+
+    if json_mode {
+        return print_json(&res);
+    }
+
+    let prev = res.previous_version.as_deref().unwrap_or("none");
+    println!(
+        "@{} ({}/{})  {} -> {}  path={}",
+        res.host, res.os, res.arch, prev, res.installed_version, res.install_path
+    );
+    if res.reconnected {
+        if let Some(ref view) = res.status {
+            println!(
+                "  connected via {} (rtt {}, {} sessions)",
+                fmt_transport(view.transport),
+                fmt_rtt(view.rtt_ms),
+                view.session_count
+            );
+        }
+    } else if res.restarted {
+        println!(
+            "  remote aimd restarted, reconnect pending (run `aim host connect {}`)",
+            res.host
+        );
+    } else if no_restart {
+        println!("  installed without restart (--no-restart)");
+    }
+    if res.os == "linux" && res.linger_enabled == Some(false) {
+        println!(
+            "  tip: run `sudo loginctl enable-linger $USER` on {} so sessions survive SSH logout",
+            res.ssh_target
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_host_revoke_all(args: impl Iterator<Item = String>) -> ExitCode {
