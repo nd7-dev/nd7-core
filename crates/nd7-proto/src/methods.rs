@@ -755,6 +755,40 @@ pub struct HostDoctorResult {
     pub checks: Vec<HostDoctorCheck>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostUpgradeParams {
+    pub host: String,
+    /// Target version to install (e.g. `"0.1.0-canary.19"` or `"latest"`).
+    /// Defaults to local `aimd`'s version when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional local archive path (`aim-<ver>-linux-<arch>.tar.gz` or `Aim-<ver>-arm64.zip`)
+    /// to stream directly instead of downloading from GitHub Releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_path: Option<String>,
+    /// When `true`, install binaries on the remote host without restarting a running `aimd`.
+    #[serde(default)]
+    pub no_restart: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HostUpgradeResult {
+    pub host: String,
+    pub ssh_target: String,
+    pub os: String,
+    pub arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    pub installed_version: String,
+    pub install_path: String,
+    pub restarted: bool,
+    pub reconnected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linger_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<HostStatusView>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RemoteIssueTicketParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -996,6 +1030,10 @@ pub fn all_method_docs() -> Vec<MethodDoc> {
         doc::<HostTargetParams, HostDoctorResult>(
             "host.doctor",
             "Diagnose SSH reachability, remote aimd version, Linux linger status, and QUIC vs SSH-mux transport (owner only).",
+        ),
+        doc::<HostUpgradeParams, HostUpgradeResult>(
+            "host.upgrade",
+            "Install or upgrade aimd and aim on a remote Linux or macOS host over SSH with SHA-256 verification and session-preserving restart (owner only).",
         ),
         doc::<HostSessionsParams, HostSessionsResult>(
             "host.sessions",

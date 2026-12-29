@@ -20,6 +20,7 @@
   "host.probe": "c9cdf2cedd692516bce2110e86a1cc1b94ffd812f09a2422cf44df8a1dc8ad0d",
   "host.remove": "49b3340222071482f83b862be05b2a484d31cb3fabcf5f5075972eb2fe8e473e",
   "host.sessions": "f44f4c89143ac6891d2900c51f19c4ff97889278e38cf70c695cd8fc832c9add",
+  "host.upgrade": "9a5ccf01d2bddbeb97603acbd8543d9a5710dbe6e673fd52fcf6d94aec5b88a5",
   "permission.cancel": "5bfd7dac47dcf75732c46eedf05de72ff5fce34957b3ccbfae8a89c7ee729636",
   "permission.issue_delegate_token": "ccb3f0d9e0f2bdac63e47987effdff490589a818987ee12b216ef37e61ba2fb7",
   "permission.list": "c40de84cd047838c66a0293f4dc22ae2689cea7103e5f909ac2b0fae51fd623e",
