@@ -173,7 +173,7 @@ public final class AimUpdater {
     public static func formatVersion(bundle: Bundle = .main) -> String {
         let short =
             bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "0.1.0-canary.19"
+            ?? "0.1.0-canary.20"
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         if let build, !build.isEmpty {
             return "\(short) (\(build))"
@@ -188,7 +188,7 @@ public final class AimUpdater {
         self.feedURLString = bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String
         self.currentShortVersion =
             bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "0.1.0-canary.19"
+            ?? "0.1.0-canary.20"
         self.currentVersionDisplay = Self.formatVersion(bundle: bundle)
 
         guard Self.shouldActivateSparkle(bundle: bundle, environment: environment) else {
