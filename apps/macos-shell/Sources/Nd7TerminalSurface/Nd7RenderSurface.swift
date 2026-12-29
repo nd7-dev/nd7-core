@@ -157,6 +157,94 @@ public struct ScrollAccumulator: Sendable {
     }
 }
 
+/// Frame-rate-independent edge auto-scroll controller for local drag selection.
+///
+/// Activates when a local left-button drag enters the top or bottom edge band
+/// (within `edgeInsetPoints` of the view border, strictly inside the terminal's
+/// 8 pt padding) or extends outside the pane, ramping smoothly from a gentle
+/// edge velocity up to `maxLinesPerSecond` as the pointer pulls further away.
+public struct SelectionAutoScroll: Sendable {
+    public static let edgeInsetPoints: Double = 4.0
+    public static let baseLinesPerSecond: Double = 4.0
+    public static let linearSlope: Double = 0.35
+    public static let quadraticSlope: Double = 0.0025
+    public static let maxLinesPerSecond: Double = 120.0
+    public static let maxStepSeconds: Double = 0.1
+
+    /// Active scroll direction (`-1` = up/scrollback, `+1` = down/newer, `0` = inactive).
+    public private(set) var direction: Int32 = 0
+    /// Distance in points past the inner edge threshold (`>= 0`).
+    public private(set) var overshootPoints: Double = 0
+    private var lineAccumulator: Double = 0
+
+    public init() {}
+
+    public var isActive: Bool { direction != 0 }
+
+    public mutating func reset() {
+        direction = 0
+        overshootPoints = 0
+        lineAccumulator = 0
+    }
+
+    /// Updates auto-scroll direction and overshoot from an AppKit unflipped
+    /// local Y coordinate (`0` = bottom edge, `boundsHeight` = top edge).
+    /// Returns `true` while auto-scroll is active.
+    @discardableResult
+    public mutating func update(localY: Double, boundsHeight: Double) -> Bool {
+        guard localY.isFinite, boundsHeight.isFinite, boundsHeight > Self.edgeInsetPoints * 2 else {
+            reset()
+            return false
+        }
+
+        let topThreshold = boundsHeight - Self.edgeInsetPoints
+        let bottomThreshold = Self.edgeInsetPoints
+        let newDirection: Int32
+        let overshoot: Double
+        if localY > topThreshold {
+            newDirection = -1
+            overshoot = localY - topThreshold
+        } else if localY < bottomThreshold {
+            newDirection = 1
+            overshoot = bottomThreshold - localY
+        } else {
+            reset()
+            return false
+        }
+
+        if newDirection != direction {
+            direction = newDirection
+            // Seed half a line on zone entry / reversal so the first step feels
+            // crisp without jumping on a fleeting brush across the border.
+            lineAccumulator = 0.5
+        }
+        overshootPoints = overshoot
+        return true
+    }
+
+    /// Current auto-scroll velocity in lines per second (`>= 0`).
+    public func linesPerSecond() -> Double {
+        guard direction != 0 else { return 0 }
+        let d = max(0, overshootPoints)
+        let raw = Self.baseLinesPerSecond
+            + Self.linearSlope * d
+            + Self.quadraticSlope * d * d
+        return min(Self.maxLinesPerSecond, raw)
+    }
+
+    /// Advances the fractional line accumulator by `dt` seconds and returns the
+    /// signed whole line step (`< 0` = up/scrollback, `> 0` = down/newer).
+    public mutating func advance(dt: Double) -> Int32 {
+        guard direction != 0, dt.isFinite, dt > 0 else { return 0 }
+        let clampedDt = min(dt, Self.maxStepSeconds)
+        lineAccumulator += linesPerSecond() * clampedDt
+        let whole = Int32(lineAccumulator.rounded(.towardZero))
+        guard whole > 0 else { return 0 }
+        lineAccumulator -= Double(whole)
+        return direction * whole
+    }
+}
+
 /// Weak proxy breaking the `CADisplayLink` <-> `Nd7RenderSurface` retain cycle.
 @MainActor
 private final class DisplayLinkProxy: NSObject {
@@ -349,6 +437,14 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// sub-pixel momentum tail ticks never turn into runaway line steps.
     private var scrollAccumulator = ScrollAccumulator()
 
+    /// Drives frame-rate-independent edge auto-scrolling during local selection drags.
+    private var selectionAutoScroll = SelectionAutoScroll()
+    private var lastSelectionAutoScrollTickNs: UInt64 = 0
+    private var lastDragLocalPoint: NSPoint?
+    private var lastDragModifiers: UInt16 = 0
+
+    internal var isSelectionAutoScrollingForTesting: Bool { selectionAutoScroll.isActive }
+
     /// When `true` (used when backed by `nd7d`, which already owns the PTY and
     /// answers VT queries on the server side), `write_pty` replies emitted
     /// during `feed(_:)` are dropped so queries like `ESC [ 6 n` (CPR) are
@@ -462,6 +558,8 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     }
 
     public func invalidate() {
+        stopSelectionAutoScroll(clearDragPoint: true)
+        leftMouseStartedLocalSelection = nil
         stopRenderLink()
         cancelTransientEraseHold()
         cancelSyncOutputFallback()
@@ -767,8 +865,10 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     public func setFocus(_ focused: Bool) {
         guard let surface else { return }
         if !focused {
+            stopSelectionAutoScroll(clearDragPoint: true)
             clearHoverLinkIfNeeded()
             suppressNextLeftMouseUp = false
+            leftMouseStartedLocalSelection = nil
             rightMousePressedInTerminal = false
             discardActiveMarkedTextIfNeeded()
         }
@@ -1035,6 +1135,9 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func flagsChanged(with event: NSEvent) {
         super.flagsChanged(with: event)
+        if leftMouseStartedLocalSelection == true {
+            lastDragModifiers = KeyMapping.modifiers(from: event.modifierFlags)
+        }
         if event.modifierFlags.contains(.command), let window {
             let locInWin = window.mouseLocationOutsideOfEventStream
             updateHoverLink(windowPoint: locInWin, commandHeld: true)
@@ -1050,6 +1153,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func mouseDown(with event: NSEvent) {
         discardActiveMarkedTextIfNeeded()
+        stopSelectionAutoScroll(clearDragPoint: true)
         suppressNextLeftMouseUp = false
         leftMouseStartedLocalSelection = nil
         // The pane has no other way to learn it was clicked: the surface sits
@@ -1065,7 +1169,12 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             }
         }
         let capturesMouse = surface.map { nd7_surface_captures_mouse($0) } ?? false
-        leftMouseStartedLocalSelection = !capturesMouse || event.modifierFlags.contains(.shift)
+        let localSelection = !capturesMouse || event.modifierFlags.contains(.shift)
+        leftMouseStartedLocalSelection = localSelection
+        if localSelection {
+            lastDragLocalPoint = convert(event.locationInWindow, from: nil)
+            lastDragModifiers = KeyMapping.modifiers(from: event.modifierFlags)
+        }
         sendMouse(event, action: Nd7MouseAction_Press, button: Nd7MouseButton_Left)
     }
 
@@ -1073,9 +1182,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         clearHoverLinkIfNeeded()
         guard !suppressNextLeftMouseUp else { return }
         sendMouse(event, action: Nd7MouseAction_Motion, button: Nd7MouseButton_Left)
+        if leftMouseStartedLocalSelection == true {
+            let local = convert(event.locationInWindow, from: nil)
+            let mods = KeyMapping.modifiers(from: event.modifierFlags)
+            updateSelectionAutoScroll(localPoint: local, modifiers: mods)
+        }
     }
 
     public override func mouseUp(with event: NSEvent) {
+        stopSelectionAutoScroll(clearDragPoint: true)
         if suppressNextLeftMouseUp {
             suppressNextLeftMouseUp = false
             leftMouseStartedLocalSelection = nil
@@ -1102,6 +1217,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
 
     public override func rightMouseDown(with event: NSEvent) {
         discardActiveMarkedTextIfNeeded()
+        stopSelectionAutoScroll(clearDragPoint: true)
         delegate?.surfaceDidReceiveClick(self)
         rightMousePressedInTerminal = false
         let capturesMouse = surface.map { nd7_surface_captures_mouse($0) } ?? false
@@ -1182,7 +1298,15 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         discardActiveMarkedTextIfNeeded()
         clearHoverLinkIfNeeded()
 
-        let point = pixelPoint(of: event)
+        let point: (x: Float, y: Float)
+        if leftMouseStartedLocalSelection == true,
+           event.window == nil,
+           let lastLocal = lastDragLocalPoint
+        {
+            point = pixelPoint(fromLocal: lastLocal)
+        } else {
+            point = pixelPoint(of: event)
+        }
         let mods = KeyMapping.modifiers(from: event.modifierFlags)
         if nd7_surface_scroll(surface, scrolled, mods, point.x, point.y) {
             notifyScrollOffsetIfChanged()
@@ -1287,9 +1411,72 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
     /// Where the pointer is in the surface's pixels, counted from the top-left
     /// corner. AppKit counts y up from the bottom of the view.
     private func pixelPoint(of event: NSEvent) -> (x: Float, y: Float) {
-        let local = convert(event.locationInWindow, from: nil)
+        pixelPoint(fromLocal: convert(event.locationInWindow, from: nil))
+    }
+
+    private func pixelPoint(fromLocal local: NSPoint) -> (x: Float, y: Float) {
         let scale = currentScale()
         return (Float(local.x * scale), Float((bounds.height - local.y) * scale))
+    }
+
+    private func stopSelectionAutoScroll(clearDragPoint: Bool = false) {
+        selectionAutoScroll.reset()
+        lastSelectionAutoScrollTickNs = 0
+        if clearDragPoint {
+            lastDragLocalPoint = nil
+            lastDragModifiers = 0
+        }
+    }
+
+    private func updateSelectionAutoScroll(localPoint: NSPoint, modifiers: UInt16) {
+        lastDragLocalPoint = localPoint
+        lastDragModifiers = modifiers
+        let wasActive = selectionAutoScroll.isActive
+        let active = selectionAutoScroll.update(
+            localY: Double(localPoint.y),
+            boundsHeight: Double(bounds.height)
+        )
+        if active {
+            if !wasActive {
+                lastSelectionAutoScrollTickNs = DispatchTime.now().uptimeNanoseconds
+            }
+            startRenderLinkIfNeeded()
+        } else {
+            stopSelectionAutoScroll()
+        }
+    }
+
+    @discardableResult
+    private func applySelectionAutoScrollStep(dt: Double) -> Int32 {
+        guard selectionAutoScroll.isActive, let surface, let local = lastDragLocalPoint else {
+            return 0
+        }
+        let lines = selectionAutoScroll.advance(dt: dt)
+        guard lines != 0 else { return 0 }
+        let px = pixelPoint(fromLocal: local)
+        if nd7_surface_scroll(surface, lines, lastDragModifiers, px.x, px.y) {
+            cancelTransientEraseHold()
+            notifyScrollOffsetIfChanged()
+            needsRender = true
+            return lines
+        }
+        return 0
+    }
+
+    private func advanceSelectionAutoScrollIfNeeded() -> Bool {
+        guard selectionAutoScroll.isActive else { return false }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let dt = lastSelectionAutoScrollTickNs == 0
+            ? 0.0
+            : Double(now &- lastSelectionAutoScrollTickNs) / 1_000_000_000.0
+        lastSelectionAutoScrollTickNs = now
+        _ = applySelectionAutoScrollStep(dt: dt)
+        return selectionAutoScroll.isActive
+    }
+
+    @discardableResult
+    internal func stepSelectionAutoScrollForTesting(dt: Double) -> Int32 {
+        applySelectionAutoScrollStep(dt: dt)
     }
 
     // MARK: - Clipboard
@@ -1530,6 +1717,7 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         cancelSyncOutputFallback()
         clearHoverLinkIfNeeded(restoreCursor: window == nil ? .arrow : .iBeam)
         if window == nil {
+            stopSelectionAutoScroll(clearDragPoint: true)
             suppressNextLeftMouseUp = false
             leftMouseStartedLocalSelection = nil
             rightMousePressedInTerminal = false
@@ -1804,9 +1992,10 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
         renderLink = nil
     }
 
-    /// A tick with nothing to draw and no in-flight cursor animation ends the
-    /// burst so idle panes do not wake up on vsync.
+    /// A tick with nothing to draw, no in-flight cursor animation, and no active
+    /// selection auto-scroll ends the burst so idle panes do not wake up on vsync.
     fileprivate func renderLinkFired() {
+        let autoScrolling = advanceSelectionAutoScrollIfNeeded()
         if transientEraseHoldUntil != 0 {
             if DispatchTime.now().uptimeNanoseconds < transientEraseHoldUntil {
                 return
@@ -1814,12 +2003,12 @@ public final class Nd7RenderSurface: NSView, TerminalSurface {
             cancelTransientEraseHold()
         }
         let animating = surface.map { nd7_surface_is_cursor_animating($0) } ?? false
-        guard needsRender || animating else {
+        if needsRender || animating {
+            needsRender = false
+            renderFrame()
+        } else if !autoScrolling {
             stopRenderLink()
-            return
         }
-        needsRender = false
-        renderFrame()
     }
 
     private func renderFrame() {

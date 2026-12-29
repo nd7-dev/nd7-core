@@ -1389,4 +1389,278 @@ struct Nd7RenderSurfaceTests {
         #expect(!surface.isHoveringLinkForTesting)
         #expect(!surface.hasActiveHoverFlagsMonitor)
     }
+
+    @Test func selectionAutoScrollSpeedCurveZonesAndGuards() {
+        var auto = SelectionAutoScroll()
+        #expect(!auto.isActive)
+        let idleStep = auto.advance(dt: 0.05)
+        #expect(idleStep == 0)
+
+        // Interior of a 240 pt pane stays inactive.
+        let interiorActive = auto.update(localY: 120, boundsHeight: 240)
+        #expect(!interiorActive)
+        #expect(!auto.isActive)
+        #expect(auto.linesPerSecond() == 0)
+
+        // Tiny / collapsed pane never activates.
+        let tinyActive = auto.update(localY: 0, boundsHeight: 6)
+        #expect(!tinyActive)
+        #expect(!auto.isActive)
+
+        // Entering the top edge band activates upward scrolling (-1).
+        let topEdgeActive = auto.update(localY: 240, boundsHeight: 240)
+        #expect(topEdgeActive)
+        #expect(auto.isActive)
+        #expect(auto.direction == -1)
+        let edgeSpeed = auto.linesPerSecond()
+        #expect(edgeSpeed >= SelectionAutoScroll.baseLinesPerSecond)
+        #expect(edgeSpeed < 10.0)
+
+        // Pulling further above the top accelerates smoothly and respects the max cap.
+        let midActive = auto.update(localY: 320, boundsHeight: 240)
+        #expect(midActive)
+        let midSpeed = auto.linesPerSecond()
+        #expect(midSpeed > edgeSpeed * 3)
+        let farActive = auto.update(localY: 1200, boundsHeight: 240)
+        #expect(farActive)
+        #expect(auto.linesPerSecond() == SelectionAutoScroll.maxLinesPerSecond)
+
+        // dt is clamped to maxStepSeconds so a stall never causes a giant jump.
+        let stepUp = auto.advance(dt: 5.0)
+        #expect(stepUp < 0)
+        #expect(abs(stepUp) <= Int32(SelectionAutoScroll.maxLinesPerSecond * SelectionAutoScroll.maxStepSeconds) + 1)
+
+        // Reversing to the bottom edge flips direction to +1 (down/newer).
+        let bottomActive = auto.update(localY: -30, boundsHeight: 240)
+        #expect(bottomActive)
+        #expect(auto.direction == 1)
+        let stepDown = auto.advance(dt: 0.1)
+        #expect(stepDown > 0)
+
+        // Returning inside bounds stops auto-scroll cleanly.
+        let returnedInside = auto.update(localY: 100, boundsHeight: 240)
+        #expect(!returnedInside)
+        #expect(!auto.isActive)
+        let postResetStep = auto.advance(dt: 0.1)
+        #expect(postResetStep == 0)
+    }
+
+    @Test func edgeAutoScrollExtendsSelectionUpAndDownAndCopiesOnRelease() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        surface.pasteboard = pb
+        surface.applyAppearance(TerminalAppearance(
+            font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+            foreground: .white,
+            background: .black,
+            cursorColor: .green,
+            selectionColor: .gray,
+            copyOnSelect: true
+        ))
+        surface.resize(pixelSize: CGSize(width: 800, height: 480), scale: 2)
+        let lines = (0..<120).map { String(format: "line-%03d content\r\n", $0) }.joined()
+        surface.feed(Data(lines.utf8))
+        surface.renderForced()
+        recorder.scrollOffsets.removeAll()
+
+        // Press near the bottom of the viewport -> click alone must not start auto-scroll.
+        let startDown = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 40, y: 24),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        surface.mouseDown(with: startDown)
+        #expect(!surface.isSelectionAutoScrollingForTesting)
+
+        // Drag above the top edge -> activates upward edge auto-scroll.
+        let dragAboveTop = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: NSPoint(x: 40, y: surface.bounds.height + 60),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1
+        ))
+        surface.mouseDragged(with: dragAboveTop)
+        #expect(surface.isSelectionAutoScrollingForTesting)
+
+        // Step several display-link intervals and confirm scrollback advances & delegate is notified.
+        var totalScrolledUp: Int32 = 0
+        for _ in 0..<6 {
+            totalScrolledUp += surface.stepSelectionAutoScrollForTesting(dt: 0.05)
+        }
+        #expect(totalScrolledUp < 0)
+        let scrolledAfterUp = surface.scrollLinesAboveBottom
+        #expect(scrolledAfterUp >= 10)
+        #expect(recorder.scrollOffsets.last == scrolledAfterUp)
+
+        // Drag below the bottom edge -> reverses direction and scrolls back down.
+        let dragBelowBottom = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: NSPoint(x: 40, y: -60),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 1,
+            pressure: 1
+        ))
+        surface.mouseDragged(with: dragBelowBottom)
+        #expect(surface.isSelectionAutoScrollingForTesting)
+        let downStep = surface.stepSelectionAutoScrollForTesting(dt: 0.1)
+        #expect(downStep > 0)
+        #expect(surface.scrollLinesAboveBottom < scrolledAfterUp)
+
+        // Drag above top again so the selection covers multiple scrolled pages, then release.
+        surface.mouseDragged(with: dragAboveTop)
+        for _ in 0..<6 {
+            _ = surface.stepSelectionAutoScrollForTesting(dt: 0.05)
+        }
+        let release = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: NSPoint(x: 40, y: surface.bounds.height + 60),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 4,
+            clickCount: 1,
+            pressure: 0
+        ))
+        surface.mouseUp(with: release)
+        #expect(!surface.isSelectionAutoScrollingForTesting)
+
+        let copied = pb.string(forType: .string) ?? ""
+        #expect(copied.split(separator: "\n").count >= 15)
+    }
+
+    @Test func edgeAutoScrollRespectsMouseCaptureShiftLatchAndFocusLoss() throws {
+        let (surface, recorder) = surfaceAndRecorder()
+        surface.resize(pixelSize: CGSize(width: 800, height: 480), scale: 2)
+        let lines = (0..<80).map { "line-\($0)\r\n" }.joined()
+        surface.feed(Data(lines.utf8))
+        surface.feed(Data("\u{1B}[?1002h\u{1B}[?1006h".utf8))
+        surface.renderForced()
+        recorder.input.removeAll()
+
+        // 1. Plain drag while mouse tracking is active routes to PTY and never starts auto-scroll.
+        let ptyDown = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let ptyDragAbove = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: NSPoint(x: 40, y: surface.bounds.height + 40),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let ptyUp = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: NSPoint(x: 40, y: surface.bounds.height + 40),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 1,
+            pressure: 0
+        ))
+        surface.mouseDown(with: ptyDown)
+        surface.mouseDragged(with: ptyDragAbove)
+        #expect(!surface.isSelectionAutoScrollingForTesting)
+        surface.mouseUp(with: ptyUp)
+
+        // 2. Shift+drag latches local selection -> auto-scrolls even if Shift is released mid-drag,
+        //    and emits no PTY bytes.
+        recorder.input.removeAll()
+        let shiftDown = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: [.shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 4,
+            clickCount: 1,
+            pressure: 1
+        ))
+        surface.mouseDown(with: shiftDown)
+        surface.mouseDragged(with: ptyDragAbove) // Shift released mid-drag
+        #expect(surface.isSelectionAutoScrollingForTesting)
+        let scrolled = surface.stepSelectionAutoScrollForTesting(dt: 0.1)
+        #expect(scrolled < 0)
+        #expect(surface.scrollLinesAboveBottom > 0)
+        #expect(recorder.input.isEmpty)
+
+        // 3. Losing focus stops auto-scroll cleanly.
+        surface.setFocus(false)
+        #expect(!surface.isSelectionAutoScrollingForTesting)
+        #expect(surface.stepSelectionAutoScrollForTesting(dt: 0.1) == 0)
+    }
+
+    @Test func scrollWheelWhileHoldingLeftButtonExtendsSelectionLive() throws {
+        let (surface, _) = surfaceAndRecorder()
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        surface.pasteboard = pb
+        surface.resize(pixelSize: CGSize(width: 800, height: 480), scale: 2)
+        let lines = (0..<80).map { String(format: "wheel-row-%02d text\r\n", $0) }.joined()
+        surface.feed(Data(lines.utf8))
+        surface.renderForced()
+
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 40, y: 40),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        surface.mouseDown(with: down)
+        #expect(!surface.hasActiveSelection)
+
+        // Scroll up while left button stays down -> extends selection immediately.
+        let scrollUpCG = try #require(CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .line,
+            wheelCount: 1,
+            wheel1: 8,
+            wheel2: 0,
+            wheel3: 0
+        ))
+        let scrollUp = try #require(NSEvent(cgEvent: scrollUpCG))
+        surface.scrollWheel(with: scrollUp)
+
+        #expect(surface.scrollLinesAboveBottom >= 5)
+        #expect(surface.hasActiveSelection)
+        surface.copy(nil)
+        let selected = pb.string(forType: .string) ?? ""
+        #expect(selected.split(separator: "\n").count >= 5)
+    }
 }
