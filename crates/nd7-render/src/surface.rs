@@ -300,6 +300,7 @@ pub struct Surface {
     origin_instant: Instant,
     left_button_down: bool,
     left_mouse_in_pty: bool,
+    scene_viewport_offset: Option<usize>,
     stats: FrameStats,
     search_query: String,
     search_case_sensitive: bool,
@@ -463,6 +464,7 @@ impl Surface {
             origin_instant: Instant::now(),
             left_button_down: false,
             left_mouse_in_pty: false,
+            scene_viewport_offset: None,
             stats: FrameStats::default(),
             search_query: String::new(),
             search_case_sensitive: false,
@@ -772,6 +774,7 @@ impl Surface {
                         invert_block_cursor: now_covered,
                     },
                 );
+                self.scene_viewport_offset = Some(self.terminal.viewport_row_offset());
                 let highlights = self.visible_search_highlights();
                 self.scene.apply_overlays(
                     &highlights,
@@ -838,6 +841,7 @@ impl Surface {
                     self.padding_px,
                 );
             }
+            self.scene_viewport_offset = Some(self.terminal.viewport_row_offset());
 
             let highlights = self.visible_search_highlights();
             self.scene
@@ -905,6 +909,10 @@ impl Surface {
         if self.focused != focused {
             self.focused = focused;
             self.force_redraw = true;
+        }
+        if !focused {
+            self.left_button_down = false;
+            self.left_mouse_in_pty = false;
         }
         let ev = if focused {
             FocusEvent::Gained
@@ -979,13 +987,16 @@ impl Surface {
         }
 
         // Local selection gesture handling (Left button press / drag / release).
+        if event.action == MouseAction::Motion && self.left_button_down {
+            let _ = self.update_selection_drag(event.pos, event.mods);
+            return true;
+        }
         let Some((pin, logical_xpos)) = self.pixel_to_screen_point(event.pos) else {
             if is_left && event.action == MouseAction::Release {
                 self.left_button_down = false;
             }
             return false;
         };
-        let geom = self.gesture_geometry();
         match event.action {
             MouseAction::Press if is_left => {
                 self.left_button_down = true;
@@ -1012,24 +1023,6 @@ impl Surface {
                 self.force_redraw = true;
                 true
             }
-            MouseAction::Motion if self.left_button_down => {
-                let rect_mode = (event.mods & mod_bits::ALT) != 0;
-                if let Some(s) = self.selection_gesture.drag(
-                    &self.terminal,
-                    GestureDrag {
-                        pin,
-                        xpos: logical_xpos,
-                        ypos: f64::from(event.pos.y),
-                        rectangle: rect_mode,
-                        word_boundary_codepoints: DEFAULT_WORD_BOUNDARIES,
-                        geometry: geom,
-                    },
-                ) {
-                    self.terminal.set_selection(s);
-                    self.force_redraw = true;
-                }
-                true
-            }
             MouseAction::Release if is_left && self.left_button_down => {
                 self.left_button_down = false;
                 self.selection_gesture
@@ -1042,65 +1035,110 @@ impl Surface {
 
     /// Scroll the terminal viewport (positive = down/newer, negative = up/scrollback),
     /// or send mouse wheel / arrow sequences when mouse tracking or alternate scroll is active.
+    ///
+    /// While a local left-button selection gesture is active (`left_button_down`),
+    /// bypasses PTY mouse/arrow forwarding, scrolls primary scrollback, and
+    /// extends the active selection to the cell now under `pos`.
     pub fn handle_scroll(&mut self, delta_lines: i32, mods: u16, pos: MousePosition) -> bool {
         if delta_lines == 0 {
             return false;
         }
-        let mouse_mode = self.terminal.mouse_event_mode();
-        if mouse_mode != MouseEventMode::None {
-            self.mouse_encoder.set_from_terminal(&self.terminal);
-            let btn = if delta_lines < 0 {
-                MouseButton::Four
-            } else {
-                MouseButton::Five
-            };
-            let steps = delta_lines.unsigned_abs().min(10);
-            let mut out = Vec::new();
-            for _ in 0..steps {
-                self.mouse_encoder.encode_into(
-                    &MouseEvent {
-                        action: MouseAction::Press,
-                        button: Some(btn),
-                        mods,
-                        pos,
-                    },
-                    &mut out,
-                );
+        let selecting = self.left_button_down;
+        if !selecting {
+            let mouse_mode = self.terminal.mouse_event_mode();
+            if mouse_mode != MouseEventMode::None {
+                self.mouse_encoder.set_from_terminal(&self.terminal);
+                let btn = if delta_lines < 0 {
+                    MouseButton::Four
+                } else {
+                    MouseButton::Five
+                };
+                let steps = delta_lines.unsigned_abs().min(10);
+                let mut out = Vec::new();
+                for _ in 0..steps {
+                    self.mouse_encoder.encode_into(
+                        &MouseEvent {
+                            action: MouseAction::Press,
+                            button: Some(btn),
+                            mods,
+                            pos,
+                        },
+                        &mut out,
+                    );
+                }
+                if !out.is_empty() {
+                    self.host.write_pty(&out);
+                    return true;
+                }
             }
-            if !out.is_empty() {
+
+            // In alternate screen, map scroll wheel to up/down arrows for pagers (less, man, etc.).
+            if self.terminal.active_screen() == ScreenId::Alternate {
+                let seq: &[u8] = if self.terminal.get_mode(Mode::CursorKeys) {
+                    if delta_lines < 0 {
+                        b"\x1bOA"
+                    } else {
+                        b"\x1bOB"
+                    }
+                } else if delta_lines < 0 {
+                    b"\x1b[A"
+                } else {
+                    b"\x1b[B"
+                };
+                let steps = delta_lines.unsigned_abs().min(10);
+                let mut out = Vec::with_capacity(seq.len() * steps as usize);
+                for _ in 0..steps {
+                    out.extend_from_slice(seq);
+                }
                 self.host.write_pty(&out);
                 return true;
             }
+        } else if self.terminal.active_screen() == ScreenId::Alternate {
+            // Alternate screen has no scrollback; never leak arrows or mouse
+            // wheel sequences into a TUI while a local selection drag is active.
+            return false;
         }
 
-        // In alternate screen, map scroll wheel to up/down arrows for pagers (less, man, etc.).
-        if self.terminal.active_screen() == ScreenId::Alternate {
-            let seq: &[u8] = if self.terminal.get_mode(Mode::CursorKeys) {
-                if delta_lines < 0 {
-                    b"\x1bOA"
-                } else {
-                    b"\x1bOB"
-                }
-            } else if delta_lines < 0 {
-                b"\x1b[A"
-            } else {
-                b"\x1b[B"
-            };
-            let steps = delta_lines.unsigned_abs().min(10);
-            let mut out = Vec::with_capacity(seq.len() * steps as usize);
-            for _ in 0..steps {
-                out.extend_from_slice(seq);
-            }
-            self.host.write_pty(&out);
-            return true;
-        }
-
+        let prev_offset = self.terminal.viewport_row_offset();
         self.terminal.scroll_viewport(ScrollViewport::Delta(
             isize::try_from(delta_lines).unwrap_or(0),
         ));
+        let new_offset = self.terminal.viewport_row_offset();
+        if new_offset == prev_offset {
+            return false;
+        }
+        if selecting {
+            let _ = self.update_selection_drag(pos, mods);
+        }
         self.cursor_animator.reset_snap();
         self.force_redraw = true;
         true
+    }
+
+    /// Extend the active local selection gesture to physical pixel position `pos`.
+    fn update_selection_drag(&mut self, pos: MousePosition, mods: u16) -> bool {
+        let Some((pin, logical_xpos)) = self.pixel_to_screen_point(pos) else {
+            return false;
+        };
+        let geom = self.gesture_geometry();
+        let rect_mode = (mods & mod_bits::ALT) != 0;
+        if let Some(s) = self.selection_gesture.drag(
+            &self.terminal,
+            GestureDrag {
+                pin,
+                xpos: logical_xpos,
+                ypos: f64::from(pos.y),
+                rectangle: rect_mode,
+                word_boundary_codepoints: DEFAULT_WORD_BOUNDARIES,
+                geometry: geom,
+            },
+        ) {
+            self.terminal.set_selection(s);
+            self.force_redraw = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Extract currently selected text as UTF-8, or `None` if no selection is active.
@@ -1492,7 +1530,12 @@ impl Surface {
         let ty = (pos.y - self.padding_px.1).max(0.0);
         let vis_col = ((tx / m.width_px) as u16).min(cols - 1);
         let vp_row = ((ty / m.height_px) as u16).min(rows - 1);
-        let (raw_col, is_rtl) = self.scene.visual_to_logical_dir(vp_row, vis_col);
+        let vp_offset = self.terminal.viewport_row_offset();
+        let (raw_col, is_rtl) = if self.scene_viewport_offset == Some(vp_offset) {
+            self.scene.visual_to_logical_dir(vp_row, vis_col)
+        } else {
+            (vis_col, false)
+        };
         let col = raw_col.min(cols - 1);
         // Inside an RTL run (or any bidi-reordered cell), translate the pointer X
         // into the logical cell's pixel coordinate (mirroring the intra-cell offset
@@ -1504,7 +1547,7 @@ impl Surface {
             let mapped_intra = if is_rtl { m.width_px - intra } else { intra };
             f64::from(self.padding_px.0 + f32::from(col) * m.width_px + mapped_intra)
         };
-        let sy = self.terminal.viewport_row_offset() + usize::from(vp_row);
+        let sy = vp_offset + usize::from(vp_row);
         Some((
             ScreenPoint::new(sy.min(self.terminal.total_rows() - 1), col),
             logical_xpos,
@@ -2250,5 +2293,258 @@ mod tests {
         assert_eq!(st_cjk.total, 1);
         assert_eq!(surface.search_matches[0].start_col, 0);
         assert_eq!(surface.search_matches[0].end_col, 5);
+    }
+
+    #[test]
+    fn scroll_while_selecting_extends_selection_and_preserves_word_line_and_rect_modes() {
+        let mut surface = Surface::new_headless(
+            SurfaceConfig {
+                width_px: 480,
+                height_px: 180,
+                scale_factor: 1.0,
+                ..SurfaceConfig::default()
+            },
+            Box::new(NullHost),
+        );
+        for i in 0..80 {
+            let line = format!("row-{i:02} alpha beta gamma\r\n");
+            surface.feed(line.as_bytes());
+        }
+        assert!(surface.render(true).unwrap());
+
+        let m = surface.metrics;
+        let (pad_x, pad_y) = surface.padding_px;
+        let cell_pos = |vp_row: usize, col: usize| MousePosition {
+            x: pad_x + (col as f32 + 0.5) * m.width_px,
+            y: pad_y + (vp_row as f32 + 0.5) * m.height_px,
+        };
+        let rows = usize::from(surface.terminal.rows());
+        assert!(rows >= 5, "expected at least 5 visible rows, got {rows}");
+
+        // 1. Single-click press at bottom-ish row, then scroll up 12 lines -> extends selection upward.
+        let anchor_pos = cell_pos(rows - 2, 10);
+        let top_edge_pos = MousePosition {
+            x: pad_x + 2.0 * m.width_px,
+            y: 0.0,
+        };
+        assert!(surface.handle_mouse(MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: anchor_pos,
+        }));
+        assert!(surface.handle_scroll(-12, 0, top_edge_pos));
+        let sel_up = surface
+            .selection_text()
+            .expect("scrolling up while left button down should create/extend selection");
+        assert!(
+            sel_up.lines().count() >= 12,
+            "expected selection spanning >= 12 lines, got {:?}",
+            sel_up
+        );
+
+        // Scrolling back down 6 lines shrinks selection live.
+        assert!(surface.handle_scroll(6, 0, top_edge_pos));
+        let sel_shrunk = surface
+            .selection_text()
+            .expect("selection should remain active after scrolling back down");
+        assert!(
+            sel_shrunk.lines().count() < sel_up.lines().count(),
+            "scrolling down should shrink selection ({} vs {})",
+            sel_shrunk.lines().count(),
+            sel_up.lines().count()
+        );
+
+        // Release finishes gesture; scrolling further does not change selection.
+        assert!(surface.handle_mouse(MouseEvent {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: top_edge_pos,
+        }));
+        let after_release = surface.selection_text();
+        assert!(surface.handle_scroll(-5, 0, top_edge_pos));
+        assert_eq!(surface.selection_text(), after_release);
+
+        // 2. Double-click (word granularity) + scroll preserves whole words.
+        surface.scroll_to_bottom();
+        let word_pos = cell_pos(rows - 2, 8); // inside "alpha"
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: word_pos,
+        });
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: word_pos,
+        });
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: word_pos,
+        });
+        assert_eq!(surface.selection_text().as_deref(), Some("alpha"));
+        assert!(surface.handle_scroll(-4, 0, word_pos));
+        let word_scrolled = surface
+            .selection_text()
+            .expect("double-click + scroll should extend word selection");
+        assert!(
+            word_scrolled.starts_with("alpha") && word_scrolled.ends_with("alpha"),
+            "word boundaries should be preserved across scroll, got {word_scrolled:?}"
+        );
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos: word_pos,
+        });
+
+        // 3. Alt/Option + scroll extends rectangular selection (each row keeps fixed column slice).
+        surface.scroll_to_bottom();
+        let rect_start = cell_pos(rows - 2, 0);
+        let rect_end = cell_pos(rows - 2, 5);
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: mod_bits::ALT,
+            pos: rect_start,
+        });
+        assert!(surface.handle_scroll(-3, mod_bits::ALT, rect_end));
+        let rect_text = surface
+            .selection_text()
+            .expect("Alt+scroll should create rectangular selection");
+        let rect_lines: Vec<&str> = rect_text.lines().collect();
+        assert_eq!(rect_lines.len(), 4, "got rect lines: {rect_lines:?}");
+        for line in &rect_lines {
+            assert!(
+                line.starts_with("row-") && line.len() <= 6,
+                "each rectangular line should only span cols 0..=5, got {line:?}"
+            );
+        }
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            mods: mod_bits::ALT,
+            pos: rect_end,
+        });
+
+        // 4. Scrolling past the bottom limit when already at bottom returns false (no-op).
+        surface.scroll_to_bottom();
+        assert!(!surface.handle_scroll(5, 0, rect_end));
+    }
+
+    #[test]
+    fn shift_selection_scroll_bypasses_pty_mouse_reporting_and_alt_screen_arrows() {
+        let pty = Arc::new(Mutex::new(Vec::new()));
+        let host = RecordedHost {
+            pty: Arc::clone(&pty),
+            ..RecordedHost::default()
+        };
+        let mut surface = Surface::new_headless(
+            SurfaceConfig {
+                width_px: 480,
+                height_px: 180,
+                scale_factor: 1.0,
+                ..SurfaceConfig::default()
+            },
+            Box::new(host),
+        );
+        for i in 0..60 {
+            surface.feed(format!("log-line-{i:02}\r\n").as_bytes());
+        }
+        // Enable mouse tracking + SGR encoding on primary screen.
+        surface.feed(b"\x1b[?1002h\x1b[?1006h");
+        assert!(surface.render(true).unwrap());
+        pty.lock().unwrap().clear();
+
+        let m = surface.metrics;
+        let pos = MousePosition {
+            x: surface.padding_px.0 + 4.5 * m.width_px,
+            y: surface.padding_px.1 + 3.5 * m.height_px,
+        };
+
+        // 1. Shift+Press starts local selection; scrolling even after releasing Shift
+        //    scrolls local scrollback and must NOT leak wheel bytes to the PTY.
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: mod_bits::SHIFT,
+            pos,
+        });
+        assert!(surface.handle_scroll(-10, 0, pos));
+        assert!(
+            pty.lock().unwrap().is_empty(),
+            "scrolling during local Shift-drag selection must not emit PTY wheel bytes"
+        );
+        assert_eq!(surface.scroll_lines_above_bottom(), 10);
+        assert!(surface.selection_text().is_some());
+
+        // 2. Focus loss clears left_button_down so subsequent scroll resumes PTY routing.
+        surface.handle_focus(false);
+        assert!(!surface.left_button_down);
+        assert!(surface.handle_scroll(-2, 0, pos));
+        assert!(
+            !pty.lock().unwrap().is_empty(),
+            "after focus loss clears drag, wheel should route to PTY mouse mode again"
+        );
+
+        // 3. Alternate screen + local Shift-drag: scroll returns false and emits no arrows.
+        surface.feed(b"\x1b[?1002l\x1b[?1049hAlt screen content\r\n");
+        pty.lock().unwrap().clear();
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: mod_bits::SHIFT,
+            pos,
+        });
+        assert!(!surface.handle_scroll(-3, 0, pos));
+        assert!(
+            pty.lock().unwrap().is_empty(),
+            "alternate screen scroll during local drag must not inject arrow keys"
+        );
+        surface.handle_mouse(MouseEvent {
+            action: MouseAction::Release,
+            button: Some(MouseButton::Left),
+            mods: 0,
+            pos,
+        });
+    }
+
+    #[test]
+    fn stale_rtl_row_bidi_map_is_not_applied_after_scroll_before_rerender() {
+        let mut surface = Surface::new_headless(
+            SurfaceConfig {
+                width_px: 480,
+                height_px: 120,
+                scale_factor: 1.0,
+                ..SurfaceConfig::default()
+            },
+            Box::new(NullHost),
+        );
+        // Earlier scrollback rows are plain LTR; the bottom viewport row 0 is RTL.
+        for i in 0..30 {
+            surface.feed(format!("LTR-{i:02}-abcdefgh\r\n").as_bytes());
+        }
+        surface.feed("\x1b[1;1H\u{627}\u{62F}\u{631}".as_bytes());
+        assert!(surface.render(true).unwrap());
+
+        let m = surface.metrics;
+        let row0_col0 = MousePosition {
+            x: surface.padding_px.0 + 0.5 * m.width_px,
+            y: surface.padding_px.1 + 0.5 * m.height_px,
+        };
+        // Scroll up into LTR scrollback WITHOUT calling render() yet.
+        assert!(surface.handle_scroll(-10, 0, row0_col0));
+        let (pin, _) = surface
+            .pixel_to_screen_point(row0_col0)
+            .expect("should map pixel to screen point");
+        assert_eq!(
+            pin.x, 0,
+            "newly scrolled-in LTR row col 0 must map to logical col 0, not stale RTL col 2"
+        );
     }
 }
