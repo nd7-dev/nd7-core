@@ -560,7 +560,6 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 },
                 openSettings: { [weak self] in self?.openSettingsAction(nil) },
                 openSandboxSettings: { [weak self] in self?.openSettings(section: .sandbox) },
-                openRemoteHostsSettings: { [weak self] in self?.openSettings(section: .remoteHosts) },
                 connectRemoteHost: { [weak self] host in
                     self?.connectRemoteHost(host)
                 },
@@ -1746,7 +1745,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 title: "Connect Remote Host…",
                 category: .windows,
                 symbol: "network",
-                keywords: "ssh remote host roam quic connect server machine"
+                keywords: "ssh remote host roam quic connect server machine add"
             ),
             QuickActionItem(
                 id: "remote.probe_all",
@@ -1755,6 +1754,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 symbol: "bolt.horizontal.circle",
                 keywords: "remote host probe migrate quic rtt roam network wifi"
             ),
+        ] + Self.buildRemoteHostQuickActions(
+            hosts: backend.remoteHosts,
+            localDaemonVersion: backend.localDaemonVersion
+        ) + [
             QuickActionItem(
                 id: "windows.switcher",
                 title: "Command Palette (Go to Window)…",
@@ -2567,6 +2570,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             presentConnectRemoteHostSheet()
         case "remote.probe_all":
             probeAllRemoteHosts()
+        case let id where id.hasPrefix("remote.connect_host:"):
+            connectRemoteHost(String(id.dropFirst("remote.connect_host:".count)))
+        case let id where id.hasPrefix("remote.disconnect_host:"):
+            disconnectRemoteHost(String(id.dropFirst("remote.disconnect_host:".count)))
+        case let id where id.hasPrefix("remote.upgrade_host:"):
+            upgradeRemoteHost(String(id.dropFirst("remote.upgrade_host:".count)))
 
         case "terminal.find": openFindAction(nil)
         case "terminal.insert_path": insertPathAction(nil)
@@ -4059,6 +4068,65 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 )
             }
         }
+    }
+
+    /// Builds per-host remote actions for `⌘P >` so disconnected hosts can be
+    /// connected directly from the Command Palette without cluttering the sidebar.
+    nonisolated static func buildRemoteHostQuickActions(
+        hosts: [RemoteHostInfo],
+        localDaemonVersion: String?
+    ) -> [QuickActionItem] {
+        let sorted = hosts.sorted { lhs, rhs in
+            if lhs.adHoc != rhs.adHoc { return !lhs.adHoc }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+        var items: [QuickActionItem] = []
+        for host in sorted {
+            let tagKeywords = host.tags.joined(separator: " ")
+            let baseKeywords = "remote ssh host roam @\(host.name) \(host.name) \(host.sshTarget) \(tagKeywords)"
+            if host.isProminentInSidebar {
+                if host.isOutdated(comparedTo: localDaemonVersion), let target = localDaemonVersion {
+                    let fromVer = host.serverVersion.map { "v\($0) → " } ?? ""
+                    items.append(
+                        QuickActionItem(
+                            id: "remote.upgrade_host:\(host.name)",
+                            title: "Update aimd on \(host.name)",
+                            subtitle: "\(fromVer)v\(target) · \(host.sshTarget)",
+                            category: .windows,
+                            symbol: "arrow.down.circle",
+                            badge: "Update",
+                            keywords: "update upgrade aimd \(baseKeywords)"
+                        )
+                    )
+                }
+                items.append(
+                    QuickActionItem(
+                        id: "remote.disconnect_host:\(host.name)",
+                        title: "Disconnect \(host.name)",
+                        subtitle: host.sshTarget,
+                        category: .windows,
+                        symbol: "wifi.slash",
+                        keywords: "disconnect offline \(baseKeywords)"
+                    )
+                )
+            } else {
+                let tagSuffix = host.tags.isEmpty
+                    ? ""
+                    : " · " + host.tags.map { "#\($0)" }.joined(separator: " ")
+                items.append(
+                    QuickActionItem(
+                        id: "remote.connect_host:\(host.name)",
+                        title: "Connect to \(host.name)",
+                        subtitle: "\(host.sshTarget)\(tagSuffix)",
+                        category: .windows,
+                        symbol: host.hostSymbolName,
+                        badge: host.state == .authFailed ? "Retry" : "Connect",
+                        keywords: "connect open \(baseKeywords)"
+                    )
+                )
+            }
+        }
+        return items
     }
 
     private func probeRemoteHost(_ hostName: String) {

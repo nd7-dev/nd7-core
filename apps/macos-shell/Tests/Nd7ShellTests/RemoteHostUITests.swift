@@ -104,6 +104,29 @@ struct RemoteHostUITests {
         let offlineHost = decoded.hosts[1].toModel()
         #expect(offlineHost.state == .disconnected)
         #expect(!offlineHost.isProminentInSidebar)
+
+        // Saved / autoconnect hosts also stay out of the sidebar while disconnected.
+        let savedOffline = RemoteHostInfo(
+            name: "khufu",
+            sshTarget: "khufu",
+            state: .disconnected,
+            autoconnect: true,
+            adHoc: false
+        )
+        let reconnecting = RemoteHostInfo(
+            name: "jupiter",
+            sshTarget: "jupiter",
+            state: .reconnecting
+        )
+        let authFailed = RemoteHostInfo(
+            name: "manf",
+            sshTarget: "manf",
+            state: .authFailed,
+            adHoc: false
+        )
+        #expect(!savedOffline.isProminentInSidebar)
+        #expect(reconnecting.isProminentInSidebar)
+        #expect(!authFailed.isProminentInSidebar)
     }
 
     @Test func rpcRequestOmitsHostForLocalAndIncludesHostForRemote() throws {
@@ -560,14 +583,47 @@ struct RemoteHostUITests {
         #expect(try String(contentsOf: hostsURL, encoding: .utf8).contains("[hosts.keep]"))
     }
 
-    @Test func sidebarRemoteHostsDisclosureRemainsReachableWhenAllDiscoveredHostsHidden() {
-        #expect(SidebarView.remoteHostsDisclosureTitle(availableCount: 0, hiddenCount: 0) == nil)
-        #expect(SidebarView.remoteHostsDisclosureTitle(availableCount: 1, hiddenCount: 0) == "1 Remote Host")
-        #expect(SidebarView.remoteHostsDisclosureTitle(availableCount: 3, hiddenCount: 1) == "3 Remote Hosts")
-        #expect(SidebarView.remoteHostsDisclosureTitle(availableCount: 0, hiddenCount: 2) == "Remote Hosts")
+    @Test func commandPaletteBuildsDirectPerHostConnectDisconnectAndUpgradeActions() {
+        let jupiter = RemoteHostInfo(
+            name: "Jupiter",
+            sshTarget: "jupiter",
+            state: .connected,
+            transport: .quic,
+            serverVersion: "0.1.0-canary.18",
+            os: "macos",
+            arch: "aarch64",
+            adHoc: false
+        )
+        let khufu = RemoteHostInfo(
+            name: "Khufu",
+            sshTarget: "khufu",
+            state: .disconnected,
+            adHoc: false,
+            tags: ["linux"]
+        )
+        let manf = RemoteHostInfo(
+            name: "Manf",
+            sshTarget: "manf",
+            state: .authFailed,
+            adHoc: true
+        )
 
-        #expect(SidebarView.hiddenHostsButtonLabel(count: 1) == "1 Hidden Host…")
-        #expect(SidebarView.hiddenHostsButtonLabel(count: 4) == "4 Hidden Hosts…")
+        let actions = MainWindowController.buildRemoteHostQuickActions(
+            hosts: [manf, khufu, jupiter],
+            localDaemonVersion: "0.1.0-canary.19"
+        )
+        #expect(actions.map(\.id) == [
+            "remote.upgrade_host:Jupiter",
+            "remote.disconnect_host:Jupiter",
+            "remote.connect_host:Khufu",
+            "remote.connect_host:Manf",
+        ])
+        #expect(actions[0].title == "Update aimd on Jupiter")
+        #expect(actions[0].badge == "Update")
+        #expect(actions[2].title == "Connect to Khufu")
+        #expect(actions[2].badge == "Connect")
+        #expect(actions[3].title == "Connect to Manf")
+        #expect(actions[3].badge == "Retry")
     }
 
     @Test func remoteHostOutdatedDetectionAndUpgradeWireDecoding() throws {

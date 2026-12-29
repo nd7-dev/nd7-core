@@ -161,10 +161,16 @@ public struct RemoteHostInfo: Identifiable, Hashable, Sendable {
         return os == "macos" || os == "darwin"
     }
 
-    /// True when this host should appear at top level in the sidebar (connected,
-    /// connecting/reconnecting, autoconnect, or holding cached sessions).
+    /// True when this host is actively connected (or connecting/reconnecting)
+    /// and should appear in the sidebar. Disconnected hosts stay out of the
+    /// sidebar and are connected via `⌘P >` or Settings → Remote Hosts.
     public var isProminentInSidebar: Bool {
-        state != .disconnected || sessionCount > 0 || autoconnect || !adHoc
+        switch state {
+        case .connected, .connecting, .reconnecting:
+            return true
+        case .disconnected, .authFailed, .unknown:
+            return false
+        }
     }
 
     /// Short human-readable transport description for menus and tooltips.

@@ -404,7 +404,6 @@ struct SidebarView: View {
     let onFinishEditing: () -> Void
     let openSettings: () -> Void
     let openSandboxSettings: () -> Void
-    let openRemoteHostsSettings: () -> Void
     let connectRemoteHost: (String) -> Void
     let disconnectRemoteHost: (String) -> Void
     let probeRemoteHost: (String) -> Void
@@ -418,7 +417,6 @@ struct SidebarView: View {
     @State private var dragController = SidebarLiveDragController()
     @GestureState private var isDragGestureActive = false
     @State private var idleSectionExpanded = false
-    @State private var availableHostsExpanded = false
     @State private var localHostHovered = false
 
     private var motionMultiplier: Double {
@@ -480,19 +478,23 @@ struct SidebarView: View {
         localSessions + backend.sessions.filter(\.isRemote)
     }
 
-    /// Remote hosts shown as top-level collapsible groups below `This Mac`.
+    /// Active remote hosts (`connected`, `connecting`, `reconnecting`) shown as
+    /// top-level collapsible groups below `This Mac`. Disconnected hosts stay out
+    /// of the sidebar and are connected via `⌘P >` or Settings → Remote Hosts.
     private var prominentRemoteHosts: [RemoteHostInfo] {
         var result: [RemoteHostInfo] = []
         var seen = Set<String>()
-        for host in backend.remoteHosts {
-            let hasSessions = !(remoteSessionsByHost[host.name]?.isEmpty ?? true)
-            if host.isProminentInSidebar || hasSessions {
-                result.append(host)
-                seen.insert(host.name)
-            }
+        let knownByName = Dictionary(uniqueKeysWithValues: backend.remoteHosts.map { ($0.name, $0) })
+        for host in backend.remoteHosts where host.isProminentInSidebar {
+            result.append(host)
+            seen.insert(host.name)
         }
-        // Keep any remote sessions visible even before `host.list` catches up.
+        // Keep active remote sessions visible even before `host.list` catches up,
+        // unless `host.list` already reports that host as disconnected/offline.
         for hostName in remoteSessionsByHost.keys.sorted() where !hostName.isEmpty && !seen.contains(hostName) {
+            if let known = knownByName[hostName], !known.isProminentInSidebar {
+                continue
+            }
             result.append(
                 RemoteHostInfo(
                     name: hostName,
@@ -503,13 +505,6 @@ struct SidebarView: View {
             seen.insert(hostName)
         }
         return result
-    }
-
-    /// Disconnected `~/.ssh/config` hosts tucked quietly under a collapsed
-    /// disclosure at the bottom of the sidebar until needed.
-    private var availableRemoteHosts: [RemoteHostInfo] {
-        let prominentNames = Set(prominentRemoteHosts.map(\.name))
-        return backend.remoteHosts.filter { !prominentNames.contains($0.name) }
     }
 
     private var structureKey: [StructureEntry] {
@@ -562,20 +557,6 @@ struct SidebarView: View {
         persistedLocalFolded: Bool
     ) -> Bool {
         hasAnyRemoteHosts && activeFilter.isEmpty && persistedLocalFolded
-    }
-
-    nonisolated static func remoteHostsDisclosureTitle(availableCount: Int, hiddenCount: Int) -> String? {
-        if availableCount > 0 {
-            return availableCount == 1 ? "1 Remote Host" : "\(availableCount) Remote Hosts"
-        }
-        if hiddenCount > 0 {
-            return "Remote Hosts"
-        }
-        return nil
-    }
-
-    nonisolated static func hiddenHostsButtonLabel(count: Int) -> String {
-        count == 1 ? "1 Hidden Host…" : "\(count) Hidden Hosts…"
     }
 
     @MainActor
@@ -794,7 +775,7 @@ struct SidebarView: View {
             // wrapped in a named coordinate space for 120 fps Liquid Glass
             // direct-manipulation drag-and-drop with live spring reflow.
             let filteredLocalSessions = Self.filterSessions(localSessions, query: activeFilter)
-            let hasAnyRemoteHosts = !prominentRemoteHosts.isEmpty || !availableRemoteHosts.isEmpty
+            let hasAnyRemoteHosts = !prominentRemoteHosts.isEmpty
             let localFolded = Self.isLocalHostFolded(
                 hasAnyRemoteHosts: hasAnyRemoteHosts,
                 activeFilter: activeFilter,
@@ -816,11 +797,6 @@ struct SidebarView: View {
                         extraHostTokens: host.sshTarget
                     ).isEmpty
                     return hostMatches || sessionsMatch
-                }
-            let visibleAvailableHosts: [RemoteHostInfo] = activeFilter.isEmpty
-                ? availableRemoteHosts
-                : availableRemoteHosts.filter { host in
-                    fuzzyScore(query: activeFilter, candidate: "@\(host.name) \(host.name) \(host.sshTarget)") != nil
                 }
             ZStack(alignment: .topLeading) {
                 ScrollView(.vertical, showsIndicators: false) {
@@ -1286,85 +1262,6 @@ struct SidebarView: View {
                                         .frame(width: 1.5)
                                         .padding(.leading, 3)
                                         .padding(.vertical, 3)
-                                }
-                            }
-                        }
-
-                        // Quiet collapsed disclosure for discovered disconnected SSH hosts
-                        // (kept reachable when all discovered hosts were hidden so users can restore them).
-                        let hiddenHostCount = activeFilter.isEmpty ? backend.hiddenSSHHosts.count : 0
-                        if let disclosureTitle = Self.remoteHostsDisclosureTitle(
-                            availableCount: visibleAvailableHosts.count,
-                            hiddenCount: hiddenHostCount
-                        ) {
-                            let showAvailable = availableHostsExpanded || !activeFilter.isEmpty
-                            Button {
-                                if let foldAnimation {
-                                    withAnimation(foldAnimation) {
-                                        availableHostsExpanded.toggle()
-                                    }
-                                } else {
-                                    availableHostsExpanded.toggle()
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .rotationEffect(.degrees(showAvailable ? 90 : 0))
-                                    Text(disclosureTitle)
-                                        .font(.system(size: 11, weight: .medium))
-                                    Spacer(minLength: 0)
-                                }
-                                .foregroundStyle(theme.foregroundColor.opacity(0.42))
-                                .padding(.horizontal, 10)
-                                .padding(.top, 10)
-                                .padding(.bottom, 3)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            if showAvailable {
-                                ForEach(visibleAvailableHosts) { host in
-                                    AvailableRemoteHostRow(
-                                        host: host,
-                                        theme: theme,
-                                        onConnect: { connectRemoteHost(host.name) },
-                                        onEdit: { editRemoteHost(host) },
-                                        onRemove: { removeRemoteHost(host.name) }
-                                    )
-                                }
-
-                                Button(action: presentConnectHostSheet) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "plus.circle")
-                                            .font(.system(size: 11))
-                                        Text("Add Remote Host…")
-                                            .font(.system(size: 11.5))
-                                        Spacer(minLength: 0)
-                                    }
-                                    .foregroundStyle(theme.foregroundColor.opacity(0.46))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 5)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                if hiddenHostCount > 0 {
-                                    Button(action: openRemoteHostsSettings) {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "eye.slash")
-                                                .font(.system(size: 10.5))
-                                            Text(Self.hiddenHostsButtonLabel(count: hiddenHostCount))
-                                                .font(.system(size: 11.5))
-                                            Spacer(minLength: 0)
-                                        }
-                                        .foregroundStyle(theme.foregroundColor.opacity(0.42))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 4.5)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Manage hidden ~/.ssh/config hosts in Settings")
                                 }
                             }
                         }
@@ -2619,88 +2516,6 @@ private struct RemoteHostEmptyRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-    }
-}
-
-private struct AvailableRemoteHostRow: View {
-    let host: RemoteHostInfo
-    let theme: AppTheme
-    let onConnect: () -> Void
-    let onEdit: () -> Void
-    let onRemove: () -> Void
-
-    @State private var hovered = false
-
-    private var destructiveLabel: String {
-        host.adHoc ? "Hide from Sidebar" : "Remove Host"
-    }
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Button(action: onConnect) {
-                HStack(spacing: 8) {
-                    Image(systemName: host.hostSymbolName)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(theme.foregroundColor.opacity(0.42))
-                        .frame(width: 16, height: 16)
-                    Text(host.name)
-                        .font(.system(size: 12))
-                        .foregroundStyle(theme.foregroundColor.opacity(hovered ? 0.86 : 0.58))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            HStack(spacing: 2) {
-                Button(action: onEdit) {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(theme.foregroundColor.opacity(0.65))
-                        .frame(width: 18, height: 18)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Edit Host…")
-
-                Menu {
-                    hostMenuItems
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(theme.foregroundColor.opacity(0.65))
-                        .frame(width: 18, height: 18)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-            }
-            .frame(minHeight: 18, maxHeight: 18, alignment: .trailing)
-            .opacity(hovered ? 1 : 0)
-            .allowsHitTesting(hovered)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4.5)
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(hovered ? theme.foregroundColor.opacity(0.05) : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onHover { hovered = $0 }
-        .contextMenu {
-            hostMenuItems
-        }
-        .help("Connect to \(host.name) (\(host.sshTarget)) via Aim Roam")
-    }
-
-    @ViewBuilder
-    private var hostMenuItems: some View {
-        Button("Connect") { onConnect() }
-        Button("Edit Host…") { onEdit() }
-        Divider()
-        Button(destructiveLabel, role: .destructive) { onRemove() }
     }
 }
 
