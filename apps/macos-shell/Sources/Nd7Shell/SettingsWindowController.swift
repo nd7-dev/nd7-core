@@ -2345,6 +2345,9 @@ struct RemoteHostsSettingsPane: View {
     @State private var editDrafts: [String: RemoteHostFormDraft] = [:]
     @State private var editErrors: [String: String] = [:]
     @State private var savingHostNames: Set<String> = []
+    @State private var upgradingHostNames: Set<String> = []
+    @State private var upgradeMessages: [String: String] = [:]
+    @State private var upgradeErrors: [String: String] = [:]
     @State private var fileActionError: String?
 
     var body: some View {
@@ -2543,6 +2546,8 @@ struct RemoteHostsSettingsPane: View {
     private func hostRow(host: RemoteHostInfo, backend: any Nd7Backend) -> some View {
         let isExpanded = expandedHostNames.contains(host.name)
         let isSaving = savingHostNames.contains(host.name)
+        let isUpgrading = upgradingHostNames.contains(host.name)
+        let isOutdated = host.isOutdated(comparedTo: backend.localDaemonVersion)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
@@ -2596,6 +2601,20 @@ struct RemoteHostsSettingsPane: View {
                                 tint: .orange
                             )
                         }
+
+                        if isOutdated, let remoteVer = host.serverVersion {
+                            SettingsHostBadge(
+                                text: "v\(remoteVer) · Update",
+                                tint: .orange,
+                                monospaced: true
+                            )
+                        } else if let remoteVer = host.serverVersion {
+                            SettingsHostBadge(
+                                text: "v\(remoteVer)",
+                                tint: .secondary,
+                                monospaced: true
+                            )
+                        }
                     }
 
                     HStack(spacing: 6) {
@@ -2617,6 +2636,29 @@ struct RemoteHostsSettingsPane: View {
                 Spacer(minLength: 8)
 
                 HStack(spacing: 6) {
+                    if isUpgrading {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Updating…")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if isOutdated {
+                        Button("Update aimd") {
+                            triggerUpgrade(for: host.name, backend: backend)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isSaving)
+                    } else if host.state == .disconnected || host.state == .authFailed {
+                        Button("Install / Update") {
+                            triggerUpgrade(for: host.name, backend: backend)
+                        }
+                        .controlSize(.small)
+                        .disabled(isSaving)
+                    }
+
                     switch host.state {
                     case .connected:
                         Button("Disconnect") {
@@ -2660,8 +2702,36 @@ struct RemoteHostsSettingsPane: View {
                 }
             }
 
+            if let msg = upgradeMessages[host.name] {
+                Text(msg)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            if let err = upgradeErrors[host.name] {
+                RemoteHostInlineErrorView(message: err)
+            }
+
             if isExpanded {
                 inlineEditPanel(for: host, backend: backend, isSaving: isSaving)
+            }
+        }
+    }
+
+    private func triggerUpgrade(for hostName: String, backend: any Nd7Backend) {
+        guard !upgradingHostNames.contains(hostName) else { return }
+        upgradingHostNames.insert(hostName)
+        upgradeErrors.removeValue(forKey: hostName)
+        upgradeMessages[hostName] = "Downloading, verifying SHA-256, and deploying aimd over SSH…"
+        backend.upgradeRemoteHost(hostName, version: nil) { result in
+            upgradingHostNames.remove(hostName)
+            switch result {
+            case let .success(res):
+                let tail = res.reconnected ? " and reconnected" : ""
+                upgradeMessages[hostName] = "Installed aimd v\(res.installedVersion) (\(res.os)/\(res.arch))\(tail)."
+            case let .failure(error):
+                upgradeMessages.removeValue(forKey: hostName)
+                upgradeErrors[hostName] = error.localizedDescription
             }
         }
     }

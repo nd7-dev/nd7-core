@@ -266,6 +266,7 @@ public final class PaneHeaderView: NSView {
     public var onProbeRemoteHost: ((String) -> Void)?
     public var onDisconnectRemoteHost: ((String) -> Void)?
     public var onConnectRemoteHost: ((String) -> Void)?
+    public var onUpgradeRemoteHost: ((String) -> Void)?
     public var onDragBegin: (() -> Void)?
     public var onDragMove: ((NSPoint) -> Void)?
     public var onDragEnd: ((NSPoint) -> Void)?
@@ -980,8 +981,9 @@ public final class PaneHeaderView: NSView {
         let osLabel = host.isMacOS ? "macOS" : (host.os.map { $0.capitalized } ?? "Remote")
         let transportLabel = host.transportDisplayName
         let rttLabel = (currentLinkStatus?.rttMs ?? host.rttMs).map { "\($0)ms" } ?? "—"
+        let verSuffix = host.serverVersion.map { " · v\($0)" } ?? ""
         let statusDetail = NSMenuItem(
-            title: "\(osLabel) · \(transportLabel) · RTT \(rttLabel)",
+            title: "\(osLabel) · \(transportLabel) · RTT \(rttLabel)\(verSuffix)",
             action: nil,
             keyEquivalent: ""
         )
@@ -1015,6 +1017,14 @@ public final class PaneHeaderView: NSView {
             menu.addItem(disconnectItem)
         }
 
+        let upgradeItem = NSMenuItem(
+            title: "Update Remote aimd…",
+            action: #selector(upgradeRemoteHostFromMenu),
+            keyEquivalent: ""
+        )
+        upgradeItem.target = self
+        menu.addItem(upgradeItem)
+
         menu.addItem(.separator())
         let copyItem = NSMenuItem(
             title: "Copy SSH Target",
@@ -1043,6 +1053,12 @@ public final class PaneHeaderView: NSView {
     @objc private func disconnectRemoteHostFromMenu() {
         if let name = currentRemoteHost?.name {
             onDisconnectRemoteHost?(name)
+        }
+    }
+
+    @objc private func upgradeRemoteHostFromMenu() {
+        if let name = currentRemoteHost?.name {
+            onUpgradeRemoteHost?(name)
         }
     }
 

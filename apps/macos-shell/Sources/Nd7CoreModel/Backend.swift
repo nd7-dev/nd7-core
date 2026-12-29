@@ -263,10 +263,20 @@ public protocol Nd7Backend: AnyObject {
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
     )
 
+    /// Running local `aimd` daemon version when connected (used to flag outdated remote daemons).
+    var localDaemonVersion: String? { get }
+
     /// Triggers an immediate path probe / Tier-1 QUIC socket migration on `host`.
     func probeRemoteHost(
         _ host: String,
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)?
+    )
+
+    /// Installs or upgrades `aimd` and `aim` on a remote Linux or macOS host over SSH.
+    func upgradeRemoteHost(
+        _ host: String,
+        version: String?,
+        completion: (@MainActor (Result<RemoteHostUpgradeResult, Error>) -> Void)?
     )
 
     /// Persists (or updates) a named remote host entry in `~/.config/aim/hosts.toml`.
@@ -392,9 +402,18 @@ public extension Nd7Backend {
         disconnectRemoteHost(host)
         connectRemoteHost(host, completion: completion)
     }
+    var localDaemonVersion: String? { nil }
+
     func probeRemoteHost(
         _ host: String,
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
+    ) {
+        completion?(.failure(Nd7dWireError.invalidData("remote hosts unavailable on local backend")))
+    }
+    func upgradeRemoteHost(
+        _ host: String,
+        version: String? = nil,
+        completion: (@MainActor (Result<RemoteHostUpgradeResult, Error>) -> Void)? = nil
     ) {
         completion?(.failure(Nd7dWireError.invalidData("remote hosts unavailable on local backend")))
     }

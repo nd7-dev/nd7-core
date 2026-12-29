@@ -569,4 +569,55 @@ struct RemoteHostUITests {
         #expect(SidebarView.hiddenHostsButtonLabel(count: 1) == "1 Hidden Host…")
         #expect(SidebarView.hiddenHostsButtonLabel(count: 4) == "4 Hidden Hosts…")
     }
+
+    @Test func remoteHostOutdatedDetectionAndUpgradeWireDecoding() throws {
+        let older = RemoteHostInfo(
+            name: "gpu-1",
+            sshTarget: "ubuntu@gpu-1",
+            state: .connected,
+            transport: .quic,
+            serverVersion: "0.1.0-canary.18",
+            os: "linux",
+            arch: "x86_64"
+        )
+        let matching = RemoteHostInfo(
+            name: "gpu-2",
+            sshTarget: "ubuntu@gpu-2",
+            state: .connected,
+            transport: .quic,
+            serverVersion: "0.1.0-canary.19",
+            os: "linux",
+            arch: "aarch64"
+        )
+        let unknown = RemoteHostInfo(name: "gpu-3", sshTarget: "gpu-3")
+
+        #expect(older.isOutdated(comparedTo: "0.1.0-canary.19"))
+        #expect(!matching.isOutdated(comparedTo: "0.1.0-canary.19"))
+        #expect(!unknown.isOutdated(comparedTo: "0.1.0-canary.19"))
+        #expect(!older.isOutdated(comparedTo: nil))
+
+        let json = """
+        {
+          "host": "gpu-1",
+          "ssh_target": "ubuntu@gpu-1",
+          "os": "linux",
+          "arch": "x86_64",
+          "previous_version": "0.1.0-canary.18",
+          "installed_version": "0.1.0-canary.19",
+          "install_path": "/home/ubuntu/.local/bin/aimd",
+          "restarted": true,
+          "reconnected": true,
+          "linger_enabled": true
+        }
+        """
+        let decoded = try JSONDecoder().decode(Nd7dHostUpgradeResult.self, from: Data(json.utf8)).toModel()
+        #expect(decoded.host == "gpu-1")
+        #expect(decoded.os == "linux")
+        #expect(decoded.arch == "x86_64")
+        #expect(decoded.previousVersion == "0.1.0-canary.18")
+        #expect(decoded.installedVersion == "0.1.0-canary.19")
+        #expect(decoded.restarted)
+        #expect(decoded.reconnected)
+        #expect(decoded.lingerEnabled == true)
+    }
 }

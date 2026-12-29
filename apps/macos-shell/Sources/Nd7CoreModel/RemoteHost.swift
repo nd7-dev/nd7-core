@@ -202,4 +202,55 @@ public struct RemoteHostInfo: Identifiable, Hashable, Sendable {
     public var supportsSeatbeltSandbox: Bool {
         sandboxBackend == "seatbelt" || (sandboxBackend == nil && os == "macos")
     }
+
+    /// True when the remote host's reported `aimd` version is older than `targetVersion`.
+    public func isOutdated(comparedTo targetVersion: String?) -> Bool {
+        guard let targetVersion, !targetVersion.isEmpty,
+              let remoteVersion = serverVersion, !remoteVersion.isEmpty
+        else {
+            return false
+        }
+        return Nd7dLocator.isVersion(targetVersion, newerThan: remoteVersion)
+    }
+}
+
+/// Typed result of `host.upgrade` RPC (`HostUpgradeResult` in `nd7-proto`).
+public struct RemoteHostUpgradeResult: Equatable, Sendable {
+    public let host: String
+    public let sshTarget: String
+    public let os: String
+    public let arch: String
+    public let previousVersion: String?
+    public let installedVersion: String
+    public let installPath: String
+    public let restarted: Bool
+    public let reconnected: Bool
+    public let lingerEnabled: Bool?
+    public let status: RemoteHostInfo?
+
+    public init(
+        host: String,
+        sshTarget: String,
+        os: String,
+        arch: String,
+        previousVersion: String? = nil,
+        installedVersion: String,
+        installPath: String,
+        restarted: Bool,
+        reconnected: Bool,
+        lingerEnabled: Bool? = nil,
+        status: RemoteHostInfo? = nil
+    ) {
+        self.host = host
+        self.sshTarget = sshTarget
+        self.os = os
+        self.arch = arch
+        self.previousVersion = previousVersion
+        self.installedVersion = installedVersion
+        self.installPath = installPath
+        self.restarted = restarted
+        self.reconnected = reconnected
+        self.lingerEnabled = lingerEnabled
+        self.status = status
+    }
 }

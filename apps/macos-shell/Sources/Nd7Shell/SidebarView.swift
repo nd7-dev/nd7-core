@@ -408,6 +408,7 @@ struct SidebarView: View {
     let connectRemoteHost: (String) -> Void
     let disconnectRemoteHost: (String) -> Void
     let probeRemoteHost: (String) -> Void
+    let upgradeRemoteHost: (String) -> Void
     let editRemoteHost: (RemoteHostInfo) -> Void
     let removeRemoteHost: (String) -> Void
     let newSessionOnHost: (String) -> Void
@@ -1136,6 +1137,7 @@ struct SidebarView: View {
 
                             RemoteHostHeaderRow(
                                 host: host,
+                                localDaemonVersion: backend.localDaemonVersion,
                                 folded: hostFolded,
                                 theme: theme,
                                 onToggleFold: {
@@ -1154,6 +1156,7 @@ struct SidebarView: View {
                                 onConnect: { connectRemoteHost(host.name) },
                                 onDisconnect: { disconnectRemoteHost(host.name) },
                                 onProbe: { probeRemoteHost(host.name) },
+                                onUpgrade: { upgradeRemoteHost(host.name) },
                                 onEdit: { editRemoteHost(host) },
                                 onRemove: { removeRemoteHost(host.name) }
                             )
@@ -2320,6 +2323,7 @@ enum RemoteHostPrimaryAction: Equatable {
 
 private struct RemoteHostHeaderRow: View {
     let host: RemoteHostInfo
+    let localDaemonVersion: String?
     let folded: Bool
     let theme: AppTheme
     let onToggleFold: () -> Void
@@ -2327,10 +2331,15 @@ private struct RemoteHostHeaderRow: View {
     let onConnect: () -> Void
     let onDisconnect: () -> Void
     let onProbe: () -> Void
+    let onUpgrade: () -> Void
     let onEdit: () -> Void
     let onRemove: () -> Void
 
     @State private var hovered = false
+
+    private var isOutdated: Bool {
+        host.isOutdated(comparedTo: localDaemonVersion)
+    }
 
     private var statusDotColor: Color {
         switch host.state {
@@ -2466,6 +2475,11 @@ private struct RemoteHostHeaderRow: View {
                     ? Color.indigo
                     : Color(nsColor: PaneHeaderView.remoteAccentColor)
                 HStack(spacing: 2.5) {
+                    if isOutdated {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Color.orange)
+                    }
                     Image(systemName: host.transportSymbolName)
                         .font(.system(size: 8.5, weight: .semibold))
                     if let rtt = host.rttMs {
@@ -2532,6 +2546,13 @@ private struct RemoteHostHeaderRow: View {
             Button("Disconnect \(host.name)") { onDisconnect() }
         }
         Divider()
+        if isOutdated, let localDaemonVersion {
+            Button("Update aimd to v\(localDaemonVersion)") { onUpgrade() }
+        } else if host.serverVersion == nil {
+            Button("Install / Update aimd…") { onUpgrade() }
+        } else {
+            Button("Update aimd…") { onUpgrade() }
+        }
         Button("Edit Host…") { onEdit() }
         Button("Copy SSH Target (\(host.sshTarget))") {
             NSPasteboard.general.clearContents()

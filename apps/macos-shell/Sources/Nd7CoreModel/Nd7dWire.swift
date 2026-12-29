@@ -1072,6 +1072,80 @@ public struct Nd7dHostRemoveResult: Decodable, Equatable, Sendable {
     public let name: String
 }
 
+/// Wire parameters for `host.upgrade` RPC (`HostUpgradeParams` in `nd7-proto`).
+public struct Nd7dHostUpgradeParams: Encodable, Equatable, Sendable {
+    public let host: String
+    public let version: String?
+    public let archivePath: String?
+    public let noRestart: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case host
+        case version
+        case archivePath = "archive_path"
+        case noRestart = "no_restart"
+    }
+
+    public init(
+        host: String,
+        version: String? = nil,
+        archivePath: String? = nil,
+        noRestart: Bool = false
+    ) {
+        self.host = host
+        let trimmedVersion = version?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.version = (trimmedVersion?.isEmpty == false) ? trimmedVersion : nil
+        let trimmedArchive = archivePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.archivePath = (trimmedArchive?.isEmpty == false) ? trimmedArchive : nil
+        self.noRestart = noRestart
+    }
+}
+
+/// Wire result of `host.upgrade` RPC (`HostUpgradeResult` in `nd7-proto`).
+public struct Nd7dHostUpgradeResult: Decodable, Equatable, Sendable {
+    public let host: String
+    public let sshTarget: String
+    public let os: String
+    public let arch: String
+    public let previousVersion: String?
+    public let installedVersion: String
+    public let installPath: String
+    public let restarted: Bool
+    public let reconnected: Bool
+    public let lingerEnabled: Bool?
+    public let status: Nd7dHostStatusView?
+
+    enum CodingKeys: String, CodingKey {
+        case host
+        case sshTarget = "ssh_target"
+        case os
+        case arch
+        case previousVersion = "previous_version"
+        case installedVersion = "installed_version"
+        case installPath = "install_path"
+        case restarted
+        case reconnected
+        case lingerEnabled = "linger_enabled"
+        case status
+    }
+
+    public func toModel() -> RemoteHostUpgradeResult {
+        RemoteHostUpgradeResult(
+            host: host,
+            sshTarget: sshTarget,
+            os: os,
+            arch: arch,
+            previousVersion: previousVersion,
+            installedVersion: installedVersion,
+            installPath: installPath,
+            restarted: restarted,
+            reconnected: reconnected,
+            lingerEnabled: lingerEnabled,
+            status: status?.toModel()
+        )
+    }
+}
+
 /// Wire parameters for `host.add` RPC (`HostAddParams` in `nd7-proto`).
 public struct Nd7dHostAddParams: Encodable, Equatable, Sendable {
     public let name: String

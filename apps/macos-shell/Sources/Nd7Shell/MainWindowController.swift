@@ -570,6 +570,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 probeRemoteHost: { [weak self] host in
                     self?.probeRemoteHost(host)
                 },
+                upgradeRemoteHost: { [weak self] host in
+                    self?.upgradeRemoteHost(host)
+                },
                 editRemoteHost: { [weak self] host in
                     self?.presentEditRemoteHostSheet(for: host)
                 },
@@ -655,6 +658,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         paneLayout.onConnectRemoteHost = { [weak self] host in
             self?.connectRemoteHost(host)
+        }
+        paneLayout.onUpgradeRemoteHost = { [weak self] host in
+            self?.upgradeRemoteHost(host)
         }
         paneLayout.onResizeSplit = { [weak self] split, ratio in
             guard let self else { return }
@@ -4070,6 +4076,26 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self.showToast(
                     symbol: "exclamationmark.triangle",
                     message: "Probe \(hostName) failed: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    private func upgradeRemoteHost(_ hostName: String) {
+        showToast(symbol: "arrow.down.circle", message: "Updating aimd on \(hostName)…")
+        backend.upgradeRemoteHost(hostName, version: nil) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(upgrade):
+                let tail = upgrade.reconnected ? " (reconnected)" : ""
+                self.showToast(
+                    symbol: "checkmark.circle",
+                    message: "Updated \(upgrade.host) to aimd v\(upgrade.installedVersion)\(tail)"
+                )
+            case let .failure(error):
+                self.showToast(
+                    symbol: "exclamationmark.triangle",
+                    message: "Update \(hostName) failed: \(error.localizedDescription)"
                 )
             }
         }

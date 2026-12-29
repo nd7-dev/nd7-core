@@ -2650,6 +2650,10 @@ public final class Nd7dBackend: Nd7Backend {
         }
     }
 
+    public var localDaemonVersion: String? {
+        serverVersion.version
+    }
+
     public func probeRemoteHost(
         _ host: String,
         completion: (@MainActor (Result<RemoteHostInfo, Error>) -> Void)? = nil
@@ -2669,6 +2673,51 @@ public final class Nd7dBackend: Nd7Backend {
                     MainActor.assumeIsolated {
                         guard let self, !self.disconnected else { return }
                         self.upsertRemoteHost(model)
+                        self.refreshRemoteHosts()
+                        completion?(.success(model))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.refreshRemoteHosts()
+                        completion?(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
+    public func upgradeRemoteHost(
+        _ host: String,
+        version: String? = nil,
+        completion: (@MainActor (Result<RemoteHostUpgradeResult, Error>) -> Void)? = nil
+    ) {
+        guard !disconnected else { return }
+        let sock = socketPath
+        let params = Nd7dHostUpgradeParams(host: host, version: version)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let upgradeClient = try Nd7dControlClient(
+                    socketPath: sock,
+                    ioTimeoutSeconds: 240.0
+                )
+                defer { upgradeClient.close() }
+                let wireResult: Nd7dHostUpgradeResult = try upgradeClient.call(
+                    "host.upgrade",
+                    params: params
+                )
+                let model = wireResult.toModel()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.disconnected else { return }
+                        if let status = model.status {
+                            self.upsertRemoteHost(status)
+                        }
+                        if model.reconnected {
+                            self.ensureRemoteEventStream(for: model.host)
+                            self.refreshAllSessionsAsync(host: model.host)
+                        }
                         self.refreshRemoteHosts()
                         completion?(.success(model))
                     }

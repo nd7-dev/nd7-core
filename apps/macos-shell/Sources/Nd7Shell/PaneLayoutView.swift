@@ -51,6 +51,7 @@ public final class PaneLayoutView: NSView {
     public var onProbeRemoteHost: ((String) -> Void)?
     public var onDisconnectRemoteHost: ((String) -> Void)?
     public var onConnectRemoteHost: ((String) -> Void)?
+    public var onUpgradeRemoteHost: ((String) -> Void)?
     public var onResizeSplit: ((SplitID, Double) -> Void)?
     public var onSwapBlocks: ((BlockID, BlockID) -> Void)?
     public var onResolvePermission: ((RequestID, Bool, PermissionScope?) -> Void)?
@@ -535,6 +536,9 @@ public final class PaneLayoutView: NSView {
         }
         card.header.onConnectRemoteHost = { [weak self] host in
             self?.onConnectRemoteHost?(host)
+        }
+        card.header.onUpgradeRemoteHost = { [weak self] host in
+            self?.onUpgradeRemoteHost?(host)
         }
         card.header.onDragBegin = { [weak self] in self?.beginPaneDrag(block) }
         card.header.onDragMove = { [weak self] pt in self?.updatePaneDrag(block, pointInWindow: pt) }
