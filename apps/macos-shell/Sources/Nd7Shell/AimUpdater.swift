@@ -14,6 +14,16 @@ public struct AimAvailableUpdate: Equatable, Sendable {
         self.build = build
         self.releaseNotesURL = releaseNotesURL
     }
+
+    /// Prefers Sparkle's `<sparkle:fullReleaseNotesLink>` (the browser-facing
+    /// GitHub release page) and falls back to `<sparkle:releaseNotesLink>` for
+    /// older appcast items.
+    public static func preferredReleaseNotesURL(
+        fullReleaseNotesURL: URL?,
+        releaseNotesURL: URL?
+    ) -> URL? {
+        fullReleaseNotesURL ?? releaseNotesURL
+    }
 }
 
 /// Bridges Sparkle 2's Objective-C delegate callbacks (`SPUUpdaterDelegate` and
@@ -28,7 +38,10 @@ private final class SparkleDelegateBridge: NSObject, SPUUpdaterDelegate, SPUStan
         let update = AimAvailableUpdate(
             version: item.displayVersionString,
             build: item.versionString,
-            releaseNotesURL: item.releaseNotesURL
+            releaseNotesURL: AimAvailableUpdate.preferredReleaseNotesURL(
+                fullReleaseNotesURL: item.fullReleaseNotesURL,
+                releaseNotesURL: item.releaseNotesURL
+            )
         )
         Task { @MainActor [weak self] in
             self?.owner?.recordDiscoveredUpdate(update)
@@ -60,7 +73,10 @@ private final class SparkleDelegateBridge: NSObject, SPUUpdaterDelegate, SPUStan
         let discovered = AimAvailableUpdate(
             version: update.displayVersionString,
             build: update.versionString,
-            releaseNotesURL: update.releaseNotesURL
+            releaseNotesURL: AimAvailableUpdate.preferredReleaseNotesURL(
+                fullReleaseNotesURL: update.fullReleaseNotesURL,
+                releaseNotesURL: update.releaseNotesURL
+            )
         )
         Task { @MainActor [weak self] in
             self?.owner?.recordDiscoveredUpdate(discovered)

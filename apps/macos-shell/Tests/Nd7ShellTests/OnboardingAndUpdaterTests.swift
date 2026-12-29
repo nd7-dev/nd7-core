@@ -330,4 +330,15 @@ struct OnboardingAndUpdaterTests {
         #expect(payload.subtitle == "v0.1.0-canary.20")
         #expect(payload.releaseNotesURL == notes)
     }
+
+    @Test("AimAvailableUpdate prefers fullReleaseNotesURL and falls back to releaseNotesURL")
+    func preferredReleaseNotesURLFallback() {
+        let full = URL(string: "https://github.com/nd7-dev/aim/releases/tag/v0.1.0-canary.21")!
+        let legacy = URL(string: "https://nd7.dev/aim/notes/canary-21.html")!
+
+        #expect(AimAvailableUpdate.preferredReleaseNotesURL(fullReleaseNotesURL: full, releaseNotesURL: legacy) == full)
+        #expect(AimAvailableUpdate.preferredReleaseNotesURL(fullReleaseNotesURL: full, releaseNotesURL: nil) == full)
+        #expect(AimAvailableUpdate.preferredReleaseNotesURL(fullReleaseNotesURL: nil, releaseNotesURL: legacy) == legacy)
+        #expect(AimAvailableUpdate.preferredReleaseNotesURL(fullReleaseNotesURL: nil, releaseNotesURL: nil) == nil)
+    }
 }
