@@ -3,6 +3,71 @@ import Foundation
 import Observation
 import Sparkle
 
+/// Metadata for a newer Aim release discovered by Sparkle 2's appcast check.
+public struct AimAvailableUpdate: Equatable, Sendable {
+    public let version: String
+    public let build: String?
+    public let releaseNotesURL: URL?
+
+    public init(version: String, build: String? = nil, releaseNotesURL: URL? = nil) {
+        self.version = version
+        self.build = build
+        self.releaseNotesURL = releaseNotesURL
+    }
+}
+
+/// Bridges Sparkle 2's Objective-C delegate callbacks (`SPUUpdaterDelegate` and
+/// `SPUStandardUserDriverDelegate`) onto `@MainActor` `AimUpdater` without
+/// interrupting active terminal typing during scheduled background checks.
+private final class SparkleDelegateBridge: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate {
+    @MainActor weak var owner: AimUpdater?
+
+    nonisolated var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    nonisolated func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        let update = AimAvailableUpdate(
+            version: item.displayVersionString,
+            build: item.versionString,
+            releaseNotesURL: item.releaseNotesURL
+        )
+        Task { @MainActor [weak self] in
+            self?.owner?.recordDiscoveredUpdate(update)
+        }
+    }
+
+    nonisolated func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
+        Task { @MainActor [weak self] in
+            self?.owner?.clearAvailableUpdate()
+        }
+    }
+
+    nonisolated func standardUserDriverShouldHandleShowingScheduledUpdate(
+        _ update: SUAppcastItem,
+        andInImmediateFocus immediateFocus: Bool
+    ) -> Bool {
+        // Let Aim deliver a gentle macOS notification + in-app Liquid Glass
+        // banner instead of stealing focus with a modal dialog mid-session.
+        // Manual "Check for Updates…" still shows Sparkle's standard sheet.
+        immediateFocus
+    }
+
+    nonisolated func standardUserDriverWillHandleShowingUpdate(
+        _ handleShowingUpdate: Bool,
+        forUpdate update: SUAppcastItem,
+        state: SPUUserUpdateState
+    ) {
+        guard !handleShowingUpdate else { return }
+        let discovered = AimAvailableUpdate(
+            version: update.displayVersionString,
+            build: update.versionString,
+            releaseNotesURL: update.releaseNotesURL
+        )
+        Task { @MainActor [weak self] in
+            self?.owner?.recordDiscoveredUpdate(discovered)
+        }
+    }
+}
+
 /// Coordinates Sparkle 2 automatic updates inside packaged `Aim.app` bundles
 /// while safely staying inert during unpackaged `swift run` / `swift test` runs.
 @Observable
@@ -13,6 +78,14 @@ public final class AimUpdater {
 
     /// Whether the user can trigger a manual update check right now.
     public private(set) var canCheckForUpdates: Bool = false
+
+    /// Most recently discovered newer release from Sparkle's appcast, if any.
+    public private(set) var availableUpdate: AimAvailableUpdate?
+
+    /// Fired once per newly discovered release version so Aim can deliver a
+    /// macOS notification and show its in-app Liquid Glass update banner.
+    @ObservationIgnored
+    public var onUpdateAvailable: ((AimAvailableUpdate) -> Void)?
 
     /// Whether Sparkle checks for updates automatically in the background.
     public var automaticallyChecksForUpdates: Bool {
@@ -53,10 +126,17 @@ public final class AimUpdater {
     /// Display string combining `CFBundleShortVersionString` and `CFBundleVersion`.
     public let currentVersionDisplay: String
 
+    /// Short marketing version string (e.g. `0.1.0-canary.19`).
+    public let currentShortVersion: String
+
     @ObservationIgnored
     private var controller: SPUStandardUpdaterController?
     @ObservationIgnored
+    private var delegateBridge: SparkleDelegateBridge?
+    @ObservationIgnored
     private var canCheckObservation: NSKeyValueObservation?
+    @ObservationIgnored
+    private var notifiedVersions: Set<String> = []
     private var autoCheckRevision: Int = 0
 
     private static let autoCheckFallbackKey = "SUEnableAutomaticChecks"
@@ -106,17 +186,23 @@ public final class AimUpdater {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         self.feedURLString = bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String
+        self.currentShortVersion =
+            bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            ?? "0.1.0-canary.19"
         self.currentVersionDisplay = Self.formatVersion(bundle: bundle)
 
         guard Self.shouldActivateSparkle(bundle: bundle, environment: environment) else {
             return
         }
 
+        let bridge = SparkleDelegateBridge()
         let controller = SPUStandardUpdaterController(
             startingUpdater: true,
-            updaterDelegate: nil,
-            userDriverDelegate: nil
+            updaterDelegate: bridge,
+            userDriverDelegate: bridge
         )
+        bridge.owner = self
+        self.delegateBridge = bridge
         self.controller = controller
         self.isAvailable = true
         self.canCheckForUpdates = controller.updater.canCheckForUpdates
@@ -132,14 +218,31 @@ public final class AimUpdater {
         }
     }
 
-    /// Triggers a user-initiated Sparkle update check (or opens the GitHub
-    /// Releases page if running an unpackaged development build).
+    /// Records an available release discovered from Sparkle's appcast and
+    /// notifies listeners once per distinct version.
+    public func recordDiscoveredUpdate(_ update: AimAvailableUpdate) {
+        availableUpdate = update
+        if notifiedVersions.insert(update.version).inserted {
+            onUpdateAvailable?(update)
+        }
+    }
+
+    /// Clears any available-update indicator (called when Sparkle reports up-to-date).
+    public func clearAvailableUpdate() {
+        availableUpdate = nil
+    }
+
+    /// Triggers a user-initiated Sparkle update check / opens the Sparkle
+    /// install sheet for an already-discovered release (or opens GitHub
+    /// Releases in unpackaged dev builds).
     public func checkForUpdates() {
         if let controller {
             controller.checkForUpdates(nil)
             return
         }
-        if let url = URL(string: "https://github.com/nd7-dev/aim/releases") {
+        if let url = availableUpdate?.releaseNotesURL
+            ?? URL(string: "https://github.com/nd7-dev/aim/releases")
+        {
             NSWorkspace.shared.open(url)
         }
     }

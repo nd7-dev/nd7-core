@@ -264,4 +264,70 @@ struct OnboardingAndUpdaterTests {
         #expect(result.exitCode == 0)
         #expect(result.output.count == 131_072)
     }
+
+    @Test("AimUpdater records discovered updates once per version and clears when up to date")
+    func aimUpdaterDeduplicatesDiscoveredUpdates() {
+        let updater = AimUpdater(bundle: .main, environment: ["AIM_DISABLE_UPDATES": "1"])
+        var notified: [AimAvailableUpdate] = []
+        updater.onUpdateAvailable = { notified.append($0) }
+
+        let notes = URL(string: "https://github.com/nd7-dev/aim/releases/tag/v0.1.0-canary.20")
+        let v20 = AimAvailableUpdate(version: "0.1.0-canary.20", build: "20", releaseNotesURL: notes)
+        let v21 = AimAvailableUpdate(version: "0.1.0-canary.21", build: "21", releaseNotesURL: nil)
+
+        updater.recordDiscoveredUpdate(v20)
+        updater.recordDiscoveredUpdate(v20)
+        #expect(updater.availableUpdate == v20)
+        #expect(notified == [v20])
+
+        updater.recordDiscoveredUpdate(v21)
+        #expect(updater.availableUpdate == v21)
+        #expect(notified == [v20, v21])
+
+        updater.clearAvailableUpdate()
+        #expect(updater.availableUpdate == nil)
+    }
+
+    @Test("AimNotificationCenter delivers deduplicated app update notifications and respects disabled setting")
+    func notificationCenterDeliversAppUpdateNotification() throws {
+        @MainActor
+        final class SpySink: AimNotificationSink {
+            var delivered: [AimNotificationPayload] = []
+            func requestAuthorizationIfNeeded() {}
+            func deliver(_ payload: AimNotificationPayload) { delivered.append(payload) }
+            func setDockBadge(_ label: String?) {}
+        }
+
+        let root = try makeTempDir("update-notif")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "aim-update-notif-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(
+            defaults: defaults,
+            configURL: root.appendingPathComponent("config.toml"),
+            watchConfig: false
+        )
+        let sink = SpySink()
+        let center = AimNotificationCenter(settings: settings, sink: sink)
+        let notes = URL(string: "https://github.com/nd7-dev/aim/releases/tag/v0.1.0-canary.20")
+
+        settings.notificationsEnabled = false
+        #expect(!center.notifyAppUpdateAvailable(version: "0.1.0-canary.20", currentVersion: "0.1.0-canary.19", releaseNotesURL: notes))
+        #expect(sink.delivered.isEmpty)
+
+        settings.notificationsEnabled = true
+        #expect(center.notifyAppUpdateAvailable(version: "0.1.0-canary.20", currentVersion: "0.1.0-canary.19", releaseNotesURL: notes))
+        // Duplicate check for the same version is suppressed.
+        #expect(!center.notifyAppUpdateAvailable(version: "0.1.0-canary.20", currentVersion: "0.1.0-canary.19", releaseNotesURL: notes))
+        #expect(sink.delivered.count == 1)
+
+        let payload = try #require(sink.delivered.first)
+        #expect(payload.id == "app-update:0.1.0-canary.20")
+        #expect(payload.kind == .appUpdate)
+        #expect(payload.categoryIdentifier == AimNotificationCenter.appUpdateCategoryID)
+        #expect(payload.subtitle == "v0.1.0-canary.20")
+        #expect(payload.releaseNotesURL == notes)
+    }
 }

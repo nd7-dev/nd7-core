@@ -15,6 +15,7 @@ public struct AimNotificationPayload: Equatable, Sendable {
         case blocked
         case done
         case permissionRequest = "permission_request"
+        case appUpdate = "app_update"
         case test
     }
 
@@ -30,6 +31,7 @@ public struct AimNotificationPayload: Equatable, Sendable {
     public let blockID: BlockID?
     public let requestID: RequestID?
     public let categoryIdentifier: String?
+    public let releaseNotesURL: URL?
 
     public init(
         id: String = UUID().uuidString,
@@ -43,7 +45,8 @@ public struct AimNotificationPayload: Equatable, Sendable {
         windowID: WindowID? = nil,
         blockID: BlockID? = nil,
         requestID: RequestID? = nil,
-        categoryIdentifier: String? = nil
+        categoryIdentifier: String? = nil,
+        releaseNotesURL: URL? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -57,6 +60,7 @@ public struct AimNotificationPayload: Equatable, Sendable {
         self.blockID = blockID
         self.requestID = requestID
         self.categoryIdentifier = categoryIdentifier
+        self.releaseNotesURL = releaseNotesURL
     }
 }
 
@@ -153,6 +157,8 @@ public final class AimNotificationSoundPlayer {
 public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserNotificationCenterDelegate {
     public var onSelectTarget: ((WindowID?, BlockID?) -> Void)?
     public var onResolvePermission: ((RequestID, Bool, PermissionScope?) -> Void)?
+    public var onInstallAppUpdate: (() -> Void)?
+    public var onOpenReleaseNotes: ((URL) -> Void)?
 
     private let isBundledApp: Bool
     private var authorizationRequested = false
@@ -205,7 +211,23 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([generalPermission, urlPermission])
+        let installUpdate = UNNotificationAction(
+            identifier: AimNotificationCenter.installUpdateActionID,
+            title: "Install Update",
+            options: [.foreground]
+        )
+        let viewReleaseNotes = UNNotificationAction(
+            identifier: AimNotificationCenter.viewReleaseNotesActionID,
+            title: "Release Notes",
+            options: [.foreground]
+        )
+        let appUpdate = UNNotificationCategory(
+            identifier: AimNotificationCenter.appUpdateCategoryID,
+            actions: [installUpdate, viewReleaseNotes],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([generalPermission, urlPermission, appUpdate])
     }
 
     public func requestAuthorizationIfNeeded() {
@@ -258,6 +280,9 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
         }
         if let requestID = payload.requestID {
             info["request_id"] = requestID.rawValue
+        }
+        if let releaseNotesURL = payload.releaseNotesURL {
+            info["release_notes_url"] = releaseNotesURL.absoluteString
         }
         content.userInfo = info
         if let windowID = payload.windowID {
@@ -328,9 +353,24 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
         let winRaw = info["window_id"] as? String
         let blkRaw = info["block_id"] as? String
         let reqRaw = info["request_id"] as? String
+        let kindRaw = info["kind"] as? String
+        let notesRaw = info["release_notes_url"] as? String
         let actionID = response.actionIdentifier
 
-        if let reqRaw,
+        if actionID == AimNotificationCenter.viewReleaseNotesActionID,
+           let notesRaw,
+           let url = URL(string: notesRaw)
+        {
+            Task { @MainActor [weak self] in
+                self?.onOpenReleaseNotes?(url)
+            }
+        } else if actionID == AimNotificationCenter.installUpdateActionID
+            || kindRaw == AimNotificationPayload.Kind.appUpdate.rawValue
+        {
+            Task { @MainActor [weak self] in
+                self?.onInstallAppUpdate?()
+            }
+        } else if let reqRaw,
            actionID == AimNotificationCenter.allowOnceActionID
             || actionID == AimNotificationCenter.allowSessionActionID
             || actionID == AimNotificationCenter.denyActionID
@@ -364,12 +404,17 @@ public final class MacOSNotificationSink: NSObject, AimNotificationSink, UNUserN
 public final class AimNotificationCenter {
     public nonisolated static let permissionCategoryID = "AIM_PERMISSION_REQUEST"
     public nonisolated static let permissionURLCategoryID = "AIM_PERMISSION_OPEN_URL"
+    public nonisolated static let appUpdateCategoryID = "AIM_APP_UPDATE"
     public nonisolated static let allowOnceActionID = "AIM_ALLOW_ONCE"
     public nonisolated static let allowSessionActionID = "AIM_ALLOW_SESSION"
     public nonisolated static let denyActionID = "AIM_DENY"
+    public nonisolated static let installUpdateActionID = "AIM_INSTALL_UPDATE"
+    public nonisolated static let viewReleaseNotesActionID = "AIM_VIEW_RELEASE_NOTES"
 
     public var onSelectTarget: ((WindowID?, BlockID?) -> Void)?
     public var onResolvePermission: ((RequestID, Bool, PermissionScope?) -> Void)?
+    public var onInstallAppUpdate: (() -> Void)?
+    public var onOpenReleaseNotes: ((URL) -> Void)?
 
     private let settings: AppSettings
     private let sink: any AimNotificationSink
@@ -380,6 +425,7 @@ public final class AimNotificationCenter {
     public private(set) var mutedWindowIDs: Set<WindowID> = []
     public private(set) var manuallyUnreadWindowIDs: Set<WindowID> = []
     private var notifiedPermissionIDs: Set<RequestID> = []
+    private var notifiedAppUpdateVersions: Set<String> = []
     private var activePendingPermissions: [(id: RequestID, blockID: BlockID)] = []
     private var pendingPermissionBlocks: Set<BlockID> = []
     private var lastNotificationTime: [String: Date] = [:]
@@ -425,6 +471,12 @@ public final class AimNotificationCenter {
             macSink.onResolvePermission = { [weak self] requestID, approved, scope in
                 self?.onResolvePermission?(requestID, approved, scope)
             }
+            macSink.onInstallAppUpdate = { [weak self] in
+                self?.onInstallAppUpdate?()
+            }
+            macSink.onOpenReleaseNotes = { [weak self] url in
+                self?.onOpenReleaseNotes?(url)
+            }
         }
     }
 
@@ -440,9 +492,40 @@ public final class AimNotificationCenter {
             return settings.notificationsSoundBlocked ?? settings.notificationsSoundName
         case .done:
             return settings.notificationsSoundDone ?? settings.notificationsSoundName
-        case .osc, .test:
+        case .osc, .appUpdate, .test:
             return settings.notificationsSoundName
         }
+    }
+
+    /// Delivers a deduplicated native macOS notification when Sparkle discovers
+    /// a newer Aim release, with "Install Update" and "Release Notes" actions.
+    @discardableResult
+    public func notifyAppUpdateAvailable(
+        version: String,
+        currentVersion: String,
+        releaseNotesURL: URL? = nil
+    ) -> Bool {
+        guard settings.notificationsEnabled else { return false }
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, notifiedAppUpdateVersions.insert(trimmed).inserted else {
+            return false
+        }
+        sink.requestAuthorizationIfNeeded()
+        sink.deliver(
+            AimNotificationPayload(
+                id: "app-update:\(trimmed)",
+                kind: .appUpdate,
+                title: "\(AimBrand.productName) Update Available",
+                subtitle: "v\(trimmed)",
+                body: "\(AimBrand.productName) v\(trimmed) is ready to install (currently v\(currentVersion)).",
+                sound: settings.notificationsSound,
+                soundName: resolvedSoundName(for: .appUpdate),
+                soundVolume: settings.notificationsSoundVolume,
+                categoryIdentifier: Self.appUpdateCategoryID,
+                releaseNotesURL: releaseNotesURL
+            )
+        )
+        return true
     }
 
     /// Posts a sample notification (used by Settings "Send Test Notification").

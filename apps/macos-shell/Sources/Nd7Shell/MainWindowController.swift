@@ -71,6 +71,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let paneLayout = PaneLayoutView()
     private let toastHUD = ToastHUDView()
     private let daemonUpdateBanner = DaemonUpdateBannerView()
+    private let appUpdateBanner = AppUpdateBannerView()
     private let localFallbackBanner = LocalFallbackBannerView()
     private let daemonFallbackReason: String?
     private let onReconnectDaemon: (@MainActor () async -> String?)?
@@ -135,6 +136,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var contextMenuTargetBlock: BlockID?
     private var contextMenuLinkTarget: (target: String, isFilePath: Bool)?
     private var dismissedDaemonUpdatePair: String?
+    private var dismissedAppUpdateVersion: String?
     private var dismissedLiveDaemonDisconnect = false
     private var isRestartingDaemon = false
     private var isReconnectingDaemon = false
@@ -163,6 +165,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Whether the Chrome-style `aimd` update banner is currently visible.
     public var isDaemonUpdateBannerVisible: Bool { !daemonUpdateBanner.isHidden }
+    public var isAppUpdateBannerVisible: Bool { !appUpdateBanner.isHidden }
 
     /// Whether the Settings window owned by this controller is currently open.
     public var isSettingsWindowVisible: Bool { settingsController?.window?.isVisible == true }
@@ -268,6 +271,21 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 channel: .macosNotification,
                 note: nil
             )
+        }
+        notifications.onInstallAppUpdate = { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.host.makeKeyAndOrderFront(nil)
+            self.updater?.checkForUpdates()
+        }
+        notifications.onOpenReleaseNotes = { url in
+            NSWorkspace.shared.open(url)
+        }
+        updater?.onUpdateAvailable = { [weak self] update in
+            self?.handleAppUpdateAvailable(update)
+        }
+        if let pendingUpdate = updater?.availableUpdate {
+            handleAppUpdateAvailable(pendingUpdate)
         }
         registry.onDesktopNotification = { [weak self] blockID, title, body in
             guard let self else { return }
@@ -714,6 +732,16 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         rootView.addSubview(daemonUpdateBanner)
 
+        appUpdateBanner.translatesAutoresizingMaskIntoConstraints = false
+        appUpdateBanner.isHidden = true
+        appUpdateBanner.onInstall = { [weak self] in
+            self?.updater?.checkForUpdates()
+        }
+        appUpdateBanner.onDismiss = { [weak self] in
+            self?.dismissAppUpdateBanner()
+        }
+        rootView.addSubview(appUpdateBanner)
+
         localFallbackBanner.translatesAutoresizingMaskIntoConstraints = false
         localFallbackBanner.isHidden = true
         localFallbackBanner.onReconnect = { [weak self] in
@@ -794,6 +822,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             daemonUpdateBanner.centerXAnchor.constraint(equalTo: paneLayout.centerXAnchor),
             daemonUpdateBanner.topAnchor.constraint(equalTo: paneLayout.topAnchor, constant: 12),
             daemonUpdateBanner.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
+
+            appUpdateBanner.centerXAnchor.constraint(equalTo: paneLayout.centerXAnchor),
+            appUpdateBanner.topAnchor.constraint(equalTo: paneLayout.topAnchor, constant: 12),
+            appUpdateBanner.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
 
             localFallbackBanner.centerXAnchor.constraint(equalTo: paneLayout.centerXAnchor),
             localFallbackBanner.topAnchor.constraint(equalTo: paneLayout.topAnchor, constant: 12),
@@ -3575,6 +3607,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             applyWindowBackdrop()
             toastHUD.applyTheme(theme)
             daemonUpdateBanner.applyTheme(theme)
+            appUpdateBanner.applyTheme(theme)
             localFallbackBanner.applyTheme(theme)
             collapsedToggleButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.65)
             paneLayout.animationStyle = settings.animationStyle
@@ -3637,6 +3670,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             layOut()
             updateDaemonUpdateBanner()
             updateDaemonDisconnectedBanner()
+            updateAppUpdateBanner()
         } onChange: { [weak self] in
             // The change is still being made, so the model is read back on the
             // next turn of the main actor, once it is in.
@@ -3790,6 +3824,37 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             dismissedDaemonUpdatePair = "\(daemon.serverVersion.version)->\(bundled)"
         }
         daemonUpdateBanner.isHidden = true
+        updateAppUpdateBanner()
+    }
+
+    private func handleAppUpdateAvailable(_ update: AimAvailableUpdate) {
+        let current = updater?.currentShortVersion ?? AimUpdater.formatVersion()
+        notifications.notifyAppUpdateAvailable(
+            version: update.version,
+            currentVersion: current,
+            releaseNotesURL: update.releaseNotesURL
+        )
+        updateAppUpdateBanner()
+    }
+
+    public func dismissAppUpdateBanner() {
+        if let version = updater?.availableUpdate?.version {
+            dismissedAppUpdateVersion = version
+        }
+        appUpdateBanner.isHidden = true
+    }
+
+    private func updateAppUpdateBanner() {
+        guard let update = updater?.availableUpdate,
+              dismissedAppUpdateVersion != update.version,
+              localFallbackBanner.isHidden,
+              daemonUpdateBanner.isHidden
+        else {
+            appUpdateBanner.isHidden = true
+            return
+        }
+        appUpdateBanner.configure(newVersion: update.version)
+        appUpdateBanner.isHidden = false
     }
 
     private func updateDaemonUpdateBanner() {
@@ -3797,6 +3862,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
               let bundled = Nd7dLocator.liveBundledDaemonVersion()
         else {
             daemonUpdateBanner.isHidden = true
+            updateAppUpdateBanner()
             return
         }
         let running = daemon.serverVersion.version
@@ -3805,10 +3871,12 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
               dismissedDaemonUpdatePair != pairKey
         else {
             daemonUpdateBanner.isHidden = true
+            updateAppUpdateBanner()
             return
         }
         daemonUpdateBanner.configure(runningVersion: running, bundledVersion: bundled)
         daemonUpdateBanner.isHidden = false
+        updateAppUpdateBanner()
     }
 
     /// Returns whether `window.firstResponder` is currently an active UI text
@@ -4578,6 +4646,110 @@ private final class DaemonUpdateBannerView: NSView {
 
     @objc private func handleRestart() {
         onRestart?()
+    }
+
+    @objc private func handleDismiss() {
+        onDismiss?()
+    }
+}
+
+/// Floating Liquid Glass banner shown when Sparkle discovers a newer Aim
+/// release in the background, offering one-click install without stealing focus.
+@MainActor
+private final class AppUpdateBannerView: NSView {
+    var onInstall: (() -> Void)?
+    var onDismiss: (() -> Void)?
+
+    private let glass = NSGlassEffectView()
+    private let iconView = NSImageView()
+    private let messageLabel = NSTextField(labelWithString: "")
+    private let installButton = NSButton(title: "Install Update", target: nil, action: nil)
+    private let dismissButton = NSButton(title: "", target: nil, action: nil)
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        iconView.image = NSImage(
+            systemSymbolName: "arrow.down.circle.fill",
+            accessibilityDescription: "Release update available"
+        )
+        iconView.contentTintColor = .systemGreen
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        messageLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        messageLabel.lineBreakMode = .byTruncatingMiddle
+        messageLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        installButton.bezelStyle = .rounded
+        installButton.controlSize = .small
+        installButton.target = self
+        installButton.action = #selector(handleInstall)
+        installButton.translatesAutoresizingMaskIntoConstraints = false
+
+        dismissButton.image = NSImage(
+            systemSymbolName: "xmark",
+            accessibilityDescription: "Dismiss"
+        )
+        dismissButton.isBordered = false
+        dismissButton.target = self
+        dismissButton.action = #selector(handleDismiss)
+        dismissButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [iconView, messageLabel, installButton, dismissButton])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 11, bottom: 6, right: 8)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView()
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: container.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        glass.style = .regular
+        glass.tintColor = nil
+        glass.cornerRadius = 8
+        glass.contentView = container
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glass)
+
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glass.topAnchor.constraint(equalTo: topAnchor),
+            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            iconView.widthAnchor.constraint(equalToConstant: 15),
+            iconView.heightAnchor.constraint(equalToConstant: 15),
+            dismissButton.widthAnchor.constraint(equalToConstant: 18),
+            dismissButton.heightAnchor.constraint(equalToConstant: 18),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("AppUpdateBannerView is created in code")
+    }
+
+    func configure(newVersion: String) {
+        messageLabel.stringValue = "\(AimBrand.productName) v\(newVersion) is available"
+    }
+
+    func applyTheme(_ theme: AppTheme) {
+        glass.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        glass.tintColor = nil
+        messageLabel.textColor = theme.foregroundNSColor.withAlphaComponent(0.90)
+        dismissButton.contentTintColor = theme.foregroundNSColor.withAlphaComponent(0.55)
+    }
+
+    @objc private func handleInstall() {
+        onInstall?()
     }
 
     @objc private func handleDismiss() {
