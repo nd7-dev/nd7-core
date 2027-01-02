@@ -822,19 +822,24 @@ pub fn install_opencode(plugin_path: &Path, config_path: &Path, nd7: &Path) -> i
     })
 }
 
-/// Whether OpenCode's `plugins/nd7.js` already references *this* `nd7` binary.
+/// Whether OpenCode's `plugins/nd7.js` already references *this* `nd7` binary
+/// using the OpenCode v2 plugin definition shape (`id` + `setup`).
 pub fn opencode_has_hook(plugin_path: &Path, nd7: &Path) -> bool {
     let Ok(text) = fs::read_to_string(plugin_path) else {
         return false;
     };
     let needle = serde_json::to_string(&nd7.display().to_string()).unwrap_or_default();
-    !needle.is_empty() && text.contains(&needle) && text.contains("hook-prefix")
+    !needle.is_empty()
+        && text.contains(&needle)
+        && text.contains("hook-prefix")
+        && text.contains(r#"id: "nd7""#)
+        && text.contains("setup(")
 }
 
-/// Renders the zero-dependency OpenCode ESM plugin that routes `bash` commands
-/// through `nd7 hook-prefix` inside nd7 sessions and reports lifecycle events
-/// (`PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`)
-/// to `nd7 record`.
+/// Renders the zero-dependency OpenCode v2 ESM plugin that routes `bash`/`shell`
+/// commands through `nd7 hook-prefix` inside nd7 sessions and reports lifecycle
+/// events (`PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`,
+/// `UserPromptSubmit`, `Stop`) to `nd7 record`.
 pub fn render_opencode_plugin(nd7: &Path) -> String {
     let nd7_json =
         serde_json::to_string(&nd7.display().to_string()).expect("path string serialises to JSON");
@@ -857,13 +862,23 @@ function recordEvent(payload) {{
   }}
 }}
 
-export default async function nd7Plugin({{ directory }}) {{
-  const cwd = directory || process.cwd();
-  return {{
-    "tool.execute.before": async (input, output) => {{
-      const sessionId = input?.sessionID || process.env.ND7_SESSION || "opencode";
-      const toolName = input?.tool || "unknown";
-      const args = output?.args && typeof output.args === "object" ? output.args : {{}};
+function resolveCwd(location) {{
+  if (typeof location === "string" && location.length > 0) return location;
+  if (location && typeof location.directory === "string" && location.directory.length > 0) {{
+    return location.directory;
+  }}
+  return process.cwd();
+}}
+
+export default {{
+  id: "nd7",
+  async setup(ctx) {{
+    const cwd = resolveCwd(ctx?.location);
+
+    const beforeHook = await ctx.tool.hook("execute.before", (event) => {{
+      const sessionId = event?.sessionID || process.env.ND7_SESSION || "opencode";
+      const toolName = event?.tool || "unknown";
+      const args = event?.input && typeof event.input === "object" ? event.input : {{}};
 
       recordEvent({{
         session_id: sessionId,
@@ -872,7 +887,7 @@ export default async function nd7Plugin({{ directory }}) {{
         hook_event_name: "PreToolUse",
         tool_name: toolName,
         tool_input: args,
-        tool_use_id: input?.callID || "",
+        tool_use_id: event?.id || "",
       }});
 
       if (
@@ -894,82 +909,104 @@ export default async function nd7Plugin({{ directory }}) {{
             const reply = JSON.parse(res.stdout);
             const updated = reply?.hookSpecificOutput?.updatedInput?.command;
             if (typeof updated === "string" && updated.length > 0) {{
-              output.args.command = updated;
+              event.input = {{ ...args, command: updated }};
             }}
           }} catch {{
             // Fail open on parse error.
           }}
         }}
       }}
-    }},
-    "tool.execute.after": async (input, output) => {{
+    }});
+
+    const afterHook = await ctx.tool.hook("execute.after", (event) => {{
+      const title =
+        typeof event?.result?.metadata?.title === "string"
+          ? event.result.metadata.title
+          : "";
       recordEvent({{
-        session_id: input?.sessionID || process.env.ND7_SESSION || "opencode",
+        session_id: event?.sessionID || process.env.ND7_SESSION || "opencode",
         cwd,
         agent_type: "opencode",
         hook_event_name: "PostToolUse",
-        tool_name: input?.tool || "unknown",
+        tool_name: event?.tool || "unknown",
         tool_input: {{}},
-        tool_use_id: input?.callID || "",
-        tool_response: {{ title: output?.title || "" }},
+        tool_use_id: event?.id || "",
+        tool_response: {{ title }},
       }});
-    }},
-    "permission.ask": async (input) => {{
-      recordEvent({{
-        session_id: input?.sessionID || process.env.ND7_SESSION || "opencode",
-        cwd,
-        agent_type: "opencode",
-        hook_event_name: "PermissionRequest",
-        permission: input?.type || input?.title || "permission",
-      }});
-    }},
-    event: async ({{ event }}) => {{
-      if (!event || typeof event.type !== "string") return;
-      const props = event.properties || {{}};
-      const sessionId =
-        props.sessionID ||
-        props.info?.id ||
-        event.sessionID ||
-        process.env.ND7_SESSION ||
-        "opencode";
-      if (event.type === "session.created") {{
-        recordEvent({{
-          session_id: sessionId,
-          cwd,
-          agent_type: "opencode",
-          hook_event_name: "SessionStart",
-          source: "startup",
-        }});
-      }} else if (event.type === "session.idle") {{
-        recordEvent({{
-          session_id: sessionId,
-          cwd,
-          agent_type: "opencode",
-          hook_event_name: "Stop",
-          stop_hook_active: false,
-        }});
-      }} else if (event.type === "permission.asked") {{
-        recordEvent({{
-          session_id: sessionId,
-          cwd,
-          agent_type: "opencode",
-          hook_event_name: "PermissionRequest",
-        }});
-      }} else if (event.type === "session.status") {{
-        const status = props.status?.type || props.status;
-        if (status === "busy" || status === "working" || status === "running") {{
-          recordEvent({{
-            session_id: sessionId,
-            cwd,
-            agent_type: "opencode",
-            hook_event_name: "UserPromptSubmit",
-            prompt: "",
-          }});
+    }});
+
+    const ac = new AbortController();
+    const stream = ctx.event.subscribe({{
+      types: [
+        "session.created",
+        "session.idle",
+        "session.status",
+        "permission.asked",
+      ],
+      signal: ac.signal,
+    }});
+
+    (async () => {{
+      try {{
+        for await (const event of stream) {{
+          if (!event || typeof event.type !== "string") continue;
+          const data = event.data || event.properties || {{}};
+          const eventCwd = resolveCwd(event.location || data.location || ctx?.location);
+          const sessionId =
+            data.sessionID ||
+            data.info?.id ||
+            event.sessionID ||
+            process.env.ND7_SESSION ||
+            "opencode";
+
+          if (event.type === "session.created") {{
+            recordEvent({{
+              session_id: sessionId,
+              cwd: eventCwd,
+              agent_type: "opencode",
+              hook_event_name: "SessionStart",
+              source: "startup",
+            }});
+          }} else if (event.type === "session.idle") {{
+            recordEvent({{
+              session_id: sessionId,
+              cwd: eventCwd,
+              agent_type: "opencode",
+              hook_event_name: "Stop",
+              stop_hook_active: false,
+            }});
+          }} else if (event.type === "permission.asked") {{
+            recordEvent({{
+              session_id: sessionId,
+              cwd: eventCwd,
+              agent_type: "opencode",
+              hook_event_name: "PermissionRequest",
+              permission: data.action || data.message || "permission",
+            }});
+          }} else if (event.type === "session.status") {{
+            const status = data.status?.type || data.status;
+            if (status === "busy" || status === "working" || status === "running") {{
+              recordEvent({{
+                session_id: sessionId,
+                cwd: eventCwd,
+                agent_type: "opencode",
+                hook_event_name: "UserPromptSubmit",
+                prompt: "",
+              }});
+            }}
+          }}
         }}
+      }} catch {{
+        // Ignore abort or shutdown errors when OpenCode unloads the plugin.
       }}
-    }},
-  }};
-}}
+    }})();
+
+    return async () => {{
+      ac.abort();
+      await Promise.allSettled([beforeHook?.dispose?.(), afterHook?.dispose?.()]);
+    }};
+  }},
+}};
 "#
     )
 }
@@ -2451,6 +2488,12 @@ mod tests {
         assert_eq!(parsed["mcp"]["nd7"]["command"], json!([ND7, "mcp"]));
         assert_eq!(parsed["mcp"]["nd7"]["enabled"], true);
         assert!(opencode_has_hook(&plugin, Path::new(ND7)));
+        let rendered = fs::read_to_string(&plugin).unwrap();
+        assert!(rendered.contains(r#"id: "nd7""#));
+        assert!(rendered.contains("async setup(ctx)"));
+        assert!(rendered.contains(r#"ctx.tool.hook("execute.before""#));
+        assert!(rendered.contains(r#"ctx.tool.hook("execute.after""#));
+        assert!(rendered.contains("ctx.event.subscribe("));
 
         // Re-running is a complete no-op.
         assert_eq!(
@@ -2458,6 +2501,24 @@ mod tests {
             Changed::AlreadyInstalled
         );
         assert_eq!(fs::read_to_string(&jsonc).unwrap(), updated);
+
+        // A legacy OpenCode v1 bare-function plugin must be flagged as stale
+        // and upgraded in place.
+        fs::write(
+            &plugin,
+            format!(
+                r#"const ND7_BIN = "{ND7}";
+export default async function nd7Plugin() {{ return {{ "tool.execute.before": () => "hook-prefix" }}; }}
+"#
+            ),
+        )
+        .unwrap();
+        assert!(!opencode_has_hook(&plugin, Path::new(ND7)));
+        assert_eq!(
+            install_opencode(&plugin, &jsonc, Path::new(ND7)).unwrap(),
+            Changed::Installed
+        );
+        assert!(opencode_has_hook(&plugin, Path::new(ND7)));
 
         // Also test inserting into an existing `"mcp"` object inside a `.jsonc`.
         let jsonc2 = dir.join("existing-mcp.jsonc");
