@@ -599,7 +599,10 @@ fn detect_hooks_wired(agent: Agent, hook_file: &Path, text: &str) -> bool {
     }
     match agent {
         Agent::OpenCode => {
-            hook_file.is_file() && (text.contains("nd7") || text.contains("nd7-exec"))
+            hook_file.is_file()
+                && text.contains(r#"id: "nd7""#)
+                && text.contains("setup(")
+                && text.contains("hook-prefix")
         }
         Agent::Claude | Agent::Codex | Agent::Antigravity | Agent::Gemini => {
             text.contains("nd7-exec")

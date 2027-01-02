@@ -308,7 +308,9 @@ public enum OnboardingEnvironmentScanner {
     private static func checkHooksWired(agentID: String, text: String) -> Bool {
         guard !text.isEmpty else { return false }
         if agentID == "opencode" {
-            return text.contains("nd7") || text.contains("nd7-exec")
+            return text.contains(#"id: "nd7""#)
+                && text.contains("setup(")
+                && text.contains("hook-prefix")
         }
         return text.contains("nd7-exec")
             || text.contains("nd7 record")
